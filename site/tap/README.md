@@ -10,3 +10,5 @@ brew install --cask nguyen-ta-cuong/tap/littmann
 This installs `Littmann.app` and the command `littmann`, for Macs with Apple silicon and macOS 15 or later. With the full name, Homebrew asks you to trust this one cask, and nothing else in the tap.
 
 `brew upgrade` brings new versions. The app can also look for them by itself, once a day, and only does so after you said yes.
+
+Littmann is open source, under the Apache License 2.0. Its sources are in [nguyen-ta-cuong/littmann](https://github.com/nguyen-ta-cuong/littmann), and questions and reports belong there too.

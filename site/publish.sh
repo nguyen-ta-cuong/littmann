@@ -62,9 +62,14 @@ site)
 esac
 xcrun stapler validate -q build/Littmann.dmg || fail "Apple has not notarized build/Littmann.dmg"
 
-# The app in the page is the one of the version that is out, whatever the sources are by now.
-keep=(); [ "$out" = "$version" ] && [ -f build/site/demo/surface.wasm ] && keep=(--no-wasm)
-node site/build.mjs --url $address ${keep[@]+"${keep[@]}"}
+# The app in the page is the one of the version that is out, whatever the sources are by now. It comes from the website, since
+# build/site can have one from before that version.
+app=()
+if [ "$out" = "$version" ]; then
+    curl -fsS -m 60 -o "$work/surface.wasm" "$address/demo/surface.wasm" || fail "$address did not send the app in its front page"
+    app=(--app "$work/surface.wasm")
+fi
+node site/build.mjs --url $address ${app[@]+"${app[@]}"}
 # Git has only the sum of the film, and a site for one's own Mac may do without it.
 film=$(node -p 'JSON.parse(require("fs").readFileSync("site/page/media/film.json")).sha256')
 [ "$(shasum -a 256 build/site/media/film.mp4 2> /dev/null | cut -d' ' -f1)" = "$film" ] || fail "the site does not have the film that site/page/media/film.json names. Copy site/page/media/film.mp4 from the checkout in which it was made"

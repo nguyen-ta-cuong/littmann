@@ -1,11 +1,12 @@
 // Builds the website into build/site, a folder that any static host can serve as it is.
 //
-//   node site/build.mjs [--out FOLDER] [--url https://example.com] [--no-wasm]
+//   node site/build.mjs [--out FOLDER] [--url https://example.com] [--no-wasm] [--app FILE]
 //
 // It takes Blood (see `toolchain` in workspace.blood), `wasm-ld` (`brew install lld`) and Node 22 or later,
 // and no packages. `BLOOD_DB` names another store for the compiler. With `--no-wasm` the modules of the last
-// build stay, which is enough after a change to a page. `--url` is where the site will be: search engines and
-// previews in chats want full addresses, and without it the pages say none.
+// build stay, which is enough after a change to a page. With `--app` the app in the page is that file, and not
+// made of these sources. `--url` is where the site will be: search engines and previews in chats want full
+// addresses, and without it the pages say none.
 //
 // Two things can be missing in a checkout, and then the site is one without them: the disk image, which takes the
 // signature of a maintainer, and the film, which is not in git and comes from the website.
@@ -50,10 +51,11 @@ const MODULES = [['site.pulse', 'wasm/pulse.wasm'], ['site.demo', 'demo/surface.
 
 async function modules() {
   const blood = process.env.BLOOD ?? join(homedir(), '.blood', 'bin', 'blood')
-  const store = process.env.BLOOD_DB ? ['--db', process.env.BLOOD_DB] : []
+  const store = process.env.BLOOD_DB ? ['--db', process.env.BLOOD_DB] : [], app = option('--app')
   // Runs that share a store take turns, so one comes after the other.
   for (const [name, to] of MODULES) {
     await mkdir(dirname(join(OUT, to)), { recursive: true })
+    if (app && name === 'site.demo') { await cp(app, join(OUT, to)); continue }
     await run(blood, [...store, 'build', name, '--emit', 'cdylib', '--target', 'wasm32-unknown-unknown', '-o', join(OUT, to)], { cwd: ROOT, maxBuffer: 1 << 26 }).catch(e => fail(`${name} does not build:\n${e.stdout}${e.stderr}`))
   }
 }
