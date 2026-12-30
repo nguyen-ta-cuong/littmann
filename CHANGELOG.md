@@ -17,6 +17,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - `URL(fileReferenceLiteralResourceName: name)` asks for a file by a variable, so no file is certain beside it.
 - A damaged project file or workspace, with a letter like `é` where `com.apple.product-type.` or a colon should be, no longer ends the program without an answer.
 - The app quits within a second, also in the middle of an analysis. Before, it waited without a window until Apple's `assetutil` was done with a catalog, for up to 15 seconds, or until all of a very large project was looked through.
+- An archive that Xcode has just made no longer stays without its size on the start screen when its analysis is quicker than the list, and **History** no longer says "Measuring 1 more" for ever when a comparison has found out that size.
 - `try_job.py` no longer minds what your settings for git say about hooks, line ends, colors and diffs, and works when a git hook starts it.
 
 ## [0.2.1] - 2026-12-30
