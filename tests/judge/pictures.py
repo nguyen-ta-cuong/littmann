@@ -41,6 +41,8 @@ OTHERS = {
     # Something within a scene, a model or an intent.
     'imageForParameterNamed:parameterName', 'imageByApplyingFilter:filterName', 'addUnwrappedTextureCoordinatesForAttributeNamed:textureCoordinateAttributeName', 'addOrthTanBasisForTextureCoordinateAttributeNamed:textureCoordinateAttributeName',
     'addTangentBasisForTextureCoordinateAttributeNamed:textureCoordinateAttributeName', 'flipTextureCoordinatesInAttributeNamed:textureCoordinateAttributeName', 'textureCoordinateAttributeNamed:textureCoordinateAttributeName',
+    # A color, a pack of files that a server has, and a number that a profiler shows.
+    'ColorResource(name:)', 'remove(assetPackWithID:)', 'status(ofAssetPackWithID:)', '__frameProfilerAddCustomStatistic(_:)',
 }
 
 THING = re.compile(r'image|icon|texture|picture|photo|atlas|sound|audio|movie|video|film|scene|particle|resource|asset|file', re.I)
@@ -151,15 +153,20 @@ def functions(there):
                 kind = ''
                 with open(path, encoding='utf-8', errors='replace') as f:
                     for line in f:
+                        # Since Xcode 27, a type of another module is `Foundation::URL`, and before that it was `Foundation.URL`.
+                        line = line.replace('::', '.')
                         begins = re.search(r'\b(?:extension|struct|class|enum|protocol)\s+([\w.]+)', line)
                         if begins and '{' in line:
                             kind = begins.group(1).split('.')[-1]
                         said = re.search(r'\b(?:func\s+(\w+)|init)\S*?\((.*)', line)
                         if not said:
                             continue
-                        for label, given in re.findall(r'(\w+)(?: (\w+))?: (?:Swift\.String|S)\b(?=[,)? ])', said.group(2)):
-                            about = f'{said.group(1) or kind} {label if label != "_" else given}'
-                            if THING.search(about) and not NO_NAME.search(about) and re.search('name|image|icon|resource|asset|file', f'{label} {given}', re.I):
+                        # A `file` that is `#fileID` by itself is where the call stands.
+                        for label, given in re.findall(r'(\w+)(?: (\w+))?: (?:Swift\.String|S)\b(?=[,)? ])(?! = #file)', said.group(2)):
+                            asks = label if label != '_' else given
+                            about = f'{said.group(1) or kind} {asks}'
+                            # `URL(fileReferenceLiteralResourceName:)` makes an address of a name.
+                            if THING.search(about) and not NO_NAME.search(about if said.group(1) else asks) and re.search('name|image|icon|resource|asset|file', f'{label} {given}', re.I):
                                 call = said.group(1) or kind
                                 out[f'{call}({label}:)'] = f'import SwiftUI\nfunc use(name: String) {{ _ = {call}({"" if label == "_" else label + ": "}name) }}\n'
     return out

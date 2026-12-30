@@ -13,6 +13,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 ### Fixed
 
 - **The app no longer disappears when you quit, cancel or open something else while it looks through a project for dead code.** The program `littmann` could end the same way, without an answer, when a source got shorter while it was read.
+- **A name with another text in its braces counts as a whole,** as in `"${ids["de"]}_flag"` of Kotlin and Dart, `$"{ids["de"]}_flag"` of C#, `` `${dark ? `night` : `day`}_logo` `` of JavaScript, and `f"{ids['de']}_flag"` of Python. What stood behind the braces was lost, and so was a change of the whole text, such as `.lowercase()`. An image or a file in use could be `high` that way, and go to the Trash with one click.
+- `URL(fileReferenceLiteralResourceName: name)` asks for a file by a variable, so no file is certain beside it.
 - The app quits within a second, also in the middle of an analysis. Before, it waited without a window until Apple's `assetutil` was done with a catalog, for up to 15 seconds, or until all of a very large project was looked through.
 
 ## [0.2.1] - 2026-12-30

@@ -212,7 +212,7 @@ pub fn scan(data: [u8], syntax: Syntax, names: Names) -> Found {
     if syntax is .Xml | .Quoted | .Other && data.starts_with(b"bplist") {
         parsers.plist.each_text(data, MAX_NAME) { text =>
             use_text(text, names, mut out)
-            use_made(text, false, false, names, mut out)
+            use_made(text, .Text, false, false, names, mut out)
         }
         return out
     }
@@ -233,7 +233,7 @@ pub fn scan(data: [u8], syntax: Syntax, names: Names) -> Found {
         .Quoted | .Other => scan_quoted(data, syntax, names, mut out),
         .Words => {
             scan_quoted(data, .Words, names, mut out)
-            use_made_words(data, false, false, names, mut out)
+            use_made_words(data, .Words, false, names, mut out)
             use_values(data, names, mut out)
         },
         .Page => {
@@ -283,7 +283,7 @@ priv fn use_values(data: [u8], names: Names, mut out: Found) {
             let value = std.bytes.trim_ascii(data[sign + 1..std.bytes.find(data, sign, end, "//")])
             if value.find_byte(0, value.len(), ' ') < value.len() {
                 use_name(value, value.find_byte(0, value.len(), '.'), names, mut out)
-                use_made(value, false, false, names, mut out)
+                use_made(value, .Text, false, false, names, mut out)
             }
         }
         at = end + 1
@@ -398,8 +398,9 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, names: Names, mut out: Found) {
             }
             if !is_within || end - i <= MAX_NAME {
                 use_text(data[i + 1..end], names, mut out)
-                if is_data { use_made(data[i + 1..end], false, false, names, mut out) } else { use_joined(data, i, end, !words, names, mut out) }
+                if is_data { use_made(data[i + 1..end], .Text, false, false, names, mut out) } else { use_joined(data, i, end, !words, names, mut out) }
             }
+            if !is_data { use_whole(data, i, end, !words, names, mut out) }
             // Of several words in quotes, each may be one as well: `sh -c "cp hero.png there"`. And only in data a quote is never one of a comment.
             i = if is_data { end + 1 } else { i + 1 }
             word = i
@@ -409,6 +410,7 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, names: Names, mut out: Found) {
             while to < data.len() && to - i <= MAX_NAME && data[to] != '`' && data[to] != '\n' { to += 1 }
             use_text(data[i + 1..to], names, mut out)
             use_joined(data, i, to, true, names, mut out)
+            use_whole(data, i, to, true, names, mut out)
             i += 1
         } else if words && (std.bytes.is_space(c) || c is ',' | ';' | ':' | '=' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>') {
             use_text(data[word..i], names, mut out)
@@ -422,8 +424,64 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, names: Names, mut out: Found) {
     if syntax == .Other { ask_elsewhere(data, mut out) }
 }
 
-/// What is only known later is shorter than this: `${user.country.code}`.
+/// What is only known later is shorter than this where nobody knows how long a text is: `${user.country.code}`.
 priv const MAX_HOLE: u64 = 128
+
+/// How that is written down in which a hole is looked for.
+@derive(Eq, Copy)
+priv enum Within {
+    /// Words of a script or a page, without quotes.
+    Words,
+    /// A text in quotes.
+    Text,
+    /// A text with a sign in front of it that says that there is code in its braces: `$"flag_{code}"` of C#, and `f"flag_{code}"` of Python.
+    Filled,
+}
+
+/// How the text is written that begins with the quote at `at`.
+priv fn within_at(data: [u8], at: u64) -> Within {
+    let i = at
+    while i > 0 && at - i < 3 && data[i - 1] is '$' | '@' | 'f' | 'F' | 'r' | 'R' { i -= 1 }
+    let is_apart: bool = i == 0 || !(std.text.is_ascii_alnum(data[i - 1]) || data[i - 1] == '_')
+    if is_apart && data[i..at].any({ c => c is '$' | 'f' | 'F' }) { .Filled } else { .Text }
+}
+
+/// Where the text or the bracket ends that begins at `at`, one behind it, or nothing when that is further away than any name is long. A quote within a hole begins a text of its own, a
+/// bracket within that ends nothing, and there can be holes in it again: `"flag_${codes.first { it != "}" }}"`.
+priv fn end_of(data: [u8], at: u64) -> Option<u64> {
+    // The signs that end what is open, and whether that is a text with code in all of its braces.
+    let open: Vec<(u8, bool)> = [(ending(data[at]), within_at(data, at) == .Filled)]
+    let (i, last): (u64, u64) = (at + 1, std.num.min(data.len(), at + MAX_NAME))
+    while i < last {
+        let c = data[i]
+        let (end, is_filled) = open[open.len() - 1]
+        i += 1
+        if c == end {
+            open.truncate(open.len() - 1)
+            if open.is_empty() { return .Some(i) }
+        } else if end is '"' | '\'' | '`' {
+            let next: u8 = if i < last { data[i] } else { 0 }
+            if c == '\\' {
+                i += 1
+            } else if c is '$' | '#' && next == '{' || c == '$' && next == '(' {
+                open.push((ending(next), false))
+                i += 1
+            } else if c == '{' && (is_filled || next == '$') {
+                open.push(('}', false))
+            }
+        } else if c is '{' | '(' {
+            open.push((ending(c), false))
+        } else if c is '"' | '\'' | '`' {
+            open.push((c, within_at(data, i - 1) == .Filled))
+        } else if c is '}' | ')' {
+            return .None
+        }
+    }
+    .None
+}
+
+/// What ends that which begins with `c`, a quote or a bracket.
+priv fn ending(c: u8) -> u8 { if c == '{' { '}' } else if c == '(' { ')' } else { c } }
 
 /// Where the next sign is, from `at` on, with which a hole can begin, or the end of `text`. Most data has none.
 priv fn next_sign(text: [u8], at: u64) -> u64 {
@@ -441,10 +499,10 @@ priv fn next_sign(text: [u8], at: u64) -> u64 {
 
 /// The end of what stands at `at` for something that is known only when the app is built or runs, or `at` itself: `$(BRAND)`, `${code}`, `$code`, `#{code}`, `@{code}`,
 /// `{{code}}`, `%s`, and `{big,small}` of a script. Within quotes that can also be `{code}`, `{0}` or `{}`.
-priv fn hole_end(text: [u8], at: u64, quoted: bool) -> u64 {
+priv fn hole_end(text: [u8], at: u64, within: Within) -> u64 {
     let c = text[at]
     if !(c is '$' | '%' | '#' | '@' | '{') || at + 1 == text.len() { return at }
-    let next = text[at + 1]
+    let (next, quoted): (u8, bool) = (text[at + 1], within != .Words)
     if c == '%' && !(next is '(' | '{') { return specifier_end(text, at) }
     if c == '{' && next != '{' {
         let i = at + 1
@@ -453,11 +511,14 @@ priv fn hole_end(text: [u8], at: u64, quoted: bool) -> u64 {
             several = several || text[i] == ','
             i += 1
         }
-        return if i < text.len() && text[i] == '}' && (quoted || several) { i + 1 } else { at }
+        if i < text.len() && text[i] == '}' && (quoted || several) { return i + 1 }
+        // `{codes["de"]}` in a text that has code there, and `{$codes["de"]}` of PHP.
+        return if within == .Filled || quoted && next == '$' { end_of(text, at) ?? at } else { at }
     }
     if next is '{' | '(' && !(next == '(' && c is '#' | '@') {
         // As many brackets have to end as begin, and `{{code}}` begins with two.
         let (i, open): (u64, u64) = (if c == '{' { at } else { at + 1 }, 0)
+        if quoted && c != '%' && end_of(text, i) is .Some(end) { return end }
         while i < text.len() && i - at < MAX_HOLE && text[i] != '\n' {
             if text[i] is '{' | '(' { open += 1 }
             if text[i] is '}' | ')' {
@@ -467,7 +528,7 @@ priv fn hole_end(text: [u8], at: u64, quoted: bool) -> u64 {
             }
             i += 1
         }
-        // The rest of a text of JavaScript with another text in the brackets: `flag_${dark ? `a` : `b`}`.
+        // The rest of a text that was cut off at a quote within the brackets: `flag_${dark ? `a` : `b`}`.
         return if quoted && c == '$' { text.len() } else { at }
     }
     if c != '$' || !(std.text.is_ascii_alnum(next) || next is '_' | '@' | '*') { return at }
@@ -478,13 +539,13 @@ priv fn hole_end(text: [u8], at: u64, quoted: bool) -> u64 {
 
 /// Whether [[use_shape]] notes what is known of `text`: enough of the name itself, or the folder in front of it when nothing else is known. Whoever asks for a picture with less than
 /// that, `Cards/c${n}`, can mean any.
-priv fn leaves_pattern(text: [u8]) -> bool {
+priv fn leaves_pattern(text: [u8], within: Within) -> bool {
     let from: u64 = if text.rfind_byte('/') is .Some(slash) { slash + 1 } else { 0 }
-    let known = without_holes(text[from..])
+    let known = without_holes(text[from..], within)
     // An image in a catalog can have a folder in its name, and in `${theme}/home` nobody knows which. A file is found by what is behind it.
-    if known.len() == text.len() - from && without_holes(text[0..from]).len() < from && !ends_like_file(std.text.from_utf8_lossy(known)) { return false }
+    if known.len() == text.len() - from && without_holes(text[0..from], within).len() < from && !ends_like_file(std.text.from_utf8_lossy(known)) { return false }
     let enough = weight(known)
-    enough >= MIN_WEIGHT || enough == 0 && weight(without_holes(text)) >= MIN_WEIGHT
+    enough >= MIN_WEIGHT || enough == 0 && weight(without_holes(text, within)) >= MIN_WEIGHT
 }
 
 /// Notes a name that is put together outside of Swift and C, as a pattern with a `*` wherever something else comes in. The last of these is at `last` in it.
@@ -494,7 +555,9 @@ priv fn use_shape(shape: [u8], last: u64, only_files: bool, names: Names, mut ou
     let enough = weight(shape[from..])
     if last < from || shape.len() > MAX_NAME || enough < MIN_WEIGHT && !(enough == 0 && weight(shape) >= MIN_WEIGHT && std.bytes.find(shape, 0, shape.len(), "//") == shape.len()) { return }
     if !is_name_like(shape) || only_files && !has_extension(shape[last..]) { return }
-    if names.may_be(shape) { out.made.push(std.text.from_utf8_lossy(shape)) }
+    // What is read in two ways can come to the same.
+    let is_last: bool = out.made.len() > 0 && std.bytes.eq(std.bytes.of_str(out.made[out.made.len() - 1]), shape)
+    if !is_last && names.may_be(shape) { out.made.push(std.text.from_utf8_lossy(shape)) }
 }
 
 /// Whether `shape` ends in what can be the extension of a file: `*.webm`, `*_big.png`.
@@ -506,7 +569,7 @@ priv fn has_extension(shape: [u8]) -> bool {
 
 /// Notes what a text can become when a part of it is known only later: `splash_$(BRAND)` in a property list, and `flag_${code}` in JavaScript. Something is added to
 /// it in front with `before`, and at its end with `after`.
-priv fn use_made(text: [u8], before: bool, after: bool, names: Names, mut out: Found) {
+priv fn use_made(text: [u8], within: Within, before: bool, after: bool, names: Names, mut out: Found) {
     if text.len() == 0 || !before && !after && next_sign(text, 0) == text.len() { return }
     if text.len() <= MAX_NAME {
         let shape = std.bytes.Bytes.new()
@@ -517,7 +580,7 @@ priv fn use_made(text: [u8], before: bool, after: bool, names: Names, mut out: F
         }
         let i: u64 = 0
         while i < text.len() {
-            let end = hole_end(text, i, true)
+            let end = hole_end(text, i, within)
             if end > i {
                 last = .Some(shape.len())
                 shape.push_byte('*')
@@ -534,7 +597,7 @@ priv fn use_made(text: [u8], before: bool, after: bool, names: Names, mut out: F
         if last is .Some(at) { use_shape(shape, at, false, names, mut out) }
     }
     // It may be a piece of a page, or a command: `<img src='flag_%s.png'>`.
-    if text.any({ c => c is ' ' | '<' | '=' }) || std.bytes.find(text, 0, text.len(), "url(") < text.len() { use_made_words(text, true, true, names, mut out) }
+    if text.any({ c => c is ' ' | '<' | '=' }) || std.bytes.find(text, 0, text.len(), "url(") < text.len() { use_made_words(text, within, true, names, mut out) }
 }
 
 /// The names that the machine code `data` puts together, as far as one of `names` can be it. Its texts end with a zero, and one like `settings-%@` or `settings-` gets
@@ -545,11 +608,11 @@ pub fn built_in(data: [u8], names: Names) -> Vec<str> {
     while from < data.len() {
         let end = data.find_byte(from, data.len(), 0)
         let text = data[from..end]
-        if text.len() > MIN_WEIGHT && text.len() <= MAX_NAME && !text.any({ c => c < ' ' }) { use_made(text, false, is_joint(text[text.len() - 1]), names, mut out) }
+        if text.len() > MIN_WEIGHT && text.len() <= MAX_NAME && !text.any({ c => c < ' ' }) { use_made(text, .Text, false, is_joint(text[text.len() - 1]), names, mut out) }
         // The first text of a section stands right behind the code in front of it.
         let at = end
         while at > from && end - at < MAX_NAME && data[at - 1] >= ' ' && data[at - 1] < 0x7f { at -= 1 }
-        if at > from && end - at > MIN_WEIGHT { use_made(data[at..end], false, is_joint(data[end - 1]), names, mut out) }
+        if at > from && end - at > MIN_WEIGHT { use_made(data[at..end], .Text, false, is_joint(data[end - 1]), names, mut out) }
         from = end + 1
     }
     out.made
@@ -566,12 +629,12 @@ priv fn is_inside(data: [u8], at: u64) -> bool {
 }
 
 /// The same as [[use_made]] for every word of a script, a setting or a page: `cp splash_$BRAND.png there`, `LOGO = $(BRAND)-logo`, `url(img/{{name}}.png)`.
-priv fn use_made_words(data: [u8], quoted: bool, only_files: bool, names: Names, mut out: Found) {
+priv fn use_made_words(data: [u8], within: Within, only_files: bool, names: Names, mut out: Found) {
     let shape = std.bytes.Bytes.new()
     // Nobody reads anything in front of this again.
     let (at, done): (u64, u64) = (next_sign(data, 0), 0)
     while at < data.len() {
-        let end = hole_end(data, at, quoted)
+        let end = hole_end(data, at, within)
         if end == at {
             at = next_sign(data, at + 1)
             continue
@@ -581,7 +644,7 @@ priv fn use_made_words(data: [u8], quoted: bool, only_files: bool, names: Names,
         shape.clear()
         let (i, last): (u64, u64) = (from, 0)
         while i < data.len() && shape.len() <= MAX_NAME {
-            let next = if i < at { i } else { hole_end(data, i, quoted) }
+            let next = if i < at { i } else { hole_end(data, i, within) }
             if next > i {
                 last = shape.len()
                 shape.push_byte('*')
@@ -618,29 +681,35 @@ priv fn says_enough(text: [u8], before: bool, after: bool) -> bool {
 /// Notes what becomes of the text between the quotes at `from` and `to`, with what `data` adds to it: `'flag_' + code`, `"flag_" .. code`, `"flag_".plus(code)`. In `code`, one
 /// like `'flag_'` is there to be added to, wherever that happens.
 priv fn use_joined(data: [u8], from: u64, to: u64, code: bool, names: Names, mut out: Found) {
-    let text = data[from + 1..to]
+    let (text, within) = (data[from + 1..to], within_at(data, from))
     let i = from
     while i > 0 && data[i - 1] <= ' ' { i -= 1 }
     // `name += '_big'` as well.
     let before: bool = i > 0 && data[i - 1] == '+' || i > 1 && (data[i - 1] == '=' && data[i - 2] == '+' || data[i - 1] == '.' && data[i - 2] == '.')
     let after = adds_behind(data, to)
-    if before || after { use_ends(text, before, after, names, mut out) }
-    if !(before || after) || next_sign(text, 0) < text.len() || says_enough(text, before, after) { use_made(text, before, after, names, mut out) }
+    if before || after { use_ends(text, within, before, after, names, mut out) }
+    if !(before || after) || next_sign(text, 0) < text.len() || says_enough(text, before, after) { use_made(text, within, before, after, names, mut out) }
     if !code || before || after || text.len() == 0 || weight(text) < MIN_WEIGHT { return }
-    if is_joint(text[0]) { use_made(text, true, false, names, mut out) }
-    if is_joint(text[text.len() - 1]) { use_made(text, false, true, names, mut out) }
+    if is_joint(text[0]) { use_made(text, within, true, false, names, mut out) }
+    if is_joint(text[text.len() - 1]) { use_made(text, within, false, true, names, mut out) }
+}
+
+/// The same for the text that begins with the quote at `from`, when the one at `to` does not end it, but begins a text within a hole: `"${codes["de"]}_flag"`.
+priv fn use_whole(data: [u8], from: u64, to: u64, code: bool, names: Names, mut out: Found) {
+    let text = data[from + 1..std.num.min(to, from + MAX_NAME)]
+    if next_sign(text, 0) < text.len() && end_of(data, from) is .Some(end) && end - 1 > to { use_joined(data, from, end - 1, code, names, mut out) }
 }
 
 /// What stands in a page right in front of the name of a picture.
 priv const IN_FRONT_OF_NAMES: [str; 9] = ["src=", "src='", "src=\"", "url(", "url('", "url(\"", "href=", "href='", "href=\""]
 
 /// Notes the names that begin or end in a piece of a page, to which something is added there: `'<img src="flag_' + code + '.png">'`, and `'url(flag_' + code + '.png)'`.
-priv fn use_ends(text: [u8], before: bool, after: bool, names: Names, mut out: Found) {
+priv fn use_ends(text: [u8], within: Within, before: bool, after: bool, names: Names, mut out: Found) {
     let (left, right): (u64, u64) = (0, text.len())
     while left < text.len() && in_name(text[left]) { left += 1 }
     while right > 0 && in_name(text[right - 1]) { right -= 1 }
-    if before && left > 0 && left < text.len() && has_extension(text[0..left]) { use_made(text[0..left], true, false, names, mut out) }
-    if after && right > 0 && right < text.len() && IN_FRONT_OF_NAMES[..].any({ x => text[0..right].ends_with(std.bytes.of_str(x)) }) { use_made(text[right..], false, true, names, mut out) }
+    if before && left > 0 && left < text.len() && has_extension(text[0..left]) { use_made(text[0..left], within, true, false, names, mut out) }
+    if after && right > 0 && right < text.len() && IN_FRONT_OF_NAMES[..].any({ x => text[0..right].ends_with(std.bytes.of_str(x)) }) { use_made(text[right..], within, false, true, names, mut out) }
 }
 
 /// What code in other languages asks for an image or a file of the app, by a name that comes first: Kotlin and Java as Objective-C calls it, and C# as Xamarin does.
@@ -786,7 +855,7 @@ priv fn is_url_open(data: [u8], at: u64) -> bool {
         if data[i] != '\\' && adds_behind(data, i) { return true }
         i += 1
     }
-    let end = if i < data.len() { hole_end(data, i, true) } else { i }
+    let end = if i < data.len() { hole_end(data, i, .Text) } else { i }
     end > i && end < data.len() && (data[end] is ')' | '"' | '\'' | '\\' | '>' || data[end] <= ' ')
 }
 
@@ -794,11 +863,11 @@ priv fn is_url_open(data: [u8], at: u64) -> bool {
 priv fn is_address(text: [u8]) -> bool { std.bytes.find(text, 0, text.len(), "://") < text.len() || text.starts_with(b"data:") }
 
 /// `text` without whatever is only known later.
-priv fn without_holes(text: [u8]) -> Vec<u8> {
+priv fn without_holes(text: [u8], within: Within) -> Vec<u8> {
     let out: Vec<u8> = []
     let i: u64 = 0
     while i < text.len() {
-        let end = hole_end(text, i, true)
+        let end = hole_end(text, i, within)
         if end == i { out.push(text[i]) }
         i = std.num.max(end, i + 1)
     }
@@ -808,7 +877,7 @@ priv fn without_holes(text: [u8]) -> Vec<u8> {
 /// Whether something in `text` is only known later, and what is left leaves no pattern: `$(BRAND)-$(FLAVOR)`.
 pub fn is_made_of_holes(text: [u8]) -> bool {
     let first = next_sign(text, 0)
-    first < text.len() && hole_end(text, first, true) > first && !leaves_pattern(text)
+    first < text.len() && hole_end(text, first, .Text) > first && !leaves_pattern(text, .Text)
 }
 
 /// The name of the setting that is all of `text`: `LOGO` for `$(LOGO)`. One that is changed on the way, `$(LOGO:lower)`, is none.
@@ -845,24 +914,31 @@ priv fn is_open(data: [u8], at: u64) -> bool {
         while end < data.len() && end - i <= MAX_NAME && data[end] != data[i] { end += if data[end] == '\\' { 2 } else { 1 } }
         // Nobody knows where it ends.
         if end >= data.len() || data[end] != data[i] { return false }
-        let text = data[i + 1..end]
-        // A text of Kotlin in three quotes, which has something in it or needs none of them.
-        if text.len() == 0 && end + 1 < data.len() && data[end + 1] == data[i] { return true }
-        let k: u64 = 0
-        while k < text.len() && hole_end(text, k, true) == k { k += 1 }
-        if is_address(text) { return false }
-        if is_changed_behind(data, end) { return true }
-        if k == text.len() { return adds_behind(data, end) && !(says_enough(text, false, true) && leaves_pattern(text)) }
-        // With enough around the hole, the name leaves a pattern.
-        return !leaves_pattern(text)
+        // This quote may end nothing, and begin a text within a hole: `"FLAG_${codes["de"]}".lowercase()`.
+        return is_open_text(data, i, end) || end_of(data, i) is .Some(whole) && whole - 1 > end && is_open_text(data, i, whole - 1)
     }
     let end = parsers.lexer.word_end(data, i)
     if end == i { return true }
     let word = data[i..end]
     let next = skip_space(data, end)
     let is_all: bool = next >= data.len() || !(data[next] is '.' | '(' | '[' | '+' | '?')
+    // Behind a type of TypeScript stands no dot, and behind that of C# in `string.Join("_", parts)` one does.
+    if is_among(word, NO_NAME) { return next < data.len() && data[next] == '.' }
     // The text of a constant is somewhere in the code.
-    !(is_among(word, NO_NAME) || is_all && std.text.is_ascii_upper(word[0]))
+    !(is_all && std.text.is_ascii_upper(word[0]))
+}
+
+/// The same as [[is_open]] for the text between the quotes at `from` and `to`.
+priv fn is_open_text(data: [u8], from: u64, to: u64) -> bool {
+    let (text, within) = (data[from + 1..to], within_at(data, from))
+    // A text of Kotlin in three quotes, which has something in it or needs none of them.
+    if text.len() == 0 && to + 1 < data.len() && data[to + 1] == data[from] { return true }
+    if is_address(text) { return false }
+    if is_changed_behind(data, to) { return true }
+    let k: u64 = 0
+    while k < text.len() && hole_end(text, k, within) == k { k += 1 }
+    // With enough around the hole, the name leaves a pattern.
+    if k < text.len() { !leaves_pattern(text, within) } else { adds_behind(data, to) && !(says_enough(text, false, true) && leaves_pattern(text, within)) }
 }
 
 /// Whether the text that ends with the quote at `at` is made another one, and not only a longer one: `'HERO'.toLowerCase()`, `'Flag_'.concat(code).trim()`.
@@ -873,17 +949,7 @@ priv fn is_changed_behind(data: [u8], at: u64) -> bool {
         if rest.starts_with(b"..") { return false }
         if !(rest.starts_with(b".plus(") || rest.starts_with(b".concat(")) { return true }
         // Where its brackets end, there can be more.
-        let (open, end): (u64, u64) = (0, std.num.min(data.len(), i + MAX_NAME))
-        loop {
-            if i >= end { return true }
-            if data[i] == '(' { open += 1 }
-            i += 1
-            if data[i - 1] == ')' {
-                open -= 1
-                if open == 0 { break }
-            }
-        }
-        i = skip_space(data, i)
+        i = skip_space(data, end_of(data, data.find_byte(i, data.len(), '(')) ?? (return true))
     }
     false
 }
@@ -905,7 +971,7 @@ priv fn scan_xml(data: [u8], names: Names, mut out: Found) {
         let open = data.find_byte(i, data.len(), '<')
         let between = as_plain(std.bytes.trim_ascii(data[i..open]))
         use_text(between, names, mut out)
-        use_made(between, false, false, names, mut out)
+        use_made(between, .Text, false, false, names, mut out)
         if !between.is_empty() {
             // `$(BRAND)-$(FLAVOR)` can be any name. The value of a single one is in the settings.
             if is_image { if setting_in(between) is .Some(name) { out.settings.push(name) } else if is_made_of_holes(between) { out.blind.push(.Image) } }
@@ -918,7 +984,7 @@ priv fn scan_xml(data: [u8], names: Names, mut out: Found) {
                 let end = data.find_byte(i + 1, data.len(), '"')
                 let value = as_plain(data[i + 1..end])
                 use_text(value, names, mut out)
-                use_made(value, false, false, names, mut out)
+                use_made(value, .Text, false, false, names, mut out)
                 // `customClass="RoundButton" customModule="Controls"` needs that module, and no code has to import it.
                 if data[..i].ends_with(b"customModule=") { out.imports.push(std.text.from_utf8_lossy(data[i + 1..end])) }
                 i = end
@@ -1004,7 +1070,8 @@ priv fn lookup_of(callee: [u8], label: [u8]) -> Option<Lookup> {
     match std.text.from_utf8_lossy(label) {
         "imageLiteralResourceName" | "decorative" | "textureWithName" | "newTextureWithName" | "newTexturesWithNames" => .Some(.Image),
         "names" => if callee.eq(b"newTextures") { .Some(.Image) } else { .None },
-        "forResource" | "pathForResource" | "URLForResource" | "animationNamed" => .Some(.File),
+        // The last one is what `#fileLiteral` stands for, and `URL(fileReferenceLiteralResourceName: name)` takes any name.
+        "forResource" | "pathForResource" | "URLForResource" | "animationNamed" | "fileReferenceLiteralResourceName" => .Some(.File),
         "gifName" | "soundName" | "videoName" | "animationName" => .Some(.File),
         "imageName" | "iconName" | "assetName" | "resourceName" => .Some(.Any),
         "named" => match std.text.from_utf8_lossy(callee) {

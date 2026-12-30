@@ -119,7 +119,7 @@ Comments in code, the lists in a catalog, SF Symbols, and reports of Littmann do
 | In the project | What follows |
 | :--- | :--- |
 | `"icon_\(id)"`, `"icon_%d"`, `"icon_" + id`, `kBrand @"_icon"`, or a text with three letters or digits at least that begins or ends with `-`, `_` or `/` | Candidates that fit are `low` |
-| `icon_$(BRAND)` in a property list or a setting, `icon_$BRAND.png` in a script, `` `icon_${id}` `` in JavaScript, `"icon_$id"` in Kotlin, `icon_{{id}}` in a page | The same |
+| `icon_$(BRAND)` in a property list or a setting, `icon_$BRAND.png` in a script, `` `icon_${id}` `` in JavaScript, `"icon_$id"` in Kotlin, `icon_{{id}}` in a page | The same, also with a text in the braces: `"icon_${ids["de"]}_big"` |
 | `"Flags/\(code)"` | All images in the folder `Flags` of a catalog are `low`, when that provides a namespace |
 | `"onboarding"`, for a candidate `onboarding_backup` | `low`, because code may add the rest. The beginning needs eight characters, except for images in a numbered series |
 | `UIImage(named: name)`, `<Image source={{uri: name}}>` of React Native, `UIImage.imageNamed(name)` of Kotlin, or a call that lists the folder of the app | All candidates of that kind are `medium` at most |
