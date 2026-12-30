@@ -1,0 +1,1703 @@
+/// The app with everything real but the user: files on disk, workers, and a window that is open
+/// and stays off the screen, on which files are dropped the way AppKit does it.
+namespace viewer.mac
+
+/// This Mac.
+priv bundle Real = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks }
+
+/// Nothing that a test does ends up in the Trash of whoever runs it.
+priv layer NoTrash: Trash { fn take(_path: str) -> Option<str> { .None } }
+
+/// And nothing goes online: nobody said yes to that, so an app that tries it ends the test.
+priv layer NoUpdates: Updates {
+    fn latest(_turn: u64) -> Option<str> {
+        assert false
+        .None
+    }
+    fn load(_turn: u64, _url: str, _path: str, _bytes: u64) -> Option<str> {
+        assert false
+        .None
+    }
+    fn loaded() -> u64 { 0 }
+    fn stop(_turn: u64) {}
+    fn is_ours(_path: str, _id: str) -> bool { false }
+    fn home() -> str { "/none/Littmann.app" }
+    fn may_replace(_path: str) -> bool { false }
+    fn room(_path: str) -> Option<str> { .None }
+    fn system() -> u64 { 27_002 }
+    fn reopen(_path: str, _with: str) -> bool { false }
+}
+
+/// The app with nobody in front of it: a desktop that only notes what it is asked for, no Trash and no network.
+priv bundle Quiet = { ui.WindowHost, ui.desktop.Host.Memory, Dates, Extras, NoTrash, NoUpdates }
+
+/// An `.app` folder with a catalog of `bytes`, whose copy for `assetutil` takes a moment.
+priv fn write_big_app(folder: str, bytes: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(folder)?
+    std.sys.Fs.write("$folder/Info.plist", harness.bplist([("CFBundleExecutable", "Big")]))?
+    std.sys.Fs.write("$folder/Assets.car", harness.filler(bytes, 5))?
+}
+
+priv fn files_in(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(folder)?.len() }
+
+/// How many copies of asset catalogs are in the folder `scratch`, where a job puts them while it is at work.
+priv fn copies_in(scratch: str) -> u64 needs { std.sys.Fs } { files_in("$scratch/${host.macos.ROOM}") ?? 0 }
+
+test "whoever has no build yet can choose the project alone" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        for folder in ["Shop", "Shop.app", "Shop.xcarchive"] { std.sys.Fs.make_dir_all("$at/$folder")? }
+        std.sys.write_text("$at/base.json", "{}")?
+        let paths = ["$at/Shop", "$at/Shop.app", "$at/Shop.xcarchive", "$at/base.json", "$at/gone"]
+        assert projects_among(.Artifact, paths) == ["$at/Shop"]
+        // Whoever is asked for something else means that.
+        assert projects_among(.Base, paths).is_empty() && projects_among(.Project, paths).is_empty()
+    }
+}
+
+test "a worker analyzes a job, and says why when it cannot" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        std.sys.Fs.write("$at/Sample.ipa", harness.sample_ipa())?
+        std.sys.Fs.write("$at/Broken.ipa", b"PK")?
+        let stop = std.sync.Channel.new<()>(1)
+        defer stop.release()
+        let good = attend(host.macos.Job { artifact: .Some("$at/Sample.ipa") }, Reach { home: at.clone() }, stop, at)
+        assert good is .Done { report } && report.analysis.files.len() == 20 && report.tree.nodes.len() > 20
+        let broken = attend(host.macos.Job { artifact: .Some("$at/Broken.ipa") }, Reach { home: at.clone() }, stop, at)
+        assert broken is .Failed { error } && error.contains("Broken.ipa")
+        let missing = attend(host.macos.Job { artifact: .Some("$at/None.ipa") }, Reach { home: at.clone() }, stop, at)
+        assert missing is .Failed { error } && error == "there is nothing at $at/None.ipa"
+        stop.close()
+        assert attend(host.macos.Job { artifact: .Some("$at/Sample.ipa") }, Reach { home: at.clone() }, stop, at) is .Stopped
+    }
+}
+
+/// Starts to analyze the big app at `path`, stops that once a copy of its catalog is there, and
+/// answers whether there was one.
+priv fn stop_in_the_middle(path: str, scratch: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let stop = std.sync.Channel.new<()>(1)
+    defer stop.release()
+    let caught = false
+    scope {
+        let job = fork { attend(host.macos.Job { artifact: .Some(path.clone()) }, Reach { home: scratch.clone() }, stop, scratch) }
+        for _ in 0..5_000 {
+            caught = copies_in(scratch) > 0
+            if caught { break }
+            let _ = try std.tasks.sleep(std.time.millis(1))
+        }
+        stop.close()
+        assert job.join_ok() is .Stopped
+    }
+    caught
+}
+
+test "a job that is stopped in the middle leaves no file open and no copy behind" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (app, scratch) = ("${dir.path()}/Big.app", "${dir.path()}/scratch")
+        std.sys.Fs.make_dir_all(scratch)?
+        write_big_app(app, 96_000_000)?
+        let open = files_in("/dev/fd")?
+        for _ in 0..4 {
+            assert stop_in_the_middle(app, scratch)
+            assert copies_in(scratch) == 0
+        }
+        assert files_in("/dev/fd")? == open
+    }
+}
+
+/// Drops the file at `path` on the window.
+priv fn drop(path: str) -> bool needs { Extras } { Extras.test_drop(std.bytes.of_str(path)) == 1 }
+
+/// How long a test waits for a worker. A moment is enough on a Mac that has nothing else to do, and a busy one can take much longer.
+priv const PATIENCE_NS: u64 = 60_000_000_000
+
+/// Gives the window turns until its job is over and every question is answered, or until nobody can wait any longer.
+priv fn finish(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) needs { Dates, Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
+    let from = std.perf.now_ns()
+    while turn(mut d, mut r, todo, news) && std.perf.now_ns() - from < PATIENCE_NS {
+        if !d.state.jobs.is_busy() && d.running.is_empty() && d.quiet.is_empty() && d.asked == 0 && d.state.orders.is_empty() { return }
+    }
+}
+
+/// Gives the window turns until `done`, and answers whether it came to that.
+@inline
+priv fn until(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>, done: Desk -> bool) -> bool needs { Dates, Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
+    let from = std.perf.now_ns()
+    while std.perf.now_ns() - from < PATIENCE_NS {
+        if done(d) { return true }
+        let _ = turn(mut d, mut r, todo, news)
+    }
+    false
+}
+
+/// Runs `body` with the app open and its workers beside it.
+@inline
+priv fn with_app(home: str, body: (mut Desk, mut ui.app.Runner<ui.app.Main, viewer.Msg>, std.sync.Channel<Errand>, std.sync.Channel<News>) -> ()) needs { Dates, Extras, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Trash, ui.WindowHost, ui.desktop.Host, Updates } {
+    let todo = std.sync.Channel.unbounded<Errand>()
+    let news = std.sync.Channel.unbounded<News>()
+    let done = std.sync.Channel.new<()>(1)
+    let since = away_since(read_memory(home), Dates.now())
+    scope {
+        let one = fork { work(todo, news, home, home) }
+        let two = fork { work(todo, news, home, home) }
+        let three = fork { work(todo, news, home, home) }
+        let watcher = fork { watch(home, since, 20_000_000, done, news) }
+        let d = open_desk(home, false)
+        let r = ui.app.Runner.open<ui.app.Main, viewer.Msg>()
+        look_around(mut d, todo)
+        finish(mut d, mut r, todo, news)
+        body(mut d, mut r, todo, news)
+        close_desk(move d)
+        r.close()
+        todo.close()
+        done.close()
+        one.join_ok()
+        two.join_ok()
+        three.join_ok()
+        watcher.join_ok()
+    }
+    done.release()
+    todo.close_drain() { move errand => discard(move errand) }
+    end_news(move news)
+}
+
+test "files dropped on the window become a report, and a new drop takes the place of the job before it" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        std.sys.Fs.write("$at/Sample.ipa", harness.sample_ipa())?
+        std.sys.Fs.write("$at/notes.txt", b"nothing to analyze")?
+        write_big_app("$at/Big.app", 96_000_000)?
+        with_app(at) { mut d, mut r, todo, news =>
+            assert d.takes_files && d.state.report().is_none()
+            assert drop("$at/notes.txt")
+            let _ = turn(mut d, mut r, todo, news)
+            assert d.state.note.contains("notes.txt") && !d.state.jobs.is_busy()
+
+            assert drop("$at/Sample.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.report() is .Some(report) && report.analysis.files.len() == 20
+
+            // The big one is on its way when the small one comes: there is a copy of its catalog.
+            let before = copies_in(at)
+            let caught = false
+            for _ in 0..10 {
+                assert drop("$at/Big.app")
+                let _ = turn(mut d, mut r, todo, news)
+                while d.state.jobs.is_busy() && !caught {
+                    caught = copies_in(at) > before
+                    if !caught { let _ = turn(mut d, mut r, todo, news) }
+                }
+                if caught { break }
+            }
+            assert caught && d.running.len() == 1
+            assert drop("$at/Sample.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.report() is .Some(report) && report.analysis.files.len() == 20
+            assert d.running.is_empty() && !d.state.jobs.is_busy()
+            // No copy of the big catalog is left.
+            assert copies_in(at) == before
+        }
+    }
+}
+
+/// Puts an archive as Xcode makes them, and the project it was built from, below `home`.
+priv fn write_archive(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let archive = "$home/Library/Developer/Xcode/Archives/2026-12-25/Sample 25-12-2026, 21.04.xcarchive"
+    let app = "$archive/Products/Applications/Sample.app"
+    for f in harness.sample_files() {
+        std.sys.Fs.make_dir_all(std.path.parent("$app/${f.0}") ?? app)?
+        std.sys.Fs.write("$app/${f.0}", f.1)?
+    }
+    std.sys.Fs.write("$archive/Info.plist", harness.xml_plist([("SchemeName", "Sample")]))?
+    std.sys.Fs.make_dir_all("$home/work/Sample.xcodeproj")?
+    let target = harness.XcodeTarget { name: "Sample", folders: [("App", ["Info.plist"])] }
+    std.sys.Fs.write("$home/work/Sample.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes())?
+    let build = "$home/Library/Developer/Xcode/DerivedData/Sample-abcdefgh"
+    std.sys.Fs.make_dir_all(build)?
+    std.sys.Fs.write("$build/info.plist", harness.xml_plist([("WorkspacePath", "$home/work/Sample.xcodeproj")]))?
+    archive
+}
+
+test "an archive from Xcode opens with one click, its project is found, and both are remembered" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let archive = write_archive(home)?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert d.state.archives.len() == 1 && d.state.opened.is_empty()
+            let place = d.state.archives[0].clone()
+            assert place.title == "Sample" && place.inputs.artifact == .Some(archive) && !place.when.is_empty()
+            tell(mut d, mut r, .Open { place })
+            finish(mut d, mut r, todo, news)
+            assert d.state.report().is_some() && d.state.inputs.project.is_none()
+            assert d.state.found.project == .Some("$home/work")
+            tell(mut d, mut r, .Accept(.Project))
+            finish(mut d, mut r, todo, news)
+            assert d.state.report() is .Some(x) && x.analysis.project.is_some()
+            // The next time it comes with its project.
+            assert d.state.archives[0].inputs.project == .Some("$home/work") && d.state.archives[0].about.contains("with work")
+        }
+        // Another build of the same app, in another place, in the next run of littmann.
+        std.sys.Fs.write("$home/Sample-7.5.ipa", harness.sample_ipa())?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop("$home/Sample-7.5.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.project == .Some("$home/work") && d.state.report().is_some()
+            assert [p.title.clone() for p in d.state.opened] == ["Sample-7.5.ipa"]
+            // Another app does not get the project of the one before it, and the first one has it
+            // when it comes back.
+            std.sys.Fs.write("$home/Tides.ipa", harness.sample_ipa()) ?? ()
+            assert drop("$home/Tides.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs == viewer.Inputs { artifact: .Some("$home/Tides.ipa") } && d.state.report().is_some()
+            assert drop("$home/Sample-7.5.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.project == .Some("$home/work")
+        }
+    }
+}
+
+/// Moves the project that [[write_archive]] made into the folder `App`, and gives its app a package that lies
+/// beside it.
+priv fn split_project(home: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = harness.XcodeTarget { name: "Sample", folders: [("Sources", [])], packages: [("Kit", "../Kit")] }
+    let files: Vec<(str, Vec<u8>)> = [("App/Sample.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes()), ("Kit/Package.swift", b"let package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\", path: \"S\")])"), ("Kit/S/k.swift", b"let k = 1"), ("App/Sources/main.swift", b"let a = 1")]
+    for f in files {
+        std.sys.Fs.make_dir_all(std.path.parent("$home/work/${f.0}") ?? home)?
+        std.sys.Fs.write("$home/work/${f.0}", f.1)?
+    }
+    std.sys.Fs.write("$home/Library/Developer/Xcode/DerivedData/Sample-abcdefgh/info.plist", harness.xml_plist([("WorkspacePath", "$home/work/App/Sample.xcodeproj")]))?
+}
+
+/// The folder that the app on screen says to use instead of its project folder.
+priv fn better_folder(d: Desk) -> str { if d.state.report() is .Some(r) && r.analysis.project is .Some(p) { p.suggested_root_path.clone() ?? "none" } else { "no project" } }
+
+test "a project folder with only a part of the project is one click away from the whole, and that is remembered" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let archive = write_archive(home)?
+        split_project(home)?
+        std.sys.Fs.make_dir_all("$home/work/.git")?
+        // What Xcode has checked out for the project is read along, and an agent hears where that is.
+        let packages = "$home/Library/Developer/Xcode/DerivedData/Sample-abcdefgh/SourcePackages/checkouts"
+        std.sys.Fs.make_dir_all("$packages/Deep")?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop(archive)
+            finish(mut d, mut r, todo, news)
+            // The user knows better than the first offer, or did before there was one.
+            tell(mut d, mut r, .Give { files: [(.Project, "$home/work/App")] })
+            finish(mut d, mut r, todo, news)
+            assert d.state.report() is .Some(report) && report.packages == [packages.clone()]
+            assert better_folder(d) == "$home/work" && d.state.inputs.project == .Some("$home/work/App")
+            // What the button sends.
+            tell(mut d, mut r, .Give { files: [(.Project, better_folder(d))] })
+            finish(mut d, mut r, todo, news)
+            assert better_folder(d) == "none" && d.state.inputs.project == .Some("$home/work") && d.state.archives[0].inputs.project == .Some("$home/work")
+        }
+        // The next build of the app has all of it from the start.
+        std.sys.Fs.write("$home/Sample-7.5.ipa", harness.sample_ipa())?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop("$home/Sample-7.5.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.project == .Some("$home/work") && better_folder(d) == "none"
+        }
+    }
+}
+
+test "in a repository, the first offer has all of the project" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let archive = write_archive(home)?
+        split_project(home)?
+        std.sys.Fs.make_dir_all("$home/work/.git")?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop(archive)
+            finish(mut d, mut r, todo, news)
+            assert d.state.found.project == .Some("$home/work") && better_folder(d) == "no project"
+            tell(mut d, mut r, .Accept(.Project))
+            finish(mut d, mut r, todo, news)
+            assert better_folder(d) == "none" && d.state.inputs.project == .Some("$home/work")
+            // Nobody looks for a project while there is one.
+            assert d.state.found.project.is_none()
+        }
+    }
+}
+
+/// The folders that were read along with the project of the app on screen.
+priv fn also_read(d: Desk) -> Vec<str> { if d.state.report() is .Some(r) && r.analysis.project is .Some(p) { p.also_scanned.clone() } else { ["no project"] } }
+
+test "a package in a repository of its own is read along with the project, without a click" {
+    provide { Real, Quiet } {
+        // A folder that is in no repository belongs to nobody else either.
+        for repositories in [["App/.git", "Kit/.git"], ["App/.git", ".gone"], [".gone", ".gone"]] {
+            let dir = std.test.TempDir.new()?
+            defer dir.close_quiet()
+            let home = dir.path()
+            let archive = write_archive(home)?
+            split_project(home)?
+            for r in repositories { std.sys.Fs.make_dir_all("$home/work/$r")? }
+            with_app(home) { mut d, mut r, todo, news =>
+                assert drop(archive)
+                finish(mut d, mut r, todo, news)
+                // What both folders are in is for the user to choose, and nothing asks for it.
+                assert d.state.found.project == .Some("$home/work/App")
+                tell(mut d, mut r, .Accept(.Project))
+                finish(mut d, mut r, todo, news)
+                assert better_folder(d) == "none" && also_read(d) == ["../Kit"] && d.state.inputs.project == .Some("$home/work/App")
+                assert d.state.report() is .Some(shown) && shown.analysis.warnings.view_of().all({ w => w.code != ir.W_PROJECT_PARTIAL })
+            }
+        }
+    }
+}
+
+/// The project of the sample app, a package that it uses and an app of somebody else, each in a repository of its
+/// own below `code`, and the workspace there that puts them together and that Xcode built the archive from.
+priv fn many_repositories(home: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sample = harness.XcodeTarget { name: "Sample", folders: [("Sources", [])], packages: [("Kit", "")] }
+    let ferry = harness.XcodeTarget { name: "Ferry", folders: [("Sources", [])] }
+    let files: Vec<(str, Vec<u8>)> = [
+        ("app/Sample.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [sample] }.bytes()), ("app/Sources/main.swift", b"import Kit"), ("app/.git/HEAD", b"ref: x"),
+        ("ferry/Ferry.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [ferry] }.bytes()), ("ferry/Sources/main.swift", b"let f = 1"), ("ferry/.git/HEAD", b"ref: x"),
+        ("Kit/Package.swift", b"let package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\", path: \"S\")])"), ("Kit/S/k.swift", b"let k = 1"), ("Kit/.git/HEAD", b"ref: x"),
+        ("All.xcworkspace/contents.xcworkspacedata", b"<Workspace><FileRef location = \"group:ferry/Ferry.xcodeproj\"></FileRef><FileRef location = \"group:app/Sample.xcodeproj\"></FileRef><FileRef location = \"group:Kit\"></FileRef></Workspace>"),
+    ]
+    for f in files {
+        std.sys.Fs.make_dir_all(std.path.parent("$home/code/${f.0}") ?? home)?
+        std.sys.Fs.write("$home/code/${f.0}", f.1)?
+    }
+    let build = "$home/Library/Developer/Xcode/DerivedData/All-abcdefgh"
+    std.sys.Fs.make_dir_all("$build/Build/Intermediates.noindex/ArchiveIntermediates/Sample")?
+    std.sys.Fs.write("$build/info.plist", harness.xml_plist([("WorkspacePath", "$home/code/All.xcworkspace")]))?
+    // The one from which [[write_archive]] says that it was built has another name for the same scheme.
+    std.sys.Fs.remove_tree("$home/Library/Developer/Xcode/DerivedData/Sample-abcdefgh")?
+}
+
+test "of a workspace above several repositories, one click takes the app's own, and that is remembered" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let archive = write_archive(home)?
+        many_repositories(home)?
+        let (own, all) = ("$home/code/app", Option<str>.Some("$home/code/All.xcworkspace"))
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop(archive)
+            finish(mut d, mut r, todo, news)
+            assert d.state.found.project == .Some(own.clone()) && d.state.found.workspace == all
+            tell(mut d, mut r, .Accept(.Project))
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.project == .Some(own.clone()) && d.state.inputs.workspace == all && also_read(d) == ["../Kit"] && better_folder(d) == "none"
+            assert d.state.report() is .Some(shown) && shown.analysis.warnings.view_of().all({ w => w.code != ir.W_PROJECT_PARTIAL }) && d.state.found.project.is_none() && d.state.found.workspace.is_none()
+        }
+        std.sys.Fs.write("$home/Sample-7.5.ipa", harness.sample_ipa())?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop("$home/Sample-7.5.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.project == .Some(own) && d.state.inputs.workspace == all && also_read(d) == ["../Kit"]
+        }
+    }
+}
+
+test "who had the folder around all repositories gets a better offer, and a dropped workspace says it all" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let archive = write_archive(home)?
+        many_repositories(home)?
+        let (own, all) = ("$home/code/app", Option<str>.Some("$home/code/All.xcworkspace"))
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop(archive)
+            tell(mut d, mut r, .Give { files: [(.Project, "$home/code")] })
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.project == .Some("$home/code") && d.state.found.project == .Some(own.clone()) && d.state.found.workspace == all
+            // Without the workspace, the app's own folder lacks the package, and only that is an offer then.
+            tell(mut d, mut r, .Give { files: [(.Project, own.clone())] })
+            finish(mut d, mut r, todo, news)
+            assert also_read(d).is_empty() && d.state.found.project.is_none() && d.state.found.workspace == all
+            tell(mut d, mut r, .Accept(.Workspace))
+            finish(mut d, mut r, todo, news)
+            assert also_read(d) == ["../Kit"] && d.state.found.workspace.is_none()
+            tell(mut d, mut r, .Take { kind: .Project, name: own.clone() })
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.project.is_none() && d.state.inputs.workspace.is_none()
+            // It stands for the sources of the app on screen, and the project file for its folder.
+            assert drop("$home/code/All.xcworkspace")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.project == .Some(own) && d.state.inputs.workspace == all && also_read(d) == ["../Kit"]
+            assert drop("$home/code/ferry/Ferry.xcodeproj")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.project == .Some("$home/code/ferry") && d.state.inputs.workspace.is_none()
+        }
+    }
+}
+
+test "an answer about other files than those on screen is no offer" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let archive = write_archive(home)?
+        many_repositories(home)?
+        let (own, all) = ("$home/code/app", Option<str>.Some("$home/code/All.xcworkspace"))
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop(archive)
+            tell(mut d, mut r, .Give { files: [(.Project, "$home/code/ferry")] })
+            finish(mut d, mut r, todo, news)
+            // Whoever asked had no project yet, and was given one meanwhile.
+            for given in [Option<str>.None, .Some("$home/code")] {
+                let _ = news.send(.Found { artifact: archive.clone(), given: given.clone(), inputs: viewer.Inputs { project: .Some(own.clone()), workspace: all.clone(), linkmaps: ["/x/a.txt"] } })
+                let _ = turn(mut d, mut r, todo, news)
+                assert d.state.found == viewer.Inputs { linkmaps: ["/x/a.txt"] }
+            }
+            let _ = news.send(.Found { artifact: archive.clone(), given: .Some("$home/code/ferry"), inputs: viewer.Inputs { workspace: all.clone() } })
+            let _ = turn(mut d, mut r, todo, news)
+            assert d.state.found.workspace == all
+            // The workspace was followed for another app than the one that is there now, so it is asked again.
+            let _ = news.send(.Led { path: "$home/code/All.xcworkspace", artifact: .None, sources: host.macos.Sources { folder: "$home/code" } })
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.project == .Some(own.clone()) && d.state.inputs.workspace == all
+            // Whoever asked had the same project, and no workspace yet.
+            let _ = news.send(.Found { artifact: archive.clone(), given: .Some(own), inputs: viewer.Inputs { workspace: all.clone() } })
+            let _ = turn(mut d, mut r, todo, news)
+            assert d.state.found == viewer.Inputs {}
+        }
+    }
+}
+
+test "a file beside the project is found by a plain path, also from a folder that is only a link" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let _ = write_archive(home)?
+        split_project(home)?
+        std.sys.Fs.make_dir_all("$home/elsewhere")?
+        std.sys.Fs.symlink("$home/work/App", "$home/elsewhere/link")?
+        assert source_at("$home/work/App", "../Kit/S/k.swift") == "$home/work/Kit/S/k.swift" && source_at("$home/work/App", "Sources/a.swift") == "$home/work/App/Sources/a.swift"
+        let far = source_at("$home/elsewhere/link", "../Kit/S/k.swift")
+        assert far == "$home/elsewhere/link/../Kit/S/k.swift" && std.sys.Fs.exists(far)?
+    }
+}
+
+test "asking a build for its version leaves no file open" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        std.sys.Fs.write("$at/new.ipa", harness.sample_ipa())?
+        std.sys.Fs.write("$at/old.ipa", harness.older_ipa())?
+        std.sys.Fs.write("$at/broken.ipa", b"PK")?
+        let open = files_in("/dev/fd")?
+        for _ in 0..5 {
+            assert host.macos.build_at("$at/new.ipa").text() == "4.12.0 (1842)" && host.macos.build_at("$at/broken.ipa").text().is_empty()
+            assert host.macos.latest_first(["$at/old.ipa", "$at/new.ipa"]) == ["$at/new.ipa", "$at/old.ipa"]
+        }
+        assert files_in("/dev/fd")? == open
+    }
+}
+
+/// The app `s` shows beside another build, as `name net`, the largest change first.
+priv fn differences_shown(s: viewer.State) -> Vec<str> {
+    let .Some(c) = s.comparison() else { return ["nothing to compare"] }
+    ["${c.tree.nodes[x.to_u64()].name} ${c.sizes[x.to_u64()].net()}" for x in c.rows]
+}
+
+/// What changed in the sample app since the release before it.
+priv const SINCE_OLDER: [str; 5] = ["Lottie.json 61440", "intro.mp4 -55000", "clip.mp4 40000", "Sample 40000", "model.dat 8000"]
+
+test "two builds dropped together are compared, the later one with the one before, whichever is first" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        std.sys.Fs.write("$at/new.ipa", harness.sample_ipa())?
+        // This one was saved later, and is the older build nevertheless.
+        std.sys.Fs.write("$at/old.ipa", harness.older_ipa())?
+        with_app(at) { mut d, mut r, todo, news =>
+            for order in [["new.ipa", "old.ipa"], ["old.ipa", "new.ipa"]] {
+                for name in order { assert drop("$at/$name") }
+                finish(mut d, mut r, todo, news)
+                assert d.state.inputs.artifact == .Some("$at/new.ipa") && d.state.inputs.base == .Some("$at/old.ipa")
+                assert d.state.tab == viewer.Tab.Changes && differences_shown(d.state) == SINCE_OLDER.to_vec()
+                assert d.state.base_name() == "4.11.0 (1790)"
+            }
+            // A new job for the app takes the other build along.
+            tell(mut d, mut r, .Again)
+            finish(mut d, mut r, todo, news)
+            assert differences_shown(d.state) == SINCE_OLDER.to_vec() && d.running.is_empty()
+            // Another app has nothing to do with it.
+            std.sys.Fs.write("$at/Tides.ipa", harness.sample_ipa()) ?? ()
+            assert drop("$at/Tides.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.base.is_none() && d.state.comparison().is_none() && d.state.jobs.base.phase is .Idle
+        }
+    }
+}
+
+test "the archives of an app are offered to compare it with, and the choice is remembered" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let release = write_release(home)?
+        let archive = write_archive(home)?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Open { place: d.state.archives[0].clone() })
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.artifact == .Some(archive) && d.state.builds.len() == 1
+            let build = d.state.builds[0].clone()
+            assert build.title == "4.11.0 (1790)" && build.version == "4.11.0" && build.inputs.artifact == .Some(release.clone()) && !build.when.is_empty()
+            assert d.state.suggested() is .Some(b) && b == build
+            tell(mut d, mut r, .Compare { base: release.clone(), linkmaps: [] })
+            finish(mut d, mut r, todo, news)
+            assert differences_shown(d.state) == SINCE_OLDER.to_vec()
+        }
+        // The next build of the app is compared with the same release, without a click.
+        std.sys.Fs.write("$home/Sample-4.13.ipa", harness.sample_ipa())?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert d.state.archives[0].about.contains("vs. Sample 18-12-2026, 16.40.xcarchive")
+            assert drop("$home/Sample-4.13.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.base == .Some(release.clone()) && d.state.comparison().is_some() && d.state.tab == viewer.Tab.Map
+            // Taken away, it stays away.
+            tell(mut d, mut r, .Take { kind: .Base, name: release.clone() })
+            finish(mut d, mut r, todo, news)
+            assert d.state.comparison().is_none() && d.state.report().is_some()
+        }
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop("$home/Sample-4.13.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.base.is_none() && d.state.report().is_some()
+            // The release itself, open with its own files, is not compared with itself.
+            assert drop(release)
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.artifact == .Some(release.clone()) && d.state.inputs.base.is_none()
+        }
+    }
+}
+
+/// Saves the analysis of the `.ipa` at `path` as `littmann summary --save-snapshot` does.
+priv fn save_snapshot(path: str, into: str) -> () needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { host.macos.JobError, std.sys.IoError } {
+    let job = host.macos.Job { artifact: .Some(path.clone()) }
+    let run = job.run(job.request()?, engine.Options {}, "/tmp")?
+    std.sys.write_text(into, engine.write_snapshot(ir.Snapshot { schema_version: ir.SCHEMA_VERSION, tool_version: "0.1.0", symbols: .None, analysis: run.analysis }))?
+}
+
+test "a snapshot stands for a build that nobody has anymore" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        std.sys.Fs.write("$at/Sample.ipa", harness.sample_ipa())?
+        std.sys.Fs.write("$at/old.ipa", harness.older_ipa())?
+        save_snapshot("$at/old.ipa", "$at/4.11.json")?
+        std.sys.Fs.remove("$at/old.ipa")?
+        std.sys.write_text("$at/broken.json", "{\"schema_version\":\"1.0\",\"artifact\":3}")?
+        std.sys.write_text("$at/other.json", "{\"schema_version\":\"9.0\"}")?
+        with_app(at) { mut d, mut r, todo, news =>
+            // It waits for the app that it is a build of.
+            assert drop("$at/4.11.json")
+            let _ = turn(mut d, mut r, todo, news)
+            assert d.state.inputs.base == .Some("$at/4.11.json") && !d.state.jobs.is_busy()
+            assert drop("$at/Sample.ipa")
+            finish(mut d, mut r, todo, news)
+            assert differences_shown(d.state) == SINCE_OLDER.to_vec() && d.state.base_name() == "4.11.0 (1790)"
+            // What is no snapshot says so, and the app stays on screen.
+            for (name, why) in [("broken.json", "it is not a snapshot"), ("other.json", "its schema_version is 9.0")] {
+                assert drop("$at/$name")
+                finish(mut d, mut r, todo, news)
+                assert d.state.jobs.base.phase is .Failed { error, .. } && error.contains(name) && error.contains(why)
+                assert d.state.report().is_some() && d.state.comparison().is_none()
+            }
+        }
+        // A build that could not be read is not remembered.
+        assert read_memory(at).visits[0].base.is_none() && read_memory(at).visits[0].artifact == .Some("$at/Sample.ipa")
+    }
+}
+
+test "the job on the other build stops when nobody wants it, and leaves nothing behind" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        std.sys.Fs.write("$at/Sample.ipa", harness.sample_ipa())?
+        write_big_app("$at/Big.app", 96_000_000)?
+        with_app(at) { mut d, mut r, todo, news =>
+            assert drop("$at/Sample.ipa")
+            finish(mut d, mut r, todo, news)
+            let before = copies_in(at)
+            let caught = false
+            for _ in 0..10 {
+                tell(mut d, mut r, .Compare { base: "$at/Big.app", linkmaps: [] })
+                while !caught {
+                    let _ = turn(mut d, mut r, todo, news)
+                    caught = copies_in(at) > before
+                    if !d.state.jobs.base.is_busy() { break }
+                }
+                if caught { break }
+            }
+            // The app stays on screen while its other build is on the way, and after that is stopped.
+            assert caught && d.state.report().is_some() && d.running.len() == 1
+            tell(mut d, mut r, .Take { kind: .Base, name: "$at/Big.app" })
+            finish(mut d, mut r, todo, news)
+            assert d.running.is_empty() && copies_in(at) == before
+            assert d.state.report().is_some() && d.state.jobs.base.phase is .Idle
+        }
+    }
+}
+
+/// An analysis of a small build of the app `id`, with one file of `bytes` bytes.
+priv fn small_build(id: str, version: str, number: str, bytes: u64) -> ir.Analysis {
+    ir.Analysis {
+        mode: .Artifact,
+        artifact: .Some(ir.Artifact { name: "Small.ipa", kind: .Ipa, bundle_id: .Some(id.clone()), version: .Some(version.clone()), build: .Some(number.clone()), min_os_version: .None, architectures: [], download_bytes: .None, download_bytes_estimated: false, install_bytes: bytes }),
+        project: .None,
+        capabilities: ir.Capabilities { bundle_zip: .Ok, macho: .Ok, linkmap: .NotProvided, assets_car: .Ok, project_scan: .NotProvided, package_resolved: .NotProvided, ownership: .NotProvided },
+        min_dup_bytes: 1_024,
+        files: [ir.FileNode { path: "Small", category: .MainExecutable, install_bytes: bytes, download_bytes: .None, owner: .None }],
+        binaries: [], duplicates: [], modules: [], assets: [], packages: [], owners: [], findings: [], warnings: [],
+    }
+}
+
+priv fn module(name: str, install_bytes: u64) -> ir.Module { ir.Module { name: name.clone(), binary: "Small", install_bytes, symbols: 1, dead_stripped_bytes: 0, runs_at_load: false, package: .None, owner: .None } }
+
+test "a build is kept once, under a name that a person can read, and never loses its modules" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let build = small_build("com.a", "7.3.2", "4087", 900)
+        let .Some(file) = keep_build(home, build) else { assert false }
+        assert file == "${shelf(home)}/Small 7.3.2 (4087) ${engine.build_id(build)}.json" && is_kept(home, file)
+        assert keep_build(home, build) == .Some(file.clone()) && kept_builds(home).len() == 1
+        // With its LinkMap it is known better, and without it later on, not worse.
+        let known = ir.Analysis { modules: [module("Core", 700)], ..build.clone() }
+        assert keep_build(home, known) == .Some(file.clone()) && keep_build(home, build) == .Some(file.clone())
+        assert read_kept(file) is .Some(s) && s.snapshot.analysis == known && s.snapshot.tool_version == ir.TOOL_VERSION
+        // Of a framework that did not change, the LinkMap of the next build still fits, and says less.
+        let part = ir.Analysis { modules: [ir.Module { binary: "Kit", ..module("Kit", 90) }], ..build.clone() }
+        assert keep_build(home, part) == .Some(file.clone()) && read_kept(file) is .Some(s) && s.snapshot.analysis == known
+        let all = ir.Analysis { modules: [module("Core", 700), ir.Module { binary: "Kit", ..module("Kit", 90) }], ..build.clone() }
+        assert keep_build(home, all) == .Some(file.clone()) && read_kept(file) is .Some(s) && s.snapshot.analysis == all
+        // An app names itself, and no name leads out of the folder.
+        let odd = small_build("com.b", "../../7", "1\n:/x", 5)
+        odd.files[0].path = "../..${std.text.join(["é" for _ in 0..200], "")}"
+        let .Some(path) = keep_build(home, odd) else { assert false }
+        assert std.path.parent(path)? == shelf(home) && !path[shelf(home).len()..].contains("\n") && (std.path.file_name(path)?).len() < 160
+        assert kept_builds(home).len() == 2 && kept_builds(home)[0].label.bundle_id == .Some("com.b")
+        assert name_kept(file) == "Small 7.3.2 (4087)" && name_kept("/x/notes.json") == "notes.json"
+        // A name so long that the beginning of the file would not say what it is.
+        assert keep_build(home, small_build(std.text.join(["x" for _ in 0..20_000], ""), "1", "1", 5)).is_none() && files_in(shelf(home))? == 2
+        // Sources alone are no build.
+        assert keep_build(home, ir.Analysis { artifact: .None, ..build.clone() }).is_none()
+    }
+}
+
+test "what is no snapshot is left alone, and without a folder there is just none" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        assert kept_builds(home) == []
+        std.sys.Fs.make_dir_all(shelf(home))?
+        let id = "0123456789abcdef"
+        for (name, text) in [("notes.txt", "x"), ("mine.json", "{}"), ("Small 1 $id.json", "{"), ("Other 1 ${id}.json.bak", "x"), ("$id.json", "{\"schema_version\":\"9\"}")] { std.sys.write_text("${shelf(home)}/$name", text)? }
+        assert kept_builds(home) == []
+        for i in 0u64..60 { assert keep_build(home, small_build("com.a", "1.0", "$i", 100 + i)).is_some() }
+        // Of one release the latest are kept, and the files of others are none of its business.
+        assert kept_builds(home).len() == SHELF_ROOM && files_in(shelf(home))? == SHELF_ROOM + 5
+        // Where the folder should be is a file: nothing is kept, and nothing breaks.
+        let blocked = "$home/blocked"
+        std.sys.Fs.make_dir_all("$blocked/Library/Application Support/Littmann")?
+        std.sys.write_text(shelf(blocked), "in the way")?
+        assert keep_build(blocked, small_build("com.a", "1.0", "1", 1)).is_none() && kept_builds(blocked) == []
+    }
+}
+
+test "the last build of every release stays, and so does what somebody compares with" {
+    let all: Vec<Kept> = []
+    for i in 0u64..120 {
+        // Two builds of every release, and two apps with the same versions.
+        let label = engine.Label { tool_version: "0.1.0", name: "A.ipa", bundle_id: .Some(if i % 4 < 2 { "com.a" } else { "com.b" }), version: .Some("${i / 4}"), build: .Some("$i"), install_bytes: 5 }
+        all.push(Kept { path: "/$i", label, seen: std.time.Timestamp { ns: 1_000 - i.to_i64() } })
+    }
+    let gone = outdated(all, ["/53", "/61"])
+    // The first one of each pair is the later one. The latest 50 stay whatever they are.
+    assert gone == ["/$i" for i in SHELF_ROOM..120 if i % 2 == 1 && i != 53 && i != 61]
+    assert outdated(all[0..50], []) == []
+}
+
+priv fn other(path: str, version: str, number: str, minutes: i64, kept: bool) -> Other {
+    Other { path: path.clone(), build: host.macos.Build { bundle_id: .Some("com.a"), version: .Some(version.clone()), number: .Some(number.clone()) }, time: std.time.Timestamp { ns: minutes * 60_000_000_000 }, kept, about: "" }
+}
+
+test "the builds that are offered are the latest ones and the last of every other release" {
+    let mine = host.macos.Build { bundle_id: .Some("com.a"), version: .Some("7.4.0"), number: .Some("4120") }
+    let all = [
+        // This app an hour ago and yesterday, before the last changes. Its own archive says nothing new.
+        other("/kept/a", "7.4.0", "4120", 900, true), other("/kept/b", "7.4.0", "4120", 500, true), other("/archive/4120", "7.4.0", "4120", 950, false),
+        other("/archive/4119", "7.4.0", "4119", 800, false), other("/archive/4118", "7.4.0", "4118", 700, false),
+        // There is an archive of this one, so the snapshot of it is not needed, and neither is a copy.
+        other("/archive/4087", "7.3.2", "4087", 300, false), other("/kept/c", "7.3.2", "4087", 310, true), other("/downloads/4087", "7.3.2", "4087", 320, false),
+        // Nobody has these anymore.
+        other("/kept/d", "7.3.1", "4060", 200, true), other("/kept/e", "7.3.1", "4059", 190, true), other("/kept/f", "7.3.0", "4001", 100, true),
+    ]
+    assert [o.path.clone() for o in worth_offering(all, mine)] == ["/kept/a", "/archive/4119", "/archive/4118", "/archive/4087", "/kept/d", "/kept/f"]
+    // Builds without a version are told apart by nothing, so only the latest are offered.
+    let nameless = [Other { build: host.macos.Build {}, ..other("/$i", "", "", i.to_i64(), true) } for i in 0u64..9]
+    assert [o.path.clone() for o in worth_offering(nameless, host.macos.Build {})] == ["/8", "/7", "/6"]
+    assert worth_offering([], mine) == []
+}
+
+/// How much code the sample app has, and how much it had in the release before.
+priv const CODE: u64 = 100_000
+priv const OLDER_CODE: u64 = 60_000
+
+/// The LinkMap of a build of the sample app with `code` bytes of code. These modules are in it, and
+/// the linker made the rest.
+priv fn sample_map(code: u64, modules: [(str, u64)]) -> Vec<u8> {
+    let symbols: Vec<(str, u64, u64, str)> = []
+    let left = code
+    for i in 0..modules.len() {
+        symbols.push(("__text", i + 1, modules[i].1, "_main_$i"))
+        left -= modules[i].1
+    }
+    symbols.push(("__text", 0, left, "__stubs"))
+    harness.LinkMap { path: "/b/Sample.app/Sample", objects: ["/b/${m.0}.build/Objects-normal/arm64/${m.0}.o" for m in modules], symbols }.bytes()
+}
+
+/// Where Xcode puts the LinkMap of an archive of the sample app, and of every later one.
+priv fn archived_map(home: str) -> str { "$home/Library/Developer/Xcode/DerivedData/Sample-abcdefgh/Build/Intermediates.noindex/ArchiveIntermediates/Sample/IntermediateBuildFilesPath/Sample.build/Release-iphoneos/Sample.build/Sample-LinkMap-normal-arm64.txt" }
+
+priv fn write_map(path: str, move map: Vec<u8>) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, map)?
+}
+
+/// An archive of the sample app as it was a release before.
+priv fn write_release(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } { make_archive(home, "2026-12-18/Sample 18-12-2026, 16.40", harness.older_files())? }
+
+/// Makes an archive the way Xcode does: the app first, and the `Info.plist` last.
+priv fn make_archive(home: str, name: str, files: [(str, Vec<u8>)]) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$home/Library/Developer/Xcode/Archives/$name.xcarchive"
+    for f in files {
+        let at = "$path/Products/Applications/Sample.app/${f.0}"
+        std.sys.Fs.make_dir_all(std.path.parent(at) ?? home)?
+        std.sys.Fs.write(at, f.1)?
+    }
+    std.sys.Fs.write("$path/Info.plist", harness.xml_plist([("SchemeName", "Sample")]))?
+    path
+}
+
+/// The files of the sample app with this version and build number.
+priv fn numbered(version: str, number: str) -> Vec<(str, Vec<u8>)> {
+    [if f.0 == "Info.plist" { ("Info.plist", harness.bplist([("CFBundleIdentifier", "com.acme.sample"), ("CFBundleShortVersionString", version.clone()), ("CFBundleVersion", number.clone()), ("CFBundleExecutable", "Sample"), ("MinimumOSVersion", "16.0")])) } else { f.clone() } for f in harness.sample_files()]
+}
+
+/// The modules of the app on screen, the largest first.
+priv fn modules_shown(s: viewer.State) -> str {
+    let .Some(r) = s.report() else { return "nothing" }
+    std.text.join(["${m.name} ${m.install_bytes}" for m in r.analysis.modules], ", ")
+}
+
+test "after one click, every build of an app comes with the LinkMap that Xcode wrote for it" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let release = write_release(home)?
+        let archive = write_archive(home)?
+        let map = archived_map(home)
+        // The archive of the release was made last, so the LinkMap is of that one.
+        write_map(map, sample_map(OLDER_CODE, [("Core", 40_000), ("Radar", 5_000)]))?
+        with_app(home) { mut d, mut r, todo, news =>
+            // It does not fit the later build, which gets no offer.
+            assert drop(archive)
+            finish(mut d, mut r, todo, news)
+            assert d.state.report().is_some() && d.state.found.linkmaps.is_empty() && d.state.found.project.is_some()
+            assert drop(release)
+            finish(mut d, mut r, todo, news)
+            assert modules_shown(d.state).is_empty() && d.state.found.linkmaps == [map.clone()]
+            tell(mut d, mut r, .Accept(.LinkMap))
+            finish(mut d, mut r, todo, news)
+            assert modules_shown(d.state) == "Core 40000, linker synthesized 15000, Radar 5000"
+            assert d.state.names(.LinkMap) == [map.clone()] && d.state.inputs.linkmaps.is_empty() && d.state.found.linkmaps.is_empty()
+        }
+        // The next archive, with the LinkMap in the same place, and the next run of littmann.
+        write_map(map, sample_map(CODE, [("Core", 41_000), ("Radar", 45_000), ("Ads", 9_000)]))?
+        with_app(home) { mut d, mut r, todo, news =>
+            let place = d.state.archives[0].clone()
+            assert place.inputs.artifact == .Some(archive.clone()) && place.inputs.finds_maps
+            tell(mut d, mut r, .Open { place })
+            finish(mut d, mut r, todo, news)
+            assert modules_shown(d.state) == "Radar 45000, Core 41000, Ads 9000, linker synthesized 5000" && d.state.names(.LinkMap) == [map.clone()]
+            // The LinkMap of the release is gone, and its modules are in the snapshot of it.
+            tell(mut d, mut r, .Compare { base: release.clone(), linkmaps: [] })
+            finish(mut d, mut r, todo, news)
+            assert std.text.join(differences_shown(d.state), " | ") == "Lottie.json 61440 | intro.mp4 -55000 | clip.mp4 40000 | Radar 40000 | linker synthesized -10000 | Ads 9000 | model.dat 8000 | Core 1000"
+            assert d.state.names(.BaseMap).is_empty()
+            // Alone, the release gets no LinkMap that is not its own, and no complaint about it. What
+            // is known of its modules is in its snapshot.
+            assert drop(release)
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.artifact == .Some(release.clone()) && d.state.inputs.finds_maps && d.state.names(.LinkMap).is_empty() && modules_shown(d.state) == "Core 40000, linker synthesized 15000, Radar 5000"
+            assert d.state.report() is .Some(x) && !x.analysis.warnings.any({ w => w.code.starts_with("W_LINKMAP") })
+            // Another app was never asked about, and leaves the yes for this one as it is.
+            let tides: Vec<(str, Vec<u8>)> = [if f.0 == "Info.plist" { ("Info.plist", harness.bplist([("CFBundleIdentifier", "com.example.tides"), ("CFBundleExecutable", "Sample")])) } else { f.clone() } for f in harness.sample_files()]
+            std.sys.Fs.write("$home/Tides.ipa", harness.ipa(harness.SAMPLE_APP, tides, harness.ZipStyle {})) ?? ()
+            assert drop("$home/Tides.ipa")
+            finish(mut d, mut r, todo, news)
+            assert !d.state.inputs.finds_maps && modules_shown(d.state).is_empty() && d.state.found.linkmaps == [map.clone()]
+            // One with a name of its own is known by what is in it.
+            std.sys.Fs.write("$home/build 1842.ipa", harness.sample_ipa()) ?? ()
+            assert drop("$home/build 1842.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.finds_maps && d.state.names(.LinkMap) == [map.clone()]
+        }
+    }
+}
+
+test "LinkMaps stay away from every build of an app once the user takes them back" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let release = write_release(home)?
+        let archive = write_archive(home)?
+        let map = archived_map(home)
+        write_map(map, sample_map(CODE, [("Core", 41_000), ("Radar", 45_000), ("Ads", 9_000)]))?
+        std.sys.Fs.write("$home/build 1842.ipa", harness.sample_ipa())?
+        assert agree(home, archive, true)
+        // It is offered instead.
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop(archive)
+            finish(mut d, mut r, todo, news)
+            assert modules_shown(d.state).contains("Ads 9000")
+            tell(mut d, mut r, .Take { kind: .LinkMap, name: map.clone() })
+            // The next build is opened before anything came of that.
+            let _ = turn(mut d, mut r, todo, news)
+            assert drop("$home/build 1842.ipa")
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.artifact == .Some("$home/build 1842.ipa") && modules_shown(d.state).is_empty() && d.state.found.linkmaps == [map.clone()]
+            // The start screen has heard of it as well.
+            assert !d.state.archives.any({ p => p.inputs.finds_maps }) && !d.state.opened.any({ p => p.inputs.finds_maps })
+        }
+        // Also for the release, which was open before that.
+        with_app(home) { mut d, mut r, todo, news =>
+            for path in [release.clone(), archive.clone()] {
+                assert drop(path)
+                finish(mut d, mut r, todo, news)
+                assert d.state.report().is_some() && !d.state.inputs.finds_maps && modules_shown(d.state).is_empty()
+            }
+            assert d.state.found.linkmaps == [map.clone()]
+        }
+    }
+}
+
+test "an archive that Xcode makes meanwhile is analyzed by itself, and its modules outlive its LinkMap" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let old = write_archive(home)?
+        let map = archived_map(home)
+        assert agree(home, old, true)
+        with_app(home) { mut d, mut r, todo, news =>
+            // What was there before is none of its business, now and later.
+            assert kept_builds(home).is_empty() && d.state.archives.len() == 1
+            // Two archives, one after the other, and both write their LinkMap to the same place.
+            write_map(map, sample_map(OLDER_CODE, [("Core", 40_000), ("Radar", 5_000)])) ?? ()
+            let first = make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", harness.older_files()) ?? ""
+            assert until(mut d, mut r, todo, news) { d => d.state.arrived.len() == 1 && d.state.backlog == viewer.Backlog {} }
+            assert kept_builds(home).len() == 1 && d.state.note == "Analyzed Sample 4.11.0 (1790)"
+            // It says how much that differs from the archive before, and the list says the same.
+            let grown = ir.signed_delta(host.macos.install_bytes(old) ?? 0, host.macos.install_bytes(first) ?? 0)
+            assert grown < 0 && d.state.note_size == viewer.signed_text(grown)
+            finish(mut d, mut r, todo, news)
+            assert viewer.growth_text(d.state.archives[0].bytes, d.state.archives[0].before) == d.state.note_size
+            assert d.state.archives.len() == 2 && d.state.archives[0].inputs.artifact == .Some(first.clone()) && d.state.report().is_none()
+            write_map(map, sample_map(CODE, [("Core", 41_000), ("Radar", 45_000), ("Ads", 9_000)])) ?? ()
+            let second = make_archive(home, "2026-12-26/Sample 26-12-2026, 11.00", numbered("4.13.0", "1900")) ?? ""
+            assert until(mut d, mut r, todo, news) { d => d.state.arrived.len() == 2 && d.state.backlog == viewer.Backlog {} }
+            // Nobody was at the window in between, so this one joins the one before it.
+            assert d.state.absent && kept_builds(home).len() == 2 && d.state.note == "Analyzed 2 new archives" && [x.0.clone() for x in d.state.note_lines] == ["Sample 4.13.0 (1900)", "Sample 4.11.0 (1790)"]
+            // The user opens the first one. Its LinkMap was overwritten, and its modules are known.
+            assert drop(first)
+            finish(mut d, mut r, todo, news)
+            assert modules_shown(d.state) == "Core 40000, linker synthesized 15000, Radar 5000" && d.state.names(.LinkMap).is_empty()
+            assert d.state.report() is .Some(x) && !x.analysis.warnings.any({ w => w.code.starts_with("W_LINKMAP") }) && x.analysis.capabilities.linkmap == ir.Capability.Ok
+            // The second one is a later build of it: a click away, and no earlier build to compare with.
+            assert d.state.newest() is .Some(a) && a.path == second && a.version == "4.13.0 (1900)" && !a.when.is_empty()
+            assert d.state.builds.any({ b => b.inputs.artifact == .Some(second.clone()) && b.later }) && d.state.suggested().is_none()
+            tell(mut d, mut r, .OpenFile { path: second.clone() })
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.artifact == .Some(second.clone()) && d.state.names(.LinkMap) == [map.clone()] && modules_shown(d.state) == "Radar 45000, Core 41000, Ads 9000, linker synthesized 5000"
+            assert d.state.newest().is_none() && d.state.suggested() is .Some(b) && b.title == "4.11.0 (1790)"
+            // And what grew between the two is known by module.
+            tell(mut d, mut r, .Compare { base: first.clone(), linkmaps: [] })
+            finish(mut d, mut r, todo, news)
+            assert std.text.join(differences_shown(d.state), " | ") == "Lottie.json 61440 | intro.mp4 -55000 | clip.mp4 40000 | Radar 40000 | linker synthesized -10000 | Ads 9000 | model.dat 8000 | Core 1000"
+            // Nothing is analyzed twice, and nothing was opened by itself.
+            assert kept_builds(home).len() == 2 && d.state.arrived.len() == 2 && read_memory(home).visits.len() == 2
+        }
+    }
+}
+
+/// What the start screen says about the sizes of the archives below `home`, `size/before` for each, and
+/// how many it would have to find out.
+priv fn sizes_shown(home: str) -> (Vec<str>, u64) needs { Dates, std.sys.Fs } {
+    let (archives, _, unknown) = places(home, read_ledger(home))
+    (sizes_of(archives), unknown.len())
+}
+
+priv fn sizes_of(archives: [viewer.Place]) -> Vec<str> { ["${number_or(p.bytes)}/${number_or(p.before)}" for p in archives] }
+
+priv fn number_or(n: Option<u64>) -> str { if n is .Some(x) { "$x" } else { "?" } }
+
+/// Finds out what the start screen would ask for, and answers whether it could be remembered.
+priv fn weighed(home: str) -> bool needs { Dates, std.sys.Fs } {
+    let known = read_ledger(home)
+    let (_, _, unknown) = places(home, known)
+    let _ = learn(mut known, [Weight { bytes: host.macos.install_bytes(w.path), ..w.clone() } for w in unknown])
+    write_ledger(home, known)
+}
+
+test "the start screen says how large every archive is, at once from the second start on" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let old = write_release(home)?
+        let new = write_archive(home)?
+        let (small, large) = (host.macos.install_bytes(old) ?? 0, host.macos.install_bytes(new) ?? 0)
+        assert small > 0 && large > small && sizes_shown(home) == (["?/?", "?/?"], 2)
+        with_app(home) { mut d, mut r, todo, news =>
+            assert sizes_of(d.state.archives) == ["$large/$small", "$small/?"] && d.asked == 0
+            // It is what the app itself says about the archive.
+            assert drop(new)
+            finish(mut d, mut r, todo, news)
+            assert d.state.report() is .Some(x) && x.analysis.artifact is .Some(a) && a.install_bytes == large
+        }
+        assert sizes_shown(home) == (["$large/$small", "$small/?"], 0)
+        // An upload writes into the archive, and not into its app.
+        std.sys.Fs.write("$old/Info.plist", harness.xml_plist([("SchemeName", "Sample"), ("Distributions", "1")]))?
+        assert sizes_shown(home) == (["$large/$small", "$small/?"], 0)
+        // A new one has its size as soon as it is on the list.
+        with_app(home) { mut d, mut r, todo, news =>
+            let _ = make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", harness.older_files()) ?? ""
+            assert until(mut d, mut r, todo, news) { d => d.state.arrived.len() == 1 && d.asked == 0 }
+            assert sizes_of(d.state.archives) == ["$small/$large", "$large/$small", "$small/?"]
+        }
+    }
+}
+
+test "the archive before is one of the same app, and what is known of it stands in when it is gone" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let old = write_release(home)?
+        let new = write_archive(home)?
+        let tides: Vec<(str, Vec<u8>)> = [("Info.plist", harness.bplist([("CFBundleIdentifier", "com.example.tides"), ("CFBundleExecutable", "Sample"), ("CFBundleVersion", "88")])), ("Sample", harness.filler(5_000, 1))]
+        let other = make_archive(home, "2026-12-20/Tides 20-12-2026, 09.00", tides)?
+        assert weighed(home)
+        let (small, large, tide) = (host.macos.install_bytes(old) ?? 0, host.macos.install_bytes(new) ?? 0, host.macos.install_bytes(other) ?? 0)
+        assert tide > 5_000 && sizes_shown(home) == (["$large/$small", "$tide/?", "$small/?"], 0)
+        // All of them have a snapshot, and so has a later one that is gone already.
+        let stop = std.sync.Channel.new<()>(1)
+        defer stop.release()
+        for path in [old.clone(), new.clone(), other] { assert keep_archive(home, path, stop, home) == .Kept }
+        let late = make_archive(home, "2026-12-26/Sample 26-12-2026, 11.00", numbered("4.13.0", "1900"))?
+        assert keep_archive(home, late, stop, home) == .Kept && kept_builds(home).len() == 4
+        std.sys.Fs.remove_tree(late)?
+        assert sizes_shown(home) == (["$large/$small", "$tide/?", "$small/?"], 0)
+        // Xcode's archives fill the disk, and somebody deletes the old ones. Their size is remembered.
+        std.sys.Fs.remove_tree(old)?
+        assert sizes_shown(home) == (["$large/$small", "$tide/?"], 0)
+        // Without that, the snapshot says it.
+        assert write_ledger(home, [w.clone() for w in read_ledger(home) if w.path != old]) && read_ledger(home).len() == 2
+        assert sizes_shown(home) == (["$large/$small", "$tide/?"], 0)
+        // Somebody had a build in between open, which is no archive, and may be a debug build.
+        std.sys.Fs.write("$home/Sample.ipa", harness.ipa(harness.SAMPLE_APP, numbered("4.11.5", "1800"), harness.ZipStyle {}))?
+        assert keep_archive(home, "$home/Sample.ipa", stop, home) == .Kept && kept_builds(home).any({ k => k.label.version == .Some("4.11.5") })
+        assert sizes_shown(home) == (["$large/$small", "$tide/?"], 0)
+        for k in kept_builds(home) { std.sys.Fs.remove(k.path)? }
+        assert sizes_shown(home) == (["$large/?", "$tide/?"], 0)
+        // Another build at the same place has another size.
+        std.sys.Fs.remove_tree(new)?
+        let again = write_archive(home)?
+        std.sys.Fs.write("$again/Products/Applications/Sample.app/More.dat", harness.filler(9_000, 2))?
+        made_ago(again, 50)?
+        assert sizes_shown(home) == (["?/?", "$tide/?"], 1) && weighed(home)
+        // The one that was there before is a build of its own, whatever its number.
+        let made = host.macos.recent_archives(home, 1)[0].made
+        let before = [w.made for w in read_ledger(home) if w.path == again && w.made != seconds(made)]
+        assert before.len() == 1 && sizes_shown(home) == (["${large + 9_000}/${if before[0] < seconds(made) { "$large" } else { "?" }}", "$tide/?"], 0)
+    }
+}
+
+test "what has no size is asked about once, and nobody needs a disk to write on" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = "${dir.path()}/one"
+        let broken = "$home/Library/Developer/Xcode/Archives/2026-12-25/Sample 25-12-2026, 21.04.xcarchive"
+        std.sys.Fs.make_dir_all("$broken/Products/Applications")?
+        std.sys.Fs.write("$broken/Products/Applications/Sample.app", b"a file and no app")?
+        std.sys.Fs.write("$broken/Info.plist", harness.xml_plist([("SchemeName", "Sample")]))?
+        let good = write_release(home)?
+        let size = host.macos.install_bytes(good) ?? 0
+        assert host.macos.install_bytes(broken).is_none() && size > 0
+        with_app(home) { mut d, mut _r, _todo, _news =>
+            assert d.asked == 0 && sizes_of(d.state.archives) == ["?/?", "$size/?"]
+        }
+        assert sizes_shown(home) == (["?/?", "$size/?"], 0)
+        // Where the app remembers things there is a file, so it cannot.
+        let home = "${dir.path()}/two"
+        let _ = write_release(home)?
+        std.sys.Fs.make_dir_all("$home/Library/Application Support")?
+        std.sys.Fs.write("$home/Library/Application Support/Littmann", b"in the way")?
+        with_app(home) { mut d, mut _r, _todo, _news =>
+            assert d.asked == 0 && sizes_of(d.state.archives) == ["$size/?"]
+        }
+    }
+}
+
+test "an archive that grew by a lot is a notification, and a click on it shows what made it grow" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        // Two archives from before, and both are older than the app knows this Mac.
+        let paths = make_history(home, [1_000, 2_000])?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert d.state.absent && ui.desktop.MemoryDesktopCtrl.notifications().is_empty()
+            // Little is in the window, and no reason to disturb anybody.
+            let small = numbered("6.0", "200")
+            small.push(("extra.dat", harness.filler(500_000, 9)))
+            let first = make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", small) ?? ""
+            assert until(mut d, mut r, todo, news) { d => d.state.note.contains("(200)") } && d.noticed.is_empty()
+            let large = numbered("6.1", "201")
+            large.push(("extra.dat", harness.filler(500_000, 9)))
+            large.push(("intro-4k.mp4", harness.filler(3_000_000, 4)))
+            let second = make_archive(home, "2026-12-26/Sample 26-12-2026, 11.00", large) ?? ""
+            assert until(mut d, mut r, todo, news) { d => d.noticed.len() == 1 }
+            let sent = ui.desktop.MemoryDesktopCtrl.notifications()
+            assert sent.len() == 1 && sent[0].title == "Sample grew by 2.8 MB" && sent[0].body.starts_with("6.1 (201) takes ") && sent[0].body.ends_with("Click to see what changed.")
+            assert sent[0].identifier == .Some("$second\n$first") && d.noticed == ["$second\n$first"]
+            finish(mut d, mut r, todo, news)
+            assert d.state.report().is_none()
+            // The click may come from a notification of days ago, so nothing but its name counts.
+            ui.desktop.MemoryDesktopCtrl.push_notification_click("$second\n$first")
+            let _ = turn(mut d, mut r, todo, news)
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.artifact == .Some(second.clone()) && d.state.inputs.base == .Some(first.clone()) && d.state.tab == viewer.Tab.Changes
+            assert differences_shown(d.state) == ["intro-4k.mp4 3000000"]
+            // Back at the window, everything is there that the notification said.
+            come_or_go(mut d, mut r, true)
+            assert d.noticed.is_empty() && ui.desktop.MemoryDesktopCtrl.notifications().is_empty() && ui.desktop.MemoryDesktopCtrl.dismissed_notifications() == ["$second\n$first"]
+            // By now the archives can be gone, first one of them and then both.
+            std.sys.Fs.remove_tree(first) ?? ()
+            ui.desktop.MemoryDesktopCtrl.push_notification_click("$second\n$first")
+            let _ = turn(mut d, mut r, todo, news)
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.artifact == .Some(second.clone()) && d.state.report().is_some()
+            std.sys.Fs.remove_tree(second) ?? ()
+            ui.desktop.MemoryDesktopCtrl.push_notification_click(second)
+            let _ = turn(mut d, mut r, todo, news)
+            assert d.state.note == "Sample 26-12-2026, 11.00.xcarchive is not there anymore" && d.state.report().is_some()
+        }
+        assert paths.len() == 2
+    }
+}
+
+test "how much an archive grew is found out when nobody knows it yet" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let paths = make_history(home, [1_000, 5_000, 4_000])?
+        let sizes = [host.macos.install_bytes(p) for p in paths]
+        let all = growth_of(home, paths[2], [])
+        assert all.bytes == sizes[2] && all.before == sizes[1] && [w.path.clone() for w in all.found] == [paths[2].clone(), paths[1].clone()]
+        // What is known is not looked at again, and what is said about it is what the start screen says.
+        let known = all.found.clone()
+        assert growth_of(home, paths[2], known) == Growth { bytes: sizes[2], before: sizes[1], earlier: .Some(paths[1].clone()) }
+        let (archives, _, _) = places(home, known)
+        assert archives[0].bytes == sizes[2] && archives[0].before == sizes[1]
+        // The archive before it can be gone, and the first one has none before it.
+        std.sys.Fs.remove_tree(paths[1])?
+        std.sys.Fs.remove_tree(paths[0])?
+        assert growth_of(home, paths[2], known).before == sizes[1] && growth_of(home, paths[2], known).earlier.is_none() && growth_of(home, paths[2], []).before.is_none()
+        assert growth_of(home, "$home/none.xcarchive", known) == Growth {}
+    }
+}
+
+test "the window looks and moves as the user likes it, also when they change their mind" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (todo, news) = (std.sync.Channel.unbounded<Errand>(), std.sync.Channel.unbounded<News>())
+        let d = open_desk(dir.path(), false)
+        let r = ui.app.Runner.open<ui.app.Main, viewer.Msg>()
+        let like = wishes()
+        assert d.state.dark == like.dark && d.state.calm == like.calm
+        d.state.dark = !like.dark
+        d.state.calm = !like.calm
+        listen(mut d, mut r, todo, news)
+        assert d.state.dark == like.dark && d.state.calm == like.calm
+        close_desk(move d)
+        r.close()
+        todo.close_drain() { move errand => discard(move errand) }
+        news.release()
+    }
+}
+
+test "several lists that miss a size ask for it once" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        // Nobody works here, so whatever is asked for stays.
+        let (todo, news) = (std.sync.Channel.unbounded<Errand>(), std.sync.Channel.unbounded<News>())
+        let d = open_desk(dir.path(), false)
+        let r = ui.app.Runner.open<ui.app.Main, viewer.Msg>()
+        let (one, two) = (Weight { path: "/a/1.xcarchive", made: 1 }, Weight { path: "/a/2.xcarchive", made: 2 })
+        for _ in 0..3 {
+            d.asked += 1
+            let _ = news.send(.Places { turn: 0, archives: [], opened: [], unknown: [one.clone()] })
+        }
+        listen(mut d, mut r, todo, news)
+        assert d.asked == 1 && d.weighing && todo.len() == 1
+        // Somebody looks at a history meanwhile. That has its turn after it.
+        d.missing = [one.clone(), two.clone()]
+        d.state.orders.push(.Measure)
+        perform(mut d, mut r, todo)
+        assert todo.len() == 1 && d.missing.is_empty() && d.queue.len() == 2
+        let first = Weight { bytes: .Some(5), ..one }
+        let _ = news.send(.Weighed { sizes: [first.clone()], done: true })
+        listen(mut d, mut r, todo, news)
+        // What was found out is not asked for again, and there is a new list.
+        assert d.asked == 2 && d.weighing && todo.len() == 3 && d.queue.is_empty() && read_ledger(dir.path()) == [first.clone()]
+        // An answer from before that is no news anymore.
+        let _ = news.send(.Places { turn: 0, archives: [], opened: [viewer.Place { inputs: viewer.Inputs {}, title: "old" }], unknown: [two.clone()] })
+        listen(mut d, mut r, todo, news)
+        assert d.asked == 1 && d.state.opened.is_empty() && todo.len() == 3
+        // Half of an answer is worth remembering when the window is closed.
+        let _ = news.send(.Weighed { sizes: [Weight { bytes: .Some(7), ..two }], done: false })
+        listen(mut d, mut r, todo, news)
+        assert d.asked == 1 && d.weighing && d.known.len() == 2 && read_ledger(dir.path()) == [first]
+        close_desk(move d)
+        assert read_ledger(dir.path()).len() == 2
+        r.close()
+        todo.close()
+        todo.close_drain() { move errand => discard(move errand) }
+        news.release()
+    }
+}
+
+/// Archives of the sample app, a day apart, each so many bytes larger than that.
+priv fn make_history(home: str, more: [u64]) -> Vec<str> needs { Dates, std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for i in 0..more.len() {
+        let files = numbered("5.$i", "${100 + i}")
+        files.push(("extra.dat", harness.filler(more[i], i)))
+        let path = make_archive(home, "2026-11-${10 + i}/Sample $i", files)?
+        made_ago(path, 86_400 * (more.len() - i))?
+        out.push(path)
+    }
+    out
+}
+
+/// What is left of every build in the history on screen.
+priv fn left_in(s: viewer.State) -> str { std.text.join([if b.kept { "snapshot" } else if b.inputs.artifact.is_some() { "file" } else { "size" } for b in s.history], " ") }
+
+test "a history has every archive, its sizes come once somebody looks, and it outlives the archives" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let more: Vec<u64> = [1_000, 3_000, 2_000, 2_000, 90_000, 91_000, 70_000, 71_000]
+        let paths = make_history(home, more)?
+        let sizes = [host.macos.install_bytes(p) for p in paths]
+        with_app(home) { mut d, mut r, todo, news =>
+            // The start screen has asked for the five latest, and for the one before those.
+            assert d.known.len() == 6
+            assert drop(paths[7])
+            finish(mut d, mut r, todo, news)
+            assert d.state.traced && [b.bytes.is_some() for b in d.state.history] == [false, false, true, true, true, true, true, true] && left_in(d.state) == "file file file file file file file file"
+            assert d.state.history[4].title == "5.4 (104)" && d.state.history[4].about == "Archive from Xcode" && !d.state.history[4].when.is_empty() && d.state.shown_build() == .Some(7)
+            tell(mut d, mut r, .ShowTab(.History))
+            finish(mut d, mut r, todo, news)
+            assert [b.bytes for b in d.state.history] == sizes && !d.state.measuring && d.state.leap() == .Some(4) && d.state.grown(4) == .Some(88_000)
+            assert read_ledger(home).len() == 8
+            // What changed in the build that grew the most is one click away.
+            tell(mut d, mut r, .OpenFile { path: paths[4].clone(), base: .Some(paths[3].clone()) })
+            finish(mut d, mut r, todo, news)
+            assert d.state.inputs.artifact == .Some(paths[4].clone()) && d.state.inputs.base == .Some(paths[3].clone()) && d.state.tab == viewer.Tab.Changes
+            assert differences_shown(d.state) == ["extra.dat 88000"] && d.state.shown_build() == .Some(4)
+        }
+        // The disk is full, and all archives but the last one go. Three of them were open.
+        for path in paths[0..7] { std.sys.Fs.remove_tree(path)? }
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop(paths[7])
+            finish(mut d, mut r, todo, news)
+            assert [b.bytes for b in d.state.history] == sizes && left_in(d.state) == "size size size snapshot snapshot size size file"
+            assert d.state.history[0].about == viewer.GONE_ABOUT && !d.state.history[0].when.is_empty()
+            // With a snapshot of it, a build can still be compared.
+            tell(mut d, mut r, d.state.history[4].compare())
+            finish(mut d, mut r, todo, news)
+            assert differences_shown(d.state) == ["extra.dat -19000"]
+        }
+    }
+}
+
+test "an .ipa stays in the history after the next one took its place, and an .app is never in it" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let file = "$home/Sample.ipa"
+        // Whoever gets their builds from a server has no archives, and always the same file.
+        std.sys.Fs.write(file, harness.older_ipa())?
+        set_time(file, Dates.now() - 90_000)?
+        for f in numbered("6.0", "2100") {
+            std.sys.Fs.make_dir_all(std.path.parent("$home/Sample.app/${f.0}") ?? home)?
+            std.sys.Fs.write("$home/Sample.app/${f.0}", f.1)?
+        }
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop(file)
+            finish(mut d, mut r, todo, news)
+            assert left_in(d.state) == "file" && d.state.history[0].title == "4.11.0 (1790)" && d.state.history[0].about == "Sample.ipa"
+            std.sys.Fs.write(file, harness.sample_ipa()) ?? ()
+            assert drop(file)
+            finish(mut d, mut r, todo, news)
+            assert [b.title.clone() for b in d.state.history] == ["4.11.0 (1790)", "4.12.0 (1842)"] && left_in(d.state) == "snapshot file" && d.state.shown_build() == .Some(1)
+            assert !d.state.history[0].when.is_empty() && d.state.grown(1).is_some()
+            tell(mut d, mut r, .OpenFile { path: "$home/Sample.app" })
+            finish(mut d, mut r, todo, news)
+            assert d.state.report().is_some() && d.state.history.len() == 2 && d.state.shown_build().is_none() && read_ledger(home).len() == 2
+        }
+    }
+}
+
+test "two archives of one second are told in the order they were made" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        assert write_memory(home, Memory { caught_up: Dates.now() - 500 })
+        // The later one has the name that comes first.
+        for (name, version, ns) in [("B", "7.0", 1i64), ("A", "7.1", 2)] {
+            let path = make_archive(home, "2026-12-26/$name", numbered(version, "1"))?
+            let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: (Dates.now() - 100).to_i64() * 1_000_000_000 + ns } }
+            std.sys.Fs.set_times("$path/Products/Applications/Sample.app", at, at)?
+        }
+        with_app(home) { mut d, mut r, todo, news =>
+            assert until(mut d, mut r, todo, news) { d => d.settled }
+            // Of what was missed only the latest of an app is analyzed, and that is the one.
+            assert [a.version.clone() for a in d.state.arrived] == ["7.1 (1)"] && d.state.note == "Analyzed Sample 7.1 (1)" && d.state.arrived[0].made % 1_000_000_000 == 2
+        }
+    }
+}
+
+/// Whether a worker has a copy of a catalog. These tests have `home` as the folder for temporary files as well.
+priv fn has_copy(home: str) -> bool needs { std.sys.Fs } { copies_in(home) > 0 }
+
+/// Says that the archive at `path` was made this many seconds ago.
+priv fn made_ago(path: str, seconds: u64) -> () needs { Dates, std.sys.Fs } fails { std.sys.IoError } { set_time("$path/Products/Applications/Sample.app", Dates.now() - seconds)? }
+
+/// The sample app with a catalog that takes a while to copy.
+priv fn slow_app() -> Vec<(str, Vec<u8>)> { [if f.0 == "Assets.car" { ("Assets.car", harness.filler(96_000_000, 5)) } else { f.clone() } for f in numbered("5.0", "2000")] }
+
+test "the user goes first: an archive waits until their own analysis is there" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        std.sys.Fs.write("$home/Mine.ipa", harness.sample_ipa())?
+        with_app(home) { mut d, mut r, todo, news =>
+            let path = make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", slow_app()) ?? ""
+            assert until(mut d, mut r, todo, news) { d => d.quiet.len() == 1 && has_copy(home) }
+            assert drop("$home/Mine.ipa")
+            assert until(mut d, mut r, todo, news) { d => d.state.report().is_some() }
+            // Either it was stopped and starts again, or it was done just then. It is never lost.
+            assert until(mut d, mut r, todo, news) { d => d.state.backlog == viewer.Backlog {} }
+            finish(mut d, mut r, todo, news)
+            assert kept_builds(home).len() == 2 && kept_builds(home).any({ k => k.label.version == .Some("5.0") })
+            assert d.state.inputs.artifact == .Some("$home/Mine.ipa") && d.state.newest() is .Some(a) && a.path == path
+        }
+    }
+}
+
+test "archives that Xcode made while the app was closed are analyzed at the next start, the latest of every app" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let map = archived_map(home)
+        // The first start on this Mac. What is there already was never missed.
+        let old = write_archive(home)?
+        made_ago(old, 90_000)?
+        assert agree(home, old, true)
+        with_app(home) { mut d, mut r, todo, news =>
+            assert until(mut d, mut r, todo, news) { d => d.settled }
+            assert d.state.arrived.is_empty() && kept_builds(home).is_empty() && read_memory(home).caught_up + 90 > Dates.now()
+        }
+        // Two archives of the app and one of another. The LinkMap is that of the latest.
+        let first = make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", harness.older_files())?
+        made_ago(first, 30)?
+        let second = make_archive(home, "2026-12-26/Sample 26-12-2026, 11.00", numbered("4.13.0", "1900"))?
+        made_ago(second, 20)?
+        write_map(map, sample_map(CODE, [("Core", 41_000), ("Radar", 45_000), ("Ads", 9_000)]))?
+        let tides: Vec<(str, Vec<u8>)> = [if f.0 == "Info.plist" { ("Info.plist", harness.bplist([("CFBundleIdentifier", "com.example.tides"), ("CFBundleExecutable", "Sample"), ("CFBundleVersion", "88")])) } else { f.clone() } for f in harness.sample_files()]
+        let other = make_archive(home, "2026-12-26/Tides 26-12-2026, 09.00", tides)?
+        made_ago(other, 40)?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert until(mut d, mut r, todo, news) { d => d.settled }
+            // The newest comes first, and all of them together are worth one word.
+            assert [a.path.clone() for a in d.state.arrived] == [second.clone(), other.clone()] && d.state.note == "Analyzed 2 new archives"
+            // Each says how much it grew: one since an archive that was missed as well, and the other has
+            // none before it.
+            finish(mut d, mut r, todo, news)
+            let sizes = [host.macos.install_bytes(path) ?? 0 for path in [first.clone(), second.clone(), other.clone()]]
+            assert d.state.note_lines == [("Sample 4.13.0 (1900)", viewer.signed_text(ir.signed_delta(sizes[0], sizes[1]))), ("Sample (88)", engine.size_text(sizes[2]))]
+            for a in d.state.arrived { assert d.state.archives.any({ p => p.inputs.artifact == .Some(a.path.clone()) && p.bytes == a.bytes && p.before == a.before }) }
+            assert kept_builds(home).len() == 2 && d.state.report().is_none() && read_memory(home).visits.is_empty()
+            // The user opens the one in between, and hears that there is a newer one. That has its modules.
+            assert drop(first)
+            finish(mut d, mut r, todo, news)
+            assert d.state.newest() is .Some(a) && a.path == second && a.version == "4.13.0 (1900)" && modules_shown(d.state).is_empty()
+        }
+        assert snapshot_of(home, second) is .Some(file) && read_kept(file) is .Some(s) && s.snapshot.analysis.modules.len() == 4
+        // Once is enough, also when somebody deletes the snapshots.
+        for k in kept_builds(home) { std.sys.Fs.remove(k.path)? }
+        for path in [first, second, other] { made_ago(path, 300)? }
+        let m = read_memory(home)
+        assert write_memory(home, Memory { caught_up: Dates.now() - 200, ..m })
+        with_app(home) { mut d, mut r, todo, news =>
+            assert until(mut d, mut r, todo, news) { d => d.settled }
+            assert d.state.arrived.is_empty() && kept_builds(home).is_empty()
+        }
+    }
+}
+
+test "an older archive is caught up on as long as its own LinkMap is there" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        // Two archives of one app. Another copy of the sources made the older one, and has a LinkMap of
+        // its own.
+        let latest = make_archive(home, "2026-12-26/Sample 2", numbered("4.13.0", "1900"))?
+        let older = make_archive(home, "2026-12-26/Sample 1", harness.older_files())?
+        let elsewhere = archived_map(home).replace("Sample-abcdefgh", "Sample-otherone")
+        write_map(archived_map(home), sample_map(CODE, [("Core", 41_000)]))?
+        write_map(elsewhere, sample_map(OLDER_CODE, [("Core", 40_000)]))?
+        let both = [latest.clone(), older]
+        // Without a yes to LinkMaps the older one has nothing to lose.
+        assert worth_keeping(home, both) == [latest.clone()] && worth_keeping(home, []) == []
+        assert agree(home, latest, true) && worth_keeping(home, both) == both
+        // The next archive from there takes its place.
+        write_map(elsewhere, sample_map(OLDER_CODE + 4, [("Core", 40_004)]))?
+        assert worth_keeping(home, both) == [latest.clone()]
+        // The latest has a snapshot already, and that makes the older one no later.
+        let stop = std.sync.Channel.new<()>(1)
+        defer stop.release()
+        assert keep_archive(home, latest, stop, home) == .Kept && worth_keeping(home, both) == []
+    }
+}
+
+test "what the app was at when it was closed has its turn at the next start" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = ""
+        let midway: bool = false
+        // On a busy Mac the job can be over before this looks. Then it tries again, in another folder.
+        for n in 0..8 {
+            if midway { break }
+            home = "${dir.path()}/$n"
+            std.sys.Fs.make_dir_all(home)?
+            // A Mac without any archive, and the app was open yesterday.
+            assert write_memory(home, Memory { caught_up: Dates.now() - 86_400 })
+            with_app(home) { mut d, mut r, todo, news =>
+                assert until(mut d, mut r, todo, news) { d => d.settled }
+                let _ = make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", slow_app()) ?? ""
+                assert until(mut d, mut r, todo, news) { d => (d.quiet.len() == 1 && has_copy(home)) || kept_builds(home).len() == 1 }
+                midway = kept_builds(home).is_empty()
+            }
+        }
+        assert midway
+        // Closed in the middle of it: nothing is left behind, and nothing is written down as done.
+        assert !has_copy(home) && kept_builds(home).is_empty()
+        with_app(home) { mut d, mut r, todo, news =>
+            assert until(mut d, mut r, todo, news) { d => d.settled }
+            assert d.state.arrived.len() == 1 && d.state.note == "Analyzed Sample 5.0 (2000)" && kept_builds(home).len() == 1
+        }
+        // The same archive again is no news: its snapshot is there.
+        with_app(home) { mut d, mut r, todo, news =>
+            assert until(mut d, mut r, todo, news) { d => d.settled }
+            assert d.state.arrived.is_empty()
+        }
+    }
+}
+
+test "the app knows since when it was away" {
+    let now: u64 = 1_800_000_000
+    let visit = Visit { name: "A", artifact: .Some("/a.ipa"), opened: now - 500 }
+    // Nothing was missed by somebody who never used it, and nobody asks when it is turned off.
+    assert away_since(Memory {}, now).is_none() && away_since(Memory { watches: false, caught_up: now - 50, visits: [visit.clone()] }, now).is_none()
+    assert away_since(Memory { caught_up: now - 50, visits: [visit.clone()] }, now) == .Some(now - 50)
+    // A file from before the app kept track of this.
+    assert away_since(Memory { visits: [visit] }, now) == .Some(now - 500)
+    // The clock was set to another year once.
+    assert away_since(Memory { caught_up: now + 90_000_000 }, now) == .Some(now) && away_since(Memory { caught_up: std.u64.MAX }, now) == .Some(now)
+}
+
+test "new archives wait when the user turns this off, and closing the window stops the one at work" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        made_ago(write_archive(home)?, 90_000)?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert d.state.backlog.wanted
+            tell(mut d, mut r, .Watch { yes: false })
+            finish(mut d, mut r, todo, news)
+            assert !read_memory(home).watches
+            let path = make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", harness.older_files()) ?? ""
+            made_ago(path, 7_200) ?? ()
+            assert until(mut d, mut r, todo, news) { d => d.state.arrived.len() == 1 && d.asked == 0 }
+            // It is on the list, and left alone.
+            assert d.state.archives.len() == 2 && d.state.backlog.now.is_none() && kept_builds(home).is_empty()
+        }
+        // The next run of the app knows it, and does not catch up. Turned on, it begins with what comes
+        // from then on.
+        let late = make_archive(home, "2026-12-26/Sample 26-12-2026, 11.00", harness.older_files())?
+        made_ago(late, 3_600)?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert until(mut d, mut r, todo, news) { d => d.settled }
+            assert !d.state.backlog.wanted && d.state.arrived.is_empty()
+            tell(mut d, mut r, .Watch { yes: true })
+            assert until(mut d, mut r, todo, news) { d => read_memory(home).watches && d.settled }
+            assert d.state.arrived.is_empty()
+        }
+        let open = files_in("/dev/fd")?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert until(mut d, mut r, todo, news) { d => d.settled }
+            assert d.state.arrived.is_empty()
+            let _ = make_archive(home, "2026-12-26/Sample 26-12-2026, 12.00", slow_app()) ?? ""
+            assert until(mut d, mut r, todo, news) { d => d.quiet.len() == 1 && has_copy(home) }
+        }
+        assert files_in("/dev/fd")? == open && !has_copy(home) && kept_builds(home).is_empty()
+    }
+}
+
+test "an archive is kept without what cannot be read beside it, and with what can" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let archive = write_archive(home)?
+        std.sys.write_text("$home/owners.json", "{\"rules\":[{\"bundle\":\"*\",\"owner\":\"@all\"}]}")?
+        assert remember(home, "Sample", viewer.Inputs { artifact: .Some("$home/gone.ipa"), project: .Some("$home/work"), owners: .Some("$home/owners.json"), base: .Some(archive.clone()) }, .None, 5)
+        let stop = std.sync.Channel.new<()>(1)
+        defer stop.release()
+        assert keep_archive(home, archive, stop, home) == .Kept
+        assert read_kept(kept_builds(home)[0].path) is .Some(s) && s.snapshot.analysis.project.is_some() && s.snapshot.analysis.owners.len() == 1 && s.snapshot.symbols.is_none()
+        std.sys.write_text("$home/owners.json", "not a file about owners")?
+        assert keep_archive(home, archive, stop, home) == .Kept
+        assert read_kept(kept_builds(home)[0].path) is .Some(s) && s.snapshot.analysis.project.is_none() && s.snapshot.analysis.owners.is_empty()
+        assert keep_archive(home, "$home/none.xcarchive", stop, home) == .Failed
+        stop.close()
+        assert keep_archive(home, archive, stop, home) == .Stopped && kept_builds(home).len() == 1
+    }
+}
+
+/// A small app with this id, or without any.
+priv fn write_small(path: str, id: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let info: Vec<(str, str)> = if id.is_empty() { [("CFBundleVersion", "1")] } else { [("CFBundleIdentifier", id.clone())] }
+    std.sys.Fs.write(path, harness.ipa("Nimbus.app", [("Info.plist", harness.bplist(info)), ("Nimbus", harness.Macho {}.bytes())], harness.ZipStyle {}))?
+}
+
+test "a yes to LinkMaps is for one app, whatever its files are called" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let id = "com.example.nimbus"
+        for (name, whose) in [("Nimbus 7.4", id.clone()), ("Nimbus 7.5", id.clone()), ("build 4120", id.clone()), ("Nimbus Lite", "$id.lite"), ("Nimbus", "")] { write_small("$home/$name.ipa", whose)? }
+        assert agree(home, "$home/Nimbus 7.4.ipa", true) && agree(home, "$home/build 4120.ipa", true)
+        assert read_memory(home).finds_maps == [id]
+        // What is open meanwhile changes nothing about it, however many that are.
+        for i in 0..30 { assert remember(home, "Nimbus", viewer.Inputs { artifact: .Some("/x/$i.ipa") }, .None, i) }
+        let yes = [companions(home, read_memory(home), "$home/$name.ipa").finds_maps for name in ["Nimbus 7.4", "Nimbus 7.5", "build 4120", "Nimbus Lite", "Nimbus", "gone"]]
+        assert yes == [true, true, true, false, false, false]
+        // Nobody can say yes for an app without an id, since its next build could not be told from others.
+        assert !agree(home, "$home/Nimbus.ipa", true) && !agree(home, "$home/gone.ipa", true)
+        assert agree(home, "$home/Nimbus Lite.ipa", true) && agree(home, "$home/Nimbus 7.5.ipa", false) && read_memory(home).finds_maps == ["com.example.nimbus.lite"]
+        assert read_memory(home).visits.len() == KEPT
+    }
+}
+
+test "a LinkMap that nobody named cannot stop a job" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        std.sys.Fs.write("$at/Sample.ipa", harness.sample_ipa())?
+        std.sys.Fs.write("$at/cut.txt", b"# Path: /b/Sample\n# Arch: arm64\n")?
+        let job = host.macos.Job { artifact: .Some("$at/Sample.ipa") }
+        // Xcode took it away, or has just begun to write it.
+        for name in ["gone.txt", "cut.txt"] {
+            assert report_with(job, ["$at/$name"], [], true, at) is .Done { report } && report.linkmaps.is_empty() && !report.analysis.warnings.any({ w => w.code.starts_with("W_LINKMAP") })
+            // One that the user named does.
+            assert report_on(host.macos.Job { linkmaps: ["$at/$name"], ..job.clone() }, [], true, at) is .Failed { error } && error.contains(name)
+        }
+        std.sys.Fs.write("$at/whole.txt", sample_map(CODE, [("Core", 7)]))?
+        assert report_with(job, ["$at/whole.txt"], [], true, at) is .Done { report } && report.linkmaps == ["$at/whole.txt"] && report.analysis.modules.len() == 2
+    }
+}
+
+test "modules are compared after the LinkMap of the older build was overwritten, and after the build is gone" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let map = "$home/build/Sample-LinkMap-normal-arm64.txt"
+        std.sys.Fs.make_dir_all("$home/build")?
+        std.sys.Fs.write("$home/Sample-4.11.ipa", harness.older_ipa())?
+        std.sys.Fs.write("$home/Sample-4.12.ipa", harness.sample_ipa())?
+        std.sys.Fs.write(map, sample_map(OLDER_CODE, [("Core", 40_000), ("Radar", 5_000)]))?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop("$home/Sample-4.11.ipa") && drop(map)
+            finish(mut d, mut r, todo, news)
+            assert d.state.report() is .Some(x) && x.analysis.modules.len() == 3
+        }
+        // The next build writes its LinkMap over the old one, as Xcode does.
+        std.sys.Fs.write(map, sample_map(CODE, [("Core", 41_000), ("Radar", 45_000), ("Ads", 9_000)]))?
+        let with_modules: Vec<str> = ["Lottie.json 61440", "intro.mp4 -55000", "clip.mp4 40000", "Radar 40000", "linker synthesized -10000", "Ads 9000", "model.dat 8000", "Core 1000"]
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop("$home/Sample-4.12.ipa") && drop(map)
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Compare { base: "$home/Sample-4.11.ipa", linkmaps: linkmaps_of(read_memory(home).visits, "$home/Sample-4.11.ipa") })
+            finish(mut d, mut r, todo, news)
+            assert std.text.join(differences_shown(d.state), " | ") == std.text.join(with_modules, " | ")
+            assert d.state.inputs.base == .Some("$home/Sample-4.11.ipa") && d.state.base_name() == "4.11.0 (1790)"
+        }
+        // The old build is deleted. The next one is compared with it all the same.
+        std.sys.Fs.remove("$home/Sample-4.11.ipa") ?? ()
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop("$home/Sample-4.12.ipa") && drop(map)
+            finish(mut d, mut r, todo, news)
+            assert std.text.join(differences_shown(d.state), " | ") == std.text.join(with_modules, " | ")
+            assert is_kept(home, d.state.inputs.base ?? "") && !d.state.inputs.base_when.is_empty() && d.state.base_name() == "4.11.0 (1790)"
+            // The start screen will say so in words.
+            assert d.state.opened[0].about.contains("vs. Sample 4.11.0 (1790) of ") && !d.state.opened[0].about.contains(".json")
+            // It is on offer too, and is the only one.
+            assert d.state.builds.len() == 1 && d.state.builds[0].kept && d.state.builds[0].title == "4.11.0 (1790)"
+        }
+    }
+}
+
+test "an app that was built again at the same place is compared with how it was before" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let app = "$home/Sample.ipa"
+        std.sys.Fs.write(app, harness.sample_ipa())?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop(app)
+            finish(mut d, mut r, todo, news)
+            assert d.state.builds.is_empty()
+            // Nothing changed, so there is nothing else to compare with.
+            tell(mut d, mut r, .Again)
+            finish(mut d, mut r, todo, news)
+            assert d.state.builds.is_empty() && kept_builds(home).len() == 1
+            // A clip was taken out, and nobody gave the build another number.
+            std.sys.Fs.write(app, harness.ipa(harness.SAMPLE_APP, [f.clone() for f in harness.sample_files() if f.0 != "Media.bundle/clip.mp4"], harness.ZipStyle {})) ?? ()
+            tell(mut d, mut r, .Again)
+            finish(mut d, mut r, todo, news)
+            assert d.state.builds.len() == 1 && d.state.builds[0].kept && d.state.builds[0].title == "4.12.0 (1842)"
+            let before = d.state.builds[0].clone()
+            tell(mut d, mut r, before.compare())
+            finish(mut d, mut r, todo, news)
+            assert differences_shown(d.state) == ["clip.mp4 -40000"]
+            // Both have one version, so the time tells them apart.
+            assert d.state.base_name() == before.when && !before.when.is_empty()
+        }
+    }
+}
+
+test "a date is as short as it can be, and has its year only when that is another one" {
+    provide { Dates } {
+        let now = Dates.now()
+        let year: u64 = 31_557_600
+        // Whatever language this Mac has, digits stay digits.
+        let long_ago = date_text(now - 3 * year)
+        assert date_text(now).len() > 4 && date_text(now) != date_text(now - 86_400) && long_ago != date_text(now - 2 * year)
+        assert long_ago.contains("20") && !long_ago.contains(":") && date_text(now).contains(":")
+    }
+}
+
+/// Says that the file at `path` was written `seconds` after 1970.
+priv fn set_time(path: str, seconds: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: seconds.to_i64() * 1_000_000_000 } }
+    std.sys.Fs.set_times(path, at, at)?
+}
+
+test "what is remembered survives anything in its file, and leaves out what is gone" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        std.sys.Fs.make_dir_all(std.path.parent(memory_file(home)) ?? home)?
+        for text in ["", "{", "[]", "{\"version\":9,\"visits\":[]}", "{\"version\":1,\"visits\":[{\"name\":3}]}"] {
+            std.sys.write_text(memory_file(home), text)?
+            assert read_memory(home) == Memory {}
+        }
+        // A file from before apps were compared.
+        std.sys.write_text(memory_file(home), "{\"version\":1,\"visits\":[{\"name\":\"A\",\"artifact\":\"/a.ipa\",\"project\":null,\"linkmaps\":[],\"resolved\":null,\"owners\":null,\"opened\":7}]}")?
+        assert read_memory(home) == Memory { visits: [Visit { name: "A", artifact: .Some("/a.ipa"), opened: 7 }] }
+        // One from when it had the sizes of archives as well.
+        std.sys.write_text(memory_file(home), "{\"version\":1,\"visits\":[{\"name\":\"A\",\"opened\":7}],\"watches\":false,\"caught_up\":9,\"sizes\":[{\"path\":\"/a.xcarchive\",\"made\":1,\"bytes\":2}]}")?
+        assert read_memory(home) == Memory { visits: [Visit { name: "A", opened: 7 }], watches: false, caught_up: 9 }
+        std.sys.Fs.make_dir_all("$home/src")?
+        std.sys.write_text("$home/map.txt", "x")?
+        let now = Dates.now()
+        for i in 0..30 { assert remember(home, "Nimbus", viewer.Inputs { artifact: .Some("$home/Nimbus $i.ipa"), project: .Some("$home/src"), owners: .Some("$home/gone.json"), linkmaps: ["$home/map.txt"] }, .None, now + i) }
+        let m = read_memory(home)
+        let visits = m.visits
+        assert visits.len() == KEPT && visits[0].opened == now + 29
+        // The same build has its LinkMap, and another one does not.
+        let same = companions(home, m, "$home/Nimbus 29.ipa")
+        assert same.project == .Some("$home/src") && same.linkmaps == ["$home/map.txt"] && same.owners.is_none()
+        assert companions(home, m, "$home/Nimbus-8.0.ipa").project == .Some("$home/src") && companions(home, m, "$home/Nimbus-8.0.ipa").linkmaps.is_empty()
+        // Xcode wrote the LinkMap again, and the build is the old one: that map is of a later build. When
+        // the build was made again as well, they belong together.
+        let old = "$home/Nimbus 29.ipa"
+        std.sys.write_text(old, "x")?
+        set_time("$home/map.txt", now + 100)?
+        set_time(old, now)?
+        assert companions(home, m, old).linkmaps.is_empty() && linkmaps_of(visits, old).is_empty()
+        set_time(old, now + 101)?
+        assert companions(home, m, old).linkmaps == ["$home/map.txt"] && linkmaps_of(visits, old) == ["$home/map.txt"]
+        assert companions(home, m, "$home/NimbusKit.ipa").project.is_none() && companions(home, m, "$home/Other.ipa").project.is_none()
+    }
+}

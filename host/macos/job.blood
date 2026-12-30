@@ -1,0 +1,247 @@
+/// An analysis by path, which is where the command line and the app both start: what is on disk there, the files that explain it, and the layers the engine needs.
+namespace host.macos
+
+/// What to analyze. Paths are as the user wrote them, and at least one of the first two is there.
+@derive(Eq, Show)
+pub struct Job {
+    /// An `.ipa`, an `.xcarchive` or an `.app`.
+    pub artifact: Option<str> = Option<str>.None,
+    pub project: Option<str> = Option<str>.None,
+    /// An Xcode workspace that says where other parts of the project are.
+    pub workspace: Option<str> = Option<str>.None,
+    pub linkmaps: Vec<str> = [],
+    pub resolved: Option<str> = Option<str>.None,
+    pub owners: Option<str> = Option<str>.None,
+    /// Folders with the packages of others that were checked out for the app.
+    pub packages: Vec<str> = [],
+    /// A file with what people have decided about dead code.
+    pub decisions: Option<str> = Option<str>.None,
+    /// The Xcode whose SDKs say what iOS can call, as `DEVELOPER_DIR` names one. Without it, that is the one of this Mac.
+    pub xcode: Option<str> = Option<str>.None,
+}
+
+/// One of the inputs of a job.
+@derive(Eq, Show, Copy)
+pub enum Input { Artifact, Project, Workspace, LinkMap, Resolved, Owners, Packages, Decisions }
+
+/// Why a job did not come to an analysis.
+@derive(Eq, Show)
+pub enum JobError {
+    /// There is nothing at `path`.
+    Missing { input: Input, path: str },
+    /// It is there and cannot be read.
+    Unreadable { input: Input, path: str, reason: str },
+    /// The project is a file.
+    NotAFolder { path: str },
+    /// The artifact is not what its name says, or nothing this tool can read.
+    Unfit { reason: str },
+    /// The engine stopped. `name` and `kind` are those of the artifact, if there is one.
+    Stopped { name: str, kind: ir.ArtifactKind, error: engine.Error },
+}
+
+/// `e` in one sentence, for a person who chose files in a window.
+pub fn JobError.message(e: JobError) -> str {
+    match e {
+        .Missing { path, .. } => "there is nothing at $path",
+        .Unreadable { path, reason, .. } => "cannot read $path: $reason",
+        .NotAFolder { path } => "$path is a file, and a project is a folder",
+        .Unfit { reason } => reason.clone(),
+        .Stopped { name, error, .. } => error.about(name),
+    }
+}
+
+/// `path` without the slashes at its end, which name the same folder.
+priv fn trimmed(path: str) -> str { std.path.trim_dir_in(.Posix, path) }
+
+priv fn must_exist(input: Input, path: str) -> () needs { std.sys.Fs } fails { JobError } {
+    if !(std.sys.Fs.exists(path) ?? false) { fail JobError.Missing { input, path: path.clone() } }
+}
+
+/// The artifact at `path`, checked against what is on disk there.
+priv fn artifact_at(path: str) -> engine.ArtifactRef needs { std.sys.Fs } fails { JobError } {
+    let .Some(kind) = ir.ArtifactKind.of_path(path) else { fail JobError.Unfit { reason: "unsupported artifact '$path': expected .ipa, .xcarchive or .app" } }
+    must_exist(.Artifact, path)?
+    let root = trimmed(path)
+    let artifact = engine.ArtifactRef { kind, name: std.path.file_name(root) ?? root.clone() }
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? (return artifact)
+    let folder = stat.kind is .Dir
+    if kind == .Ipa && folder { fail JobError.Unfit { reason: "'$path' is a folder, and an .ipa is a file" } }
+    if kind != .Ipa && !folder { fail JobError.Unfit { reason: "'$path' is a file, and an ${ir.wire_name(kind)} artifact is a folder" } }
+    artifact
+}
+
+/// The file at `path`, which was asked for by name. One that cannot be read stops the job.
+priv fn companion(input: Input, path: str) -> engine.Companion needs { std.sys.Fs } fails { JobError } {
+    must_exist(input, path)?
+    let data = try { std.sys.Fs.read(path)? } catch { e => fail JobError.Unreadable { input, path: path.clone(), reason: e.kind.message() } }
+    engine.Companion { name: path.clone(), data }
+}
+
+priv fn companion_if(input: Input, path: Option<str>) -> Option<engine.Companion> needs { std.sys.Fs } fails { JobError } {
+    let .Some(p) = path else { return .None }
+    .Some(companion(input, p)?)
+}
+
+/// Whether there is a folder at `path`.
+pub fn is_folder(path: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) ?? (return false)
+    stat.kind is .Dir
+}
+
+/// The farthest that a project is looked for below the root of its repository.
+priv const MOST_ABOVE: u64 = 32
+
+/// How many folders above `folder` the root of its git repository is, or `.None` when it is in none.
+pub fn above_in_repository(folder: str) -> Option<u64> needs { std.sys.Fs } {
+    let up = ""
+    for n in 0..MOST_ABOVE {
+        // In a worktree and in a submodule it is a file.
+        if std.sys.Fs.exists(std.path.join(trimmed(folder), "$up.git")) ?? false { return .Some(n) }
+        up.push("../")
+    }
+    .None
+}
+
+/// The commit that is checked out around `folder`, or nothing when nobody can say.
+pub fn commit_at(folder: str) -> Option<str> needs { std.sys.Fs } {
+    let up = above_in_repository(folder) ?? (return .None)
+    let top = std.path.join(trimmed(folder), std.text.join([".." for _ in 0..up], "/"))
+    let git = std.path.join(top, ".git")
+    // In a worktree it is a file that says where, and what all of them share lies beside that.
+    if (try std.sys.Fs.read_text(git)).ok() is .Some(text) { git = std.path.join(top, (std.text.strip_prefix(text, "gitdir:") ?? (return .None)).trim()) }
+    let head = (std.sys.Fs.read_text(std.path.join(git, "HEAD")) ?? (return .None)).trim()
+    let name = std.text.strip_prefix(head, "ref: ") ?? (return .Some(head))
+    let shared = std.path.join(git, (std.sys.Fs.read_text(std.path.join(git, "commondir")) ?? ".").trim())
+    for home in [git.clone(), shared.clone()] { if (try std.sys.Fs.read_text(std.path.join(home, name))).ok() is .Some(id) { return .Some(id.trim()) } }
+    // Git packs what it has many of: `4f0c... refs/heads/main`.
+    for line in (std.sys.Fs.read_text(std.path.join(shared, "packed-refs")) ?? "").lines() { if line.ends_with(" $name") { return .Some(line[0..line.len() - name.len() - 1].clone()) } }
+    .None
+}
+
+/// The absolute path `path` without links on the way. A folder can have several names, such as `/tmp` and
+/// `/private/tmp`, and this is the only one that is the same for all.
+pub fn real_path(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.resolve(path) ?? std.path.normalize(path) }
+
+/// The workspace at `path` as seen from the project folder, which is at `home`, checked against what is on disk
+/// there.
+priv fn workspace_at(path: str, home: str) -> str needs { std.sys.Fs } fails { JobError } {
+    must_exist(.Workspace, path)?
+    if !trimmed(path).ends_with(".xcworkspace") || !(std.sys.Fs.exists(std.path.join(trimmed(path), "contents.xcworkspacedata")) ?? false) { fail JobError.Unfit { reason: "'$path' is not an Xcode workspace" } }
+    parsers.tree.seen_from(home, real_path(path))
+}
+
+/// What the engine is asked for `j`, with everything it names read or checked.
+pub fn Job.request(j: Job) -> engine.Request needs { std.sys.Fs } fails { JobError } {
+    let artifact: Option<engine.ArtifactRef> = .None
+    if j.artifact is .Some(path) { artifact = .Some(artifact_at(path)?) }
+    if j.project is .Some(path) {
+        must_exist(.Project, path)?
+        if !is_folder(path) { fail JobError.NotAFolder { path: path.clone() } }
+    }
+    let linkmaps: Vec<engine.Companion> = []
+    for path in j.linkmaps { linkmaps.push(companion(.LinkMap, path)?) }
+    let above: Option<u64> = .None
+    let home = ""
+    if j.project is .Some(path) {
+        above = above_in_repository(path)
+        // `..` leads out of the folder that a link leads to, and not out of the one that it is in.
+        let real = real_path(path)
+        if real.starts_with("/") { home = real }
+    }
+    let workspace: Option<str> = .None
+    if j.workspace is .Some(path) { workspace = .Some(workspace_at(path, home)?) }
+    for path in j.packages { must_exist(.Packages, path)? }
+    let from = if j.project.is_some() { platforms(j.xcode) } else { "" }
+    engine.Request { artifact, project: j.project.clone(), home, above, workspace, platforms: from, linkmaps, resolved: companion_if(.Resolved, j.resolved)?, owners: companion_if(.Owners, j.owners)?, packages: [real_path(p) for p in j.packages], decisions: companion_if(.Decisions, j.decisions)? }
+}
+
+/// Runs the engine behind the layers that the paths of `j` need. `request` is what [[Job.request]]
+/// made of it, and copies of asset catalogs go to the folder `scratch`. In a scope that is
+/// cancelled the next read fails, and the job stops with everything it opened closed again.
+pub fn Job.run(j: Job, request: engine.Request, options: engine.Options, scratch: str) -> engine.Run needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { JobError } {
+    try {
+        if j.project is .Some(folder) {
+            let root = trimmed(folder)
+            provide { DiskProject(root) } { run_engine(j.artifact, request, options, scratch)? }
+        } else {
+            provide { ir.ProjectSource.Absent } { run_engine(j.artifact, request, options, scratch)? }
+        }
+    } catch {
+        ir.SourceError { path, reason } => fail stopped(request, engine.Error.Source { error: ir.SourceError { path, reason } }),
+        e => fail stopped(request, e),
+    }
+}
+
+priv fn run_engine(path: Option<str>, request: engine.Request, options: engine.Options, scratch: str) -> engine.Run needs { ir.ProjectSource, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { engine.Error, ir.SourceError } {
+    let .Some(at) = path else {
+        return provide { ir.ArtifactSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } { engine.run(request, options)? }
+    }
+    let root = trimmed(at)
+    let room = make_room(scratch)
+    if ir.ArtifactKind.of_path(root) == .Some(.Ipa) {
+        provide { DiskFile(root), XcrunAssetUtil(room, ASSETUTIL_SECONDS) } { engine.run(request, options)? }
+    } else {
+        provide { DiskFolder(root), XcrunAssetUtil(room, ASSETUTIL_SECONDS) } { engine.run(request, options)? }
+    }
+}
+
+/// What has to happen in the project of `j` for each of the findings `wanted`, so that what they are about is gone from it.
+/// What an image takes has no say in whether something uses it, so nobody waits for Apple's tool.
+pub fn Job.plan_removals(j: Job, request: engine.Request, wanted: [(str, ir.Confidence)]) -> Vec<(str, Result<engine.Removal, engine.Obstacle>)> needs { std.sys.Fs, std.tasks.Tasks } fails { JobError } {
+    let .Some(folder) = j.project else { return [(x.0.clone(), .Err(.Changed)) for x in wanted] }
+    let options = engine.Options {}
+    try {
+        provide { DiskProject(trimmed(folder)), parsers.assetutil.AssetCatalogTool.Absent } {
+            let .Some(at) = j.artifact else { return provide { ir.ArtifactSource.Absent } { engine.plan_removals(request, options, wanted)? } }
+            let app = trimmed(at)
+            if ir.ArtifactKind.of_path(app) == .Some(.Ipa) {
+                provide { DiskFile(app) } { engine.plan_removals(request, options, wanted)? }
+            } else {
+                provide { DiskFolder(app) } { engine.plan_removals(request, options, wanted)? }
+            }
+        }
+    } catch {
+        ir.SourceError { path, reason } => fail stopped(request, engine.Error.Source { error: ir.SourceError { path, reason } }),
+        e => fail stopped(request, e),
+    }
+}
+
+/// Looks for the code in the project of `j` that nothing uses. `settled` are the doubts that somebody has looked at.
+pub fn Job.find_dead(j: Job, request: engine.Request, more: ir.Decisions) -> engine.DeadRun needs { std.sys.Fs, std.tasks.Tasks } fails { JobError } {
+    let folder = j.project ?? ""
+    try { provide { DiskProject(trimmed(folder)) } { engine.find_dead(request, engine.Options {}, more)? } } catch { e => fail stopped(request, e) }
+}
+
+/// What tells the code of the project of `j`, which `found` is about, from that of another one.
+pub fn Job.print_of_code(j: Job, found: engine.DeadRun) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let folder = j.project ?? ""
+    provide { DiskProject(trimmed(folder)) } { found.print_of_code() }
+}
+
+/// All declarations called `name` in the project of `j`, each with what keeps it in use.
+pub fn Job.about(j: Job, found: engine.DeadRun, name: str) -> (Vec<ir.About>, u64) needs { std.sys.Fs, std.tasks.Tasks } {
+    let folder = j.project ?? ""
+    provide { DiskProject(trimmed(folder)) } { found.about(name) }
+}
+
+/// Where `names` still are in the project of `j`.
+pub fn Job.leftovers(j: Job, names: [str]) -> Vec<ir.Leftover> needs { std.sys.Fs, std.tasks.Tasks } {
+    let folder = j.project ?? ""
+    provide { DiskProject(trimmed(folder)) } { dead.leftovers(parsers.tree.walk(parsers.tree.Options {}).files, names) }
+}
+
+/// What is still in the built app in the folder `app` of all that `removed` says. `modules` are those of the project, as [[engine.DeadRun.modules]] has them.
+pub fn leftovers_in_app(app: str, removed: ir.Removed, modules: Map<str, bool>) -> dead.InApp needs { std.sys.Fs, std.tasks.Tasks } { provide { DiskProject(trimmed(app)) } { dead.leftovers_in_app(removed, modules) } }
+
+/// What has to change in the project of `j` so that what the ids `wanted` stand for is gone. Nothing is written.
+pub fn Job.bury(j: Job, found: engine.DeadRun, wanted: [str]) -> engine.Burial needs { std.sys.Fs, std.tasks.Tasks } {
+    let folder = j.project ?? ""
+    provide { DiskProject(trimmed(folder)) } { found.bury(wanted) }
+}
+
+priv fn stopped(request: engine.Request, move error: engine.Error) -> JobError {
+    match request.artifact {
+        .Some(a) => .Stopped { name: a.name.clone(), kind: a.kind, error },
+        .None => .Stopped { name: "", kind: .App, error },
+    }
+}

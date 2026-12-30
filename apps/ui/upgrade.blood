@@ -1,0 +1,240 @@
+/// A newer version of the app: what the window knows about it, and what it says. Nothing here goes online.
+/// What has to be asked, fetched or put in place is an order, and the host only does that when the user has said so.
+namespace viewer
+
+/// How far a newer version is.
+@derive(Eq, Show, Copy)
+pub enum Progress {
+    /// The website has it.
+    Offered,
+    /// It is on its way, and so many percent of it are here.
+    Coming { percent: u64 },
+    /// All of it is here, and was checked. It takes the place of this version when the app ends.
+    Here,
+    /// It is taking that place now, and starts right after.
+    Starting,
+}
+
+/// A version of the app that is newer than the one that runs.
+@derive(Eq, Show)
+pub struct Newer {
+    pub version: str,
+    /// What is new in it, a sentence each.
+    pub news: Vec<str> = [],
+    /// Why this copy of the app cannot replace itself, for a person. Then the user has to do it.
+    pub obstacle: Option<str> = Option<str>.None,
+    pub progress: Progress = Progress.Offered,
+}
+
+/// What the website says about the latest version.
+@derive(Eq, Show)
+pub enum Answer {
+    Newer(Newer),
+    /// There is none after this one.
+    Latest,
+    /// There is one, and it needs a later macOS than this one.
+    Unfit { version: str, macos: str },
+    /// Nothing, or nothing that makes sense.
+    Nothing,
+}
+
+/// Where somebody gets the app by hand.
+pub const WEBSITE: str = "https://littmann.dev"
+
+/// What the window says until the website has answered.
+priv const ASKING: str = "Asking littmann.dev"
+
+/// Whether a newer version is on its way or here.
+pub fn State.is_getting(s: State) -> bool { if s.newer is .Some(n) { n.progress != .Offered } else { false } }
+
+/// Takes in what the website said. Only somebody who asked is told that there is nothing new.
+priv fn hear(mut s: State, move answer: Answer, mut cmds: ui.Cmds<Msg>) {
+    let asked = s.asking
+    s.asking = false
+    // One that is on its way or here already comes first. The next start finds what is newer than that.
+    let had = s.newer.clone()
+    if s.is_getting() { return }
+    s.newer = .None
+    let word = match move answer {
+        .Newer(n) => {
+            s.newer = .Some(n)
+            if !asked { return }
+            s.showing = true
+            if s.note == ASKING { s.note = "" }
+            return
+        },
+        .Latest => "$APP ${ir.TOOL_VERSION} is the latest version",
+        .Unfit { version, macos } => "$APP $version needs macOS $macos",
+        .Nothing => {
+            // That says nothing about the one that was found before.
+            s.newer = had
+            "littmann.dev did not answer. Are you online?"
+        },
+    }
+    if s.newer.is_none() { s.showing = false }
+    if asked { s.say(word, mut cmds) }
+}
+
+/// Has a newer version looked for. With `aloud`, the user wants to know, and otherwise it was only time for it.
+priv fn look_for_newer(mut s: State, aloud: bool, mut cmds: ui.Cmds<Msg>) {
+    // The count of these is how the answer to the other one is known, so nothing is asked while that is on its way.
+    if s.asking || (s.is_getting() && !aloud) { return }
+    if s.is_getting() {
+        s.showing = true
+        return
+    }
+    s.asking = aloud
+    s.online += 1
+    s.orders.push(.LookForNewer { turn: s.online })
+    if aloud { s.say(ASKING, mut cmds) }
+}
+
+/// Gets the newer version, or shows the user where to get it.
+priv fn get_newer(mut s: State) {
+    let .Some(n) = s.newer.clone() else { return }
+    if n.progress != .Offered { return }
+    if n.obstacle.is_some() {
+        s.showing = false
+        s.orders.push(.Visit { url: WEBSITE })
+        return
+    }
+    s.online += 1
+    s.newer = .Some(Newer { progress: .Coming { percent: 0 }, ..n })
+    s.orders.push(.GetNewer { turn: s.online })
+}
+
+priv fn stop_getting(mut s: State) {
+    let .Some(n) = s.newer.clone() else { return }
+    if !(n.progress is .Coming { .. }) { return }
+    s.orders.push(.StopGetting { turn: s.online })
+    s.newer = .Some(Newer { progress: .Offered, ..n })
+}
+
+/// Whether the host still has to bring the version that was ordered at this `turn`.
+pub fn State.awaits(s: State, turn: u64) -> bool { turn == s.online && s.newer is .Some(n) && n.progress is .Coming { .. } }
+
+/// The newer version is here, or it is not, and `why` says so.
+priv fn have_newer(mut s: State, turn: u64, why: Option<str>, mut cmds: ui.Cmds<Msg>) {
+    let .Some(n) = s.newer.clone() else { return }
+    // It may have been stopped, or ordered once more since.
+    if turn != s.online || !(n.progress is .Coming { .. } | .Starting) { return }
+    if why is .Some(text) {
+        // One that does not get into its place by itself is for the user to put there.
+        let stuck = n.progress is .Starting
+        s.newer = .Some(Newer { progress: .Offered, obstacle: if stuck { why.clone() } else { n.obstacle.clone() }, ..n })
+        if stuck { s.showing = true } else { s.say(text, mut cmds) }
+        return
+    }
+    s.newer = .Some(Newer { progress: .Here, ..n })
+}
+
+priv fn start_newer(mut s: State) {
+    let .Some(n) = s.newer.clone() else { return }
+    if n.progress != .Here { return }
+    s.newer = .Some(Newer { progress: .Starting, ..n })
+    s.orders.push(.StartNewer)
+}
+
+/// The word on the button in the bar.
+priv fn newer_label(n: Newer) -> str { match n.progress { .Offered => "Update", .Coming { percent } => "$percent%", .Here | .Starting => "Restart" } }
+
+/// What the pointer finds out about that button.
+priv fn newer_tip(n: Newer) -> str { match n.progress { .Offered => "$APP ${n.version} is out", .Coming { .. } => "Getting $APP ${n.version}", .Here | .Starting => "Start $APP ${n.version}" } }
+
+/// The button in the bar. It has a dot like everything else that is on offer.
+priv fn newer_piece(mut v: ui.View<Msg>, s: State, k: Look) {
+    let .Some(n) = s.newer else { return }
+    v.stack("newer", ui.Box { w: .Fill, h: .Fixed { pt: 26.0 } }) { mut v =>
+        let style = v.style(ui.Style {
+            font: ui.Font.aligned(11.5, ui.FACE_MEDIUM, .Center), color: .Some(k.ink), radius: 13.0, pad: ui.Insets { left: 16.0, top: 4.0, right: 6.0, bottom: 4.0 }, focus_for: v.scope_id().child("do"),
+            bg: .Some(ui.Color.mix_srgb(k.panel, k.plasma, 0.14)), hover_bg: .Some(ui.Color.mix_srgb(k.panel, k.plasma, 0.28)), pressed_bg: .Some(ui.Color.mix_srgb(k.panel, k.plasma, 0.4)), border_w: 1.0, border: .Some(ui.Color.mix_srgb(k.line, k.plasma, 0.45)),
+        })
+        v.button_box("do", newer_label(n), .Fill, .Fill, style, if n.progress is .Here { .StartNewer } else { .ShowNewer { open: !s.showing } })
+        // "42%" alone would say nothing to somebody who only hears it.
+        v.describe(0, newer_tip(n))
+        v.row("over", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            v.decorative()
+            v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(k.plasma), radius: 3.0 }) })
+        }
+    }
+}
+
+/// The width of the card about a newer version, and the room around what is in it.
+priv const NEWER_W: f32 = 348.0
+priv const NEWER_PAD: f32 = 18.0
+
+/// All there is to say about the newer version, below its button, and what to do about it. A click beside it closes it.
+priv fn newer_card(mut v: ui.View<Msg>, s: State, k: Look, w: f32, h: f32) {
+    let .Some(n) = s.newer else { return }
+    let parts = bar_parts(s, w)
+    // The bar of a small window has no room for the button.
+    let end = if parts.find_index({ p => p.piece == .Update }) is .Some(i) { parts[i].x + parts[i].w } else { w - 12.0 }
+    let left = std.num.max(end - NEWER_W, 8.0)
+    let behind = v.style(ui.Style { overlay: true, blocks_input: true, bg: .Some(ui.Color.clear()), pad: ui.Insets { left, top: TOP + 6.0, right: 0.0, bottom: 0.0 } })
+    v.col("newer-card", ui.Box { w: .Fill, h: .Fill, style: behind }) { mut v =>
+        v.on_click(.ShowNewer { open: false })
+        // The keys of the window wait until this is closed.
+        v.key(.Escape, ui.Mods {}, .ShowNewer { open: false })
+        let card = v.style(ui.Style { bg: .Some(k.panel), radius: 14.0, border_w: 1.0, border: .Some(k.line), shadow_blur: 28.0, shadow_dy: 8.0, shadow_alpha: 0.32, pad: ui.Insets.all(NEWER_PAD) })
+        v.col("card", ui.Box { w: .Fixed { pt: NEWER_W }, h: .Hug, gap: 10.0, style: card }) { mut v => newer_words(mut v, s, n, k, h - (TOP + 6.0) - 10.0 - 2.0 * NEWER_PAD) }
+        // Its buttons get their clicks all the same.
+        v.on_input { move e => if e.kind is .Down { .. } { .Take } else { .Pass } }
+    }
+}
+
+/// What is on the card, which can be `room` points high.
+priv fn newer_words(mut v: ui.View<Msg>, s: State, n: view Newer, k: Look, room: f32) {
+    let wide = NEWER_W - 2.0 * NEWER_PAD
+    let says = if n.obstacle is .Some(why) { why.clone() } else if n.progress is .Here { "It takes the place of this version, now or when you quit." } else { "" }
+    let about: Vec<str> = if says.is_empty() { [] } else { wrapped(mut v, says, plain(12.0), wide, 4) }
+    v.col("head", ui.Box { gap: 1.0 }) { mut v =>
+        line(mut v, "title", fitted(mut v, "$APP ${n.version}", strong(16.0), wide), .Fill, 22.0, strong(16.0), k.ink)
+        line(mut v, "own", match n.progress { .Offered => "You have ${ir.TOOL_VERSION}", .Coming { percent } => "$percent% is here", .Here => "Ready to start", .Starting => "Starting" }, .Fill, 17.0, plain(12.0), k.soft)
+    }
+    if n.progress is .Coming { percent } { tube(mut v, "tube", k, wide, percent.to_f32() / 100.0) }
+    if n.news.len() > 0 {
+        // A low window has no place for the last ones. The website has them all.
+        let left = room - 40.0 - 30.0 - 20.0 - (if n.progress is .Coming { .. } { 24.0 } else { 0.0 }) - (if about.is_empty() { 0.0 } else { about.len().to_f32() * LINE + 10.0 })
+        v.col("news", ui.Box { gap: 6.0 }) { mut v =>
+            for i in 0..n.news.len() {
+                let lines = wrapped(mut v, n.news[i], plain(12.5), wide - 14.0, 3)
+                left -= lines.len().to_f32() * LINE + 6.0
+                if left < 0.0 { break }
+                v.row_ix(i, ui.Box { h: .Fixed { pt: lines.len().to_f32() * LINE } }) { mut v =>
+                    v.col("dot", ui.Box { w: .Fixed { pt: 14.0 }, h: .Fill, pad: ui.Insets { left: 1.0, top: 7.0, right: 0.0, bottom: 0.0 } }) { mut v => v.rect("is", ui.Box { w: .Fixed { pt: 5.0 }, h: .Fixed { pt: 5.0 }, style: v.style(ui.Style { bg: .Some(k.plasma), radius: 2.5 }) }) }
+                    v.col("says", ui.Box { w: .Fill }) { mut v => paragraph(mut v, "lines", lines, plain(12.5), k.ink) }
+                }
+            }
+        }
+    }
+    if !about.is_empty() { paragraph(mut v, "about", about, plain(12.0), k.soft) }
+    v.row("do", ui.Box { gap: 8.0, align: .Center, h: .Fixed { pt: 30.0 } }) { mut v =>
+        match n.progress {
+            .Offered => {
+                main_button(mut v, "get", if n.obstacle.is_some() { "Open littmann.dev" } else { "Update" }, k, .GetNewer)
+                button(mut v, "later", "Not now", true, k, .ShowNewer { open: false })
+            },
+            .Coming { .. } => button(mut v, "stop", "Cancel", false, k, .StopGetting),
+            .Here => {
+                main_button(mut v, "start", "Restart", k, .StartNewer)
+                button(mut v, "later", "Later", true, k, .ShowNewer { open: false })
+            },
+            .Starting => busy(mut v, "busy", k, s.calm),
+        }
+    }
+}
+
+/// Asks once whether to look for newer versions, and says from then on what happens, on the start screen.
+priv fn about_newer(mut v: ui.View<Msg>, s: State, k: Look) {
+    v.row("newer", ui.Box { w: .Hug, h: .Fixed { pt: 20.0 }, align: .Center, gap: 4.0 }) { mut v =>
+        let text = match s.looks { .None => "Look for new versions of $APP once a day?", .Some(true) => "New versions of $APP are looked for once a day.", .Some(false) => "New versions of $APP are not looked for." }
+        line(mut v, "says", text, .Hug, 16.0, plain(11.0), k.soft)
+        match s.looks {
+            .None => {
+                link(mut v, "yes", "Yes", k, .LookDaily { yes: true })
+                link(mut v, "no", "No", k, .LookDaily { yes: false })
+            },
+            .Some(yes) => link(mut v, "switch", if yes { "Turn off" } else { "Turn on" }, k, .LookDaily { yes: !yes }),
+        }
+    }
+}

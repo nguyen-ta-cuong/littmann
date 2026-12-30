@@ -1,0 +1,125 @@
+/// Who owns what: the rules of an `.littmann-owners.json` or a `CODEOWNERS`. The last
+/// rule that matches decides, and one that names nobody takes ownership away again.
+namespace parsers.owners
+
+/// The owner of everything no rule names.
+pub const UNOWNED: str = "@unowned"
+
+/// What a rule is about.
+@derive(Eq, Show, Copy)
+pub enum Subject {
+    /// Files and folders of the project.
+    Path,
+    /// Modules by name, wherever their sources are.
+    Module,
+    /// Files and folders of the app.
+    Bundle,
+}
+
+priv struct Rule {
+    subject: Subject,
+    pattern: parsers.glob.Pattern,
+    owner: str,
+}
+
+/// The rules of one file, in order.
+pub struct Owners {
+    priv rules: Vec<Rule>,
+}
+
+/// Why a file has no rules to read.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    NotJson,
+    /// The rule at this position is not a pattern with an owner.
+    BadRule { index: u64 },
+}
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotJson => "not a JSON object with a list of rules",
+        .BadRule { index } => "rule ${index + 1} needs an owner and one of path, module or bundle",
+    }
+}
+
+/// Reads the owners file named `name`: JSON when that is its extension, and `CODEOWNERS` lines
+/// otherwise.
+pub fn read(name: str, data: [u8]) -> Owners fails { Error } {
+    if std.text.ascii_lower_str(name).ends_with(".json") { read_json(data)? } else { read_lines(data) }
+}
+
+/// Reads `pattern owner owner # comment` lines. The first owner stands for the others, so that
+/// bytes are counted once.
+priv fn read_lines(data: [u8]) -> Owners {
+    let rules: Vec<Rule> = []
+    for line in std.text.from_utf8_lossy(data).split("\n") {
+        let end = pattern_end(line)
+        // GitLab groups rules under `[Section]`, which matches nothing.
+        if end == 0 || line.starts_with("[") || line.starts_with("^[") { continue }
+        let .Some(pattern) = parsers.glob.parse(line[0..end]) else { continue }
+        let owner = std.text.split_whitespace(line[end..]).get_cloned(0) ?? ""
+        rules.push(Rule { subject: .Path, pattern: pattern.clone(), owner: if owner.starts_with("#") { "" } else { owner } })
+    }
+    Owners { rules }
+}
+
+/// Where the pattern at the start of a line ends: at a space that no backslash escapes.
+priv fn pattern_end(line: str) -> u64 {
+    let i: u64 = 0
+    while i < line.len() && !std.text.is_ascii_space(line.byte(i)) { i += if line.byte(i) == '\\' && i + 1 < line.len() { 2 } else { 1 } }
+    i
+}
+
+/// Reads `{"rules": [{"path": "Features/Home", "owner": "@home"}, ...]}`.
+priv fn read_json(data: [u8]) -> Owners fails { Error } {
+    let rules: Vec<Rule> = []
+    try {
+        let list = std.json.Cursor.new(data).field("rules")?
+        while list.next_elem()? is .Some(item) {
+            rules.push(read_rule(item, rules.len())?)
+        }
+    } catch {
+        std.json.Bad { .. } => fail .NotJson,
+        e => fail e,
+    }
+    Owners { rules }
+}
+
+priv fn read_rule(item: std.json.Cursor, index: u64) -> Rule fails { Error, std.json.Bad } {
+    let owner = item.str_or("owner", "")?
+    let found: Option<Rule> = .None
+    let kinds: [(str, Subject); 3] = [("path", .Path), ("module", .Module), ("bundle", .Bundle)]
+    for kind in kinds {
+        let .Some(text) = item.opt_str(kind.0)? else { continue }
+        let .Some(pattern) = parsers.glob.parse(text) else { fail .BadRule { index } }
+        if found.is_some() { fail .BadRule { index } }
+        found = .Some(Rule { subject: kind.1, pattern: pattern.clone(), owner: owner.clone() })
+    }
+    let .Some(rule) = found else { fail .BadRule { index } }
+    if owner.is_empty() { fail .BadRule { index } }
+    rule
+}
+
+/// Whether the rule `r` is about files where `name` is. `*` means everything in a project, and nothing
+/// outside of it: only a pattern that leads there itself does.
+priv fn Rule.reaches(r: Rule, name: str) -> bool { r.subject != .Path || !parsers.tree.is_outside(name) || parsers.tree.is_outside(r.pattern.text) }
+
+/// Everybody whom the rules name, each once.
+pub fn Owners.names(o: Owners) -> Vec<str> {
+    let out = [r.owner.clone() for r in o.rules if !r.owner.is_empty()]
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// The owner of `name`, a path or a module, or `.None` when no rule names one.
+pub fn Owners.of(o: Owners, subject: Subject, name: str) -> Option<str> {
+    let i = o.rules.len()
+    while i > 0 {
+        i -= 1
+        let r = o.rules[i]
+        if r.subject == subject && r.reaches(name) && r.pattern.covers(name) { return if r.owner.is_empty() { .None } else { .Some(r.owner.clone()) } }
+    }
+    .None
+}

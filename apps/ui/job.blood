@@ -1,0 +1,170 @@
+/// The life of an analysis in the app. Every decision about jobs is
+/// made here, by a machine without a clock, a thread or a window, so that `job_tests.blood` can
+/// walk through every order in which things can happen to it.
+namespace viewer
+
+/// Where the app is with its analysis. `R` is a report, and `E` why there is none.
+@derive(Eq, Hash, Copy)
+pub enum Phase<R, E> {
+    /// There is nothing to show, and nothing is being done.
+    Idle,
+    Analyzing { job: u64 },
+    /// The user gave up on this job, and its worker has not answered yet.
+    Cancelling { job: u64 },
+    Ready { job: u64, report: R },
+    Failed { job: u64, error: E },
+}
+
+/// How a worker ends.
+@derive(Eq, Hash, Copy)
+pub enum End<R, E> {
+    Done { report: R },
+    Failed { error: E },
+    /// It was told to stop, and did.
+    Stopped,
+}
+
+/// What can happen.
+@derive(Copy)
+pub enum Event<R, E> {
+    /// The user gives something to analyze, or asks for the same again.
+    Submit,
+    /// The user no longer wants it.
+    Cancel,
+    /// A worker's last message, which can come at any time after its job began.
+    Answer { job: u64, end: End<R, E> },
+    /// The user has read why it failed.
+    Dismiss,
+    /// Nobody wants to see it anymore, whatever it came to or will come to.
+    Forget,
+}
+
+/// What the machine asks of the host.
+@derive(Eq, Show, Copy)
+pub enum JobOrder {
+    Start { job: u64 },
+    /// Tell the worker of this job to stop. It still answers, with whatever it came to.
+    Stop { job: u64 },
+}
+
+@derive(Eq, Hash, Copy)
+pub struct Machine<R, E> {
+    pub phase: Phase<R, E>,
+    /// The number of the latest job. Numbers only go up, so an answer with another number belongs
+    /// to a job that was replaced.
+    pub last: u64 = 0,
+}
+
+pub fn Machine.new<R, E>() -> Machine<R, E> { Machine<R, E> { phase: Phase<R, E>.Idle } }
+
+/// Whether a job is being worked on.
+pub fn Machine.is_busy<R, E>(m: Machine<R, E>) -> bool { m.phase is .Analyzing { .. } | .Cancelling { .. } }
+
+/// Moves on by one event, and answers what the host has to do about it.
+pub fn Machine.on<R, E>(mut m: Machine<R, E>, move event: Event<R, E>) -> Vec<JobOrder> {
+    match move event {
+        .Submit => {
+            let orders: Vec<JobOrder> = []
+            // A job that is being cancelled was told already.
+            if m.phase is .Analyzing { job } { orders.push(.Stop { job }) }
+            m.last += 1
+            m.phase = .Analyzing { job: m.last }
+            orders.push(.Start { job: m.last })
+            orders
+        },
+        .Cancel => {
+            let .Analyzing { job } = m.phase else { return [] }
+            m.phase = .Cancelling { job }
+            [.Stop { job }]
+        },
+        .Answer { job, end } => {
+            // The answer of a job that was replaced changes nothing, however late it comes.
+            if job == m.last {
+                if m.phase is .Analyzing { .. } {
+                    m.phase = match move end {
+                        .Done { report } => .Ready { job, report },
+                        .Failed { error } => .Failed { job, error },
+                        .Stopped => .Idle,
+                    }
+                } else if m.phase is .Cancelling { .. } {
+                    // Nobody waits for the result any more, not even for one that was in time.
+                    m.phase = .Idle
+                }
+            }
+            []
+        },
+        .Dismiss => {
+            if m.phase is .Failed { .. } { m.phase = .Idle }
+            []
+        },
+        .Forget => {
+            if m.phase is .Analyzing { job } {
+                m.phase = .Cancelling { job }
+                return [.Stop { job }]
+            }
+            if m.phase is .Ready { .. } | .Failed { .. } { m.phase = .Idle }
+            []
+        },
+    }
+}
+
+/// Which job of a window something is about: the one on the app, or the one on its base, which is
+/// another build that the app is compared with.
+@derive(Eq, Hash, Show, Copy)
+pub enum Who { App, Base }
+
+/// Both jobs of a window. What is known about the base is only of use beside the app, and only when
+/// both were analyzed with the same files beside them. So they are moved on together.
+@derive(Eq, Hash, Copy)
+pub struct Jobs<R, E> {
+    pub app: Machine<R, E>,
+    pub base: Machine<R, E>,
+}
+
+/// What can happen to them.
+@derive(Copy)
+pub enum JobsEvent<R, E> {
+    /// The user gives an app, or other files beside it, or asks for the same again. `compare` says
+    /// whether there is a base for it.
+    Analyze { compare: bool },
+    /// The user gives another base, or asks for the same one again.
+    Compare,
+    /// The user no longer wants a base.
+    Part,
+    /// The user no longer wants the app.
+    Cancel,
+    /// The user has read why the app could not be analyzed.
+    Dismiss,
+    Answer { who: Who, job: u64, end: End<R, E> },
+}
+
+pub fn Jobs.new<R, E>() -> Jobs<R, E> { Jobs<R, E> { app: Machine.new<R, E>(), base: Machine.new<R, E>() } }
+
+/// Whether anything is being worked on.
+pub fn Jobs.is_busy<R, E>(j: Jobs<R, E>) -> bool { j.app.is_busy() || j.base.is_busy() }
+
+/// Whether the app is on screen, or on its way there.
+priv fn Jobs.has_app<R, E>(j: Jobs<R, E>) -> bool { j.app.phase is .Analyzing { .. } | .Ready { .. } }
+
+/// Moves both on by one event, and answers what the host has to do about it.
+pub fn Jobs.on<R, E>(mut j: Jobs<R, E>, move event: JobsEvent<R, E>) -> Vec<(Who, JobOrder)> {
+    let app: Vec<JobOrder> = []
+    let base: Vec<JobOrder> = []
+    match move event {
+        .Analyze { compare } => {
+            app = j.app.on(.Submit)
+            base = if compare { j.base.on(.Submit) } else { j.base.on(.Forget) }
+        },
+        .Compare => if j.has_app() { base = j.base.on(.Submit) },
+        .Part => base = j.base.on(.Forget),
+        .Cancel => app = j.app.on(.Cancel),
+        .Dismiss => app = j.app.on(.Dismiss),
+        .Answer { who: .App, job, end } => app = j.app.on(.Answer { job, end }),
+        .Answer { who: .Base, job, end } => base = j.base.on(.Answer { job, end }),
+    }
+    // There is nothing to compare without the app.
+    if !j.has_app() { base.append_move(j.base.on(.Forget)) }
+    let out: Vec<(Who, JobOrder)> = [(Who.App, o) for o in app]
+    for o in base { out.push((.Base, o)) }
+    out
+}

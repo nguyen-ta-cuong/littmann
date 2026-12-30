@@ -1,0 +1,105 @@
+/// The skill for agents (`skills/littmann`) against the program: what it has them type is what the program takes.
+namespace littmann
+
+/// Its files, from the root of the workspace, where the tests run.
+priv const SKILL_FILES: [str; 5] = ["skills/littmann/SKILL.md", "skills/littmann/references/ci.md", "skills/littmann/references/dead-code.md", "skills/littmann/scripts/measure.sh", "skills/littmann/assets/dead-code.yml"]
+
+/// The jobs for GitHub that people copy, the second of which calls the script alone.
+priv const JOBS: [str; 2] = ["dead-code.yml", "remove-dead-code.yml"]
+
+/// The script that proves a removal, and what it compiles. It calls the program with lists of arguments, which are no lines of a shell.
+priv const PROVER: str = "skills/littmann/scripts/prove.py"
+priv const WITNESS: str = "skills/littmann/scripts/witness.c"
+
+/// The arguments of every call of the program in `text`, up to where the shell takes over.
+priv fn calls_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    // In a script a call can take several lines, and in a sentence it is between backticks.
+    for line in text.replace("\\\n", " ").replace("`", "\n").lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 2 || words[0] != "littmann" { continue }
+        let call: Vec<str> = []
+        for word in words[1..] {
+            // What another command answers comes last.
+            if word is ">" | ">>" | "|" | "||" | "&&" || word.starts_with("$$(") { break }
+            // The linker maps, however many a script has found.
+            if !word.starts_with("$${") { call.push(word.replace("\"", "")) }
+        }
+        // A sentence about the command is no call of it.
+        if call.len() == 1 && call[0] == "dead-code" { continue }
+        out.push(std.text.join(call, " "))
+    }
+    out
+}
+
+test "every call of the program in the skill is one that it takes" {
+    provide { std.sys.SystemFs } {
+        for file in SKILL_FILES {
+            let calls = calls_in(std.sys.Fs.read_text(file)?.replace("$$LEVEL", "medium"))
+            assert calls.len() > 0
+            let wrong: Vec<str> = []
+            provide { TestHost } {
+                // Where the script keeps what it makes.
+                std.sys.Fs.make_dir_all("$$out")?
+                for call in calls {
+                    // There are no such files here, and that is all that may be wrong.
+                    let r = run(call)
+                    if r.code != 0 && !r.err.contains("E_FILE_NOT_FOUND") { wrong.push("$call: ${r.err}") }
+                }
+            }
+            assert std.text.join(wrong, "\n") == ""
+        }
+    }
+}
+
+test "the calls in a text are found wherever they stand" {
+    assert calls_in("Run `littmann agent-guide` or\n```bash\nlittmann diff a.json b.json --top-n 3 > c.md || code=$$?\n  littmann summary \"$$out/x.ipa\" $${maps[@]} \\\n  --quiet\nlittmann dead-code . $$(cat x)\n```\nlittmann\nno littmann here") == ["agent-guide", "diff a.json b.json --top-n 3", "summary $$out/x.ipa --quiet", "dead-code ."]
+}
+
+test "agents can load the skill" {
+    provide { std.sys.SystemFs } {
+        let lines = std.sys.Fs.read_text(SKILL_FILES[0])?.lines()
+        // What the format asks for: a name like that of its folder, and a description that fits.
+        assert lines[0] == "---" && lines[1] == "name: littmann" && lines[2].starts_with("description: ") && lines[3] == "license: Apache-2.0, see LICENSE" && lines[4] == "---"
+        let about = lines[2]["description: ".len()..].clone()
+        assert about.len() <= 1_024 && !about.contains("<") && !about.contains(">") && !about.contains(": ")
+        // The files that it leads to are there.
+        for file in SKILL_FILES { assert std.sys.Fs.exists(file)? }
+        for part in ["(references/ci.md)", "(references/dead-code.md)", "scripts/measure.sh"] { assert lines.any({ x => x.contains(part) }) }
+    }
+}
+
+test "the skill and the website say how long the guide is" {
+    provide { std.sys.SystemFs } {
+        let lines = provide { TestHost } { run("agent-guide").out.lines().len() }
+        for page in [SKILL_FILES[0].clone(), "site/docs/06-agents.md"] { assert "$page ${std.sys.Fs.read_text(page)?.contains("in about ${(lines + 50) / 100 * 100} lines")}" == "$page true" }
+    }
+}
+
+test "the jobs for GitHub are the same on the website, and ask the script for what it has" {
+    provide { std.sys.SystemFs } {
+        let (page, site) = (std.sys.Fs.read_text(SKILL_FILES[1])?, std.sys.Fs.read_text("site/docs/07-ci.md")?)
+        let script = std.sys.Fs.read_text(PROVER)?
+        for name in JOBS {
+            let job = std.sys.Fs.read_text("skills/littmann/assets/$name")?
+            assert "$name ${page.contains("(../assets/$name)")} ${site.contains("```yaml .github/workflows/$name\n${job.trim()}\n```")}" == "$name true true"
+        }
+        // The page says how to try both before anybody pushes them, and the script for that knows where this skill is.
+        let runner = std.sys.Fs.read_text("skills/littmann/scripts/try_job.py")?
+        let job = std.sys.Fs.read_text("skills/littmann/assets/${JOBS[1]}")?
+        assert page.contains("scripts/try_job.py .github/workflows/${JOBS[0]}") && page.contains("scripts/try_job.py .github/workflows/${JOBS[1]}") && runner.contains("'SKILL'") && job.contains("\"$$SKILL/scripts/prove.py\"")
+        for key in ["verdict", "reasons", "applied", "title", "summary"] { assert "$key ${job.contains(".$key")} ${script.contains("'$key'")}" == "$key true true" }
+    }
+}
+
+test "the script that proves a removal asks for nothing that the program does not know" {
+    provide { std.sys.SystemFs } {
+        let script = std.sys.Fs.read_text(PROVER)?
+        assert std.sys.Fs.exists(WITNESS)? && script.contains("'witness.c'")
+        let known = provide { TestHost } { run("dead-code --help").out }
+        for option in ["--patch", "--packages", "--keep", "--only", "--take-settled", "--take-agreed", "--verify", "--artifact", "--baseline", "--about", "--limit", "--cursor", "--fail-on-new", "--format", "--quiet"] { assert script.contains("'$option'") && (known.contains(option) || option is "--format" | "--quiet") }
+        // What it reads from the report and from the list beside the patch is in there.
+        let removed = std.json.encode(ir.Removed { schema_version: "1", tool_version: "1", names: [], items: [ir.RemovedItem { id: "a", name: "b", kind: .Class, confidence: .High, places: [ir.CodePlace { path: "c", line: 1, end_line: 2 }] }], files: [] })
+        for key in ["items", "files", "id", "name", "kind", "confidence", "places", "path", "line", "end_line"] { assert removed.contains("\"$key\":") && script.contains("'$key'") }
+    }
+}

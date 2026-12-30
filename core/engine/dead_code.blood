@@ -1,0 +1,1104 @@
+/// The code of a project that nothing uses, as [[dead]] finds it, with what the scan knows about the project, and what
+/// has to change so that it is gone.
+namespace engine
+
+/// The files of `p`: those of the tree, and behind them those that the tree leaves out: what a target is made of, what a project or a setting
+/// names, what is `behind` links, and the `rest` of the repository, which can use whatever is here.
+priv fn files_of(p: Project, behind: Behind, rest: [str]) -> Vec<str> needs { ir.ProjectSource } {
+    let files = p.tree.files.clone()
+    let hidden: Set<str> = Set.new()
+    for f in p.build.unlisted { if !behind.unneeded.contains(f.path) && hidden.insert(f.path.clone()) { files.push(f.path.clone()) } }
+    let more = p.build.named.clone()
+    for (path, _, _) in named_in_settings(p) { if p.tree.index_of(path).is_none() { more.push(path.clone()) } }
+    more.append_cloned(hidden_scripts("").files)
+    more.append_move(scripts_called_build(p))
+    for b in behind.outside { more.push(b.clone()) }
+    for r in rest { more.push(r.clone()) }
+    more.sort()
+    for f in more { if p.tree.index_of(f).is_none() && !hidden.contains(f) && (try ir.ProjectSource.size(f)).is_ok() && hidden.insert(f.clone()) { files.push(f.clone()) } }
+    files
+}
+
+/// Hidden folders in which tools keep what they made, and agents whole copies of the project.
+priv const TOOL_FOLDERS: [str; 24] = [
+    ".git", ".build", ".swiftpm", ".gradle", ".bundle", ".yarn", ".idea", ".vscode", ".cache", ".claude", ".codex", ".cursor", ".agents", ".aider", ".venv", ".tuist-derived", ".DS_Store", ".hg", ".svn", ".npm", ".pnpm-store", ".cocoapods", ".sass-cache", ".github",
+]
+
+/// Files in a hidden folder are looked at down to here. In one with more than so many, only what somebody runs says something about the app, and in one with more
+/// than the last number nobody has looked at all of them.
+priv const MAX_HIDDEN_LEVELS: u64 = 8
+priv const MANY_HIDDEN: u64 = 2_000
+priv const MAX_HIDDEN: u64 = 50_000
+
+/// The files of the hidden folders in the folder `home`, and the hidden files there: what a server builds the app with, and gives it on the way.
+priv fn hidden_scripts(home: str) -> parsers.tree.Rest needs { ir.ProjectSource } {
+    let out = parsers.tree.Rest {}
+    for item in ir.ProjectSource.list(home) ?? [] {
+        if !item.name.starts_with(".") || TOOL_FOLDERS[..].any({ t => t == item.name }) { continue }
+        if item.kind == .File && !(item.name is ".gitignore" | ".gitattributes" | ".gitmodules") && !parsers.own.is_list(item.name) && !item.name.starts_with(".swiftlint") && !item.name.starts_with(".periphery") { out.files.push(parsers.tree.join(home, item.name)) }
+        if item.kind != .Folder { continue }
+        let found: Vec<str> = []
+        let left: Vec<(str, u64)> = [(parsers.tree.join(home, item.name), 0)]
+        while (try left.pop()).ok() is .Some(next) {
+            for x in ir.ProjectSource.list(next.0) ?? [] {
+                let path = parsers.tree.join(next.0, x.name)
+                if x.kind == .File { found.push(path) } else if x.kind == .Folder && next.1 < MAX_HIDDEN_LEVELS { left.push((path, next.1 + 1)) }
+            }
+            if found.len() > MAX_HIDDEN {
+                out.unread.push(ir.SourceError { path: parsers.tree.join(home, item.name), reason: "it has more than $MAX_HIDDEN files" })
+                break
+            }
+        }
+        // Beside the code of a tool, only what somebody runs says something about the app.
+        if found.len() > MANY_HIDDEN || found.view_of().any({ f => is_code(f) || f.ends_with(".pbxproj") }) { found.retain { f => is_run(f) } }
+        out.files.append_move(found)
+    }
+    out
+}
+
+/// A folder with the scripts of a build seldom has more files than this, and what a build leaves has far more. So there, only what somebody runs counts.
+priv const MANY_BUILD_SCRIPTS: u64 = 200
+
+/// What is in the folders called `build` that hold somebody's scripts: `.github/actions/build`. Those with what a build leaves are none.
+priv fn scripts_called_build(p: Project) -> Vec<str> needs { ir.ProjectSource } {
+    let out: Vec<str> = []
+    for folder in p.tree.ignored {
+        if base_name(folder) != "build" { continue }
+        let found: Vec<str> = []
+        let is_output: bool = false
+        let left: Vec<(str, u64)> = [(folder.clone(), 0)]
+        while (try left.pop()).ok() is .Some(next) {
+            for x in ir.ProjectSource.list(next.0) ?? [] {
+                let path = parsers.tree.join(next.0, x.name)
+                is_output = is_output || x.name is "Products" | "XCBuildData" | "CMakeCache.txt" | "CMakeFiles" || has_ending(x.name, [".noindex", ".app", ".framework", ".dsym", ".o", ".ninja", ".xcarchive"])
+                if x.kind == .File { found.push(path) } else if x.kind == .Folder && next.1 < MAX_HIDDEN_LEVELS { left.push((path, next.1 + 1)) }
+            }
+            if is_output || found.len() > MAX_HIDDEN { break }
+        }
+        let is_large: bool = found.len() > MANY_BUILD_SCRIPTS
+        if !is_output { for f in found { if is_run(f) || !is_large && parsers.refs.syntax_of(f) is .Some(.Words | .Xml | .Quoted) { out.push(f.clone()) } } }
+    }
+    out
+}
+
+/// The files of `p` that some build leaves out: for a platform, because of a setting of one configuration, or because they are only there for
+/// previews, which no archive has.
+priv fn left_out_somewhere(p: Project) -> Vec<u64> needs { ir.ProjectSource } {
+    let out = p.build.filtered.clone()
+    for m in p.build.compiled { if !out.contains(m.file) && p.build.previews.view_of().any({ x => parsers.tree.is_in(p.tree.files[m.file], x) }) { out.push(m.file) } }
+    let patterns = p.build.excluded.clone()
+    for f in p.tree.files.view_of()[0..p.tree.own()] {
+        if !f.ends_with(".xcconfig") { continue }
+        for line in (project_text(f) ?? "").lines() {
+            if !line.trim().starts_with("EXCLUDED_SOURCE_FILE_NAMES") { continue }
+            for word in line.split(" ") { if !word.contains("EXCLUDED") && word != "=" { patterns.push(word.clone()) } }
+        }
+    }
+    let plain: Vec<str> = []
+    for x in patterns {
+        // What it inherits stands in another file or level, and was read there.
+        let y = x.replace("$$(inherited)", "").replace("$${inherited}", "")
+        plain.push(with_stars(without_home(y)))
+    }
+    plain = tidy_names(plain)
+    if plain.is_empty() { return out }
+    for m in p.build.compiled {
+        let path = p.tree.files[m.file]
+        if !out.contains(m.file) && plain.view_of().any({ x => parsers.refs.can_be(x, base_name(path)) || parsers.refs.can_be("*/$x", "/$path") }) { out.push(m.file) }
+    }
+    out
+}
+
+/// `text` with `*` in place of every setting in it.
+priv fn with_stars(text: str) -> str {
+    let out = text.clone()
+    for (open, close) in [("$$(", ")"), ("$${", "}")] {
+        loop {
+            let from = out.find(open) ?? break
+            let end = out.find_from(close, from) ?? break
+            out = "${out[0..from]}*${out[end + 1..]}"
+        }
+    }
+    out.replace("\"", "")
+}
+
+priv fn tidy_names(move all: Vec<str>) -> Vec<str> {
+    all.retain { x => !x.is_empty() }
+    all.sort()
+    all.dedup()
+    all
+}
+
+/// What links in a project lead to.
+priv struct Behind {
+    /// Files behind links that are not in the project: what they mention counts.
+    outside: Vec<str> = [],
+    /// Those that nobody has to read: what is in the project by another path as well, and links that lead nowhere.
+    unneeded: Set<str> = Set.new(),
+    /// The names of all files behind links. A target can have one of them by the path of the link.
+    names: Vec<str> = [],
+    /// Links that lead nowhere.
+    gone: Vec<str> = [],
+}
+
+/// Folders behind links are followed so far, and no more files and folders than this are looked at: a link can lead back to what is around it. What a target is
+/// made of does not depend on that. It was read to its end, wherever it lies ([[parsers.tree.Tree.rest_in]]).
+priv const MAX_LINK_LEVELS: u64 = 8
+priv const MAX_LINKED: u64 = 20_000
+priv const MAX_LINKED_BYTES: u64 = 268_435_456
+
+/// The files that the `links` lead to.
+priv fn files_behind(links: [str]) -> Vec<str> needs { ir.ProjectSource } {
+    let all: Vec<str> = []
+    let left: Vec<(str, u64)> = [(l.clone(), 0) for l in links]
+    let seen: u64 = 0
+    while (try left.pop()).ok() is .Some(next) {
+        if seen >= MAX_LINKED { break }
+        seen += 1
+        let Ok(items) = try ir.ProjectSource.list(next.0) else {
+            if (try ir.ProjectSource.size(next.0)).is_ok() { all.push(next.0.clone()) }
+            continue
+        }
+        if next.1 >= MAX_LINK_LEVELS { continue }
+        for i in items { if i.kind is .File | .Folder && !i.name.starts_with(".") { left.push((parsers.tree.join(next.0, i.name), next.1 + 1)) } }
+    }
+    all
+}
+
+/// The links of `t`, but for those that are called like a folder of tools: only a target that is made of one says that there is code of the project.
+priv fn links_of(t: parsers.tree.Tree) -> Vec<str> {
+    let passed: Set<str> = Set.new()
+    for x in t.passed { let _ = passed.insert(x.clone()) }
+    [l.clone() for l in t.links if !passed.contains(l)]
+}
+
+/// Looks behind the links of `p`, and behind those in the rest of its repository, `more`: an app beside this one can have a file of it by such a path.
+priv fn behind_links(p: Project, more: [str]) -> Behind needs { ir.ProjectSource } {
+    let out = Behind { names: tidy_names([base_name(f) for f in files_behind(more)]) }
+    if p.tree.links.is_empty() { return out }
+    let links = links_of(p.tree)
+    let all = files_behind(links)
+    let every: Set<str> = Set.new()
+    for l in p.tree.links { let _ = every.insert(l.clone()) }
+    for f in p.build.unlisted { if parsers.tree.is_in_one(f.path, every) { all.push(f.path.clone()) } }
+    all = tidy_names(all)
+    // A link has a size of its own, wherever it leads.
+    let data = std.bytes.Bytes.new()
+    for l in links {
+        data.clear()
+        if all.contains(l) && (try ir.ProjectSource.read(l, MAX_LINKED_BYTES, mut data)).is_err() {
+            out.gone.push(l.clone())
+            let _ = out.unneeded.insert(l.clone())
+        }
+    }
+    let own: Map<str, Vec<u64>> = Map.new()
+    for i in 0..p.tree.own() { own.push_entry(base_name(p.tree.files[i]), i) }
+    let names: Set<str> = Set.new()
+    for n in out.names { let _ = names.insert(n.clone()) }
+    // Links with another name than what they lead to, by the number of the bytes there. Each file is read once, however many links there are.
+    let renamed: Map<u64, Vec<(str, str)>> = Map.new()
+    for path in all {
+        let name = base_name(path)
+        let _ = names.insert(name.clone())
+        let same = own.get_cloned(name) ?? []
+        let is_read: bool = is_code(path) || parsers.refs.syntax_of(path).is_some()
+        if !is_read && same.is_empty() || out.unneeded.contains(path) { continue }
+        let text = project_text(path) ?? ""
+        if same.view_of().any({ i => project_text(p.tree.files[i]) == .Some(text.clone()) }) {
+            let _ = out.unneeded.insert(path.clone())
+            continue
+        }
+        if !is_read { continue }
+        renamed.push_entry(text.len(), (path.clone(), hex_of(std.hash.blake3(text))))
+    }
+    if renamed.len() > 0 {
+        let real: Set<str> = Set.new()
+        for f in p.tree.files.view_of()[0..p.tree.own()] {
+            if !is_code(f) { continue }
+            let same = renamed.get_cloned(ir.ProjectSource.size(f) ?? 0) ?? continue
+            let mine = hex_of(std.hash.blake3(project_text(f) ?? ""))
+            if !same.view_of().any({ x => x.1 == mine }) { continue }
+            let _ = names.insert(base_name(f))
+            let _ = real.insert(mine)
+        }
+        for some in renamed.values_view() { for (path, print) in some { if real.contains(print) { let _ = out.unneeded.insert(path.clone()) } else { out.outside.push(path.clone()) } } }
+        out.outside.sort()
+    }
+    out.names = names.items_view().to_vec()
+    out.names.sort()
+    out
+}
+
+/// The folder with the SDKs of a kind of device, below the folder `platforms` of Xcode.
+priv fn sdk_folder(platforms: str, name: str) -> str { parsers.tree.join(platforms, "$name.platform/Developer/SDKs") }
+
+/// The systems beside iOS with the names of their SDKs.
+priv const SDKS_BESIDE: [(str, str); 5] = [("macOS", "MacOSX"), ("macCatalyst", "MacOSX"), ("watchOS", "WatchOS"), ("tvOS", "AppleTVOS"), ("visionOS", "XROS")]
+
+/// The folders of the SDKs that the targets of `p` are built with. That of iOS is always one. And behind them those of the systems that only packages are built for, each with its system: `macOS`.
+priv fn sdks_for(p: Project, platforms: str) -> (Vec<str>, Vec<(str, str)>) {
+    let (own, late): (Vec<str>, Vec<(str, str)>) = ([], [])
+    if platforms.is_empty() { return (own, late) }
+    own.push(parsers.tree.join(sdk_folder(platforms, "iPhoneOS"), "iPhoneOS.sdk"))
+    let systems = p.build.systems()
+    for (system, name) in SDKS_BESIDE {
+        let sdk = parsers.tree.join(sdk_folder(platforms, name), "$name.sdk")
+        let mine = [t for t in 0..systems.len() if systems[t].contains(system)]
+        if mine.view_of().any({ t => !p.build.targets[t].is_of_package() }) { if !own.contains(sdk) { own.push(sdk) } } else if !mine.is_empty() { late.push((system.clone(), sdk)) }
+    }
+    late.retain { x => !own.contains(x.1) }
+    (own, late)
+}
+
+/// The same for the systems that a package names beside iOS, `platforms: [.iOS(.v15), .macOS(.v12)]`, and for Mac Catalyst, each with modules
+/// that only such a system has.
+priv fn guest_sdks_for(p: Project, platforms: str, own: [str]) -> Vec<(str, Vec<str>)> needs { ir.ProjectSource } {
+    if platforms.is_empty() { return [] }
+    let said = if p.build.targets.view_of().any({ t => t.setting("SUPPORTS_MACCATALYST", "NO") == "YES" }) { ".macOS(" } else { "" }
+    for f in p.tree.files.view_of()[0..p.tree.own()] { if base_name(f) == "Package.swift" { said.push(project_text(f) ?? "") } }
+    let out: Vec<(str, Vec<str>)> = []
+    for (system, name, modules) in [(".macOS(", "MacOSX", "AppKit Cocoa Carbon"), (".watchOS(", "WatchOS", "WatchKit ClockKit"), (".tvOS(", "AppleTVOS", "TVUIKit TVServices TVMLKit"), (".visionOS(", "XROS", "CompositorServices")] {
+        let sdk = parsers.tree.join(sdk_folder(platforms, name), "$name.sdk")
+        if said.contains(system) && !own.any({ o => o == sdk }) { out.push((sdk, std.text.split_whitespace(modules))) }
+    }
+    // What an extension of Xcode itself is made with lies beside the platforms.
+    out.push((std.path.parent(platforms) ?? "", ["XcodeKit"]))
+    out
+}
+
+/// The name of the SDK of iOS with its version, which a link beside it has: `iPhoneOS27.3`.
+priv fn sdk_name(platforms: str) -> Option<str> needs { ir.ProjectSource } {
+    let best: Option<str> = .None
+    for item in ir.ProjectSource.list(sdk_folder(platforms, "iPhoneOS")) ?? [] {
+        let name = std.text.strip_suffix(item.name, ".sdk") ?? ""
+        if name.len() > "iPhoneOS".len() && name.starts_with("iPhoneOS") && (best.is_none() || best is .Some(b) && b.len() < name.len()) { best = .Some(name) }
+    }
+    best
+}
+
+/// Folders of the project with the code of others, which belongs to the app and is not looked through for what nobody uses.
+priv const FOREIGN: [str; 3] = ["Pods", "Carthage/Checkouts", "Carthage/Build"]
+
+/// Whether there is a folder at `path`, also when nobody may look into it.
+priv fn is_folder_there(path: str) -> bool needs { ir.ProjectSource } { match try ir.ProjectSource.list(path) { .Ok(_) => true, .Err(e) => e.reason.contains("ermission") } }
+
+/// The folder in which Xcode and SwiftPM have the packages that they fetched.
+priv const CHECKOUTS: str = "checkouts"
+
+/// Where they put the libraries that these get from a server without their code.
+priv fn artifacts_of(checkouts: str) -> str { parsers.tree.join(std.path.parent(checkouts) ?? "", "artifacts") }
+
+/// Those that are there, beside each `Podfile` and `Cartfile` too, and the ones that somebody named.
+priv fn foreign_folders(p: Project, more: [str]) -> Vec<str> needs { ir.ProjectSource } {
+    let homes: Vec<str> = [""]
+    for f in p.tree.files { if base_name(f) is "Podfile" | "Cartfile" { homes.push(std.path.parent(f) ?? "") } }
+    homes.sort()
+    homes.dedup()
+    let out: Vec<str> = []
+    for h in homes { for name in FOREIGN {
+        let path = parsers.tree.join(h, name)
+        if is_folder_there(path) { out.push(path) }
+    } }
+    for m in more {
+        if !is_folder_there(m) { continue }
+        out.push(m.clone())
+        // A library that a package gets from a server without its code lies beside the checkouts.
+        let beside = artifacts_of(m)
+        if base_name(m) == CHECKOUTS && is_folder_there(beside) { out.push(beside) }
+    }
+    // The pods of React Native lie where `npm` puts them, and `Podfile.lock` says where: `../node_modules/react-native/`.
+    let away = [std.path.normalize(w.path) for w in p.build.away if w.folder && w.path.contains("node_modules/")]
+    away.sort()
+    let last = ""
+    for x in away {
+        if !last.is_empty() && parsers.tree.is_in(x, last) || !is_folder_there(x) { continue }
+        last = x.clone()
+        out.push(x.clone())
+    }
+    out
+}
+
+/// What a file of Bazel or Buck calls to make an app.
+priv const MAKES_APP: [str; 6] = ["ios_application(", "macos_application(", "watchos_application(", "tvos_application(", "visionos_application(", "apple_bundle("]
+
+/// The file of another build system in `p` that says what an app is made of, and which nobody here reads.
+priv fn other_builder(p: Project) -> Option<str> needs { ir.ProjectSource } {
+    for f in p.tree.files.view_of()[0..p.tree.own()] {
+        if !(base_name(f) is "BUILD" | "BUILD.bazel" | "BUCK" | "BUCK.v2") { continue }
+        let text = project_text(f) ?? continue
+        if MAKES_APP[..].any({ m => text.contains(m) }) { return .Some(f.clone()) }
+    }
+    .None
+}
+
+/// Why nobody can say what the app of `p` is made of, or nothing.
+priv fn blind_spot(p: Project) -> str needs { ir.ProjectSource } {
+    if p.build.partial.len() > 0 { return "${p.build.partial[0].path} could not be read" }
+    if other_builder(p) is .Some(path) { return "$path says what an app is made of, and files of Bazel and Buck are not read" }
+    if p.build.targets.is_empty() { return "No Xcode project and no package is here that says what the app is made of" }
+    ""
+}
+
+/// What [[dead]] has to know about `p`.
+priv fn dead_input(p: Project, platforms: str, d: ir.Decisions, packages: [str]) -> dead.Input needs { ir.ProjectSource, std.tasks.Tasks } {
+    let said = if p.said_by_all is .Some(all) { all.built.clone() } else { p.said.built.clone() }
+    let (unfetched, unfetched_beside) = unfetched_modules(p)
+    // Whoever scans a folder of a repository, `ios`, hears of everybody in there who uses something of it.
+    let front = place_in_repository(p.tree.home, p.above).0
+    let rest = parsers.tree.rest_of(parsers.tree.Options {}, front)
+    let behind = behind_links(p, links_of(rest))
+    let beside = beside_in_workspace(p)
+    let no_projects = missing_projects(p, unfetched)
+    let repository = p.tree.with(rest)
+    let others = rest.files.clone()
+    others.append_cloned(beside.files)
+    // The walk leaves out the same things there. What a target of this project takes from there is read all the same, and so is what the projects there are made of.
+    let more = taken_beside(p, repository)
+    let there = rest.files.clone()
+    there.append_cloned(more.files)
+    let projects = built_by(rest.files, repository)
+    let theirs = left_out_of(projects)
+    // What lies beside the project and is read along only uses what is there itself.
+    let aside = [a.clone() for a in p.tree.aside if !parsers.tree.is_outside(a)]
+    aside.append_cloned(rest.aside)
+    let left_out = code_aside(p, aside, repository)
+    for some in [more, theirs, left_out] {
+        others.append_cloned(some.files)
+        no_projects.append_move(unread_ones(some.unread))
+    }
+    let ignored = p.tree.ignored.clone()
+    ignored.append_cloned(rest.ignored)
+    others.append_move(tracked_and_ignored(p, ignored))
+    let seen = rest.files.clone()
+    let homes: Vec<str> = [""]
+    if (p.above ?? 0) > 0 { homes.push(std.text.join([".." for _ in 0..p.above ?? 0], "/")) }
+    for h in homes {
+        let hidden = hidden_scripts(h)
+        seen.append_cloned(hidden.files)
+        no_projects.append_move(unread_ones(hidden.unread))
+    }
+    seen.append_move(scripts_called_build(p))
+    let runs = read_runs(p, seen)
+    let told = told_by_scripts(p, runs)
+    let (sdks, late_sdks) = sdks_for(p, platforms)
+    let foreign = foreign_folders(p, packages)
+    let users_gone = beside.gone.clone()
+    let kept = kept_sources(p)
+    for path in unfetched_beside { users_gone.push(dead.Missing { path: path.clone(), why: UNFETCHED }) }
+    let no_libraries = missing_libraries(p, sdks, foreign)
+    let named = named_in_settings(p)
+    let missing = missing_sources(p, behind.gone, unfetched, runs, there, named)
+    let (starters, widgets) = told_by_lists(p, named)
+    missing.append_move(missing_settings(p, !no_libraries.view_of().any({ m => m.path == "Pods" || m.path.starts_with("Pods/") })))
+    // What a setting leaves out of every build of its target is code of nobody, unless a script says something else about that, or a file with settings that only a script names.
+    let build = p.build.clone()
+    if !runs.view_of().any({ r => r.1.contains("CLUDED_SOURCE_FILE_NAMES") }) && !p.tree.files.view_of()[0..p.tree.own()].any({ f => f.ends_with(".xcconfig") && !p.build.configs.contains(f) && (project_text(f) ?? "").contains("CLUDED_SOURCE_FILE_NAMES") }) { build.compiled.retain { m => !p.build.is_in_none(m, p.tree.files[m.file]) } }
+    dead.Input {
+        tree: p.tree.clone(),
+        build,
+        files: files_of(p, behind, others),
+        linked: behind.names,
+        taken_elsewhere: taken_elsewhere(p, runs, [repository.files[m.file].clone() for m in projects.compiled if !parsers.tree.is_outside(repository.files[m.file])]),
+        unread: p.tree.truncated || rest.truncated || p.tree.unreadable.len() > 0 || p.unreadable.len() > 0,
+        blind: blind_spot(p),
+        foreign: foreign.clone(),
+        libraries: libraries_here(p, foreign),
+        front,
+        missing,
+        starters,
+        widgets,
+        kept: [parsers.paths.stem(x) for x in kept if x.ends_with(".swift")],
+        kept_headers: [x.clone() for x in kept if !x.ends_with(".swift")],
+        sometimes: left_out_somewhere(p),
+        written: told.written,
+        routines: told.routines,
+        spared: spared_by_periphery(p),
+        no_projects,
+        no_libraries,
+        unfetched,
+        users_gone,
+        apart: p.doubt.is_some() || is_submodule(p),
+        shapes: said,
+        guest_sdks: guest_sdks_for(p, platforms, sdks),
+        late_sdks,
+        sdks,
+        settled: d.settled.clone(),
+        keep: d.keep.clone(),
+    }
+}
+
+/// The file in a project with what people have found out about its dead code.
+priv const DECISIONS_FILE: str = ".littmann-dead-code.json"
+
+/// The longest one worth reading.
+priv const MAX_DECISIONS_BYTES: u64 = 16_777_216
+
+/// What people have decided about the dead code of a project.
+priv struct Decided {
+    /// In the file that the request has, or in those of the project.
+    here: ir.Decisions = ir.Decisions {},
+    /// In the folders above it, as far up as the repository goes. Some of that can be about something else in there.
+    above: ir.Decisions = ir.Decisions {},
+}
+
+/// All of that together, with what was decided for one run.
+priv fn together(d: Decided, more: ir.Decisions) -> ir.Decisions {
+    let out = d.here.clone()
+    for x in [d.above.clone(), more.clone()] {
+        out.settled.append_cloned(x.settled)
+        out.keep.append_cloned(x.keep)
+        out.agreed.append_cloned(x.agreed)
+    }
+    out
+}
+
+priv fn read_decisions(name: str, data: [u8]) -> ir.Decisions fails { Error } {
+    try { std.json.decode<ir.Decisions>(std.text.from_utf8_lossy(data))? } catch { std.json.Bad { .. } => fail Error.Companion { name: name.clone(), reason: "it is not a list of decisions about dead code: {\"settled\": [{\"doubt\", \"names\", \"because\"}], \"keep\": [{\"name\", \"because\"}], \"agreed\": [{\"name\", \"because\"}]}" } }
+}
+
+/// What people have decided about `p`: in the file that the request has, or in every one in the repository that is in the project folder or
+/// above it. So a project has the same dead code, whether somebody scans its folder or all of the repository.
+priv fn decided_about(request: Request, p: Project) -> Decided needs { ir.ProjectSource } fails { Error } {
+    if request.decisions is .Some(c) { return Decided { here: read_decisions(c.name, c.data)? } }
+    let out = Decided {}
+    // Git may ignore the one of somebody who has it for themselves.
+    let places: Vec<str> = [DECISIONS_FILE.clone()]
+    // What another repository has decided is about its own code.
+    for f in p.tree.files.view_of()[0..p.tree.own()] { if base_name(f) == DECISIONS_FILE && f != DECISIONS_FILE && !p.tree.nested.view_of().any({ n => parsers.tree.is_in(f, n) }) { places.push(f.clone()) } }
+    let inside = places.len()
+    for n in 1..(p.above ?? 0) + 1 { places.push("${std.text.join([".." for _ in 0..n], "/")}/$DECISIONS_FILE") }
+    let data = std.bytes.Bytes.new()
+    for i in 0..places.len() {
+        data.clear()
+        if (try ir.ProjectSource.read(places[i], MAX_DECISIONS_BYTES, mut data)).err() is .Some(e) {
+            // Whoever has decided something believes that it counts.
+            if !is_somewhere(places[i]) { continue }
+            fail Error.Companion { name: places[i].clone(), reason: "it is there and cannot be read: ${e.reason}" }
+        }
+        let found = read_decisions(places[i], data)?
+        if i < inside {
+            out.here.settled.append_move(found.settled)
+            out.here.keep.append_move(found.keep)
+            out.here.agreed.append_move(found.agreed)
+        } else {
+            out.above.settled.append_move(found.settled)
+            out.above.keep.append_move(found.keep)
+            out.above.agreed.append_move(found.agreed)
+        }
+    }
+    out
+}
+
+/// Whether there is something at `path`, and be it a link that leads nowhere.
+priv fn is_somewhere(path: str) -> bool needs { ir.ProjectSource } {
+    if (try ir.ProjectSource.size(path)).is_ok() { return true }
+    (ir.ProjectSource.list(std.path.parent(path) ?? "") ?? []).any({ i => i.name == base_name(path) })
+}
+
+/// Where a project is in its repository, when it is at `home` and so many folders `above` it are in there too: the folder from the root of that,
+/// `ios`, or nothing, and the root itself.
+pub fn place_in_repository(home: str, above: Option<u64>) -> (str, str) {
+    let steps = above ?? 0
+    if steps == 0 || home.is_empty() { return ("", home.clone()) }
+    let parts = [p.clone() for p in home.split("/") if !p.is_empty()]
+    let inner = parts.len() - std.num.min(steps, parts.len())
+    (std.text.join(parts.view_of()[inner..].to_vec(), "/"), "/${std.text.join(parts.view_of()[0..inner].to_vec(), "/")}")
+}
+
+/// A scan for dead code, with what it takes to remove some of it.
+pub struct DeadRun {
+    pub scan: ir.DeadCodeScan,
+    /// What limits its answers.
+    pub warnings: Vec<ir.Warning>,
+    /// Nothing is missing that could use something of it.
+    pub complete: bool,
+    /// Ids of doubts, and names of what has to stay, that somebody decided about and that are not there.
+    pub strangers: Vec<str>,
+    /// How many doubts somebody has answered.
+    pub settled: u64,
+    /// Everybody who owns something by the rules of the project. Nobody without rules.
+    pub owners: Vec<str>,
+    priv found: dead.Found,
+    priv input: dead.Input,
+}
+
+/// What the modules of the project are called, as far as it says that, each with whether they are made of a source that is here.
+pub fn DeadRun.modules(r: DeadRun) -> Map<str, bool> { r.found.modules() }
+
+/// Looks for dead code in `p`. What is dead has to be so for every app that the project makes, so it does not matter which one is open. Behind that is what
+/// each of the names comes to that somebody has agreed on.
+priv fn scan_for_dead(p: Project, platforms: str, d: ir.Decisions, packages: [str]) -> (ir.DeadCodeScan, dead.Found, dead.Input, Vec<dead.Meaning>) needs { ir.ProjectSource, std.tasks.Tasks } {
+    provide { parsers.own.Unheard } {
+        let input = dead_input(p, platforms, d, packages)
+        let found = dead.find(input)
+        let scan = ir.DeadCodeScan { sdk: if found.has_system { sdk_name(platforms) } else { .None }, read_files: found.read, skipped_files: found.odd, foreign_files: found.foreign, all: found.all.clone(), doubts: found.doubts.clone() }
+        let meant = found.meant([a.name.clone() for a in d.agreed])
+        let agreed: Map<str, str> = Map.new()
+        for i in 0..meant.len() { if meant[i] is .Entry(id) { if !agreed.contains(id) { agreed.insert(id.clone(), d.agreed[i].because.clone()) } } }
+        for i in 0..scan.all.len() {
+            let .Some(because) = agreed.get_cloned(scan.all[i].id) else { continue }
+            scan.all[i].agreed = .Some(because)
+            scan.all[i].waits_for = .None
+        }
+        scan.all.sort_by { a, b => a.cmp_rank(b) }
+        (scan, found, input, meant)
+    }
+}
+
+/// What there is to say about `name`, which somebody gave for an entry of the list, when it is none, or when nobody can tell which one is meant. Nothing for one
+/// that is.
+pub fn why_no_entry(name: str, m: dead.Meaning) -> str {
+    match m {
+        .Entry { .. } => "",
+        .Several { total, names } => "$total things here can be meant by that. Write the full name, or the id: ${std.text.join([cut(plain_text(x), MAX_VALUE) for x in names], "; ")}${if total > names.len() { "; and ${total - names.len()} more" } else { "" }}",
+        .Within { name: whole } => "it is no entry of its own: it goes with ${cut(plain_text(whole), MAX_VALUE)}. Write that, when all of it may go",
+        .Kept => "somebody wants to keep it",
+        .Used => "it is no entry now: something uses it, or a comment keeps it",
+        // An id says nothing about what it stood for.
+        .Nothing => if is_id(name) { "no entry has that id now. It is gone, somebody keeps it, or something uses it" } else { "it is gone. Take it out of the list" },
+    }
+}
+
+/// `d` with the names of entries in place of their ids, where something has to stay or a doubt can ask for it: what one uses stays with it, and only a list says
+/// what an id stands for.
+priv fn with_names(p: Project, request: Request, d: ir.Decisions) -> ir.Decisions needs { ir.ProjectSource, std.tasks.Tasks } {
+    // What something else that is kept uses is in no list with that.
+    let scan = scan_for_dead(p, request.platforms, ir.Decisions { keep: [], agreed: [], ..d.clone() }, request.packages).0
+    let names: Map<str, str> = Map.new()
+    for x in scan.all { names.insert(x.id.clone(), x.name.clone()) }
+    ir.Decisions {
+        settled: [ir.Settled { names: [names.get_cloned(n) ?? n.clone() for n in s.names], ..s.clone() } for s in d.settled],
+        keep: [ir.Kept { name: names.get_cloned(k.name) ?? k.name.clone(), ..k.clone() } for k in d.keep],
+        agreed: d.agreed.clone(),
+    }
+}
+
+/// Whether `name` is the id of an entry, and no name.
+pub fn is_id(name: str) -> bool { name.starts_with("dead_code:") }
+
+/// Finds the code of the project in `request` that nothing uses. `more` is what somebody decided for this run alone, beside what the file in
+/// the project says.
+pub fn find_dead(request: Request, options: Options, more: ir.Decisions) -> DeadRun needs { ir.ProjectSource, std.tasks.Tasks } fails { Error } {
+    let .Some(root) = request.project else { fail Error.Source { error: ir.SourceError { path: "", reason: "no project was given" } } }
+    let owners = given_owners(request.owners)?
+    let p = read_project(root, request.home, request.above, request.workspace, .None, request.packages, options)?
+    let decided = decided_about(request, p)?
+    let d = together(decided, more)
+    judge_whole(mut p, Links { maps: [] }, false)
+    let warnings: Vec<ir.Warning> = []
+    if d.keep.view_of().any({ k => is_id(k.name) }) || d.settled.view_of().any({ s => s.names.view_of().any({ n => is_id(n) }) }) { d = with_names(p, request, d) }
+    let (scan, found, input, meant) = scan_for_dead(p, request.platforms, d, request.packages)
+    let complete: bool = found.read > 0 && input.blind.is_empty() && !input.unread && !input.apart && !scan.doubts.view_of().any({ x => x.kind is .MissingSource | .MissingLibrary })
+    if found.read == 0 && p.tree.nested.len() > 0 { warnings.push(warning(ir.W_PROJECT_PARTIAL, "the code here is in ${p.tree.nested[0]}${if p.tree.nested.len() > 1 { " and ${count_of(p.tree.nested.len() - 1, "more folder")}" } else { "" }}, a repository of its own. Look for what nobody uses in that folder")) }
+    if found.read == 0 && shut_folder(p) is .Some(folder) { warnings.push(warning(ir.W_PROJECT_PARTIAL, "the code here is in $folder, and a scan leaves that out: git ignores it, it is a link, or it looks like a folder of a build or of a tool. It was only read for what it uses")) }
+    let facts = Facts { app: .None, project: .Some(p), links: Links { maps: [] }, owners, packages: [] }
+    let _ = discover_owners(mut facts, mut warnings)
+    if facts.project is .Some(read) { project_warnings(read, mut warnings) }
+    // That is about images and files, and doubts say it of code.
+    warnings.retain { w => w.code != ir.W_PROJECT_DYNAMIC_REFS && w.code != ir.W_PROJECT_LIBRARIES_MISSING }
+    own_dead(mut scan, facts)
+    let everybody = if facts.owners is .Some(rules) { rules.names() } else { [] }
+    if everybody.len() > 0 { everybody.push(parsers.owners.UNOWNED.clone()) }
+    // Whoever protects something that is not there believes that it is protected. A list above the project can be about another folder as well, so there it is only a slip in the answer to a place that is here.
+    let mine = decided.here
+    for x in found.strangers {
+        if mine.settled.view_of().any({ s => s.doubt == x }) { warnings.push(warning(ir.W_DECISION_GONE, "somebody answered $x, and there is no such doubt anymore: the code there has changed")) } else if mine.keep.view_of().any({ k => k.name == x }) { warnings.push(warning(ir.W_DECISION_GONE, if is_id(x) { "somebody wants to keep $x, and no entry has that id now. It is gone, or something uses it" } else { "somebody wants to keep $x, and the project declares nothing of that name" })) } else if mine.settled.view_of().any({ s => s.names.contains(x) }) || decided.above.settled.view_of().any({ s => s.names.contains(x) && !found.strangers.contains(s.doubt) }) { warnings.push(warning(ir.W_DECISION_GONE, "somebody answered a doubt with $x, and the project declares nothing of that name")) }
+    }
+    // Whoever looks at a part cannot say that something is gone from the whole, but what is wrong about something here is so there too.
+    let about_here = if meant.len() > mine.agreed.len() { found.declares([a.name.clone() for a in d.agreed]) } else { [] }
+    for i in 0..meant.len() {
+        let what = why_no_entry(d.agreed[i].name, meant[i])
+        if what.is_empty() || i >= mine.agreed.len() && !(meant[i] is .Several { .. } | .Within { .. } || meant[i] is .Used | .Kept && about_here[i]) { continue }
+        // What to write in its place stands at the end, so nothing is cut off there.
+        warnings.push(ir.Warning { code: ir.W_DECISION_GONE.clone(), message: "somebody agreed that ${cut(d.agreed[i].name, MAX_VALUE)} may go, and $what" })
+    }
+    DeadRun { scan, warnings, complete, strangers: found.strangers.clone(), settled: tidy_names([s.doubt.clone() for s in d.settled if !found.strangers.contains(s.doubt)]).len(), owners: everybody, found, input }
+}
+
+/// The first folder that a target of `p` is made of and that the walk has left out as a whole.
+priv fn shut_folder(p: Project) -> Option<str> {
+    [w.path.clone() for w in p.build.whole if p.tree.below(w.path).0 == p.tree.below(w.path).1 && p.build.unlisted.view_of().any({ u => parsers.tree.is_in(u.path, w.path) })].get_cloned(0)
+}
+
+/// Why nothing here can be certain, and what to do about it, or nothing: nobody can say what the app is made of, or a part of it could not be read.
+pub fn DeadRun.blind_spot(r: DeadRun) -> Option<str> { if !r.input.blind.is_empty() { .Some("${r.input.blind}. Make the project first, on both sides") } else if r.input.unread { .Some("${reason_unread(r)}. Let all of it be read, on both sides") } else { .None } }
+
+/// Adds why the scan is not complete to the warnings of `out`, when nothing in there says it: a filter, a gate and a question about one thing leave doubts out.
+pub fn DeadRun.say_why(r: DeadRun, mut out: ir.DeadCodeReport) {
+    if r.complete || out.doubts.view_of().any({ d => d.kind is .MissingSource | .MissingLibrary }) { return }
+    let lost = [x.clone() for x in r.scan.doubts if x.kind is .MissingSource | .MissingLibrary]
+    if lost.is_empty() && r.warnings.view_of().any({ w => w.code == ir.W_PROJECT_PARTIAL || w.code == ir.W_PBXPROJ_PARSE_PARTIAL }) { return }
+    // Behind a gate, that is so on both sides, unless one of them is new and a filter has left it out.
+    let both: bool = (out.gate is .Some(g) && g.new_doubts.len() == g.new_doubts_total && !lost.view_of().any({ x => g.new_doubts.contains(x.id) }))
+    let message: str = if lost.len() == 1 { "${lost_text(lost[0])} is missing${if both { " on both sides" } else { "" }}, and could use some of this. Fetch or make it, and more is certain" } else if lost.len() > 1 { "${std.text.join([cut(plain_text(x.path), MAX_VALUE) for x in lost.view_of()[0..std.num.min(ROW_LISTS, lost.len())]], ", ")}${if lost.len() > ROW_LISTS { " and ${lost.len() - ROW_LISTS} more" } else { "" }} are missing${if both { " on both sides" } else { "" }}, and could use some of this. Fetch or make them, and more is certain. --doubts says of each how anybody knows" } else if !r.input.blind.is_empty() { r.input.blind.clone() } else if r.input.unread { "a part of the repository around the project could not be read, and nobody knows what it uses" } else if r.input.apart { "this is a submodule of another repository, which can use whatever is offered to others here. Scan that one" } else { "there is no code here that could be looked at" }
+    out.warnings.push(ir.Warning { code: ir.W_PROJECT_PARTIAL, message })
+}
+
+/// Something that is missing, with how anybody knows: `Routes (App/HomeView.swift:7 uses Routes, and nothing here declares that)`.
+priv fn lost_text(x: ir.CodeDoubt) -> str { "${cut(plain_text(x.path), MAX_VALUE)} (${cut(plain_text(x.text), MAX_DOUBT)})" }
+
+/// Whether the path of any file that was looked at begins with `text`.
+pub fn DeadRun.has_path(r: DeadRun, text: str) -> bool { r.input.files.view_of().any({ f => f.starts_with(text) }) }
+
+/// Whether code in the folder `folder` was looked at, for the project at `home`. Both are absolute paths, which somebody can have written with other capitals than the disk.
+pub fn DeadRun.has_code_in(r: DeadRun, home: str, folder: str) -> bool {
+    let place = parsers.tree.seen_from(parsers.tree.folded(home), parsers.tree.folded(folder))
+    r.input.files.view_of().any({ f => is_code(f) && parsers.tree.is_in(parsers.tree.folded(f), place) })
+}
+
+/// How many files tell a project from others.
+priv const MOST_LANDMARKS: u64 = 5
+
+/// The files that say what the project is made of, the ones closest to its folder first.
+pub fn DeadRun.landmarks(r: DeadRun) -> Vec<str> {
+    let all = [f.clone() for f in r.input.files.view_of()[0..r.input.tree.own()] if f.ends_with(".xcodeproj/project.pbxproj") || base_name(f) == "Package.swift"]
+    all.sort_by { a, b => std.bytes.count_byte(a, '/').cmp(std.bytes.count_byte(b, '/')).then(a.cmp(b)) }
+    all.truncate(MOST_LANDMARKS)
+    all
+}
+
+/// The declarations called `name`, each with what keeps it in use, and how many there are.
+pub fn DeadRun.about(r: DeadRun, name: str) -> (Vec<ir.About>, u64) needs { ir.ProjectSource, std.tasks.Tasks } { provide { parsers.own.Unheard } { r.found.about(name) } }
+
+/// What each of `names` comes to that somebody has given for an entry of the list, and the ids of all entries that `names` are about, or something in these.
+pub fn DeadRun.meant(r: DeadRun, names: [str]) -> Vec<dead.Meaning> { r.found.meant(names) }
+pub fn DeadRun.ids_about(r: DeadRun, names: [str]) -> Set<str> { r.found.ids_about(names) }
+
+/// What somebody wants to see of the dead code of a project.
+@derive(std.Json)
+pub struct DeadQuestion {
+    pub confidence: Option<ir.Confidence> = Option<ir.Confidence>.None,
+    pub owner: Option<str> = Option<str>.None,
+    /// It is in a file whose path begins with one of these. Without any, it can be anywhere.
+    pub path_prefix: Vec<str> = [],
+    /// It waits for one of these. Without any, it can wait for anything, or for nothing.
+    pub waits_for: Vec<ir.WaitsFor> = [],
+    /// What has to be in a name, in a path or in an id.
+    pub search: Option<str> = Option<str>.None,
+    /// Only these ids, such as what is new ([[compare_dead]]).
+    pub among: Option<Vec<str>> = Option<Vec<str>>.None,
+    /// The places that make some of it uncertain, one page at a time, and not the entries themselves.
+    pub doubts: bool = false,
+    /// Only these places, such as those that are new.
+    pub asked: Option<Vec<str>> = Option<Vec<str>>.None,
+    pub limit: u64 = 25,
+    pub cursor: Option<str> = Option<str>.None,
+}
+
+pub fn is_wanted(d: ir.DeadCode, q: DeadQuestion) -> bool {
+    if q.confidence is .Some(c) && d.confidence != c { return false }
+    if q.owner.is_some() && d.owner != q.owner { return false }
+    if q.among is .Some(ids) && !ids.contains(d.id) { return false }
+    if q.waits_for.len() > 0 && !(d.waits_for is .Some(w) && q.waits_for.contains(w)) { return false }
+    if q.path_prefix.len() > 0 && !d.places.view_of().any({ p => q.path_prefix.view_of().any({ x => p.path.starts_with(x) }) }) { return false }
+    if q.search is .Some(text) { return d.id.contains(text) || d.name.contains(text) || d.also_called.view_of().any({ x => x.contains(text) }) || d.places.view_of().any({ p => p.path.contains(text) }) }
+    true
+}
+
+/// How many places, ids of doubts and ids of others a row has at most. All of them are counted.
+priv const ROW_LISTS: u64 = 3
+
+/// How many doubts a report lists when nobody asks for more.
+priv const TOP_DOUBTS: u64 = 10
+
+/// The doubts that `q` asks for: all of them, or, when it asks for a part of the entries, those that hold back one of `rows`.
+priv fn wanted_doubts(scan: ir.DeadCodeScan, rows: [u64], q: DeadQuestion) -> Vec<ir.CodeDoubt> {
+    let held: Set<str> = Set.new()
+    for i in rows { for x in scan.all[i].doubts { let _ = held.insert(x.clone()) } }
+    let is_part: bool = q.confidence.is_some() || q.owner.is_some() || q.path_prefix.len() > 0 || q.waits_for.len() > 0 || q.search.is_some()
+    let asked: Set<str> = Set.new()
+    if q.asked is .Some(ids) { for x in ids { let _ = asked.insert(x.clone()) } }
+    [ir.CodeDoubt { path: plain_text(x.path), text: cut(plain_text(x.text), MAX_DOUBT), ..x.clone() } for x in scan.doubts if (!is_part || held.contains(x.id)) && (q.asked.is_none() || asked.contains(x.id))]
+}
+
+/// A row for `d`. What comes from the sources is cut: a name or a line can be as long as somebody made it.
+pub fn dead_row(d: ir.DeadCode, lists: u64, names: Map<str, str>) -> ir.DeadCodeRow {
+    ir.DeadCodeRow {
+        id: d.id.clone(),
+        kind: d.kind,
+        name: cut(plain_text(d.name), MAX_VALUE),
+        also_called: [cut(plain_text(x), MAX_VALUE) for x in first(d.also_called, lists)],
+        state: d.state,
+        confidence: d.confidence,
+        by_name: d.by_name,
+        clear: d.clear,
+        places: d.places.view_of()[0..std.num.min(lists, d.places.len())].to_vec(),
+        places_total: d.places.len(),
+        declared_line: d.declared_line,
+        previews: d.previews.view_of()[0..std.num.min(lists, d.previews.len())].to_vec(),
+        previews_total: d.previews.len(),
+        lines: d.lines,
+        reason: cut(plain_text(d.reason), MAX_TEXT),
+        check: if d.check.is_empty() { .None } else { .Some(cut(plain_text(d.check), MAX_TEXT)) },
+        waits_for: d.waits_for,
+        doubts: first(d.doubts, lists),
+        doubts_total: d.doubts_total,
+        needs: [ir.Needed { id: x.clone(), name: cut(plain_text(names.get_cloned(x) ?? ""), MAX_VALUE) } for x in first(d.needs, lists)],
+        needs_total: d.needs.len(),
+        removable: d.removable,
+        settled_by: first(d.settled_by, lists),
+        settled_by_total: d.settled_by.len(),
+        agreed: if d.agreed is .Some(why) { .Some(cut(plain_text(why), MAX_TEXT)) } else { .None },
+        owner: d.owner.clone(),
+    }
+}
+
+/// `text` from the code, which is only shown: without letters that change the direction or the color of what is around them, or that nobody
+/// sees, and without orders to the log of a build server. Names and paths in Swift can have any of them, and so could tell somebody who reads them something that is not so.
+pub fn plain_text(text: str) -> str {
+    let odd: bool = std.bytes.of_str(text).view_of().any({ b => b < ' ' || b >= 0x7f || b == '#' })
+    if !odd { return text.clone() }
+    let out = ""
+    let last: u32 = 0
+    for c in text.chars() {
+        let n: u32 = c
+        let hidden: bool = n < 0x20 || (n >= 0x7f && n < 0xa0) || (n >= 0x200b && n <= 0x200f) || (n >= 0x2028 && n <= 0x202e) || (n >= 0x2060 && n <= 0x206f) || n == 0xfeff || (n >= 0xfff9 && n <= 0xfffb) || (n >= 0xe0000 && n <= 0xe0fff)
+        if hidden {
+            out.push(if n is 9 | 10 | 13 { " " } else { "?" })
+        } else if last == 0x23 && (n == 0x5b || n < 0x80 && std.text.is_ascii_alpha(n.to_u8())) && out.ends_with("##") || n == 0x5b && last == 0x23 {
+            // `##[group]`, `##vso[...]` and `##teamcity[...]` are such orders.
+            out.push(" ")
+            out.push_scalar(n)
+        } else {
+            out.push_scalar(n)
+        }
+        last = n
+    }
+    out
+}
+
+/// One page of `r`, whose project the user calls `root`. A cursor is good for the same question about the same code.
+pub fn dead_report(r: DeadRun, root: str, q: DeadQuestion, tool_version: str) -> ir.DeadCodeReport fails { QueryError } {
+    let scan = r.scan
+    let whole = hex_of(std.hash.blake3("${std.json.encode(DeadQuestion { limit: 0, cursor: .None, ..q.clone() })} ${std.text.join([d.id.clone() for d in scan.all], " ")}"))
+    let key = whole[0..8].clone()
+    let from = first_row(q.cursor, key)?
+    let matching = [i for i in 0..scan.all.len() if is_wanted(scan.all[i], q)]
+    let doubts = wanted_doubts(scan, matching, q)
+    let doubts_total = doubts.len()
+    let count = if q.doubts { doubts_total } else { matching.len() }
+    let end = std.num.min(std.u64.saturating_add(from, q.limit), count)
+    let names: Map<str, str> = Map.new()
+    for d in scan.all { names.insert(d.id.clone(), d.name.clone()) }
+    let rows = if from < end && !q.doubts { [dead_row(scan.all[i], ROW_LISTS, names) for i in matching.view_of()[from..end]] } else { [] }
+    let shown = if q.doubts { doubts.view_of()[std.num.min(from, end)..end].to_vec() } else { doubts.view_of()[0..std.num.min(TOP_DOUBTS, doubts_total)].to_vec() }
+    ir.DeadCodeReport {
+        schema_version: ir.SCHEMA_VERSION,
+        tool_version: tool_version.clone(),
+        root_path: root.clone(),
+        complete: r.complete,
+        warnings: r.warnings.clone(),
+        inputs: ir.DeadInputs {
+            sdk: scan.sdk.clone(),
+            read_files: scan.read_files,
+            skipped_files: scan.skipped_files,
+            foreign_files: scan.foreign_files,
+            missing_libraries: how_many(scan, .MissingLibrary),
+            missing_sources: how_many(scan, .MissingSource),
+            settled: r.settled,
+        },
+        totals: scan.totals(),
+        rows_total: matching.len(),
+        next_cursor: if from < end && end < count { .Some("$end.$key") } else { .None },
+        doubts_total,
+        gate: .None,
+        patch: .None,
+        verification: .None,
+        about: .None,
+        rows,
+        doubts: shown,
+    }
+}
+
+priv fn how_many(scan: ir.DeadCodeScan, kind: ir.DoubtKind) -> u64 {
+    let n: u64 = 0
+    for x in scan.doubts { if x.kind == kind { n += 1 } }
+    n
+}
+
+/// How much of the line that makes a doubt a report shows. Who reads it looks at the place itself.
+priv const MAX_DOUBT: u64 = 120
+
+/// How many new ones a gate lists.
+priv const TOP_NEW: u64 = 50
+
+/// What comes of comparing two states of a project.
+pub struct Compared {
+    pub gate: ir.DeadGate,
+    /// All that is new and counts, and the ids of all doubts that are new. The gate has the first of them.
+    pub new: Vec<ir.NewDeadCode>,
+    pub doubts: Vec<str>,
+    /// The names of what is new as well, and less certain than was asked for only because a source is missing. And what is said about the first such source.
+    pub held: Vec<str>,
+    pub held_by: str,
+}
+
+/// Why a gate for what is certain cannot pass, or nothing: something is new that nobody here uses, and only a source that is missing could.
+pub fn Compared.cannot_say(c: Compared) -> Option<str> {
+    if c.new.len() > 0 || c.held.is_empty() { return .None }
+    let (more, one) = (c.held.len() - 1, c.held.len() == 1)
+    .Some("${c.held[0]}${if more > 0 { " and $more more" } else { "" }} ${if one { "is" } else { "are" }} new, nothing here uses ${if one { "it" } else { "them" }}, and only a source that is missing could: ${c.held_by}. Fetch or make that on both sides, or ask for medium")
+}
+
+/// What is dead in `head` and was not so in `base`, the same project before a change, as far as `q` asks for it: what has at
+/// least the confidence `sure`, and what there is besides.
+pub fn compare_dead(head: DeadRun, base: DeadRun, base_path: str, sure: ir.Confidence, q: DeadQuestion) -> Compared {
+    // What tests lead to is in use for them, however many steps there are in between.
+    let (tested, tested_before) = (head.found.led_by_tests(), base.found.led_by_tests())
+    let known = known_before(head, base, base.found.names(), tested_before)
+    let waiting = head.found.held_by_sources()
+    let (used, used_before) = (used_names(head, tested), used_names(base, tested_before))
+    let (homes, kept) = (base.found.homes(), base.found.kept())
+    let wide = DeadQuestion { confidence: .None, among: .None, ..q.clone() }
+    let new: Vec<ir.NewDeadCode> = []
+    let others: Vec<ir.NewDeadCode> = []
+    let (held, held_by): (Vec<str>, str) = ([], "")
+    for i in 0..head.scan.all.len() {
+        let d = head.scan.all[i]
+        if known[i] || tested.contains(d.id) || !is_wanted(d, wide) { continue }
+        // One that was used before is this one when it was in the same file, or when there are fewer of that name now. Otherwise it only has the name of that.
+        let (many, was) = (used.get_cloned(d.name) ?? 0, used_before.get_cloned(d.name) ?? 0)
+        let is_back: bool = was > many || was > 0 && d.places.view_of().any({ p => homes.contains("${d.name}\n${p.path}") })
+        let was_kept: bool = is_back && (kept.contains(d.name) || d.places.view_of().any({ p => kept.contains("${d.name}\n${p.path}") }))
+        let found = ir.NewDeadCode { id: d.id.clone(), name: cut(plain_text(d.name), MAX_VALUE), cause: if was_kept { .KeptBefore } else if is_back { .UnusedSince } else { .Added }, place: d.places.get_cloned(0) }
+        if !(d.confidence == .High || (sure != .High && d.confidence == .Medium) || sure == .Low) {
+            if waiting.contains(d.id) {
+                if held.is_empty() { held_by = [lost_text(x) for x in head.scan.doubts if d.doubts.contains(x.id)].get_cloned(0) ?? "" }
+                held.push(found.name.clone())
+            }
+            others.push(found)
+            continue
+        }
+        if q.confidence is .Some(c) && d.confidence != c { continue }
+        new.push(found)
+    }
+    let doubts = [x.id.clone() for x in head.scan.doubts if head.found.is_new_question(x.id, base.found)]
+    let gate = ir.DeadGate {
+        baseline_path: base_path.clone(),
+        level: sure,
+        failed: new.len() > 0,
+        new_total: new.len(),
+        new: new.view_of()[0..std.num.min(TOP_NEW, new.len())].to_vec(),
+        less_certain_total: others.len(),
+        less_certain: others.view_of()[0..std.num.min(TOP_NEW, others.len())].to_vec(),
+        new_doubts_total: doubts.len(),
+        new_doubts: first(doubts, TOP_NEW),
+    }
+    Compared { gate, new, doubts, held, held_by }
+}
+
+/// How many things of each full name something in `r` uses, and be it only a test. `tested` is what tests lead to there.
+priv fn used_names(r: DeadRun, tested: Set<str>) -> Map<str, u64> {
+    let out = r.found.names()
+    let idle = [d.name.clone() for d in r.scan.all if !tested.contains(d.id)]
+    idle.append_move([name.clone() for (name, _) in r.found.within_dead()])
+    for name in idle {
+        let i = out.index_of(name) ?? continue
+        out.with_value_mut(i) { mut n => n = std.u64.saturating_sub(n, 1) }
+    }
+    out
+}
+
+/// In how many ways an entry is known again.
+priv const WAYS: u64 = 7
+
+/// What `d` is known by in one of the ways: its id, its name in its file, its name, and for one with another name or in another type its text.
+/// A line or two say too little for that, unless the last part of the name is the same, or the file: `openBanner(_:)` there is
+/// `openBanner(_:now:)` now, and `bannerLimit` is `bannerMaximum`.
+priv fn mark_of(d: ir.DeadCode, way: u64) -> Option<str> {
+    let is_file: bool = d.kind is .InterfaceFile | .SourceFile
+    match way {
+        0 => .Some(d.id.clone()),
+        1 => .Some("${d.name}\n${if d.places.is_empty() { "" } else { d.places[0].path }}"),
+        2 => .Some(d.name.clone()),
+        3 => if d.fingerprint.is_empty() { .None } else { .Some("${d.fingerprint} ${ir.wire_name(d.kind)} ${if is_file { base_name(d.name) } else { dead.plain_name(d.name) }}") },
+        4 => if is_file || d.places.is_empty() { .None } else { .Some("${d.places[0].path}\n${ir.wire_name(d.kind)} ${first_part(d.name)}") },
+        5 => if d.fingerprint.is_empty() || d.places.is_empty() { .None } else { .Some("${d.places[0].path}\n${d.fingerprint} ${ir.wire_name(d.kind)}") },
+        _ => if d.fingerprint.is_empty() || d.lines < 3 && !is_file { .None } else { .Some("${d.fingerprint} ${ir.wire_name(d.kind)}") },
+    }
+}
+
+/// All of `name` but its labels: `Shop.open` of `Shop.open(_:now:)`, and `-[LGShop open` of `-[LGShop open:now:]`.
+priv fn first_part(name: str) -> str { name[0..std.num.min(name.find(if name.ends_with("]") { ":" } else { "(" }) ?? name.len(), if name.ends_with("]") { name.len() - 1 } else { name.len() })].clone() }
+
+/// Which entries of `head` were dead in `base` already. One of `base` stands for one of `head`, or something new could hide behind what is dead
+/// for long, and by its text only when it is not there anymore. `before` is how many of each name `base` has, and `tested` what tests led to there.
+priv fn known_before(head: DeadRun, base: DeadRun, before: Map<str, u64>, tested: Set<str>) -> Vec<bool> {
+    let out: Vec<bool> = [false for _ in head.scan.all]
+    let now = head.found.names()
+    let homes = head.found.homes()
+    // What only tests used is news once nothing does.
+    let left: Vec<u64> = [i for i in 0..base.scan.all.len() if !tested.contains(base.scan.all[i].id)]
+    for way in 0..WAYS {
+        if left.is_empty() { break }
+        let by_mark: Map<str, Vec<u64>> = Map.new()
+        for i in left {
+            let d = base.scan.all[i]
+            // One that is still where it was does not stand for another one with its name.
+            if way == 2 && !d.places.is_empty() && homes.contains("${d.name}\n${d.places[0].path}") { continue }
+            if way > 2 && (now.get_cloned(d.name) ?? 0) >= (before.get_cloned(d.name) ?? 1) { continue }
+            if mark_of(d, way) is .Some(m) { by_mark.push_entry(m, i) }
+        }
+        let met: Set<u64> = Set.new()
+        for k in 0..head.scan.all.len() {
+            if out[k] { continue }
+            let at = by_mark.index_of(mark_of(head.scan.all[k], way) ?? continue) ?? continue
+            let one: Option<u64> = .None
+            by_mark.with_value_mut(at) { mut all => one = (try all.pop()).ok() }
+            if one is .Some(i) {
+                let _ = met.insert(i)
+                out[k] = true
+            }
+        }
+        left.retain { i => !met.contains(i) }
+    }
+    // What was in something dead has been dead as long as that, and is an entry of its own once the rest is in use.
+    let inner: Map<str, u64> = Map.new()
+    for (name, _) in base.found.within_dead() { let i = inner.ensure(name.clone(), 0) ; inner.with_value_mut(i) { mut n => n += 1 } }
+    for k in 0..head.scan.all.len() {
+        if out[k] || (inner.get_cloned(head.scan.all[k].name) ?? 0) == 0 { continue }
+        let i = inner.ensure(head.scan.all[k].name.clone(), 0)
+        inner.with_value_mut(i) { mut n => n -= 1 }
+        out[k] = true
+    }
+    out
+}
+
+/// Something that `one` misses and `other` has.
+priv fn lacking_alone(one: DeadRun, other: DeadRun) -> Option<str> {
+    if one.found.lacks(other.found, [u.path.clone() for u in other.input.build.unlisted]) is .Some(x) { return .Some(x) }
+    // Nobody lists what is in a library, or in a folder of pods that git ignores.
+    for (kind, x) in one.found.missing { if kind == .MissingLibrary && !other.found.missing.view_of().any({ m => m.1 == x }) && asks_for_library(other.input, x) { return .Some(x.clone()) } }
+    .None
+}
+
+/// Whether the project of `p`, which does not miss the library `x`, asks for it as well: it is linked with it, or has the folder in which it is.
+priv fn asks_for_library(p: dead.Input, x: str) -> bool {
+    p.build.linked.view_of().any({ w => w.path == x }) || p.foreign.view_of().any({ f => parsers.tree.is_in(x, f) || base_name(f) == "Pods" && parsers.tree.is_in(x, "Pods") })
+}
+
+/// The files with settings that `r` misses. They can use nothing of its code.
+priv fn settings_missed(r: DeadRun) -> Vec<str> { [m.path.clone() for m in r.input.missing if m.is_idle] }
+
+/// The libraries that came with a change and that nobody has fetched: `head` uses them, and `base` never heard of them. What is certain is so without them,
+/// since no library can use it. The rest is as uncertain as they make it. The same holds for a file with settings, which nobody has made for this checkout.
+pub fn new_and_unseen(head: DeadRun, base: DeadRun) -> Vec<str> {
+    let settings = settings_missed(head)
+    [x.path.clone() for x in head.scan.doubts if (x.kind == .MissingLibrary || settings.contains(x.path)) && !base.found.has(x.kind, x.path) && !base.scan.doubts.view_of().any({ y => y.path == x.path })]
+}
+
+/// Whether `r` misses a source, also one that somebody has answered for.
+priv fn misses_source(r: DeadRun) -> bool {
+    let settings = settings_missed(r)
+    r.found.undeclared.len() > 0 || r.found.missing.view_of().any({ m => m.0 == .MissingSource && !settings.contains(m.1) })
+}
+
+/// A source that only `base` misses, with how anybody knows, although `head` does not have it: this change has ended the need for it. There is nothing to fetch then, and what
+/// that source used looks dead for long.
+pub fn no_longer_missed(head: DeadRun, base: DeadRun) -> Option<str> {
+    let settings = settings_missed(base)
+    if misses_source(head) { .None } else { [lost_text(x) for x in base.scan.doubts if x.kind == .MissingSource && !settings.contains(x.path)].get_cloned(0) }
+}
+
+/// Why nobody should compare `head` with `base`, or nothing: one of them had something to go by that the other one had not. A job that compares
+/// all the same would pass.
+pub fn cannot_compare(head: DeadRun, base: DeadRun) -> Option<str> {
+    if base.found.read == 0 { return .Some("there is no code in the baseline that could be looked at") }
+    if head.found.read == 0 { return .Some("there is no code in the project that could be looked at") }
+    if base.input.unread != head.input.unread { return .Some("a part of ${if base.input.unread { "the baseline" } else { "the project" }} could not be read, and what it uses would look new or would be missed: ${reason_unread(if base.input.unread { base } else { head })}") }
+    if base.input.blind != head.input.blind && (base.input.blind.is_empty() || head.input.blind.is_empty()) { return .Some("only one of them says what the app is made of. ${base.input.blind}${head.input.blind}") }
+    if lacking_alone(base, head) is .Some(x) { return .Some("$x is missing in the baseline, and only there. Fetch or make it there too, so that both can be judged alike. For a change that adds it, there is nothing to compare with") }
+    if lacking_alone(head, base) is .Some(x) { return .Some("$x is missing now, and it is in the baseline. Fetch or make it, so that both can be judged alike") }
+    // When both miss a source, one more can be the same one: a tool writes many types into a file, and only the code that uses them speaks of these. It makes more look dead, and
+    // never less, so nothing passes because of it.
+    let settings = settings_missed(head)
+    let lost = [x.path.clone() for x in head.scan.doubts if x.kind == .MissingSource && !settings.contains(x.path)]
+    if lost.len() > 0 && !misses_source(base) { return .Some("${lost[0]} is missing now, and no source was missing in the baseline. Fetch or make it first, so that both can be judged alike") }
+    if base.complete && !head.complete {
+        let unseen = new_and_unseen(head, base)
+        let gone = [x.path.clone() for x in head.scan.doubts if x.kind is .MissingSource | .MissingLibrary && !unseen.contains(x.path)]
+        if gone.len() > 0 || unseen.is_empty() { return .Some("${gone.get_cloned(0) ?? "a part of the project"} is missing now, and nothing was in the baseline. Fetch it first, so that both can be judged alike") }
+    }
+    // The first library in git, or the last one, is a change like any other: neither side asks for something that it does not have.
+    if head.scan.sdk != base.scan.sdk { .Some("both were scanned with another SDK") } else { .None }
+}
+
+/// What tells the code of the project of `r` from that of another one. Xcode and other tools leave files of their own beside it, which a new checkout does not have.
+pub fn DeadRun.print_of_code(r: DeadRun) -> str needs { ir.ProjectSource, std.tasks.Tasks } {
+    let prints = std.tasks.par_map_dynamic([f.clone() for f in r.input.files if is_code(f)], 16) { path => "$path ${hex_of(std.hash.blake3(project_text(path) ?? ""))}" }
+    hex_of(std.hash.blake3(std.text.join(prints, "\n")))
+}
+
+/// What a run says about the first part of its project that it could not read.
+priv fn reason_unread(r: DeadRun) -> str { [w.message.clone() for w in r.warnings if w.code == ir.W_PROJECT_PARTIAL && (w.message.contains("could not be read") || w.message.contains("one scan covers"))].get_cloned(0) ?? "some of it is not readable" }
+
+/// What has to change in a project so that some of its dead code is gone.
+@derive(Eq, Show)
+pub struct Burial {
+    /// By path. An Xcode project that has one of the files by its name is among them.
+    pub edits: Vec<dead.Edit>,
+    /// The ids of what goes: what was asked for, and `along`.
+    pub goes: Vec<str>,
+    /// The ids of what stays although it was asked for, each with the reason.
+    pub stays: Vec<(str, str)>,
+    /// The ids of what goes although nobody asked for it, each with the reason.
+    pub along: Vec<(str, str)>,
+    /// The previews among these, each with something in use that it shows as well, or nothing.
+    pub previews: Vec<(str, str)>,
+    /// The files that declare nothing anymore and stay all the same, by path, each with the reason.
+    pub emptied: Vec<(str, str)> = [],
+    /// Names that are nowhere in the project once all of this is gone, and those among them that a library or iOS has as well.
+    pub names: Vec<str>,
+    pub shared_names: Vec<str> = [],
+}
+
+/// What the Xcode projects say that the scan did not understand. One that cannot be opened is no text.
+priv fn unread_projects(p: dead.Input) -> Vec<Vec<u8>> needs { ir.ProjectSource } {
+    let out: Vec<Vec<u8>> = []
+    for x in p.build.partial {
+        if !x.path.contains(".xcodeproj/") { continue }
+        let data = std.bytes.Bytes.new()
+        out.push(if (try ir.ProjectSource.read(x.path, MAX_REWRITE, mut data)).is_ok() { data.into_vec() } else { [0] })
+    }
+    out
+}
+
+/// Works out what has to change so that what the ids `wanted` stand for is gone. Nothing is written.
+pub fn DeadRun.bury(r: DeadRun, wanted: [str]) -> Burial needs { ir.ProjectSource, std.tasks.Tasks } { provide { parsers.own.Unheard } { bury_these(r, wanted) } }
+
+priv fn bury_these(r: DeadRun, wanted: [str]) -> Burial needs { ir.ProjectSource, std.tasks.Tasks } {
+    // Files that an Xcode project has in a way that only Xcode should change. They stay, and what is dead in them goes all the same.
+    let keep: Vec<str> = []
+    let unread = unread_projects(r.input)
+    loop {
+        let plan = r.found.plan(r.input, wanted, keep)
+        let edits: Vec<dead.Edit> = []
+        let lists: Map<str, Vec<str>> = Map.new()
+        for e in plan.edits {
+            if !e.goes { continue }
+            if r.input.tree.index_of(e.path) is .Some(file) { for place in r.input.build.lists_of(file) { lists.push_entry(place.clone(), e.path.clone()) } }
+        }
+        // A project that nobody here understands can have a file by its name as well.
+        let tangled = [e.path.clone() for e in plan.edits if e.goes && unread.view_of().any({ x => parsers.xcode.may_have(x, base_name(e.path)) })]
+        for i in 0..lists.len() {
+            let place = lists.keys_view()[i].clone()
+            let files = lists.values_view()[i].clone()
+            let before = project_text(place) ?? ""
+            let outside = parsers.tree.is_outside(place)
+            if !outside && parsers.xcode.without(place, before, r.input.tree, files) is .Some(left) {
+                edits.push(dead.edit_between(place, std.bytes.of_str(before), std.bytes.of_str(left.0)))
+                continue
+            }
+            // Which of them it is, or all when they are only a trouble together.
+            let odd = [f.clone() for f in files if outside || parsers.xcode.without(place, before, r.input.tree, [f.clone()]).is_none()]
+            tangled.append_cloned(if odd.is_empty() { files } else { odd })
+        }
+        if tangled.is_empty() {
+            edits.append_cloned(plan.edits)
+            edits.sort_by { a, b => a.path.cmp(b.path) }
+            let (names, shared_names) = r.found.vanished(edits, plan.goes)
+            return Burial { edits, goes: plan.goes, stays: plan.stays, along: plan.along, previews: plan.previews, emptied: plan.emptied, names, shared_names }
+        }
+        keep.append_move(tangled)
+    }
+}

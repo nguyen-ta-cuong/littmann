@@ -1,0 +1,202 @@
+/// `Info.plist` lookups in both formats it ships in, binary `bplist00` and XML. A
+/// lookup reads only the top-level dictionary, so nested or cyclic values cost nothing.
+namespace parsers.plist
+
+/// Why a property list cannot be read.
+@derive(Eq, Show, Copy)
+pub enum Error { Malformed, NotADictionary }
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Malformed => "not a well-formed property list",
+        .NotADictionary => "the property list is not a dictionary",
+    }
+}
+
+priv const MAGIC: [u8; 8] = b"bplist00"
+priv const TRAILER_LEN: u64 = 32
+
+/// The string each of `keys` maps to in the top-level dictionary, in order. A key that is missing
+/// or maps to something other than a string answers `.None`.
+pub fn strings(data: [u8], keys: [str]) -> Vec<Option<str>> fails { Error } {
+    if data.len() >= MAGIC.len() && data[0..MAGIC.len()].eq(MAGIC) {
+        binary_strings(data, keys)?
+    } else {
+        xml_strings(data, keys)?
+    }
+}
+
+/// An open `bplist00`: its object table, checked to lie inside the file.
+@derive(Copy)
+priv struct Binary {
+    data: [u8],
+    table_at: u64,
+    offset_bytes: u64,
+    ref_bytes: u64,
+    count: u64,
+}
+
+/// The big-endian integer of `width` bytes (1 to 8) at `at`.
+priv fn uint_at(data: [u8], at: u64, width: u64) -> u64 fails { Error } {
+    if width == 0 || width > 8 || at > data.len() || width > data.len() - at { fail .Malformed }
+    let v: u64 = 0
+    for i in 0..width { v = (v << 8) | data[at + i].to_u64() }
+    v
+}
+
+priv fn open_binary(data: [u8]) -> (Binary, u64) fails { Error } {
+    if data.len() < MAGIC.len() + TRAILER_LEN { fail .Malformed }
+    let body = data.len() - TRAILER_LEN
+    let offset_bytes = data[body + 6].to_u64()
+    let ref_bytes = data[body + 7].to_u64()
+    let count = uint_at(data, body + 8, 8)?
+    let top = uint_at(data, body + 16, 8)?
+    let table_at = uint_at(data, body + 24, 8)?
+    if offset_bytes == 0 || offset_bytes > 8 || ref_bytes == 0 || ref_bytes > 8 { fail .Malformed }
+    if table_at > body || count > (body - table_at) / offset_bytes || top >= count { fail .Malformed }
+    (Binary { data: data[0..body], table_at, offset_bytes, ref_bytes, count }, top)
+}
+
+/// Where object `id` starts.
+priv fn object_at(b: Binary, id: u64) -> u64 fails { Error } {
+    if id >= b.count { fail .Malformed }
+    let at = uint_at(b.data, b.table_at + id * b.offset_bytes, b.offset_bytes)?
+    if at < MAGIC.len() || at >= b.data.len() { fail .Malformed }
+    at
+}
+
+/// The count in the marker at `at`, and where the object's content starts.
+priv fn count_at(b: Binary, at: u64) -> (u64, u64) fails { Error } {
+    let low = (b.data[at] & 0x0f).to_u64()
+    if low != 15 { return (low, at + 1) }
+    let marker = uint_at(b.data, at + 1, 1)?
+    if marker >> 4 != 1 || (marker & 15) > 3 { fail .Malformed }
+    let one: u64 = 1
+    let width = one << (marker & 15)
+    (uint_at(b.data, at + 2, width)?, at + 2 + width)
+}
+
+/// Object `id` as text, or `.None` when it is not a string.
+priv fn string_at(b: Binary, id: u64) -> Option<str> fails { Error } {
+    let at = object_at(b, id)?
+    let kind = b.data[at] >> 4
+    if kind != 5 && kind != 6 { return .None }
+    let (n, from) = count_at(b, at)?
+    if from > b.data.len() { fail .Malformed }
+    let room = b.data.len() - from
+    if kind == 5 {
+        if n > room { fail .Malformed }
+        return .Some(std.text.from_utf8_lossy(b.data[from..from + n]))
+    }
+    if n > room / 2 { fail .Malformed }
+    let units: Vec<u16> = Vec.with_capacity(n)
+    for i in 0..n { units.push(std.bytes.load_u16_be(b.data, from + 2 * i)) }
+    .Some(std.utf16.utf16_to_utf8_lossy(units))
+}
+
+/// Hands every string in the binary property list `data` to `body`, but for those of more than `longest` bytes. Of a damaged
+/// one, that is what can be read. Scenes and other archives of Apple's frameworks are such lists.
+@inline
+pub fn each_text(data: [u8], longest: u64, body: str -> ()) {
+    let (b, _) = (try open_binary(data)).ok() ?? (return)
+    for id in 0..b.count {
+        // Many of them can lead to one long string, and copying that each time would never end.
+        let n = (try length_at(b, id)).ok() ?? 0
+        if n > 0 && n <= longest && (try string_at(b, id)).ok() is .Some(.Some(text)) { body(text) }
+    }
+}
+
+/// How long the string `id` is, or 0 when that is something else.
+priv fn length_at(b: Binary, id: u64) -> u64 fails { Error } {
+    let at = object_at(b, id)?
+    if !(b.data[at] >> 4 is 5 | 6) { return 0 }
+    count_at(b, at)?.0
+}
+
+priv fn binary_strings(data: [u8], keys: [str]) -> Vec<Option<str>> fails { Error } {
+    let (b, top) = open_binary(data)?
+    let at = object_at(b, top)?
+    if b.data[at] >> 4 != 0x0d { fail .NotADictionary }
+    let (n, refs) = count_at(b, at)?
+    if refs > b.data.len() || n > (b.data.len() - refs) / b.ref_bytes / 2 { fail .Malformed }
+    let out: Vec<Option<str>> = [.None for _ in keys]
+    for i in 0..n {
+        let .Some(key) = string_at(b, uint_at(b.data, refs + i * b.ref_bytes, b.ref_bytes)?)? else { fail .Malformed }
+        for k in 0..keys.len() {
+            if keys[k] == key {
+                out[k] = string_at(b, uint_at(b.data, refs + (n + i) * b.ref_bytes, b.ref_bytes)?)?
+            }
+        }
+    }
+    out
+}
+
+/// Walks `<plist><dict>`: elements opened directly inside the dictionary alternate between a
+/// `<key>` and its value, and anything deeper belongs to a value this reader skips.
+priv fn xml_strings(data: [u8], keys: [str]) -> Vec<Option<str>> fails { Error } {
+    let out: Vec<Option<str>> = [.None for _ in keys]
+    let s = xml.Scanner.new()
+    s.push(data)
+    s.finish()
+    let depth: u64 = 0
+    let in_dict: bool = false
+    let element = ""
+    let text = ""
+    let key: Option<str> = .None
+    // Every token takes at least one byte, so this many steps reach the end of any document.
+    for _ in 0..data.len() + 1 {
+        let token = match s.next() ?? (fail .Malformed) {
+            .Token { token } => token,
+            .NeedMore | .Eof => break,
+        }
+        match token.kind {
+            .StartTag => {
+                depth += 1
+                if depth == 1 && !token.named(s.buffer(), "plist") { fail .Malformed }
+                if depth == 2 {
+                    if !token.named(s.buffer(), "dict") { fail .NotADictionary }
+                    in_dict = true
+                }
+                if depth == 3 {
+                    element = std.text.from_utf8_lossy(token.local(s.buffer()))
+                    text = ""
+                }
+            },
+            .EmptyTag => {
+                if depth == 1 && !token.named(s.buffer(), "dict") { fail .NotADictionary }
+                if depth == 1 { in_dict = true }
+                if depth == 2 {
+                    if token.named(s.buffer(), "string") { assign(mut out, keys, key, "") }
+                    key = .None
+                }
+            },
+            .Text => if depth == 3 { text.push(xml.decode(token.content(s.buffer()))) },
+            .Cdata => if depth == 3 { text.push(std.text.from_utf8_lossy(token.content(s.buffer()))) },
+            .EndTag => {
+                if depth == 0 { fail .Malformed }
+                if depth == 3 {
+                    if element == "key" {
+                        key = .Some(text.clone())
+                    } else {
+                        if element == "string" { assign(mut out, keys, key, text) }
+                        key = .None
+                    }
+                }
+                depth -= 1
+            },
+            .Comment | .Pi | .Declaration => {},
+        }
+    }
+    if depth != 0 { fail .Malformed }
+    if !in_dict { fail .NotADictionary }
+    out
+}
+
+/// Records `value` for `key` when it is one of `keys`.
+priv fn assign(mut out: Vec<Option<str>>, keys: [str], key: Option<str>, value: str) {
+    let .Some(name) = key else { return }
+    for k in 0..keys.len() {
+        if keys[k] == name { out[k] = .Some(value.clone()) }
+    }
+}

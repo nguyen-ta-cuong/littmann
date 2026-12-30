@@ -1,0 +1,200 @@
+/// The app as a tree, and the map of it: areas that tell the truth, nothing on top of anything
+/// else, and a pointer that finds what was drawn.
+namespace viewer
+
+priv fn file(path: str, install_bytes: u64) -> ir.FileNode {
+    ir.FileNode { path: path.clone(), category: if path.ends_with(".car") { .AssetCatalog } else if path == "A" { .MainExecutable } else { .OtherResource }, install_bytes, download_bytes: .Some(install_bytes / 2), owner: .Some(if path.starts_with("P/") { "@p" } else { "@a" }) }
+}
+
+/// An analysis of the app `A.ipa` that holds `files` and nothing more is known about.
+priv fn app_of(files: [ir.FileNode]) -> ir.Analysis {
+    let total: u64 = 0
+    for f in files { total = std.u64.saturating_add(total, f.install_bytes) }
+    ir.Analysis {
+        mode: .Artifact,
+        artifact: .Some(ir.Artifact { name: "A.ipa", kind: .Ipa, bundle_id: .Some("com.acme.a"), version: .Some("1.2"), build: .Some("34"), min_os_version: .None, architectures: ["arm64"], download_bytes: .Some(total / 2), download_bytes_estimated: false, install_bytes: total }),
+        project: .None,
+        capabilities: ir.Capabilities { bundle_zip: .Ok, macho: .Ok, linkmap: .NotProvided, assets_car: .Ok, project_scan: .NotProvided, package_resolved: .NotProvided, ownership: .Ok },
+        min_dup_bytes: 1_024,
+        files: files.to_vec(),
+        binaries: [],
+        duplicates: [],
+        modules: [],
+        assets: [],
+        packages: [],
+        owners: [ir.OwnerTotal { owner: "@a", install_bytes: total, download_bytes: .None, reclaimable_install_bytes: 0, module_count: 0, file_count: 0 }, ir.OwnerTotal { owner: "@p", install_bytes: 0, download_bytes: .None, reclaimable_install_bytes: 0, module_count: 0, file_count: 0 }],
+        findings: [],
+        warnings: [],
+    }
+}
+
+/// `node` and what is below it, as `name bytes(children)`, the largest first.
+priv fn drawn(t: Tree, node: u32, by: SizeBy) -> str {
+    let n = t.nodes[node.to_u64()].clone()
+    let below = [drawn(t, c, by) for c in t.children(node, by)]
+    "${n.name} ${n.bytes(by)}${if below.len() > 0 { "(${std.text.join(below, ", ")})" } else { "" }}"
+}
+
+priv fn sample() -> Tree {
+    let a = app_of([file("A", 1_000), file("Assets.car", 400), file("P/B/x", 30), file("P/B/y", 50), file("P/z", 50), file("empty", 0)])
+    a.modules = [ir.Module { name: "Core", binary: "A", install_bytes: 700, symbols: 1, dead_stripped_bytes: 0, runs_at_load: false, package: .None, owner: .Some("@p") }, ir.Module { name: "UI", binary: "A", install_bytes: 200, symbols: 1, dead_stripped_bytes: 0, runs_at_load: false, package: .None, owner: .None }]
+    // The catalog tool counts more than the file is long.
+    a.assets = [ir.Asset { name: "hero", catalog: "Assets.car", asset_type: "Image", install_bytes: 390, renditions: 1, compression: "", source_paths: [], owner: .None }, ir.Asset { name: "icon", catalog: "Assets.car", asset_type: "Image", install_bytes: 90, renditions: 1, compression: "", source_paths: [], owner: .None }]
+    grow(a)
+}
+
+/// The node of the file or folder at `path`.
+priv fn node_at(t: Tree, path: str) -> Option<u32> {
+    for i in 0..t.nodes.len() {
+        if t.nodes[i].path == path && t.nodes[i].kind is .File | .Folder { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+/// What a finding about these files lights up: the assets, each with the file it is in, and the files.
+priv fn lit_by(sources: [str], bundles: [str]) -> str {
+    let a = app_of([file("A", 9_000), file("Assets.car", 9_000), file("K.bundle/Assets.car", 9_000), file("other.json", 400), file("tune.json", 500)])
+    // Nobody knows where the last one is from.
+    for (name, catalog, source) in [("map", "Assets.car", "map"), ("van", "Assets.car", "van"), ("van", "K.bundle/Assets.car", "van"), ("sky", "K.bundle/Assets.car", "")] {
+        a.assets.push(ir.Asset { source_paths: if source.is_empty() { [] } else { ["$source.imageset"] }, ..asset(name, catalog, 3_000) })
+    }
+    a.findings = [ir.Finding { source_paths: sources.to_vec(), bundle_paths: bundles.to_vec(), ..finding("f") }]
+    a.findings[0].rule = .OtherAppResource
+    let r = Report.of(a, []) ?? (return "damaged")
+    let t = r.tree
+    let lit = marked(r, t, 0)
+    let out = [if t.nodes[i].kind == .Asset { "${t.nodes[i].name} in ${t.nodes[i].path}" } else { t.nodes[i].path.clone() } for i in 0..t.nodes.len() if lit[i]]
+    out.sort()
+    std.text.join(out, ", ")
+}
+
+test "a finding lights up its pictures and its files, and a catalog only when nobody knows which pictures" {
+    assert lit_by(["van.imageset"], ["Assets.car", "K.bundle/Assets.car"]) == "van in Assets.car, van in K.bundle/Assets.car"
+    // One about pictures and files, as those that another app needs.
+    assert lit_by(["map.imageset", "van.imageset", "tune.json"], ["Assets.car", "K.bundle/Assets.car", "tune.json"]) == "map in Assets.car, tune.json, van in Assets.car, van in K.bundle/Assets.car"
+    // Everything in it, and what it has besides.
+    assert lit_by([], ["Assets.car"]) == "Assets.car, map in Assets.car, van in Assets.car" && lit_by(["gone.imageset"], ["tune.json"]) == "tune.json" && lit_by([], []) == ""
+}
+
+test "what can go of an app is what its findings say, from its parts to the whole" {
+    let a = app_of([file("A", 9_000), file("Assets.car", 9_000), file("P/a.ttf", 1_000), file("Q/a.ttf", 1_000), file("tune.json", 500)])
+    for (name, install_bytes) in [("Core", 6_000u64), ("UI", 2_000)] { a.modules.push(ir.Module { name: name.clone(), binary: "A", install_bytes, symbols: 1, dead_stripped_bytes: 0, runs_at_load: false, package: .None, owner: .None }) }
+    for (name, bytes) in [("map", 4_000u64), ("van", 3_000)] { a.assets.push(ir.Asset { source_paths: ["$name.imageset"], ..asset(name, "Assets.car", bytes) }) }
+    a.findings = [
+        ir.Finding { rule: .UnusedXcasset, reclaimable_install_bytes: 3_000, source_paths: ["van.imageset"], bundle_paths: ["Assets.car"], ..finding("f") },
+        ir.Finding { reclaimable_install_bytes: 1_000, bundle_paths: ["P/a.ttf", "Q/a.ttf"], ..finding("g") },
+        ir.Finding { rule: .ExcessiveLinkeditRatio, reclaimable_install_bytes: 160, bundle_paths: ["A"], ..finding("h") },
+        ir.Finding { rule: .SwiftReflectionBloat, reclaimable_install_bytes: 900, bundle_paths: ["A"], ..finding("i") },
+        ir.Finding { rule: .Redundant1xAsset, reclaimable_install_bytes: 40, source_paths: ["map.imageset/map.png"], bundle_paths: ["Assets.car"], ..finding("j") },
+    ]
+    let r = Report.of(a, []) ?? (return)
+    let told = ["${if r.tree.nodes[i].kind is .File | .Folder { r.tree.nodes[i].path } else { r.tree.nodes[i].name }} ${r.spare[i]}" for i in 0..r.spare.len() if r.spare[i] > 0]
+    told.sort()
+    // The symbol table is in no module, what is kept for `Mirror` in all of them, and of two copies each is as much too
+    // many as the other.
+    assert std.text.join(told, ", ") == " 5100, A 1060, Assets.car 3040, Core 600, Not in the LinkMap 260, P 500, P/a.ttf 500, Q 500, Q/a.ttf 500, UI 200, map 40, van 3000"
+    assert r.spare_share(0) > 0.24 && r.spare_share(0) < 0.25
+    // What a click on a part of it tells.
+    let about = ["${r.tree.nodes[i].name} ${findings_about(r, i.to_u32())}" for i in 0..r.tree.nodes.len() if r.tree.nodes[i].kind is .Asset | .Module | .Rest]
+    about.sort()
+    assert std.text.join(about, ", ") == "Core [3], Index [], Not in the LinkMap [2, 3], UI [3], map [4], van [0]"
+}
+
+test "folders hold the sum of what is in them, and files what is known to be inside" {
+    let t = sample()
+    assert drawn(t, 0, .Install) == "A.ipa 1530(A 1000(Core 700, UI 200, Not in the LinkMap 100), Assets.car 400(hero 390, icon 10), P 130(B 80(y 50, x 30), z 50), empty 0)"
+    assert drawn(t, 0, .Download) == "A.ipa 765(A 500(Core 350, UI 100, Not in the LinkMap 50), Assets.car 200(hero 195, icon 5), P 65(B 40(y 25, x 15), z 25), empty 0)"
+}
+
+test "every part knows its owner, its place and the way to it" {
+    let t = sample()
+    let owned = ["${n.name}${if n.owner == NOBODY { "" } else { " ${t.owners[n.owner.to_u64()]}" }}" for n in t.nodes if n.kind != .Folder]
+    owned.sort()
+    assert owned == ["A @a", "Assets.car @a", "Core @p", "Not in the LinkMap @a", "UI", "empty @a", "hero", "icon", "x @p", "y @p", "z @p"]
+    let .Some(b) = node_at(t, "P/B") else { assert false }
+    assert [t.nodes[i.to_u64()].name.clone() for i in t.way_to(b)] == ["A.ipa", "P", "B"]
+    assert t.nodes[t.typical(0, .Install).to_u64()].name == "Core" && node_at(t, "P/none").is_none()
+    assert grow(app_of([])).nodes.len() == 1
+}
+
+test "a path of thousands of folders costs no more than any other" {
+    let deep = std.text.join(["d" for _ in 0..20_000], "/")
+    let t = grow(app_of([file("$deep/x", 7), file("$deep/y", 5), file("a/b", 1)]))
+    assert t.nodes.len() < 100 && t.nodes[0].install_bytes == 13
+    // Both files are there, by their names.
+    assert ["${n.name} ${n.install_bytes}" for n in t.nodes if n.kind == .File] == ["x 7", "y 5", "b 1"]
+}
+
+/// Whether two rectangles share more than an edge.
+priv fn overlap(a: ui.Rect, b: ui.Rect) -> bool {
+    let slack: f32 = 0.01
+    a.x + slack < b.x + b.w && b.x + slack < a.x + a.w && a.y + slack < b.y + b.h && b.y + slack < a.y + a.h
+}
+
+priv fn inside(a: ui.Rect, b: ui.Rect) -> bool {
+    let slack: f32 = 0.01
+    a.x + slack >= b.x && a.y + slack >= b.y && a.x + a.w <= b.x + b.w + slack && a.y + a.h <= b.y + b.h + slack
+}
+
+priv fn area(r: ui.Rect) -> f64 { r.w.to_f64() * r.h.to_f64() }
+
+test "areas are as large as the sizes, fill the room, and never overlap" (seed: u64, mut t: std.Tape) {
+    let sizes = [1 + t.pick(10) * t.pick(1_000) * t.pick(100) for _ in 0..1 + t.pick(30)]
+    sizes.sort_unstable_by { a, b => b.cmp(a) }
+    let room = ui.Rect { x: t.pick(50).to_f32(), y: t.pick(50).to_f32(), w: 20.0 + t.pick(900).to_f32(), h: 20.0 + t.pick(700).to_f32() }
+    let floor = [0.0f64, 60.0][t.pick(2)]
+    let cut = squarify(sizes, room, floor)
+    let total: u64 = 0
+    for s in sizes { total += s }
+    let filled: f64 = if cut.rest is .Some(r) { area(r) } else { 0.0 }
+    for i in 0..cut.parts.len() {
+        let want = area(room) * sizes[i].to_f64() / total.to_f64()
+        assert (area(cut.parts[i]) - want).abs() <= want * 0.01 + 0.5 && inside(cut.parts[i], room)
+        filled += area(cut.parts[i])
+        for j in 0..i { assert !overlap(cut.parts[i], cut.parts[j]) }
+        if cut.rest is .Some(r) { assert !overlap(cut.parts[i], r) }
+    }
+    assert (filled - area(room)).abs() <= area(room) * 0.01 + 0.5
+    // Everything has a part, or is in the rest.
+    assert cut.parts.len() == sizes.len() || cut.rest.is_some()
+}
+
+test "things of one size are close to square" {
+    let cut = squarify([5u64 for _ in 0..24], ui.Rect { x: 0.0, y: 0.0, w: 600.0, h: 400.0 }, 0.0)
+    assert cut.parts.len() == 24 && cut.rest.is_none()
+    for p in cut.parts { assert p.w / p.h < 1.6 && p.h / p.w < 1.6 }
+}
+
+test "nothing is cut out of nothing" {
+    let room = ui.Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }
+    assert squarify([], room, 0.0).parts.len() == 0 && squarify([0, 0], room, 0.0).parts.len() == 0
+    assert squarify([5], ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 9.0 }, 0.0).parts.len() == 0
+    // Sizes that a crafted snapshot may hold.
+    assert squarify([std.u64.MAX, std.u64.MAX, 1], room, 60.0).parts.len() == 2
+}
+
+test "frames hold what is in them, and the pointer finds the innermost cell" {
+    let t = sample()
+    let room = ui.Rect { x: 0.0, y: 0.0, w: 640.0, h: 480.0 }
+    let cells = lay_out(t, 0, room, .Install)
+    let shown = [match c.kind { .Leaf => t.nodes[c.node.to_u64()].name.clone(), .Frame => "[${t.nodes[c.node.to_u64()].name}]", .More { count } => "+$count" } for c in cells]
+    assert shown == ["[A]", "Core", "UI", "Not in the LinkMap", "[Assets.car]", "hero", "icon", "[P]", "[B]", "y", "x", "z"]
+    for i in 0..cells.len() {
+        assert inside(cells[i].at, room)
+        let middle = cell_at(cells, cells[i].at.x + cells[i].at.w / 2.0, cells[i].at.y + cells[i].at.h / 2.0)
+        if cells[i].kind == .Leaf { assert middle is .Some(c) && c.node == cells[i].node }
+        if cells[i].kind == .Frame { assert cell_at(cells, cells[i].at.x + 3.0, cells[i].at.y + 3.0) is .Some(c) && c.node == cells[i].node }
+    }
+    assert cell_at(cells, -1.0, 5.0).is_none() && cell_at(cells, 640.0, 5.0).is_none()
+}
+
+test "what is too small to see is counted, and a folder full of it is one cell" {
+    let files: Vec<ir.FileNode> = [file("big", 900_000), file("mid/one", 60_000)]
+    for i in 0..500 { files.push(file("mid/s$i", 3)) }
+    for i in 0..500 { files.push(file("tiny/t$i", 10)) }
+    let t = grow(app_of(files))
+    let cells = lay_out(t, 0, ui.Rect { x: 0.0, y: 0.0, w: 900.0, h: 500.0 }, .Install)
+    let mores = [c for c in cells if c.kind is .More { .. }]
+    assert mores.len() == 1 && mores[0].kind == .More { count: 500 } && t.nodes[mores[0].node.to_u64()].path == "mid"
+    assert cells.any({ c => c.kind == .Leaf && t.nodes[c.node.to_u64()].path == "tiny" })
+}

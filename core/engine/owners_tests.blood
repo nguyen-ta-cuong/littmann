@@ -1,0 +1,277 @@
+/// LinkMaps against the app they describe, and who ends up owning which bytes.
+namespace engine
+
+/// An app of one executable, the LinkMap `map` and the owners file `owners`.
+priv fn linked_app(map: harness.LinkMap, main: harness.Macho, move owners: Option<Companion>) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    let files = [("A", main.bytes()), ("logo.png", harness.filler(1_000, 1)), ("Frameworks/Kit.framework/Kit", harness.Macho { seed: 5 }.bytes())]
+    let bytes = harness.ipa("A.app", files, harness.ZipStyle {})
+    provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } {
+        analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "A.ipa" }), linkmaps: [Companion { name: "/maps/m.txt", data: map.bytes() }], owners }, Options {})?
+    }
+}
+
+/// What the first warning with `code` says, or nothing.
+priv fn warned(a: ir.Analysis, code: str) -> str {
+    for w in a.warnings { if w.code == code { return w.message.clone() } }
+    ""
+}
+
+priv fn map_of(path: str) -> harness.LinkMap {
+    harness.LinkMap {
+        path: path.clone(),
+        objects: ["/b/A.build/Objects-normal/arm64/Home.o", "libLottie.a(P.o)", "/b/A.build/Objects-normal/arm64/Cart.o"],
+        symbols: [("__text", 1, 3_000, "_h"), ("__text", 2, 5_000, "_p"), ("__text", 3, 1_000, "_c"), ("__bss", 1, 99_999, "_z")],
+        dead: [(2, 700, "_gone")],
+    }
+}
+
+test "a LinkMap adds the modules of the binary it names" {
+    provide { std.tasks.PoolTasks } {
+        let a = linked_app(map_of("/b/A.app/A"), harness.Macho {}, .None)?
+        let shown = ["${m.name} in ${m.binary}: ${m.install_bytes} bytes, ${m.symbols} symbols, ${m.dead_stripped_bytes} dead" for m in a.modules]
+        assert shown == ["Lottie in A: 5000 bytes, 1 symbols, 700 dead", "A in A: 4000 bytes, 3 symbols, 0 dead"]
+        assert a.capabilities.linkmap == ir.Capability.Ok && a.owners.len() == 0
+    }
+}
+
+test "a LinkMap for something else is left out, and the warning says why" {
+    provide { std.tasks.PoolTasks } {
+        let stranger = linked_app(map_of("/b/Other.app/Other"), harness.Macho {}, .None)?
+        assert stranger.modules.len() == 0 && stranger.capabilities.linkmap == ir.Capability.Partial
+        assert warned(stranger, ir.W_LINKMAP_UNMATCHED) == "m.txt: describes Other, and the app has no such binary"
+        let wrong = map_of("/b/A.app/A")
+        wrong.arch = "x86_64"
+        assert warned(linked_app(wrong, harness.Macho {}, .None)?, ir.W_LINKMAP_ARCH_MISMATCH) == "m.txt: for x86_64, and A is arm64"
+        // The same app from another build: a section has another size.
+        let old = map_of("/b/A.app/A")
+        old.symbols.push(("__objc_methname", 1, 40, "literal string: x"))
+        let main = harness.Macho { sections: [("__objc_methname", 48)] }
+        assert warned(linked_app(old, main, .None)?, ir.W_LINKMAP_UNMATCHED) == "m.txt: from another build of A: __objc_methname is 40 bytes there and 48 in the app"
+    }
+}
+
+test "a LinkMap from another build is known by the size of its code, and a section by all its parts" {
+    provide { std.tasks.PoolTasks } {
+        // 9,000 bytes of code, in both.
+        let same = harness.Macho { sections: [("__text", 9_000), ("__objc_const", 50)] }
+        let map = map_of("/b/A.app/A")
+        map.symbols.push(("__objc_const", 1, 50, "__OBJC_CLASS_RO_A"))
+        assert linked_app(map, same, .None)?.modules.len() == 2
+        let other = harness.Macho { sections: [("__text", 9_004), ("__objc_const", 50)] }
+        assert warned(linked_app(map, other, .None)?, ir.W_LINKMAP_UNMATCHED) == "m.txt: from another build of A: __text is 9000 bytes there and 9004 in the app"
+        // The linker can put sections of one name into two segments, and each has a line of its own.
+        let split = std.text.from_utf8_lossy(map.bytes()).replace("# Symbols:", "0x100009000\t0x00000014\t__DATA_CONST\t__objc_const\n# Symbols:")
+        let head = parsers.linkmap.start_of(std.bytes.of_str(split))?
+        let said = head_of("m.txt", head.path, head.arch, head.sections)
+        assert section_bytes(said, "__objc_const") == .Some(70) && section_bytes(said, "__const").is_none()
+    }
+}
+
+/// The binary at `path` with one slice, whose code has this many bytes.
+priv fn code_of(path: str, arch: ir.Arch, bytes: u64) -> ir.Binary {
+    let image = ir.Image { platform: .Device, encrypted: false, uuid: .None, file_bytes: 0, vm_bytes: 0, text_bytes: 0, linkedit_bytes: 0, local_symbols: 0, sections: [ir.SectionSize { name: ir.CODE, bytes }] }
+    ir.Binary { path: path.clone(), slices: [ir.Slice { arch, bytes, image: .Some(image) }] }
+}
+
+test "a LinkMap that nobody chose has to fit exactly" {
+    let start = map_of("/b/A.app/A").bytes()
+    let fits = Fit.Of { path: "A", arch: "arm64" }
+    let app = [code_of("Frameworks/Kit.framework/Kit", .Arm64, 9_000), code_of("A", .Arm64, 9_000)]
+    assert fit(start, app) == fits
+    // The build before had four bytes less, this one is for another CPU, and here is no A at all.
+    assert fit(start, [code_of("A", .Arm64, 9_004)]) == Fit.No && fit(start, [code_of("A", .Arm64e, 9_000)]) == Fit.No && fit(start, [app[0].clone()]) == Fit.No && fit(start, []) == Fit.No
+    // Another binary of that name can be the one.
+    assert fit(start, [code_of("PlugIns/A.appex/A", .Arm64, 7), app[1].clone()]) == fits
+    // Without the size of its code, nothing says that they belong together.
+    assert fit(start, [ir.Binary { path: "A", slices: [ir.Slice { arch: .Arm64, bytes: 9_000, image: .None }] }]) == Fit.No
+    assert fit(harness.LinkMap { path: "/b/A", objects: ["a.o"], symbols: [("__const", 1, 5, "_a")] }.bytes(), app) == Fit.No
+    // The first lines are enough to turn it down, and not to take it.
+    let sections = std.bytes.find(start, 0, start.len(), "# Sections:")
+    for end in [30u64, 60, sections, sections + 60] {
+        assert fit(start[0..end], app) == Fit.More || end == 30
+        assert fit(start[0..end], [app[0].clone()]) == Fit.No
+    }
+    assert fit(b"nothing like it\n", app) == Fit.No && fit([], app) == Fit.No
+}
+
+test "a LinkMap that is given twice counts once, and each copy of a framework can have its own" {
+    provide { std.tasks.PoolTasks } {
+        let kit = harness.Macho { sections: [("__text", 9_000)], seed: 5 }
+        let files = [("A", harness.Macho {}.bytes()), ("Frameworks/Kit.framework/Kit", kit.bytes()), ("PlugIns/B.appex/Frameworks/Kit.framework/Kit", kit.bytes())]
+        let bytes = harness.ipa("A.app", files, harness.ZipStyle {})
+        let map = map_of("/b/Kit.framework/Kit").bytes()
+        let a = provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } {
+            analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "A.ipa" }), linkmaps: [Companion { name: "/debug/$i.txt", data: map.clone() } for i in 1u64..4] }, Options {})?
+        }
+        assert ["${m.name} in ${m.binary}: ${m.install_bytes}" for m in a.modules] == ["Lottie in Frameworks/Kit.framework/Kit: 5000", "Lottie in PlugIns/B.appex/Frameworks/Kit.framework/Kit: 5000", "A in Frameworks/Kit.framework/Kit: 4000", "A in PlugIns/B.appex/Frameworks/Kit.framework/Kit: 4000"]
+        assert warned(a, ir.W_LINKMAP_UNMATCHED) == "3.txt: Frameworks/Kit.framework/Kit has a LinkMap already" && a.capabilities.linkmap == ir.Capability.Partial
+    }
+}
+
+/// The app of [[linked_app]] with a framework of its own, analyzed with these LinkMaps, and with what
+/// an earlier analysis said about its modules.
+priv fn known_app(maps: [harness.LinkMap], modules: [ir.Module]) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    let files = [("A", harness.Macho { sections: [("__text", 9_000)] }.bytes()), ("logo.png", harness.filler(1_000, 1)), ("Frameworks/Kit.framework/Kit", harness.Macho { sections: [("__text", 9_000)], seed: 5 }.bytes())]
+    let rules = "{\"rules\":[{\"module\":\"Lottie\",\"owner\":\"@motion\"},{\"module\":\"Kit\",\"owner\":\"@core\"}]}"
+    let bytes = harness.ipa("A.app", files, harness.ZipStyle {})
+    provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } {
+        analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "A.ipa" }), linkmaps: [Companion { name: "${m.path}.txt", data: m.bytes() } for m in maps], modules: modules.to_vec(), owners: .Some(Companion { name: "o.json", data: text(rules) }) }, Options {})?
+    }
+}
+
+test "modules that were known before stand in for a LinkMap that is gone" {
+    provide { std.tasks.PoolTasks } {
+        let (main, kit) = (map_of("/b/A.app/A"), map_of("/b/Kit.framework/Kit"))
+        kit.dead = []
+        let before = known_app([main.clone(), kit.clone()], [])?
+        assert before.modules.len() == 4 && before.capabilities.linkmap == ir.Capability.Ok
+        // Both are gone, or one of them. The answer stays the same, down to what every owner has.
+        assert known_app([], before.modules)? == before
+        assert known_app([main.clone()], before.modules)? == before && known_app([kit.clone()], before.modules)? == before
+        // A LinkMap that is there counts more than what was known.
+        let wrong = [ir.Module { install_bytes: 1, ..m.clone() } for m in before.modules if m.binary == "A"]
+        assert known_app([main.clone(), kit.clone()], wrong)? == before
+        // Of a binary that the app does not have there is nothing to say, and no reason to complain.
+        let stranger = [ir.Module { binary: "Frameworks/Gone.framework/Gone", ..before.modules[0].clone() }]
+        let bare = known_app([], [])?
+        assert known_app([], stranger)? == bare && bare.modules.is_empty() && bare.capabilities.linkmap == ir.Capability.NotProvided
+        // Owners are those of today, not those of then.
+        let old = [ir.Module { owner: .Some("@gone"), package: .Some("gone"), ..m.clone() } for m in before.modules]
+        assert known_app([], old)? == before
+        // Numbers in a snapshot can be anything.
+        let huge = [ir.Module { install_bytes: std.u64.MAX, symbols: std.u64.MAX, dead_stripped_bytes: std.u64.MAX, ..m.clone() } for m in before.modules]
+        huge.append_cloned(huge.clone())
+        let odd = known_app([], huge)?
+        assert odd.modules.len() == 4 && odd.modules[0].symbols == std.u64.MAX && artifact_bytes(odd) == artifact_bytes(before)
+        let total: u64 = 0
+        for o in odd.owners { total += o.install_bytes }
+        assert artifact_bytes(odd) == .Some(total)
+    }
+}
+
+test "without an app, a LinkMap is taken at its word" {
+    provide { std.tasks.PoolTasks } {
+        let project = one_app(harness.XcodeTarget { name: "A", folders: [("App", [])], packages: [("Lottie", "https://x.test/lottie-ios")] })
+        let files: Vec<(str, Vec<u8>)> = [("A.xcodeproj/project.pbxproj", project.bytes()), ("App/a.swift", b"let a = 1")]
+        let a = provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+            analyze(Request { project: .Some("."), linkmaps: [Companion { name: "m.txt", data: map_of("/b/A.app/A").bytes() }] }, Options {})?
+        }
+        assert a.mode == ir.Mode.Project && a.capabilities.linkmap == ir.Capability.Ok && a.modules[0].package == .Some("lottie-ios")
+        assert a.findings[0].rule == .UnusedSpmDependency && a.findings[0].reclaimable_install_bytes == 5_000 && a.findings[0].reclaimable_basis == ir.Basis.Artifact
+    }
+}
+
+test "lines that cannot be read are counted" {
+    provide { std.tasks.PoolTasks } {
+        let map = map_of("/b/A.app/A")
+        map.dead.push((2, 5, "ok\nbroken line"))
+        let a = linked_app(map, harness.Macho {}, .None)?
+        assert a.capabilities.linkmap == ir.Capability.Partial && a.modules.len() == 2
+        assert warned(a, ir.W_LINKMAP_MALFORMED) == "m.txt: 1 line could not be read"
+    }
+}
+
+test "every byte of the app has an owner, and modules divide the executable" {
+    provide { std.tasks.PoolTasks } {
+        let rules = "{\"rules\":[{\"module\":\"Lottie\",\"owner\":\"@motion\"},{\"module\":\"Kit\",\"owner\":\"@core\"},{\"bundle\":\"*.png\",\"owner\":\"@design\"}]}"
+        let a = linked_app(map_of("/b/A.app/A"), harness.Macho {}, .Some(Companion { name: "o.json", data: text(rules) }))?
+        let total: u64 = 0
+        for o in a.owners { total += o.install_bytes }
+        assert artifact_bytes(a) == .Some(total) && a.capabilities.ownership == ir.Capability.Ok
+        let motion = a.owners.filter({ o => o.owner == "@motion" })[0].clone()
+        assert motion.install_bytes == 5_000 && motion.module_count == 1 && motion.file_count == 0 && motion.download_bytes.is_some()
+        let design = a.owners.filter({ o => o.owner == "@design" })[0].clone()
+        assert design.install_bytes == 1_000 && design.file_count == 1
+        assert a.owners.filter({ o => o.owner == "@core" })[0].file_count == 1 && a.owners.filter({ o => o.owner == "@unowned" }).len() == 1
+        let report = summarize(a, "0.1.0", Page {}, .None)
+        assert report.top_owners.len() == 4 && report.top_owners[0].install_bytes >= report.top_owners[1].install_bytes
+    }
+}
+
+priv fn artifact_bytes(a: ir.Analysis) -> Option<u64> { if a.artifact is .Some(x) { .Some(x.install_bytes) } else { .None } }
+
+test "CODEOWNERS in the project divide the app by the sources it was made from" {
+    provide { std.tasks.PoolTasks } {
+        let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", folders: [("App", [])] }] }
+        let files: Vec<(str, Vec<u8>)> = [
+            (".github/CODEOWNERS", text("/App/Home/ @home\n/App/Cart/ @cart\n*.json @data")), ("A.xcodeproj/project.pbxproj", project.bytes()),
+            ("App/Home/Home.swift", text("\"old\"")), ("App/Cart/Cart.swift", b""), ("App/Cart/dead.json", harness.filler(500, 1)),
+        ]
+        let app = [("A", harness.Macho {}.bytes()), ("dead.json", harness.filler(500, 1))]
+        let bytes = harness.ipa("A.app", app, harness.ZipStyle {})
+        let a = provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+            analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "A.ipa" }), project: .Some("."), linkmaps: [Companion { name: "m.txt", data: map_of("/b/A.app/A").bytes() }] }, Options {})?
+        }
+        let of = [(o.owner.clone(), o.install_bytes) for o in a.owners if o.owner != "@unowned"]
+        assert of == [("@home", 3_000), ("@cart", 1_000), ("@data", 500)]
+        // The last line that matches a file decides, for findings as well.
+        let dead = a.findings.filter({ f => f.rule == .UnusedLooseResource })[0].clone()
+        assert dead.owner == .Some("@data") && a.owners.filter({ o => o.owner == "@data" })[0].reclaimable_install_bytes == 500
+    }
+}
+
+test "a companion found in the project that cannot be read is skipped, and one the user named is not" {
+    provide { std.tasks.PoolTasks } {
+        let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A" }] }
+        let files: Vec<(str, Vec<u8>)> = [(".littmann-owners.json", b"{"), ("docs/CODEOWNERS", b"* @all"), ("Package.resolved", b"{\"version\":9}"), ("a.swift", b"")]
+        let a = scan(project, move files)?
+        assert codes(a) == "${ir.W_COMPANION_SKIPPED} ${ir.W_COMPANION_SKIPPED}"
+        assert a.warnings[1].message == "Package.resolved: version 9 of Package.resolved, and this build reads 1 to 3"
+        assert a.capabilities.ownership == ir.Capability.Ok && a.capabilities.package_resolved == ir.Capability.Partial
+        let named = try linked_app(map_of("A"), harness.Macho {}, .Some(Companion { name: "o.json", data: b"{" }))
+        assert named.err() == .Some(Error.Companion { name: "o.json", reason: "not a JSON object with a list of rules" })
+    }
+}
+
+/// An owners file of this tool that gives the main executable to `who`.
+priv fn own_rules(who: str) -> Vec<u8> { std.bytes.of_str("{\"rules\":[{\"bundle\":\"A\",\"owner\":\"$who\"}]}") }
+
+test "a project's own owners file goes before CODEOWNERS" {
+    provide { std.tasks.PoolTasks } {
+        let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A" }] }
+        for (names, first) in [([".littmann-owners.json", "owners.json"], ".littmann-owners.json"), (["docs/CODEOWNERS", ".littmann-owners.json"], ".littmann-owners.json")] {
+            let files: Vec<(str, Vec<u8>)> = [("CODEOWNERS", b"* @all")]
+            for name in names { files.push((name.clone(), own_rules("@$name"))) }
+            let a = scan_both(project, move files, [("A", harness.Macho {}.bytes())], [], [])?
+            assert a.capabilities.ownership == ir.Capability.Ok && a.owners.any({ o => o.owner == "@$first" && o.install_bytes > 0 })
+        }
+    }
+}
+
+test "pictures that are the same are found by digest, or by shape when their files have other names" {
+    provide { std.tasks.PoolTasks } {
+        let main = harness.car_info([
+            harness.CarImage { name: "a", bytes: 60_000, digest: "D1" }, harness.CarImage { name: "b", bytes: 60_000, digest: "D1" },
+            harness.CarImage { name: "c", file: "c.png", bytes: 70_001, width: 90 }, harness.CarImage { name: "d", file: "d.png", bytes: 70_001, width: 90 },
+            // One asset for two kinds of device, and two that differ by a byte.
+            harness.CarImage { name: "e", bytes: 80_000, digest: "D2" }, harness.CarImage { name: "e", bytes: 80_000, digest: "D2" },
+            harness.CarImage { name: "f", file: "f.png", bytes: 90_000, width: 91 }, harness.CarImage { name: "g", file: "g.png", bytes: 90_001, width: 91 },
+            harness.CarImage { name: "shared", bytes: 200_000, digest: "D3", compression: "hevc" },
+        ])
+        let widget = harness.car_info([harness.CarImage { name: "shared", bytes: 200_000, digest: "D3", compression: "hevc" }])
+        let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A" }] }
+        let app = [("A", harness.Macho {}.bytes()), ("Assets.car", harness.filler(9, 1)), ("PlugIns/W.appex/Assets.car", harness.filler(9, 2))]
+        let a = scan_both(project, [("a.swift", b"")], app, [("Assets.car", main), ("PlugIns/W.appex/Assets.car", widget)], [])?
+        let found = ["${ir.wire_name(f.confidence)} ${f.reclaimable_install_bytes} ${f.summary}" for f in a.findings if f.rule == .DuplicateCarRenditions]
+        assert found == [
+            "high 200000 Asset 'shared' is in 2 catalogs of the app", "medium 70001 2 assets hold the same picture: c, d", "high 60000 2 assets hold the same picture: a, b",
+        ]
+        // A diff has only these words to go by.
+        assert [named_assets(f.summary) for f in a.findings if f.rule == .DuplicateCarRenditions] == [["shared"], ["c", "d"], ["a", "b"]]
+    }
+}
+
+test "a catalog that cannot be read costs its content, and under --strict-assets the run" {
+    provide { std.tasks.PoolTasks } {
+        let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A" }] }
+        let app = [("A", harness.Macho {}.bytes()), ("Assets.car", harness.filler(9, 1)), ("X.bundle/Assets.car", harness.filler(9, 2))]
+        let a = scan_both(project, [("a.swift", b"")], app, [("Assets.car", harness.car_info([]))], [])?
+        assert a.capabilities.assets_car == ir.Capability.Partial
+        assert warned(a, ir.W_ASSETUTIL_FAILED) == "X.bundle/Assets.car: xcrun assetutil failed: no such catalog"
+        let bytes = harness.ipa("A.app", app, harness.ZipStyle {})
+        let strict = provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } {
+            try analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "A.ipa" }) }, Options { strict_assets: true })
+        }
+        assert strict.err() == .Some(Error.Assets { path: "Assets.car", error: .Unavailable })
+    }
+}

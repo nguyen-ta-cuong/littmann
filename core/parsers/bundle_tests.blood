@@ -1,0 +1,141 @@
+/// Bundles, categories and duplicates, over `.ipa` bytes in memory. `host/macos` covers folders.
+namespace parsers.bundle
+
+/// Why opening `bytes` fails, or `opened`.
+priv fn refusal(move bytes: Vec<u8>, limits: Limits) -> str {
+    provide { ir.ArtifactSource.Memory(move bytes) } {
+        try {
+            let _ = open(.Ipa, "x.ipa", limits)?
+            "opened"
+        } catch {
+            ir.SourceError { reason, .. } => reason.clone(),
+            Error.NoApp { place } => Error.NoApp { place: place.clone() }.message(),
+            Error.SeveralApps { first, second } => "$first and $second",
+            Error.TooManyFiles { limit } => "more than $limit files",
+            Error.TooLarge { limit } => "more than $limit bytes",
+            e => e.message(),
+        }
+    }
+}
+
+priv fn archive(paths: [str]) -> Vec<u8> {
+    let z = harness.Zip.new(harness.ZipStyle {})
+    for p in paths { z.file(p, p, .Stored) }
+    harness.Zip.finish(move z)
+}
+
+test "an .ipa opens to its app's files, sorted, with what is outside counted apart" {
+    provide { ir.ArtifactSource.Memory(harness.sample_ipa()) } {
+        let b = open(.Ipa, "whatever.ipa", Limits {})?
+        assert b.app_name == "Sample"
+        assert b.members.len() == harness.sample_files().len() + 1
+        for i in 1..b.members.len() { assert b.members[i - 1].path < b.members[i].path }
+        for f in harness.sample_files() {
+            let .Some(m) = b.member(f.0) else { assert false }
+            assert m.install_bytes == f.1.len() && m.kind == ir.ItemKind.File
+        }
+        let .Some(link) = b.member("latest") else { assert false }
+        assert link.kind == ir.ItemKind.Link && link.install_bytes == "model.dat".len()
+        assert b.outside_files == 1 && b.outside_bytes > 0
+        assert b.member("no such file").is_none()
+    }
+}
+
+test "an archive without exactly one app is refused" {
+    let no_app = "it contains no app at Payload/*.app"
+    assert refusal(archive([]), Limits {}) == no_app
+    assert refusal(archive(["readme.txt"]), Limits {}) == no_app
+    assert refusal(archive(["Payload/readme.txt", "Payload/A.app"]), Limits {}) == no_app
+    assert refusal(archive(["__MACOSX/Payload/A.app/x", "Other/A.app/x"]), Limits {}) == no_app
+    assert refusal(archive(["Payload/A.app/x", "Payload/B.app/x"]), Limits {}) == "A.app and B.app"
+    assert refusal(archive(["Payload/A.app/x", "Payload/A.app/x"]), Limits {}) == "two entries are named x"
+    assert refusal(archive(["Payload/A.app/x", "Symbols/s", "Symbols/s"]), Limits {}) == "opened"
+}
+
+test "limits bound the unpacked app" {
+    let bytes = archive(["Payload/A.app/x", "Payload/A.app/y"])
+    assert refusal(bytes.clone(), Limits { max_files: 1 }) == "more than 1 files"
+    assert refusal(bytes.clone(), Limits { max_install_bytes: 29 }) == "more than 29 bytes"
+    assert refusal(bytes, Limits { max_install_bytes: 30 }) == "opened"
+}
+
+test "the outermost container decides a file's category" {
+    let cases: Vec<(str, ir.Category)> = [
+        ("Sample", .MainExecutable),
+        ("Frameworks/Kit.framework/Kit", .DynamicFramework),
+        ("Frameworks/Kit.framework/en.lproj/x.strings", .DynamicFramework),
+        ("Frameworks/libswiftCore.dylib", .DynamicFramework),
+        ("PlugIns/Share.appex/Assets.car", .AppExtension),
+        ("PlugIns/Share.appex/Frameworks/Kit.framework/Kit", .AppExtension),
+        ("Extensions/Widget.appex/Widget", .AppExtension),
+        ("AppClips/Clip.app/Clip", .AppExtension),
+        ("Watch/W.app/PlugIns/E.appex/E", .WatchApp),
+        ("Assets.car", .AssetCatalog),
+        ("en.lproj/Localizable.strings", .Localization),
+        ("Base.lproj/Main.storyboardc/a.nib", .StoryboardNib),
+        ("Cell.nib", .StoryboardNib),
+        ("Media.bundle/Assets.car", .ResourceBundle),
+        ("Media.bundle/en.lproj/x.strings", .ResourceBundle),
+        ("_CodeSignature/CodeResources", .CodeSignature),
+        ("SC_Info/Sample.sinf", .CodeSignature),
+        ("embedded.mobileprovision", .CodeSignature),
+        ("Lottie.json", .OtherResource),
+        ("folder.framework.txt/Sample", .OtherResource),
+    ]
+    for c in cases { assert parsers.classify.category(c.0, "Sample") == c.1 }
+}
+
+test "binaries are looked for where bundles keep them" {
+    for path in ["Sample", "Helper", "Frameworks/Kit.framework/Kit", "Frameworks/My.Kit.framework/My.Kit", "Frameworks/libz.dylib", "PlugIns/S.appex/S", "Watch/W.app/W", "PlugIns/S.appex/Frameworks/K.framework/K"] {
+        assert parsers.classify.may_be_binary(path, "Sample")
+    }
+    for path in ["Info.plist", "data/blob", "Frameworks/Kit.framework/Info.plist", "Frameworks/Kit.framework/Headers/Kit", "en.lproj/readme"] {
+        assert !parsers.classify.may_be_binary(path, "Sample")
+    }
+    assert parsers.classify.may_be_binary("My.App", "My.App")
+}
+
+priv fn groups_of(files: [(str, Vec<u8>)], min_bytes: u64) -> Vec<ir.DuplicateGroup> fails { Error, parsers.zip.Error, ir.SourceError } {
+    provide { ir.ArtifactSource.Memory(harness.ipa("A.app", files, harness.ZipStyle {})) } {
+        parsers.dedupe.groups(open(.Ipa, "A.ipa", Limits {})?.members, min_bytes)?
+    }
+}
+
+test "identical files are grouped, largest waste first" {
+    let small = harness.filler(2_000, 1)
+    let large = harness.filler(50_000, 2)
+    let got = groups_of([
+        ("one/s", small.clone()), ("L2", large.clone()), ("two/s", small.clone()), ("L1", large.clone()),
+        ("three/s", small.clone()), ("unique", harness.filler(2_000, 3)), ("e1", []), ("e2", []),
+    ], 1)?
+    assert got.len() == 2
+    assert got[0].paths == ["L1", "L2"] && got[0].unit_install_bytes == 50_000
+    assert got[1].paths == ["one/s", "three/s", "two/s"] && got[1].waste_install_bytes() == 4_000
+    let digest = std.hash.blake3(large)
+    let hex = std.bytes.Bytes.new()
+    for b in digest { hex.push_hex(b.to_u64(), 2, .Lower) }
+    assert got[0].blake3_hex == hex.to_str()?
+}
+
+test "files below the threshold are left out" {
+    let files = [("a", harness.filler(1_023, 1)), ("b", harness.filler(1_023, 1)), ("c", harness.filler(1_024, 2)), ("d", harness.filler(1_024, 2))]
+    assert groups_of(files, 1_024)?.len() == 1
+    assert groups_of(files, 0)?.len() == 2
+}
+
+test "the same size and CRC-32 is not enough to be a duplicate" {
+    let a = harness.filler(4_096, 1)
+    let b = a.clone()
+    // Adding the CRC polynomial to a message leaves its CRC-32 unchanged.
+    let polynomial: [u8; 5] = [0x41, 0x06, 0x71, 0xdb, 0x01]
+    for i in 0..5 { b[100 + i] = b[100 + i] ^ polynomial[i] }
+    assert std.hash.crc32(a) == std.hash.crc32(b) && a != b
+    assert groups_of([("a", a.clone()), ("b", b.clone())], 1)?.len() == 0
+    let mixed = groups_of([("a1", a.clone()), ("a2", a), ("b1", b.clone()), ("b2", b)], 1)?
+    assert mixed.len() == 2 && mixed[0].paths == ["a1", "a2"] && mixed[1].paths == ["b1", "b2"]
+}
+
+test "a link is never a duplicate of anything" {
+    // `ipa` adds the link "latest", whose content is the 9 bytes "model.dat".
+    assert groups_of([("text", b"model.dat")], 1)?.len() == 0
+}

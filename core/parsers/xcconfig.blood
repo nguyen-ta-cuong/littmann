@@ -1,0 +1,114 @@
+/// `.xcconfig` files and the ones they include.
+namespace parsers.xcconfig
+
+/// The longest file worth reading, how far one include may lead to the next, and how many files
+/// may be read in all. A file that includes itself twice would otherwise be read without end.
+priv const MAX_BYTES: u64 = 1_048_576
+priv const MAX_DEPTH: u64 = 16
+priv const MAX_FILES: u64 = 256
+
+/// The settings of the file at `path` and everything it includes, in the order they take effect, for a project in the folder `root`.
+/// Only files where the walk was are read.
+pub fn load(path: str, root: str, tree: parsers.tree.Tree) -> parsers.build.Level needs { ir.ProjectSource } {
+    let out = parsers.build.Level { place: path.clone(), settings: [], incomplete: false }
+    let files: u64 = 0
+    add_file(path, "", root, tree, 0, mut files, mut out)
+    out
+}
+
+/// Whether there is a file at `path`.
+pub fn is_there(path: str) -> bool needs { ir.ProjectSource } { (try ir.ProjectSource.size(path)).is_ok() }
+
+/// The file that one in `folder` includes as `name`. Xcode looks for it beside that one and then in the folder `root` of the project, and adds the ending when nobody has written it.
+priv fn included(name: str, folder: str, root: str, tree: parsers.tree.Tree) -> str needs { ir.ProjectSource } {
+    let names: Vec<str> = if name.ends_with(".xcconfig") { [name.clone()] } else { [name.clone(), "$name.xcconfig"] }
+    for base in [folder.clone(), root.clone()] { for n in names { if tree.locate(base, n) is .Some(found) && is_there(found) { return found } } }
+    tree.locate(folder, name) ?? name
+}
+
+/// Adds one file, which the one at `by` includes. When it cannot be read, whatever came before it may have been overridden.
+priv fn add_file(path: str, by: str, root: str, tree: parsers.tree.Tree, depth: u64, mut files: u64, mut out: parsers.build.Level) needs { ir.ProjectSource } {
+    let data = std.bytes.Bytes.new()
+    files += 1
+    let read = depth < MAX_DEPTH && files <= MAX_FILES && tree.covers(path) && (try ir.ProjectSource.read(path, MAX_BYTES, mut data)).is_ok()
+    if !read {
+        // `<DEVELOPER_DIR>/Makefiles/...` is in Xcode.
+        if !path.contains("$$") && !path.contains("<DEVELOPER_DIR>") && !is_there(path) { out.gone.push((path.clone(), by.clone())) }
+        out.settings.clear()
+        out.incomplete = true
+        return
+    }
+    out.files.push(path.clone())
+    let folder = std.path.parent(path) ?? ""
+    for text in lines_of(std.text.from_utf8_lossy(data)) {
+        if text.starts_with("#") {
+            let said: str = text[1..].clone().trim().clone()
+            if !said.starts_with("include") { continue }
+            let optional = said.starts_with("include?")
+            let .Some(name) = between_quotes(text) else { continue }
+            let target = included(name, folder, root, tree)
+            if optional && !is_there(target) { continue }
+            add_file(target, path, root, tree, depth + 1, mut files, mut out)
+        } else if parse_line(text) is .Some(s) {
+            out.settings.push(s.clone())
+        }
+    }
+}
+
+/// What the file with the text `text` sets itself, without the files that it includes.
+pub fn settings_in(text: str) -> Vec<parsers.build.Setting> {
+    let out: Vec<parsers.build.Setting> = []
+    for line in lines_of(text) { if parse_line(line) is .Some(s) { out.push(s.clone()) } }
+    out
+}
+
+/// The lines of `text` without what they say to people. A value that ends with a backslash goes on in the next line, behind one blank. And a file from before Mac OS X has nothing but a CR at the end
+/// of its lines.
+priv fn lines_of(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let goes_on: bool = false
+    for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") {
+        let said = without_comment(line)
+        let was_open: bool = goes_on
+        goes_on = said.ends_with("\\") && (was_open || said.contains("="))
+        if goes_on { said = said[0..said.len() - 1].trim().clone() }
+        if was_open { let k = out.len() - 1 ; out[k] = "${out[k]} $said".trim().clone() } else { out.push(said.clone()) }
+    }
+    out
+}
+
+/// `line` up to a `//`, without the spaces around it.
+priv fn without_comment(line: str) -> str {
+    let end = line.find("//") ?? line.len()
+    line[0..end].trim()
+}
+
+priv fn between_quotes(text: str) -> Option<str> {
+    let from = text.find("\"") ?? (return .None)
+    let to = text.find_from("\"", from + 1) ?? (return .None)
+    let name: view str = text[from + 1..to]
+    .Some(name.to_owned())
+}
+
+/// The assignment on `line`, or `.None`.
+priv fn parse_line(line: str) -> Option<parsers.build.Setting> {
+    // The first `=` outside the brackets of a condition.
+    let brackets: u64 = 0
+    for i in 0..line.len() {
+        match line.byte(i) {
+            '[' => brackets += 1,
+            ']' => brackets = std.u64.saturating_sub(brackets, 1),
+            '=' => if brackets == 0 {
+                let left = line[0..i].trim()
+                let key = left[0..left.find("[") ?? left.len()].trim()
+                // `A += b` sets nothing.
+                if key.is_empty() || std.text.is_ascii_digit(key.byte(0)) || !std.bytes.of_str(key).view_of().all({ b => std.text.is_ascii_alnum(b) || b == '_' }) { return .None }
+                let said = line[i + 1..].trim()
+                let value = (std.text.strip_suffix(said, ";") ?? said).trim()
+                return .Some(parsers.build.Setting { conditional: left.contains("["), key, value, when: left[left.find("[") ?? left.len()..].clone() })
+            },
+            _ => {},
+        }
+    }
+    .None
+}

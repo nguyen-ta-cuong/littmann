@@ -1,0 +1,136 @@
+/// Where bytes come from. Everything in `core` reads through [[ArtifactSource]] and
+/// [[ProjectSource]], so the same parsers run over a file, a folder, a browser buffer or a test's
+/// memory.
+namespace ir
+
+/// What kind of item a path names. Links are reported, never followed.
+@derive(Eq, Show, Copy)
+pub enum ItemKind { File, Folder, Link, Other }
+
+/// One item directly inside a folder.
+@derive(Eq, Show)
+pub struct SourceItem {
+    pub name: str,
+    pub kind: ItemKind,
+    /// Byte length. For a link, the length of its target's path.
+    pub bytes: u64,
+}
+
+/// Why a read failed: the path as the user knows it, and the reason in words.
+@derive(Eq, Show)
+pub struct SourceError {
+    pub path: str,
+    pub reason: str,
+}
+
+/// The artifact under analysis: one file (`.ipa`) or one folder (`.app`, `.xcarchive`). Paths are
+/// relative to it, `/`-separated, and `""` is the artifact itself.
+pub shareable service ArtifactSource {
+    /// Every item directly inside the folder `dir`.
+    fn list(dir: str) -> Vec<SourceItem> fails { SourceError };
+    /// The byte length of the file `path`.
+    fn size(path: str) -> u64 fails { SourceError };
+    /// Appends up to `len` bytes of the file `path`, from offset `at`, to `into` and answers how
+    /// many landed: fewer than `len` only at the end of the file.
+    fn read_at(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { SourceError };
+}
+
+/// One file already in memory: a browser upload, or a test's bytes.
+pub layer ArtifactSource.Memory(move data: Vec<u8>): ArtifactSource {
+    fn list(dir: str) -> Vec<SourceItem> fails { SourceError } {
+        fail SourceError { path: dir.clone(), reason: "not a folder" }
+    }
+    fn size(_path: str) -> u64 fails { SourceError } { data.len() }
+    fn read_at(_path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { SourceError } {
+        if at >= data.len() { return 0 }
+        let n = std.num.min(len, data.len() - at)
+        into.push_bytes(data.view_of()[at..at + n])
+        n
+    }
+}
+
+/// No artifact: a run over a project folder alone.
+pub layer ArtifactSource.Absent: ArtifactSource {
+    fn list(dir: str) -> Vec<SourceItem> fails { SourceError } {
+        fail SourceError { path: dir.clone(), reason: "no artifact was given" }
+    }
+    fn size(path: str) -> u64 fails { SourceError } {
+        fail SourceError { path: path.clone(), reason: "no artifact was given" }
+    }
+    fn read_at(path: str, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { SourceError } {
+        fail SourceError { path: path.clone(), reason: "no artifact was given" }
+    }
+}
+
+/// One item directly inside a folder of the project.
+@derive(Eq, Show)
+pub struct ProjectItem {
+    pub name: str,
+    pub kind: ItemKind,
+}
+
+/// The iOS project folder. Paths are relative to it, `/`-separated, and `""` is the
+/// folder itself. One that begins with `../` or `/` leads to what the project needs from elsewhere.
+pub shareable service ProjectSource {
+    /// Every item directly inside the folder `dir`.
+    fn list(dir: str) -> Vec<ProjectItem> fails { SourceError };
+    /// The byte length of the file `path`.
+    fn size(path: str) -> u64 fails { SourceError };
+    /// Appends the whole file `path` to `into`. A file longer than `max` is refused unread.
+    fn read(path: str, max: u64, mut into: std.bytes.Bytes) -> () fails { SourceError };
+}
+
+/// No project: a run over an artifact alone.
+pub layer ProjectSource.Absent: ProjectSource {
+    fn list(dir: str) -> Vec<ProjectItem> fails { SourceError } {
+        fail SourceError { path: dir.clone(), reason: "no project was given" }
+    }
+    fn size(path: str) -> u64 fails { SourceError } {
+        fail SourceError { path: path.clone(), reason: "no project was given" }
+    }
+    fn read(path: str, _max: u64, mut _into: std.bytes.Bytes) -> () fails { SourceError } {
+        fail SourceError { path: path.clone(), reason: "no project was given" }
+    }
+}
+
+/// The part of `path` below the folder `dir`, or `.None` when it is not in there.
+priv fn below(path: str, dir: str) -> Option<view str> {
+    if dir.is_empty() { return if path.starts_with("/") || path.starts_with("../") { .None } else { .Some(path[0..]) } }
+    if path.len() <= dir.len() || !path.starts_with(dir) || path.byte(dir.len()) != '/' { return .None }
+    .Some(path[dir.len() + 1..])
+}
+
+/// A project held in memory as pairs of a path and its bytes. Folders are the ones those paths
+/// name, and what lies outside of the project can be among them.
+pub layer ProjectSource.Memory(move files: Vec<(str, Vec<u8>)>): ProjectSource {
+    fn list(dir: str) -> Vec<ProjectItem> fails { SourceError } {
+        let out: Vec<ProjectItem> = []
+        for f in files {
+            if below(f.0, dir) is .Some(rest) {
+                let end = std.text.find_byte_in(rest, 0, rest.len(), '/')
+                let kind: ItemKind = if end == rest.len() { .File } else { .Folder }
+                let name: view str = rest[0..end]
+                let item = ProjectItem { name: name.to_owned(), kind }
+                if !out.contains(item) { out.push(item) }
+            }
+        }
+        if out.len() == 0 { fail SourceError { path: dir.clone(), reason: "no such folder" } }
+        out
+    }
+    fn size(path: str) -> u64 fails { SourceError } {
+        for f in files {
+            if f.0 == path { return f.1.len() }
+        }
+        fail SourceError { path: path.clone(), reason: "no such file" }
+    }
+    fn read(path: str, max: u64, mut into: std.bytes.Bytes) -> () fails { SourceError } {
+        for f in files {
+            if f.0 == path {
+                if f.1.len() > max { fail SourceError { path: path.clone(), reason: "longer than $max bytes" } }
+                into.push_bytes(f.1)
+                return
+            }
+        }
+        fail SourceError { path: path.clone(), reason: "no such file" }
+    }
+}

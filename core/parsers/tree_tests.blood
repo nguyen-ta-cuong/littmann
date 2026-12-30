@@ -1,0 +1,377 @@
+/// Ignore patterns against the cases git documents, and the walk over a small project.
+namespace parsers.tree
+
+priv fn hit(pattern: str, path: str) -> bool {
+    let .Some(p) = parsers.glob.parse(pattern) else { return false }
+    p.matches(path, false)
+}
+
+priv fn folder_hit(pattern: str, path: str) -> bool {
+    let .Some(p) = parsers.glob.parse(pattern) else { return false }
+    p.matches(path, true)
+}
+
+test "a name without a slash matches at any depth, and one with a slash only from its folder" {
+    assert hit("*.o", "a.o") && hit("*.o", "x/y/a.o") && !hit("*.o", "a.oo")
+    assert hit("/a.o", "a.o") && !hit("/a.o", "x/a.o")
+    assert hit("x/a.o", "x/a.o") && !hit("x/a.o", "y/x/a.o")
+    assert !hit("foo/*", "foo/bar/x") && hit("foo/*", "foo/x")
+    assert hit("xcuserdata", "a/xcuserdata")
+}
+
+test "a trailing slash matches folders only" {
+    assert folder_hit("build/", "x/build") && !hit("build/", "x/build")
+    assert folder_hit("build", "x/build") && hit("build", "x/build")
+}
+
+test "two stars cross folders, and one star does not" {
+    assert hit("**/foo", "foo") && hit("**/foo", "a/b/foo") && !hit("**/foo", "a/foobar")
+    assert hit("a/**/b", "a/b") && hit("a/**/b", "a/x/y/b") && !hit("a/**/b", "ab") && !hit("a/**/b", "a/xb")
+    assert hit("abc/**", "abc/x/y") && !hit("abc/**", "abc")
+    assert hit("**/a/*.h", "x/a/b.h") && !hit("**/a/*.h", "x/a/c/b.h")
+    assert hit("**/a/**/z*.c", "q/a/b/a/zz.c")
+    // Two stars inside a name are one star.
+    assert hit("x/a**b", "x/azzb") && !hit("x/a**b", "x/a/b")
+}
+
+test "question marks, sets and escapes" {
+    assert hit("a?c", "abc") && !hit("a?c", "ac") && !hit("x/a?c", "x/a/c")
+    assert hit("[a-c]1", "b1") && !hit("[a-c]1", "d1") && hit("[!a-c]1", "d1") && hit("[^a-c]1", "d1")
+    assert hit("[]x]", "]") && hit("a[-]b", "a-b") && !hit("[a", "a") && !hit("x[/]y", "x/y")
+    assert hit("\\#notes", "#notes") && hit("\\!keep", "!keep") && hit("a\\*b", "a*b") && !hit("a\\*b", "axb")
+}
+
+test "case matters, so a line for Ruby's vendor folder leaves Vendor alone" {
+    assert folder_hit("vendor/", "vendor") && !folder_hit("vendor/", "Sources/Vendor")
+    assert !hit("*.LOG", "a.log") && !hit("[A-Z]x", "bx")
+}
+
+test "comments, blank lines and trailing spaces" {
+    assert parsers.glob.parse("# x").is_none() && parsers.glob.parse("").is_none() && parsers.glob.parse("   ").is_none()
+    assert parsers.glob.parse("/").is_none() && parsers.glob.parse("!").is_none() && parsers.glob.parse("\r").is_none()
+    assert hit("a.txt  ", "a.txt") && hit("a.txt\r", "a.txt") && hit("a\\ ", "a ")
+    let .Some(p) = parsers.glob.parse("!/keep/") else { assert false }
+    assert p == parsers.glob.Pattern { text: "keep", negated: true, folders_only: true, anchored: true }
+}
+
+test "a pattern built to backtrack stays quick" {
+    let text = std.text.repeat("a", 200)
+    let pattern = std.text.repeat("a*", 60)
+    pattern.push("b")
+    assert !hit(pattern, text)
+    let deep = std.text.repeat("a/", 60)
+    assert !hit("${std.text.repeat("**/a/", 30)}b", "${deep}c")
+}
+
+priv fn covers(pattern: str, path: str) -> bool {
+    let .Some(p) = parsers.glob.parse(pattern) else { return false }
+    p.covers(path)
+}
+
+test "CODEOWNERS patterns cover what is below a folder" {
+    // The examples of GitHub's documentation.
+    assert covers("*", "a/b/c.swift") && covers("*.js", "a/b.js")
+    assert covers("/build/logs/", "build/logs/x/y.log") && !covers("/build/logs/", "a/build/logs/x")
+    assert covers("docs/*", "docs/getting-started.md") && !covers("docs/*", "docs/build-app/troubleshooting.md")
+    assert covers("apps/", "x/apps/y/z.swift") && covers("/apps/github", "apps/github/a/b") && covers("**/logs", "build/logs/a")
+    assert covers("/Features/*/Assets", "Features/Home/Assets/a.png") && !covers("/docs/", "docs")
+}
+
+priv fn walked(move files: Vec<(str, Vec<u8>)>, options: Options) -> Tree {
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } { walk(options) }
+}
+
+test "a walk keeps the project's own files and nothing a build or a tool made" {
+    let files: Vec<(str, Vec<u8>)> = [
+        ("App/a.swift", b""), ("App/build/x.o", b""), (".git/config", b""), ("DerivedData/y", b""), (".build/z", b""),
+        ("node_modules/m/i.js", b""), ("Pods/P/p.m", b""), ("Carthage/Checkouts/C/c.swift", b""), ("Carthage/x.json", b""),
+        ("Vendor/K.xcframework/Info.plist", b""), ("Vendor/K.framework/K", b""), ("Vendor/readme.md", b""),
+    ]
+    let t = walked(files.clone(), Options {})
+    assert t.files == ["App/a.swift", "Carthage/x.json", "Vendor/readme.md"]
+    assert t.products == ["Vendor/K.framework", "Vendor/K.xcframework"]
+    assert t.unreadable.len() == 0 && !t.truncated
+    assert walked(files.clone(), Options { include_pods: true }).files.contains("Pods/P/p.m")
+    // Most projects have them in `.gitignore`. Who asks for them gets them all the same, and nothing else that git leaves out.
+    for lines in ["Pods/\nout/\n", "Pods\nout\n", "/Pods/*\n/out/*\n", "**/Pods/**\nout/\n"] {
+        let hidden = files.clone()
+        hidden.append_move([(".gitignore", std.bytes.of_str(lines)), ("out/b.swift", b""), ("ios/Pods/Q/q.m", b"")])
+        let all = walked(hidden.clone(), Options { include_pods: true }).files
+        assert "$lines ${all.contains("Pods/P/p.m")} ${all.contains("ios/Pods/Q/q.m")} ${all.contains("out/b.swift")}" == "$lines true true false"
+        assert !walked(move hidden, Options {}).files.view_of().any({ f => f.contains("Pods/") })
+    }
+}
+
+test "a folder that Xcode or SwiftPM was told to work in is known by what is in it" {
+    let files: Vec<(str, Vec<u8>)> = [
+        // -derivedDataPath out/dd, OBJROOT=obj, and -clonedSourcePackagesDirPath deps.
+        ("out/dd/Build/Products/x.swift", b""), ("out/dd/ModuleCache.noindex/m.pcm", b""), ("out/dd/info.plist", b""),
+        ("obj/XCBuildData/manifest.json", b""), ("obj/A.build/DerivedSources/GeneratedAssetSymbols.swift", b""),
+        ("deps/workspace-state.json", b""), ("deps/checkouts/Kit/Sources/k.swift", b""),
+        // The project itself, in which somebody built, and folders that only look a little alike.
+        ("Index.noindex/i.json", b""), ("App/a.swift", b""), ("App/State/workspace-state.json", b""), ("App/checkouts/c.swift", b""), ("out/notes.md", b""),
+        // Somebody built in the folder of an app, in one with a project, and in that of a package.
+        ("App/Index.noindex/i.json", b""), ("apps/shop/Shop.xcodeproj/project.pbxproj", b""), ("apps/shop/ModuleCache.noindex/m.pcm", b""), ("Kit/Package.swift", b""), ("Kit/workspace-state.json", b""), ("Kit/repositories/r.txt", b""),
+    ]
+    let own = ["App/State/workspace-state.json", "App/a.swift", "App/checkouts/c.swift", "Kit/Package.swift", "Kit/repositories/r.txt", "Kit/workspace-state.json", "apps/shop/Shop.xcodeproj/project.pbxproj", "out/notes.md"]
+    assert walked(move files, Options {}).files == own
+}
+
+/// `path` without the links in it, each as its path and what it leads to.
+priv fn followed(path: str, links: [(str, str)]) -> str {
+    let out = path.clone()
+    for _ in 0..32 {
+        let .Some(l) = [l.clone() for l in links if is_in(out, l.0)].get_cloned(0) else { return out }
+        out = if out == l.0 { l.1 } else { join(l.1, out[l.0.len() + 1..].clone()) }
+    }
+    out
+}
+
+/// A project with links in it.
+priv layer Linked(links: Vec<(str, str)>): ir.ProjectSource needs { ir.ProjectSource } {
+    fn list(dir: str) -> Vec<ir.ProjectItem> fails { ir.SourceError } {
+        let at = followed(dir, links)
+        let out: Vec<ir.ProjectItem> = (try ir.ProjectSource.list(at)).ok() ?? []
+        for l in links { if (std.path.parent(l.0) ?? "") == at { out.push(ir.ProjectItem { name: parsers.paths.base_name(l.0), kind: .Link }) } }
+        if out.is_empty() { fail ir.SourceError { path: dir.clone(), reason: "no such folder" } }
+        out
+    }
+    fn size(path: str) -> u64 fails { ir.SourceError } { ir.ProjectSource.size(followed(path, links))? }
+    fn read(path: str, max: u64, mut into: std.bytes.Bytes) -> () fails { ir.SourceError } { ir.ProjectSource.read(followed(path, links), max, mut into)? }
+}
+
+test "a target has what is in its folder, whatever the walk leaves out there" {
+    let deep = "App/a/b/c/d/e/f/g/h/i/j/k"
+    let files: Vec<(str, Vec<u8>)> = [
+        ("App/a.swift", b""), ("App/.cache/b.swift", b""), ("App/build/c.swift", b""), ("App/x.noindex/d.swift", b""), ("App/Carthage/Checkouts/K/e.swift", b""), (".gitignore", b"Made/\n"), ("App/Made/f.swift", b""), ("$deep/.gen/Pods/g.swift", b""),
+        ("App/.git/h.swift", b""), ("App/K.framework/Headers/K.h", b""), ("App/Old/build/i.swift", b""), ("Carthage/Checkouts/Kit/l.swift", b""), ("Carthage/Checkouts/Kit/Build/m.swift", b""), ("far/j.swift", b""), ("far/.tool/k.swift", b""), ("Pods/P/p.swift", b""), ("../Kit/q.swift", b""),
+    ]
+    let links: Vec<(str, str)> = [("App/Far", "far"), ("App/One.swift", "far/j.swift"), ("Shared", "far")]
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } { provide { Linked(links) } {
+        let t = walk(Options {})
+        assert t.files == [".gitignore", "App/a.swift", "far/j.swift"] && t.passed.contains("App/.cache") && t.passed.contains("Carthage/Checkouts") && !t.passed.contains("App/Made")
+        // Xcode follows a link only when that is the folder itself, and SwiftPM passes what is behind a dot.
+        let named = ["App/Carthage/Checkouts/K/e.swift", "App/Made/f.swift", "App/One.swift"]
+        let rows: Vec<(str, Taker, Vec<str>)> = [
+            ("App", Taker.Xcode, ["App/.cache/b.swift", named[0].clone(), named[1].clone(), named[2].clone(), "$deep/.gen/Pods/g.swift", "App/build/c.swift", "App/x.noindex/d.swift"]),
+            ("App", Taker.Package, [named[0].clone(), "App/Far/j.swift", "App/K.framework/Headers/K.h", named[1].clone(), named[2].clone(), "App/build/c.swift", "App/x.noindex/d.swift"]),
+            // Folders of which the walk has nothing.
+            ("Shared", Taker.Xcode, ["Shared/.tool/k.swift", "Shared/j.swift"]), ("Carthage/Checkouts/Kit", Taker.Xcode, ["Carthage/Checkouts/Kit/Build/m.swift", "Carthage/Checkouts/Kit/l.swift"]), ("Pods/P", Taker.Package, ["Pods/P/p.swift"]),
+            // One with nothing else in it, one that is not there, and one that the walk had no reason to look at.
+            ("far/j.swift", Taker.Xcode, ["far/j.swift"]), ("Gone", Taker.Xcode, []), ("../Kit", Taker.Package, []),
+        ]
+        for (folder, by, expected) in rows {
+            let found = t.rest_in(folder, by, { path => is_in(path, "Old") })
+            assert (folder.clone(), found.files, found.unread.len()) == (folder.clone(), expected.clone(), 0)
+        }
+        // The folder of the project is a dot for a package in it.
+        let all = t.rest_in(".", .Package, { path => is_in(path, "App") || path == "Shared" })
+        assert all.files == ["Carthage/Checkouts/Kit/Build/m.swift", "Carthage/Checkouts/Kit/l.swift", "Pods/P/p.swift"] && t.rest_in("", .Package, { path => is_in(path, "App") || path == "Shared" }).files == all.files
+    } }
+}
+
+/// A project in which every folder in that at `at` has another one, beside many things that nobody takes.
+priv layer Endless(at: str): ir.ProjectSource needs { ir.ProjectSource } {
+    fn list(dir: str) -> Vec<ir.ProjectItem> fails { ir.SourceError } {
+        if !is_in(dir, at) { return ir.ProjectSource.list(dir)? }
+        let out = [ir.ProjectItem { name: "CVS", kind: .Folder } for _ in 0..1_000]
+        out.push(ir.ProjectItem { name: "d", kind: .Folder })
+        out
+    }
+    fn size(path: str) -> u64 fails { ir.SourceError } { ir.ProjectSource.size(path)? }
+    fn read(path: str, max: u64, mut into: std.bytes.Bytes) -> () fails { ir.SourceError } { ir.ProjectSource.read(path, max, mut into)? }
+}
+
+test "what is left out of the folder of a target is read to its end, or somebody hears of it" {
+    // Links that lead back up, by themselves or in two steps, have nothing new.
+    let kit: Vec<(str, Vec<u8>)> = [("K/a.m", b"1"), ("K/include/K.h", b""), ("K/.gen/0", b""), ("L/M/m.m", b""), ("L/N/n.m", b"")]
+    provide { ir.ProjectSource.Memory(move kit), std.tasks.Tasks.Deterministic } {
+        provide { Linked([("K/include/K", "K"), ("L/M/n", "L/N"), ("L/N/m", "L/M"), ("O/up", "O")]) } {
+            let t = walk(Options {})
+            assert t.rest_in("K", .Package, { _ => false }).files.is_empty() && t.rest_in("L", .Package, { _ => false }).files == ["L/M/n/n.m", "L/N/m/m.m"]
+        }
+        provide { Endless("K/.gen") } {
+            let r = walk(Options {}).rest_in("K", .Xcode, { _ => false })
+            assert r.unread.len() == 1 && r.unread[0].path == "K/.gen" && r.unread[0].reason.contains("too many files")
+            // Nobody asks for it when no target is made of the folder, or when the target leaves it out.
+            assert walk(Options {}).rest_in("K", .Xcode, { path => path == ".gen" }).unread.is_empty() && walk(Options {}).unreadable.is_empty()
+        }
+        provide { Shut("K/include") } {
+            let r = walk(Options {})
+            r.passed.push("K/include")
+            assert r.rest_in("K", .Package, { _ => false }).unread == [ir.SourceError { path: "K/include", reason: "Permission denied" }]
+        }
+    }
+}
+
+
+test "what is behind a dot is not the project's, but for the owners on GitHub" {
+    let files: Vec<(str, Vec<u8>)> = [
+        (".claude/worktrees/w/App/a.swift", b""), (".swiftpm/xcode/x.json", b""), (".github/CODEOWNERS", b""), (".swiftlint.yml", b""), ("App/.hidden/b.swift", b""), ("App/a.swift", b""),
+    ]
+    assert walked(move files, Options {}).files == [".github/CODEOWNERS", ".swiftlint.yml", "App/a.swift"]
+}
+
+test "the innermost .gitignore wins, its last matching line decides, and an ignored folder stays shut" {
+    let files: Vec<(str, Vec<u8>)> = [
+        (".gitignore", b"*.log\n!keep.log\nsecret/\n/top.txt\n"),
+        ("a.log", b""), ("keep.log", b""), ("top.txt", b""), ("Sub/top.txt", b""),
+        ("Sub/.gitignore", b"!a.log\nkeep.log\n"), ("Sub/a.log", b""), ("Sub/b.log", b""), ("Sub/keep.log", b""),
+        ("secret/keep.log", b""), ("secret/x", b""),
+    ]
+    let t = walked(move files, Options {})
+    assert t.files == [".gitignore", "Sub/.gitignore", "Sub/a.log", "Sub/top.txt", "keep.log"]
+}
+
+test "an ignored Xcode project is still read, without anyone's personal settings" {
+    let files: Vec<(str, Vec<u8>)> = [
+        (".gitignore", b"*.xcodeproj\n"), ("A.xcodeproj/project.pbxproj", b""), ("A.xcodeproj/xcuserdata/me/x.plist", b""),
+        ("A.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved", b""),
+    ]
+    let t = walked(move files, Options {})
+    assert t.files == [".gitignore", "A.xcodeproj/project.pbxproj", "A.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved"]
+}
+
+test "a walk stops at its limit and says so, and reports a folder it cannot list" {
+    let files: Vec<(str, Vec<u8>)> = [("${"${i}"}/x", b"") for i in 0..50]
+    let t = walked(move files, Options { max_items: 20 })
+    assert t.truncated
+    let gone = provide { ir.ProjectSource.Absent, std.tasks.Tasks.Deterministic } { walk(Options {}) }
+    assert gone.files.len() == 0 && gone.unreadable.len() == 1
+}
+
+/// A project folder at `/work/nimbus` with others beside it.
+priv fn beside() -> Vec<(str, Vec<u8>)> {
+    [
+        ("App/a.swift", b""), ("+x/p.swift", b""), ("z.swift", b""),
+        ("../Kit/Package.swift", b""), ("../Kit/Sources/k.swift", b""), ("../Kit/.gitignore", b"*.log\n"), ("../Kit/a.log", b""), ("../Kit/.build/b.swift", b""), ("../Kit/XCBuildData/x", b""), ("../Kit/V.xcframework/Info.plist", b""),
+        ("../Kit-2/Package.swift", b""), ("../Common/a.swift", b""), ("../Common/b.swift", b""), ("../Empty/build/x", b""), ("/opt/Core/c.swift", b""),
+    ]
+}
+
+/// The project and the annexes `rounds`, one round after the other, with what each round said.
+priv fn annexed(rounds: [Vec<str>], options: Options) -> (Tree, Vec<bool>) {
+    provide { ir.ProjectSource.Memory(beside()), std.tasks.Tasks.Deterministic } {
+        let t = walk(options)
+        t.home = "/work/nimbus"
+        let said = [t.annex(places, options) for places in rounds]
+        (t, said)
+    }
+}
+
+test "an annex is walked like the project, and stays apart from it" {
+    let (t, said) = annexed([["../Kit"], ["../Common/a.swift", "/opt/Core"]], Options {})
+    let own = ["+x/p.swift", "App/a.swift", "z.swift"]
+    assert said == [true, true] && t.own() == 3 && t.files.view_of()[0..3].to_vec() == own
+    // Somebody built in it, as in the project folder itself, and that is no reason to leave out all of it.
+    assert t.files.view_of()[3..].to_vec() == ["../Common/a.swift", "../Kit/.gitignore", "../Kit/Package.swift", "../Kit/Sources/k.swift", "/opt/Core/c.swift"]
+    assert t.annexes == ["../Kit", "/opt/Core"] && t.products == ["../Kit/V.xcframework"] && t.unreadable.is_empty() && !t.truncated
+}
+
+test "what is in an annex is found there, and nothing else is" {
+    let files: Vec<str> = ["+x/p.swift", "App/a.swift", "z.swift", "../Common/a.swift", "../Kit/.gitignore", "../Kit/Package.swift", "../Kit/Sources/k.swift", "../Kit/XCBuildData/x", "/opt/Core/c.swift"]
+    let t = Tree { files, products: [], unreadable: [], truncated: false, borrowed: 6, annexes: ["../Kit", "/opt/Core"] }
+    for i in 0..t.files.len() { assert t.index_of(t.files[i]) == .Some(i) }
+    for gone in ["../Common/b.swift", "../Kit-2/Package.swift", "Kit/Package.swift", "/opt/Core/d.swift", "a.swift", ""] { assert t.index_of(gone).is_none() }
+    // The project folder has nothing of the others in it.
+    assert t.below("") == (0, 3) && t.below("App") == (1, 2) && t.below("../Kit") == (4, 8) && t.below("../Kit/Sources") == (6, 7) && t.below("/opt/Core") == (8, 9)
+    let (from, to) = t.below("../Kit-2")
+    assert from == to
+    for place in ["", "App", "Gone/x", "../Kit", "../Kit/Sources/gone.swift", "../Common/a.swift", "/opt/Core/x"] { assert t.covers(place) }
+    for place in ["..", "../Common", "../Common/b.swift", "../Kit-2", "../Ki", "/opt", "/opt/Cor"] { assert !t.covers(place) }
+}
+
+test "an annex counts once, and one without files not at all" {
+    let (one, _) = annexed([["../Kit"]], Options {})
+    let orders: Vec<(Vec<Vec<str>>, Vec<bool>)> = [
+        ([["../Kit", "../Kit", "../Kit/Sources"]], [true]), ([["../Kit/Sources"], ["../Kit"]], [true, true]),
+        ([["../Kit/Sources", "../Kit"], ["../Kit/Sources/k.swift"]], [true, false]), ([["../Kit/Sources/k.swift", "../Kit"], []], [true, false]),
+    ]
+    for (rounds, expected) in orders {
+        let (t, said) = annexed(rounds, Options {})
+        assert t.annexes == one.annexes && t.files == one.files && t.borrowed == one.borrowed && t.products == one.products && said == expected
+    }
+}
+
+test "what is not there is no annex, and all of them together have one limit" {
+    for nothing in ["../Gone", "../Empty", "../Common/gone.swift", "../Kit-2/.build"] {
+        let (t, said) = annexed([[nothing.clone()]], Options {})
+        assert said == [false] && t.borrowed == 0 && t.annexes.is_empty() && t.own() == t.files.len()
+    }
+    let (one, _) = annexed([["../Kit"]], Options {})
+    let (cut, _) = annexed([["../Kit"], ["../Common"]], Options { max_items: one.items })
+    assert !one.truncated && cut.truncated && cut.annexes == ["../Common", "../Kit"]
+    let (full, said) = annexed([["../Kit"], ["../Common"]], Options { max_items: one.items - 1 })
+    assert full.truncated && said == [true, false] && full.annexes == ["../Kit"]
+}
+
+/// A project in which the folder `shut` cannot be listed.
+priv layer Shut(shut: str): ir.ProjectSource needs { ir.ProjectSource } {
+    fn list(dir: str) -> Vec<ir.ProjectItem> fails { ir.SourceError } {
+        if dir == shut { fail ir.SourceError { path: dir.clone(), reason: "Permission denied" } }
+        ir.ProjectSource.list(dir)?
+    }
+    fn size(path: str) -> u64 fails { ir.SourceError } { ir.ProjectSource.size(path)? }
+    fn read(path: str, max: u64, mut into: std.bytes.Bytes) -> () fails { ir.SourceError } { ir.ProjectSource.read(path, max, mut into)? }
+}
+
+test "an annex says what of it could not be read, and one that is empty is none beside another" {
+    provide { ir.ProjectSource.Memory(beside()), std.tasks.Tasks.Deterministic } {
+        provide { Shut("../Kit/Sources") } {
+            let t = walk(Options {})
+            assert t.annex(["../Empty", "../Kit"], Options {}) && t.annexes == ["../Kit"]
+            assert t.unreadable == [ir.SourceError { path: "../Kit/Sources", reason: "Permission denied" }] && t.index_of("../Kit/Sources/k.swift").is_none()
+        }
+    }
+}
+
+test "another worktree of a repository has everything twice, and a submodule is a part of the project" {
+    // A linked worktree of a repository, of a bare one, of one in a folder called `modules`, and one with a relative link.
+    for text in ["gitdir: /x/App/.git/worktrees/fix\n", "gitdir: /x/app.git/worktrees/fix", "gitdir: /x/.bare/worktrees/fix\n", "gitdir: /x/modules/app/.git/worktrees/fix\n", "gitdir: ../App/.git/worktrees/fix/\n"] { assert leads_to_worktree(text) }
+    // A submodule, one in a worktree, one in a folder that is called like that, and one whose repository lies in such a folder.
+    for text in ["gitdir: ../.git/modules/Kit\n", "gitdir: ../../../App/.git/worktrees/fix/modules/App/Kit\n", "gitdir: ../../.git/modules/worktrees/Kit\n", "gitdir: /x/worktrees/App/.git/modules/Kit\n", "gitdir: /x/worktrees/App.git", "", "gitdir:", "worktrees/a", "gitdir: worktrees/a"] { assert !leads_to_worktree(text) }
+}
+
+test "a place has one name, however a file writes it" {
+    let cases = [
+        // (home, folder, path, name)
+        ("/work/nimbus", "", "../Kit", "../Kit"), ("/work/nimbus", "", "/work/Kit", "../Kit"), ("/work/nimbus", "../Kit", "../Core/x", "../Core/x"), ("/work/nimbus", "App", "a.swift", "App/a.swift"),
+        ("/work/nimbus", "", "../../far/Kit", "/far/Kit"), ("/work/nimbus", "", "/opt/Kit/", "/opt/Kit"), ("/a/b/c/d", "", "/a/x/y", "../../../x/y"),
+        // What leads back in is inside, and what is around is only dots.
+        ("/work/nimbus", "../Kit", "../nimbus/Local", "Local"), ("/work/nimbus", "", "/work/nimbus/App/a.swift", "App/a.swift"), ("/work/nimbus", "", "../nimbus", ""), ("/work/nimbus", "", "/work/nimbus-2/a", "../nimbus-2/a"),
+        ("/work/nimbus", "", "/work", ".."), ("/work/nimbus", "", "..", ".."), ("/work/nimbus/App", "", "/work", "../.."), ("/work/nimbus", "", "/", "/"), ("/work/nimbus", "App", "..", ""), ("/work/nimbus", "", ".", ""),
+        // Without knowing where the project is, it stays as it is written.
+        ("", "", "/work/nimbus/a", "/work/nimbus/a"), ("", "../Kit", "../nimbus/Local", "../nimbus/Local"), ("", "", "../x/../Kit", "../Kit"),
+    ]
+    for (home, folder, path, name) in cases {
+        let t = Tree { files: [], products: [], unreadable: [], truncated: false, home: home.clone() }
+        assert t.locate(folder, path) == .Some(name.clone())
+        assert t.locate(folder, "$$(X)/$path").is_none()
+    }
+    for path in ["..", "../..", "/"] { assert is_around(path) && is_outside(path) }
+    for path in ["", "../x", "x", "../x/y", "/x", "x.."] { assert !is_around(path) }
+    assert is_in("a/b", "a") && is_in("a", "a") && !is_in("ab", "a") && !is_in("a", "a/b")
+    // What lies above the folder around the project is not in that.
+    assert is_in("../a", "..") && is_in("..", "..") && !is_in("../../a", "..") && !is_in("../..", "..") && is_in("../../a", "../..") && !is_in("../../../a", "../..")
+}
+
+test "a path that a project writes with other capitals, or with another form of an accent, is that of the file there" {
+    let t = Tree { files: ["App/Sources/Cart.swift", "App/Sources/Cart2.swift", "App/caf\u{e9}/B.swift", "App.swift", "app/Other.swift"], products: [], unreadable: [], truncated: false, home: "/private/tmp/work" }
+    t.files.sort()
+    assert t.locate("", "App/sources/cart.swift") == .Some("App/Sources/Cart.swift") && t.locate("APP", "Sources") == .Some("App/Sources") && t.locate("", "App/Cafe\u{301}/b.swift") == .Some("App/caf\u{e9}/B.swift")
+    // What is there as it is written is that, and what is nowhere stays as it is.
+    assert t.locate("", "app/Other.swift") == .Some("app/Other.swift") && t.locate("", "App/Gone.swift") == .Some("App/Gone.swift") && t.locate("app", "Sources/Cart.swift") == .Some("app/Sources/Cart.swift")
+    let (from, to) = t.below("App/SOURCES")
+    assert [f.clone() for f in t.files.view_of()[from..to]] == ["App/Sources/Cart.swift", "App/Sources/Cart2.swift"] && t.below("Nowhere").0 == t.below("Nowhere").1
+    // An absolute path into the project, by either name of the folder for temporary files.
+    assert t.locate("/", "/tmp/work/App.swift") == .Some("App.swift") && t.locate("/", "/private/tmp/work/app.swift") == .Some("App.swift") && t.locate("/", "/Users/x/App.swift") == .Some("/Users/x/App.swift")
+}
+
+test "a part of a repository has the files that all of it has" {
+    let files: Vec<(str, Vec<u8>)> = [("App/a.swift", b""), ("App/Secret.swift", b""), ("App/mine.txt", b""), ("App/b.log", b""), ("../.gitignore", b"\xef\xbb\xbfios/App/Secret.swift\n*.log\n"), ("../.git/info/exclude", b"mine.txt\n")]
+    let all = provide { ir.ProjectSource.Memory([(f.0.clone(), f.1.clone()) for f in files]), std.tasks.Tasks.Deterministic } { walk_at(Options {}, "ios") }
+    assert all.files == ["App/a.swift"] && all.ignored == ["App/Secret.swift", "App/b.log", "App/mine.txt"]
+    // The folder of somebody who keeps their settings in git, with everything else left out: the project is not theirs to leave out.
+    let home: Vec<(str, Vec<u8>)> = [("App/a.swift", b""), ("../../.gitignore", b"*\n!.zshrc\n")]
+    assert provide { ir.ProjectSource.Memory(move home), std.tasks.Tasks.Deterministic } { walk_at(Options {}, "code/ios") }.files == ["App/a.swift"]
+}

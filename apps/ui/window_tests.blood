@@ -1,0 +1,1920 @@
+/// The window as a person meets it: files go in, a job runs, and what is on screen is read, clicked
+/// on and typed into. Events come in the way macOS sends them, and there is no screen.
+namespace viewer
+
+/// The window, and the time in it.
+priv struct Window {
+    state: State,
+    scene: ui.Scene<Msg>,
+    shell: ui.Window,
+    w: f32,
+    h: f32,
+    now_ns: u64 = 1_000_000_000,
+}
+
+/// Something on screen, and where it is.
+priv struct Seen {
+    text: str,
+    at: ui.Rect,
+}
+
+priv fn on(mut s: State, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    update(mut s, move msg, mut cmds)
+    move cmds
+}
+
+priv fn open_window(w: f32, h: f32) -> Window {
+    let scene = ui.Scene.open<Msg>(256, w, h)
+    // Nothing is on its way when a test looks.
+    scene.prefer(.Reduced)
+    let t = Window { state: State.new(true), scene, shell: ui.Window.headless(.Dark), w, h }
+    pass(mut t, 100)
+    t
+}
+
+/// One event, and the frame after it.
+priv fn send(mut t: Window, kind: u32, mods: u32, a: i32, b: i32) {
+    t.now_ns += 16_000_000
+    let ev = ui.engine.HostEvent { kind, mods, a, b, t_ns: t.now_ns }
+    if ui.engine.route_event_tick_with(ev, mut t.scene, mut t.state, draw, on) { let _ = ui.engine.dispatch_host_event_with(ev, mut t.scene, mut t.state, draw, on) }
+    let _ = t.scene.step_with(t.state, mut t.shell, ui.OutlineText {}, draw)
+}
+
+/// An event at a place in points.
+priv fn point(mut t: Window, kind: u32, x: f32, y: f32) { send(mut t, kind, 0, (x * 16.0).to_i32(), (y * 16.0).to_i32()) }
+
+/// Lets `ms` milliseconds go by.
+priv fn pass(mut t: Window, ms: u64) {
+    t.now_ns += ms * 1_000_000
+    for _ in 0..3 { send(mut t, ui.engine.EV_TICK, 0, 0, 0) }
+}
+
+priv fn click(mut t: Window, at: ui.Rect) {
+    let (x, y) = (at.x + std.num.min(at.w / 2.0, 20.0), at.y + at.h / 2.0)
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { point(mut t, kind, x, y) }
+    pass(mut t, 50)
+}
+
+/// A key by itself, by the number that the library has for it.
+priv fn press(mut t: Window, key: i32) {
+    send(mut t, ui.engine.EV_KEY, 0, key, 0)
+    pass(mut t, 20)
+}
+
+/// Something that the app tells its window.
+priv fn tell(mut t: Window, move msg: Msg) {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut t.state, move msg, mut cmds)
+    t.scene.invalidate()
+    pass(mut t, 20)
+}
+
+priv fn rect_of(r: simd<f32, 4>) -> ui.Rect { ui.Rect { x: r.lane(0), y: r.lane(1), w: r.lane(2), h: r.lane(3) } }
+
+/// Every text in the window, from the top bar on.
+priv fn texts(t: Window) -> Vec<Seen> {
+    let fb = t.shell.core.fb
+    let bytes = if fb.text.len() > 0 { fb.text.clone() } else { t.scene.slab.v.decl.bytes.clone() }
+    [Seen { text: std.text.from_utf8_lossy(bytes[r.byte_off.to_u64()..(r.byte_off + r.byte_len).to_u64()]), at: rect_of(r.rect) } for r in fb.runs]
+}
+
+priv fn shows(t: Window, text: str) -> bool { texts(t).any({ x => x.text.contains(text) }) }
+
+/// A build in the history of the sample app, whose archive is `/a/NUMBER.xcarchive`.
+priv fn past(number: str, bytes: Option<u64>) -> Place { Place { inputs: Inputs { artifact: .Some("/a/$number.xcarchive") }, title: "4.${number[0..2]}.0 ($number)", about: "Archive from Xcode", when: "Dec $number, 16:40", version: "4.${number[0..2]}.0", bytes } }
+
+/// The sample app on the tab with its history: four builds before it, of which the third is the one
+/// that grew the most.
+priv fn with_history(w: f32, h: f32) -> Window needs { std.tasks.Tasks } fails { engine.Error, parsers.symbols.Error } {
+    let t = with_report(w, h, 0)?
+    tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: five_builds() })
+    tell(mut t, .ShowTab(.History))
+    t
+}
+
+priv fn five_builds() -> Vec<Place> {
+    let gone = Place { inputs: Inputs {}, about: GONE_ABOUT, ..past("1010", tenths(300)) }
+    let kept = Place { inputs: Inputs { artifact: .Some("/shelf/1120.json") }, about: KEPT_ABOUT, kept: true, ..past("1120", tenths(310)) }
+    [gone, kept, past("1130", tenths(355)), past("1140", tenths(355)), Place { inputs: Inputs { artifact: .Some("/b/Sample.ipa") }, about: "Sample.ipa", ..past("1242", tenths(340)) }]
+}
+
+/// The middle of the room of the build at `i`, `y` points below the top of the chart.
+priv fn on_chart(t: Window, i: u64, y: f32) -> (f32, f32) {
+    let p = plan_of(t.state, t.w, t.h)
+    let .Some(c) = Chart.of(sizes_of(t.state), p.w, p.h) else { return (0.0, 0.0) }
+    ((if p.has_left { LEFT + 1.0 } else { 0.0 }) + c.marks[i].x, TOP + 1.0 + BAR + y)
+}
+
+priv fn click_at(mut t: Window, at: (f32, f32)) {
+    for kind in [ui.engine.EV_MOVE, ui.engine.EV_DOWN, ui.engine.EV_UP] { point(mut t, kind, at.0, at.1) }
+    pass(mut t, 50)
+}
+
+/// The first text from `x` points on that has `text` in it.
+priv fn find_from(t: Window, x: f32, text: str) -> ui.Rect {
+    let all = texts(t)
+    let i = all.find_index({ s => s.at.x >= x && s.text.contains(text) }) ?? all.len()
+    assert i < all.len()
+    all[i].at
+}
+
+/// The orders of the window since the last call.
+priv fn orders(mut t: Window) -> Vec<Order> { std.mem.take(mut t.state.orders) }
+
+/// Knows what is in catalogs that are only filler.
+priv layer Cars: parsers.assetutil.AssetCatalogTool {
+    fn inspect(car: parsers.bundle.Member) -> Vec<u8> fails { parsers.assetutil.Error } {
+        harness.car_info([harness.CarImage { name: "hero", file: "hero.png", bytes: car.install_bytes / 2 }, harness.CarImage { name: "logo", file: "logo.png", bytes: car.install_bytes / 4 }])
+    }
+}
+
+/// The report on the sample app with a LinkMap of `symbols` symbols, and its owners.
+priv fn sample_report(symbols: u64) -> Report needs { std.tasks.Tasks } fails { engine.Error, parsers.symbols.Error } { report_on(harness.sample_ipa(), symbols)? }
+
+priv fn report_on(ipa: Vec<u8>, symbols: u64) -> Report needs { std.tasks.Tasks } fails { engine.Error, parsers.symbols.Error } {
+    // The code of the sample app is 100,000 bytes, and the first symbol has what the others leave.
+    let share = 60_000 / std.num.max(symbols, 1)
+    let list: Vec<(str, u64, u64, str)> = [("__text", 1 + i % 2, if i == 0 { 100_000 - share * (symbols - 1) } else { share }, "_symbol_$i") for i in 0..symbols]
+    let map = harness.LinkMap { path: "/b/Sample.app/Sample", objects: ["/b/Sample.build/Objects-normal/arm64/Home.o", "libLottie.a(Player.o)"], symbols: list }
+    let request = engine.Request {
+        artifact: .Some(engine.ArtifactRef { kind: .Ipa, name: "Sample.ipa" }),
+        linkmaps: if symbols > 0 { [engine.Companion { name: "Sample-LinkMap.txt", data: map.bytes() }] } else { [] },
+        owners: .Some(engine.Companion { name: "owners.json", data: std.bytes.of_str("{\"rules\":[{\"module\":\"Lottie\",\"owner\":\"@motion\"}]}") }),
+    }
+    let run = provide { ir.ArtifactSource.Memory(ipa.clone()), ir.ProjectSource.Absent, Cars } { engine.run(request, engine.Options { keep_symbols: true })? }
+    let data: Vec<u8> = []
+    if run.has_symbols() { run.write_symbols(request) { piece => data.push_bytes(piece) } }
+    Report.of(run.analysis, move data)?
+}
+
+/// Drops the sample app with its companions on the window, and does the job.
+priv fn with_report(w: f32, h: f32, symbols: u64) -> Window needs { std.tasks.Tasks } fails { engine.Error, parsers.symbols.Error } {
+    let t = open_window(w, h)
+    // Whatever order they come in, one job starts with all of them.
+    tell(mut t, .Give { files: [(.LinkMap, "/b/Sample-LinkMap.txt"), (.Artifact, "/b/Sample.ipa"), (.Owners, "/b/owners.json")] })
+    assert orders(mut t) == [Order.Job(.Start { job: 1 })] && t.state.inputs.linkmaps.len() == 1
+    t.state.answer(1, .Done { report: sample_report(symbols)? })
+    t.scene.invalidate()
+    pass(mut t, 100)
+    t
+}
+
+/// Where the panel with the findings begins, and where the map does, in a window of 1,240 points.
+priv const PANEL_X: f32 = 865.0
+priv const MAP_X: f32 = 285.0
+
+test "a report fills the window, and every tab shows its part of it" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        for text in ["Sample.ipa", "4.12.0 (1842)", "1.3 MB", "installed, 689 KB in the .ipa", "Up to 340 KB can go", "Main executable", "Findings 3", "Notes 1", "All 3", "Copies 1", "Build 2"] { assert shows(t, text) }
+        click(mut t, find_from(t, 0.0, "Symbols"))
+        assert t.state.tab == Tab.Symbols && shows(t, "3 symbols")
+        // The largest is first, and each has its module.
+        assert find_from(t, 0.0, "_symbol_0").y < find_from(t, 0.0, "_symbol_1").y && shows(t, "Lottie")
+        click(mut t, find_from(t, 0.0, "Binaries"))
+        assert t.state.tab == Tab.Binaries && shows(t, "Frameworks/Kit.framework/Kit") && shows(t, "Link data")
+        // Command 1, as on every tab.
+        send(mut t, ui.engine.EV_KEY, 1, '1', 0)
+        pass(mut t, 20)
+        assert t.state.tab == Tab.Map
+    }
+}
+
+test "the size of a small picture is called an estimate" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa")] })
+        // The other has an entry of its own for a large size, and only the small one is in a sheet.
+        let mixed = ir.Asset { install_bytes: 9_000, ..small("mixed", 1_000, 100) }
+        let r = report_of(one_catalog([small("icon", 2_000, 200), mixed], 60))?
+        let nodes = [n.name.clone() for n in r.tree.nodes]
+        t.state.answer(1, .Done { report: r })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        for (name, says) in [("icon", true), ("mixed", false), ("Assets.car", false)] {
+            tell(mut t, .GoTo((nodes.view_of().find_index({ n => n == name }) ?? 0).to_u32()))
+            // The app has no findings, and what was clicked on is told all the same.
+            assert "$name: ${shows(t, "Nothing to fix was found.")} ${shows(t, "Copy path")} ${shows(t, ESTIMATE)}" == "$name: true true $says"
+        }
+    }
+}
+
+test "a finding about hundreds of files shows the largest that there is room for, and what the others take" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa"), (.Project, "/work/nimbus")] })
+        let r = part_report("/work/nimbus", .None)?
+        let paths = ["Kit/K.xcassets/p${1_000 + i}.imageset" for i in 0u64..212]
+        let sizes = [(300 - i) * ir.KB for i in 0u64..212]
+        r.analysis.findings = [ir.Finding { rule: .DuplicateBundleFiles, ..r.analysis.findings[0].clone() }, ir.Finding { rule: .OtherAppResource, source_paths: paths, source_paths_install_bytes: sizes.clone(), reclaimable_install_bytes: 8_808_038, summary: "212 images (8.4 MB) are in the app, and only Ferry refers to them", remediation: "Do not delete them: Ferry needs them. Move them to a catalog that is not part of this app", ..r.analysis.findings[0].clone() }]
+        t.state.answer(1, .Done { report: r })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        // It is with the unused ones, because this app does not use them.
+        click(mut t, find_from(t, PANEL_X, "Unused 1"))
+        click(mut t, find_from(t, PANEL_X, "212 images (8.4 MB)"))
+        assert shows(t, "Kit/K.xcassets/p1000.imageset") && shows(t, "Show in Finder")
+        let rows = texts(t).filter({ x => x.text.starts_with("Kit/K.xcassets/p") }).len()
+        assert rows > 10
+        // Each has its size at the other end of the line, and the last line has that of all others.
+        for i in [0u64, rows - 1] { assert in_line(t, "Kit/K.xcassets/p${1_000 + i}.imageset", "${300 - i} KB").x > 1_150.0 }
+        let rest: u64 = 0
+        for i in rows..212 { rest += sizes[i] }
+        assert in_line(t, "and ${212 - rows} more", engine.size_text(rest)).x > 1_150.0
+    }
+}
+
+test "a finding tells what to do, where to look, and what to give to an agent" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        click(mut t, find_from(t, PANEL_X, "3 identical copies"))
+        assert t.state.focus == Focus.Finding(1) && t.state.lit.contains(true) && t.state.lit.contains(false)
+        assert shows(t, "In the app") && shows(t, "PlugIns/Share.appex/Lottie.json")
+        click(mut t, find_from(t, PANEL_X, "Copy agent query"))
+        let copied = orders(mut t)
+        assert copied.len() == 1 && copied[0] is .Copy { text } && text.starts_with("littmann summary /b/Sample.ipa --linkmap /b/Sample-LinkMap.txt --owners /b/owners.json --save-snapshot Sample.littmann.json --quiet > /dev/null && littmann query Sample.littmann.json --kind finding --search duplicate_bundle_files:")
+        // The word about it goes away by itself, once there was time to read it. What is below it
+        // can be clicked on meanwhile.
+        assert shows(t, "Copied the command")
+        pass(mut t, 2_200)
+        assert shows(t, "Copied the command")
+        pass(mut t, 1_000)
+        assert !shows(t, "Copied the command")
+        click(mut t, find_from(t, PANEL_X, "PlugIns/Share.appex/Lottie.json"))
+        assert orders(mut t) == [Order.Reveal { path: "PlugIns/Share.appex/Lottie.json", root: .App }]
+        // The arrows go through the list, also after a click on a button, and Escape puts everything
+        // back in full color.
+        click(mut t, find_from(t, PANEL_X, "Show in Finder"))
+        press(mut t, ui.engine.HOST_KEY_DOWN)
+        assert t.state.focus == Focus.Finding(2)
+        for _ in 0..3 { press(mut t, ui.engine.HOST_KEY_UP) }
+        assert t.state.focus == Focus.Finding(0)
+        press(mut t, ui.engine.HOST_KEY_ESCAPE)
+        assert t.state.focus == Focus.All && t.state.lit.is_empty()
+    }
+}
+
+test "the findings can be cut down to one kind" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        click(mut t, find_from(t, PANEL_X, "Build 2"))
+        assert t.state.group == .Some(Group.Build) && t.state.listed == [0, 2]
+        assert !shows(t, "3 identical copies") && shows(t, "Kit ships simulator code")
+        // Down goes to the next one in the list, and not to the one that is hidden.
+        tell(mut t, .Step { down: true, room: 300.0 })
+        tell(mut t, .Step { down: true, room: 300.0 })
+        assert t.state.focus == Focus.Finding(2)
+        click(mut t, find_from(t, PANEL_X, "All 3"))
+        assert t.state.listed.len() == 3 && t.state.focus == Focus.All
+    }
+}
+
+test "the map says what the pointer is on, and a click on a file tells everything about it" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        let at = find_from(t, MAP_X, "model.dat")
+        point(mut t, ui.engine.EV_MOVE, at.x + 5.0, at.y + 5.0)
+        pass(mut t, 50)
+        assert t.state.hovered.is_some() && shows(t, "29 KB, 2.2%")
+        // Away from the map, nothing is pointed at.
+        point(mut t, ui.engine.EV_MOVE, 1_100.0, 600.0)
+        pass(mut t, 50)
+        assert t.state.hovered.is_none() && !shows(t, "29 KB, 2.2%")
+        click(mut t, at)
+        assert t.state.selected != NOBODY && shows(t, "29 KB installed, 15 KB compressed, 2.2% of the app")
+        click(mut t, find_from(t, PANEL_X, "Copy path"))
+        assert orders(mut t) == [Order.Copy { text: "model.dat" }]
+        // The word that says so is over the map, and lets every click through.
+        assert shows(t, "Copied")
+        point(mut t, ui.engine.EV_MOVE, 620.0, 744.0)
+        pass(mut t, 50)
+        assert t.state.hovered.is_some() && shows(t, "Copied")
+        // One of three copies: the finding is a click away.
+        point(mut t, ui.engine.EV_MOVE, 1_100.0, 600.0)
+        click(mut t, find_from(t, MAP_X, "Lottie.json"))
+        assert t.state.related == [1]
+        click(mut t, find_from(t, PANEL_X, "Show in Finder"))
+        assert orders(mut t).len() == 1
+        // It is in the list, and again on the card below.
+        let card = [x.at for x in texts(t) if x.at.x >= PANEL_X && x.text.starts_with("3 identical copies")]
+        assert card.len() == 2
+        click(mut t, card[1])
+        assert t.state.focus == Focus.Finding(1) && t.state.selected == NOBODY
+    }
+}
+
+test "a click on a folder goes into it, and Escape comes out again" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        click(mut t, find_from(t, MAP_X, "PlugIns"))
+        assert t.state.root != 0 && shows(t, "›") && !shows(t, "Media.bundle")
+        point(mut t, ui.engine.EV_MOVE, 1_100.0, 600.0)
+        click(mut t, find_from(t, MAP_X, "Widget.appex"))
+        assert t.state.report() is .Some(r) && r.tree.nodes[t.state.root.to_u64()].name == "Widget.appex"
+        for _ in 0..2 { press(mut t, ui.engine.HOST_KEY_ESCAPE) }
+        assert t.state.root == 0 && !shows(t, "›")
+    }
+}
+
+test "a search finds files, modules and assets wherever they are" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        // Command F puts the cursor into the field.
+        send(mut t, ui.engine.EV_KEY, 1, 'f', 0)
+        pass(mut t, 20)
+        for c in std.bytes.of_str("lOtt") { send(mut t, ui.engine.EV_TEXT, 0, 0, c.to_i32()) }
+        pass(mut t, 20)
+        assert t.state.find == "lOtt" && shows(t, "4 matches")
+        // Three copies of a file and a module: the parts of one file do not count twice.
+        assert t.state.report() is .Some(r) && t.state.matched_bytes == bytes_of(r.tree, t.state.matches, .Install)
+        assert t.state.focus == Focus.Matches && t.state.lit.contains(false)
+        click(mut t, find_from(t, PANEL_X, "PlugIns/Share.appex"))
+        assert t.state.report() is .Some(r) && r.tree.nodes[t.state.root.to_u64()].path == "PlugIns/Share.appex" && r.tree.nodes[t.state.selected.to_u64()].name == "Lottie.json"
+        tell(mut t, .Find { text: "no such thing" })
+        assert t.state.matches.is_empty() && shows(t, "0 matches") && shows(t, "Nothing in the app is called")
+        tell(mut t, .Back)
+        assert t.state.find.is_empty() && t.state.focus == Focus.All && shows(t, "In this folder")
+    }
+}
+
+test "the start screen offers apps, and one click opens one with all that belongs to it" {
+    let t = open_window(1_240.0, 780.0)
+    assert shows(t, "Drop an app here") && shows(t, "Archives that Xcode makes")
+    let inputs = Inputs { artifact: .Some("/a/Nimbus.xcarchive"), project: .Some("/work/nimbus") }
+    tell(mut t, .Offer { archives: [Place { inputs: inputs.clone(), title: "Nimbus", about: "7.4.0 (4120)", when: "Today, 21:04" }], opened: [Place { inputs: Inputs { artifact: .Some("/b/Tides.ipa") }, title: "Tides.ipa", when: "Yesterday, 09:15" }] })
+    assert shows(t, "Archives from Xcode") && shows(t, "Opened before") && shows(t, "Today, 21:04")
+    click(mut t, find_from(t, 0.0, "Nimbus"))
+    assert orders(mut t) == [Order.Job(.Start { job: 1 })] && t.state.inputs == inputs && shows(t, "Analyzing") && shows(t, "Nimbus.xcarchive")
+}
+
+/// So many tenths of a megabyte and a bit, which is shown as that many.
+priv fn tenths(n: u64) -> Option<u64> { .Some((n * 2 + 1) * ir.MB / 20) }
+
+/// An archive for the start screen, of `bytes` where the one before it has `before`.
+priv fn archive(number: str, bytes: Option<u64>, before: Option<u64>) -> Place { Place { inputs: Inputs { artifact: .Some("/a/$number.xcarchive") }, title: "Nimbus", about: "7.4.0 ($number)", when: "Today, 21:04", bytes, before } }
+
+test "every archive says how large it is, and how much that changed since the one before" {
+    let t = open_window(1_240.0, 780.0)
+    let archives: Vec<Place> = [archive("4120", tenths(907), tenths(912)), archive("4119", tenths(912), tenths(851)), archive("4118", tenths(851), tenths(851)), archive("4087", tenths(851), .None), archive("4000", .None, tenths(851))]
+    tell(mut t, .Offer { archives, opened: [archive("3999", .Some(777 * ir.MB), .None)] })
+    // Which size it is stands above the column, and only where sizes are.
+    assert [x.at.x > 700.0 && x.at.y == in_line(t, "Archives from Xcode", "Installed").y for x in texts(t) if x.text == "Installed"] == [true]
+    let _ = in_line(t, "7.4.0 (4120)", "−512 KB")
+    let _ = in_line(t, "7.4.0 (4119)", "+6.1 MB")
+    let _ = in_line(t, "7.4.0 (4118)", "same size")
+    // The fourth one has nothing before it, and of the last one nobody knows how large it is.
+    let sizes = [x.text.clone() for x in texts(t) if x.text.ends_with("B")]
+    sizes.sort()
+    assert sizes == ["+6.1 MB", "85.1 MB", "85.1 MB", "90.7 MB", "91.2 MB", "−512 KB"]
+    // The whole row is the archive.
+    click(mut t, in_line(t, "7.4.0 (4119)", "+6.1 MB"))
+    assert t.state.inputs.artifact == .Some("/a/4119.xcarchive")
+}
+
+test "the list of archives keeps its columns apart in every window" {
+    for w in [930.0f32, 960.0, 1_000.0, 1_240.0, 2_560.0] {
+        let t = open_window(w, 700.0)
+        let long = Place { title: "An app with a name that nobody can read to its end", about: "2026.12.26 (20261226.1405), with a project that has a long name too, owners.json", ..archive("1", .Some(40_000 * ir.MB / 10), .Some(16_345 * ir.MB / 10)) }
+        tell(mut t, .Offer { archives: [long, archive("2", .Some(1_023), .Some(4_000 * ir.MB))], opened: [] })
+        let seen = [x.clone() for x in texts(t) if !x.text.is_empty()]
+        for size in ["4000.0 MB", "+2365.5 MB", "1023 bytes", "−3999.9 MB"] { assert seen.any({ x => x.text == size }) }
+        for i in 0..seen.len() {
+            let a = seen[i].at
+            assert !is_cut_number(seen[i].text) && a.x >= 0.0 && a.x + a.w <= w
+            for j in 0..i {
+                let b = seen[j].at
+                // Two texts in one place would hide each other.
+                assert a.x + a.w <= b.x + 0.5 || b.x + b.w <= a.x + 0.5 || a.y + a.h <= b.y + 0.5 || b.y + b.h <= a.y + 0.5
+            }
+        }
+    }
+}
+
+test "files that explain an app wait for it, and what Xcode knows is offered" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Give { files: [(.LinkMap, "/b/Some-LinkMap.txt")] })
+        assert orders(mut t).is_empty() && shows(t, "with Some-LinkMap.txt")
+        tell(mut t, .Give { files: [(.Artifact, "/b/Some.ipa")] })
+        assert t.state.inputs.linkmaps == ["/b/Some-LinkMap.txt"]
+        // The map of one build says nothing about another.
+        tell(mut t, .Give { files: [(.Artifact, "/b/Some 2.ipa")] })
+        assert t.state.inputs.linkmaps.is_empty()
+        let t = open_window(1_240.0, 780.0)
+        click(mut t, find_from(t, 0.0, "Choose an app"))
+        assert orders(mut t) == [Order.Pick(.Artifact)]
+        let t = with_report(1_240.0, 780.0, 0)?
+        // About another app: too late.
+        tell(mut t, .Suggest { artifact: "/b/Other.ipa", found: Inputs { project: .Some("/work/other") } })
+        assert !shows(t, "Found")
+        tell(mut t, .Suggest { artifact: "/b/Sample.ipa", found: Inputs { project: .Some("/work/sample"), linkmaps: ["/x/a.txt", "/x/b.txt"] } })
+        assert shows(t, "Found project sample") && t.state.inputs.project.is_none()
+        // The LinkMap that was given counts more than those that were found.
+        assert !shows(t, "Found 2 LinkMaps")
+        click(mut t, find_from(t, 0.0, "Use"))
+        assert t.state.inputs.project == .Some("/work/sample") && orders(mut t) == [Order.Job(.Start { job: 2 })]
+    }
+}
+
+/// The report on the sample app with the project in `folder`, which is only a part of the one in `better`.
+priv fn part_report(folder: str, better: Option<str>) -> Report needs { std.tasks.Tasks } fails { parsers.symbols.Error, engine.Error } {
+    let r = sample_report(0)?
+    r.analysis.project = .Some(ir.Project { root_path: folder.clone(), scanned_source_files: 9, scanned_xcassets: 1, dynamic_reference_warnings: 0, suggested_root_path: better.clone() })
+    r
+}
+
+test "one click takes the folder that has all of the project" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa"), (.Project, "/work/nimbus/App"), (.Owners, "/work/owners.json")] })
+        t.state.answer(1, .Done { report: part_report("/work/nimbus/App", .Some("/work/nimbus"))? })
+        let _ = orders(mut t)
+        t.scene.invalidate()
+        pass(mut t, 50)
+        // The folder in use stays there, and can still be taken back.
+        assert texts(t).filter({ x => x.text == "Use all" }).len() == 1 && shows(t, "Only a part of nimbus") && in_line(t, "Only a part of nimbus", "Use all").y > in_line(t, "App", "×").y
+        click(mut t, find_from(t, 0.0, "Use all"))
+        assert orders(mut t) == [Order.Job(.Start { job: 2 })] && t.state.inputs == Inputs { artifact: .Some("/b/Sample.ipa"), project: .Some("/work/nimbus"), owners: .Some("/work/owners.json") }
+        // With all of it there is nothing to offer.
+        t.state.answer(2, .Done { report: part_report("/work/nimbus", .None)? })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        assert shows(t, "nimbus") && !shows(t, "Only a part") && !shows(t, "Use all")
+        // Without its project there is no larger one either, and what was found is an offer again.
+        click(mut t, in_line(t, "nimbus", "×"))
+        t.state.answer(3, .Done { report: sample_report(0)? })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        tell(mut t, .Suggest { artifact: "/b/Sample.ipa", found: Inputs { project: .Some("/work/nimbus") } })
+        assert t.state.inputs.project.is_none() && !shows(t, "Only a part") && shows(t, "Found project nimbus")
+    }
+}
+
+/// The window with the sample app and the project in `folder`, as it is once both were analyzed.
+priv fn with_project(folder: str) -> Window needs { std.tasks.Tasks } fails { parsers.symbols.Error, engine.Error } {
+    let t = open_window(1_240.0, 780.0)
+    tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa"), (.Project, folder.clone())] })
+    t.state.answer(1, .Done { report: part_report(folder, .None)? })
+    let _ = orders(mut t)
+    t.scene.invalidate()
+    pass(mut t, 50)
+    t
+}
+
+test "the workspace comes with the project that was found with it, and goes with it" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa")] })
+        t.state.answer(1, .Done { report: sample_report(0)? })
+        let _ = orders(mut t)
+        let all = Option<str>.Some("/work/All.xcworkspace")
+        tell(mut t, .Suggest { artifact: "/b/Sample.ipa", found: Inputs { project: .Some("/work/nimbus"), workspace: all.clone() } })
+        // One offer, one click.
+        assert shows(t, "Found project nimbus") && !shows(t, "workspace")
+        click(mut t, find_from(t, 0.0, "Use"))
+        assert orders(mut t) == [Order.Job(.Start { job: 2 })] && t.state.inputs == Inputs { artifact: .Some("/b/Sample.ipa"), project: .Some("/work/nimbus"), workspace: all.clone() }
+        // The packages that Xcode has for the project were read as well.
+        let whole = part_report("/work/nimbus", .None)?
+        whole.packages.push("/x/Nimbus/checkouts")
+        t.state.answer(2, .Done { report: whole })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        assert !shows(t, "Found") && in_line(t, "All.xcworkspace", "×").y > in_line(t, "nimbus", "×").y
+        // An agent gets it as well, and the build that is compared with this one.
+        click(mut t, find_from(t, PANEL_X, "3 identical copies"))
+        click(mut t, find_from(t, PANEL_X, "Copy agent query"))
+        assert orders(mut t)[0] is .Copy { text } && text.starts_with("littmann summary /b/Sample.ipa --project /work/nimbus --workspace /work/All.xcworkspace --packages /x/Nimbus/checkouts --save-snapshot ")
+        assert t.state.inputs.about_command("Old", ["/x/Nimbus/checkouts"]) == "littmann dead-code /work/nimbus --workspace /work/All.xcworkspace --packages /x/Nimbus/checkouts --about Old"
+        assert t.state.inputs.for_base().workspace == all
+        // It belongs to these sources: with others, and without any, it is gone.
+        for msg in [Msg.Give { files: [(.Project, "/work/other")] }, Msg.Take { kind: .Project, name: "/work/nimbus" }] {
+            let s = with_project("/work/nimbus")?
+            s.state.inputs.workspace = all.clone()
+            tell(mut s, msg.clone())
+            assert s.state.inputs.workspace.is_none() && orders(mut s).len() > 0
+        }
+        // Given together, the order makes no difference.
+        let s = with_project("/work/nimbus")?
+        tell(mut s, .Give { files: [(.Workspace, "/work/All.xcworkspace"), (.Project, "/work/other")] })
+        assert s.state.inputs.project == .Some("/work/other") && s.state.inputs.workspace == all
+        // Without it, the project stays.
+        click(mut t, in_line(t, "All.xcworkspace", "×"))
+        assert t.state.inputs == Inputs { artifact: .Some("/b/Sample.ipa"), project: .Some("/work/nimbus") }
+    }
+}
+
+test "for a project folder that the user has, the workspace or the better folder is an offer of its own" {
+    provide { std.tasks.PoolTasks } {
+        let all = Option<str>.Some("/work/All.xcworkspace")
+        let t = with_project("/work/nimbus")?
+        tell(mut t, .Suggest { artifact: "/b/Sample.ipa", found: Inputs { workspace: all.clone() } })
+        assert shows(t, "Found workspace All") && find_from(t, 0.0, "Found workspace All").y > in_line(t, "nimbus", "×").y
+        click(mut t, in_line(t, "Found workspace All", "Use"))
+        assert orders(mut t) == [Order.Job(.Start { job: 2 })] && t.state.inputs == Inputs { artifact: .Some("/b/Sample.ipa"), project: .Some("/work/nimbus"), workspace: all.clone() } && !shows(t, "Found")
+        // Without a project there is nothing that it could help.
+        let bare = with_project("/work/nimbus")?
+        tell(mut bare, .Suggest { artifact: "/b/Sample.ipa", found: Inputs { workspace: all.clone() } })
+        tell(mut bare, .Take { kind: .Project, name: "/work/nimbus" })
+        bare.state.answer(2, .Done { report: sample_report(0)? })
+        bare.scene.invalidate()
+        pass(mut bare, 50)
+        assert !shows(bare, "Found workspace")
+        // The folder around all repositories, which was an offer once.
+        let s = with_project("/work")?
+        tell(mut s, .Suggest { artifact: "/b/Sample.ipa", found: Inputs { project: .Some("/work/nimbus"), workspace: all.clone() } })
+        assert shows(s, "Found project nimbus") && !shows(s, "Found workspace") && find_from(s, 0.0, "Found project nimbus").y > in_line(s, "work", "×").y
+        click(mut s, in_line(s, "Found project nimbus", "Use"))
+        assert s.state.inputs == Inputs { artifact: .Some("/b/Sample.ipa"), project: .Some("/work/nimbus"), workspace: all } && !shows(s, "Found")
+        // Whoever takes another folder meanwhile has made up their mind.
+        let r = with_project("/work")?
+        tell(mut r, .Suggest { artifact: "/b/Sample.ipa", found: Inputs { project: .Some("/work/nimbus") } })
+        tell(mut r, .Give { files: [(.Project, "/work/other")] })
+        r.state.answer(2, .Done { report: part_report("/work/other", .None)? })
+        r.scene.invalidate()
+        pass(mut r, 50)
+        assert !shows(r, "Found")
+    }
+}
+
+test "below the project are the folders that were read along, as many as there is room for" {
+    provide { std.tasks.PoolTasks } {
+        let long = "a-package-with-a-name-that-takes-more-than-the-whole-line"
+        let cases: Vec<(Vec<str>, u64, str)> = [
+            (["../Kit"], 1, "with Kit"), (["../Core", "/opt/far/Kit"], 2, "with Core and Kit"), (["../Core", "../Kit", "../Look"], 3, "with Core, Kit and Look"),
+            // The summary of a saved report can have fewer than there were.
+            (["../Core", "../Kit"], 9, "with Core, Kit and 7 more"), (["../DesignSystem", "../NetworkLayer", "../PaymentForms", "../ZoomingViews"], 4, "with DesignSystem and 3 more"),
+            (["../$long", "../Kit"], 2, "with 2 more folders"), (["../$long"], 1, "with a-package-with-a-name"),
+        ]
+        for (folders, all, expected) in cases {
+            let t = open_window(1_240.0, 780.0)
+            tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa"), (.Project, "/work/nimbus")] })
+            let r = part_report("/work/nimbus", .None)?
+            r.analysis.project = .Some(ir.Project { root_path: "/work/nimbus", scanned_source_files: 9, scanned_xcassets: 1, dynamic_reference_warnings: 0, also_scanned: folders.clone(), also_scanned_total: all })
+            t.state.answer(1, .Done { report: r })
+            t.scene.invalidate()
+            pass(mut t, 50)
+            let at = find_from(t, 0.0, expected)
+            assert at.y > in_line(t, "nimbus", "×").y && at.x + at.w <= LEFT
+            // While another project is on its way, they are not said to be its own, and neither when that does
+            // not work out.
+            tell(mut t, .Give { files: [(.Project, "/work/other")] })
+            assert !shows(t, expected)
+            t.state.answer(2, .Failed { error: "cannot read /work/other" })
+            t.scene.invalidate()
+            pass(mut t, 50)
+            assert !shows(t, expected)
+            tell(mut t, .Give { files: [(.Project, "/work/other")] })
+            t.state.answer(3, .Done { report: part_report("/work/other", .None)? })
+            t.scene.invalidate()
+            pass(mut t, 50)
+            assert shows(t, "other") && !texts(t).any({ x => x.at.x < LEFT && x.text.starts_with("with ") })
+        }
+    }
+}
+
+test "below the project are its other apps, which do not count, after what was read along" {
+    provide { std.tasks.PoolTasks } {
+        let cases: Vec<(Vec<str>, u64, str)> = [
+            (["Ferry"], 1, "without Ferry"), (["Ferry", "Tram (Mac)"], 2, "without Ferry and Tram (Mac)"), (["Ferry", "Tram", "Bus"], 12, "without Ferry, Tram, Bus and 9 more"),
+            (["An app whose name takes more than the whole line has"], 3, "without 3 more apps"),
+        ]
+        for (apps, all, expected) in cases {
+            let t = open_window(1_240.0, 780.0)
+            tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa"), (.Project, "/work/nimbus")] })
+            let r = part_report("/work/nimbus", .None)?
+            r.analysis.project = .Some(ir.Project { root_path: "/work/nimbus", scanned_source_files: 9, scanned_xcassets: 1, dynamic_reference_warnings: 0, also_scanned: ["../Kit"], also_scanned_total: 1, other_apps: apps.clone(), other_apps_total: all })
+            t.state.answer(1, .Done { report: r })
+            t.scene.invalidate()
+            pass(mut t, 50)
+            let at = find_from(t, 0.0, expected)
+            assert at.y > find_from(t, 0.0, "with Kit").y && at.x + at.w <= LEFT && in_line(t, "LinkMap", "Add").y > at.y
+        }
+    }
+}
+
+test "a finding says in which folder its files are, and a click shows them there" {
+    provide { std.tasks.PoolTasks } {
+        let cases: Vec<(Vec<str>, str)> = [
+            (["../Kit/Sources/Kit/K.xcassets/glyph.imageset"], "In Kit"), (["App/M.xcassets/old.imageset"], "In the project"), (["../Kit/a.json", "App/a.json"], "In the project"),
+            (["../Kit-old/a.json"], "In the project"), (["/opt/far/Core/x.json", "/opt/far/Core/y.json"], "In Core"), ([], "In the app"),
+        ]
+        for (paths, expected) in cases {
+            let t = open_window(1_240.0, 780.0)
+            tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa"), (.Project, "/work/nimbus")] })
+            let r = part_report("/work/nimbus", .None)?
+            r.analysis.project = .Some(ir.Project { root_path: "/work/nimbus", scanned_source_files: 9, scanned_xcassets: 1, dynamic_reference_warnings: 0, also_scanned: ["../Kit", "/opt/far/Core"], also_scanned_total: 2 })
+            r.analysis.findings[0].source_paths = paths.clone()
+            t.state.answer(1, .Done { report: r })
+            let _ = orders(mut t)
+            t.scene.invalidate()
+            pass(mut t, 50)
+            tell(mut t, .Choose { finding: 0, room: 300.0 })
+            assert [x.text.clone() for x in texts(t) if x.text.starts_with("In ") && x.text != "In this folder"] == [expected.clone()]
+            if paths.len() == 1 {
+                click(mut t, find_from(t, PANEL_X, "Show in Finder"))
+                assert orders(mut t) == [Order.Reveal { path: paths[0].clone(), root: .Project }]
+            }
+        }
+    }
+}
+
+/// Where `what` is in the same line as `text`.
+priv fn in_line(t: Window, text: str, what: str) -> ui.Rect {
+    let row = find_from(t, 0.0, text)
+    let all = [x.at for x in texts(t) if x.text == what && x.at.x > row.x && x.at.y < row.y + row.h && x.at.y + x.at.h > row.y]
+    assert all.len() > 0
+    all[0]
+}
+
+test "one click on a LinkMap is a yes for every build of the app, until it is taken back" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa")] })
+        t.state.answer(1, .Done { report: sample_report(0)? })
+        let _ = orders(mut t)
+        let found = Inputs { linkmaps: ["/x/Sample-LinkMap-normal-arm64.txt"] }
+        tell(mut t, .Suggest { artifact: "/b/Sample.ipa", found: found.clone() })
+        assert shows(t, "Found Sample LinkMap") && !t.state.inputs.finds_maps
+        click(mut t, find_from(t, 0.0, "Use"))
+        assert orders(mut t) == [Order.Job(.Start { job: 2 })] && t.state.inputs == Inputs { artifact: .Some("/b/Sample.ipa"), finds_maps: true }
+        assert shows(t, "LinkMaps of this app are now added automatically")
+        // The host found it again, and used it.
+        let with_map = sample_report(3)?
+        with_map.linkmaps = found.linkmaps.clone()
+        t.state.answer(2, .Done { report: with_map })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        assert t.state.names(.LinkMap) == found.linkmaps && t.state.inputs.linkmaps.is_empty() && shows(t, "Sample LinkMap from Xcode") && !shows(t, "Found")
+        // An agent gets the same files.
+        click(mut t, find_from(t, PANEL_X, "3 identical copies"))
+        click(mut t, find_from(t, PANEL_X, "Copy agent query"))
+        assert orders(mut t)[0] is .Copy { text } && text.starts_with("littmann summary /b/Sample.ipa --linkmap /x/Sample-LinkMap-normal-arm64.txt --save-snapshot ")
+        // The next build has none that fits.
+        tell(mut t, .Open { place: Place { inputs: Inputs { artifact: .Some("/b/Next.ipa"), finds_maps: true }, title: "" } })
+        assert orders(mut t) == [Order.Job(.Start { job: 3 })] && t.state.names(.LinkMap).is_empty()
+        t.state.answer(3, .Done { report: sample_report(0)? })
+        tell(mut t, .ShowTab(.Symbols))
+        assert shows(t, "Xcode has no LinkMap of this build") && !shows(t, "LinkMap from Xcode")
+        // One that the user gives is one of theirs, and leaves the yes as it is.
+        tell(mut t, .Give { files: [(.LinkMap, "/mine/a.txt")] })
+        let own = sample_report(3)?
+        own.linkmaps = ["/x/Widget-LinkMap-normal-arm64.txt"]
+        t.state.answer(4, .Done { report: own })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        assert t.state.names(.LinkMap) == ["/mine/a.txt", "/x/Widget-LinkMap-normal-arm64.txt"] && shows(t, "2 LinkMaps")
+        let _ = orders(mut t)
+        // The first cross takes back what came by itself, and with it the yes.
+        click(mut t, in_line(t, "2 LinkMaps", "×"))
+        assert t.state.inputs == Inputs { artifact: .Some("/b/Next.ipa"), linkmaps: ["/mine/a.txt"] } && orders(mut t) == [Order.Job(.Start { job: 5 })]
+        assert shows(t, "LinkMaps of this app are no longer added automatically")
+        t.state.answer(5, .Done { report: sample_report(3)? })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        click(mut t, in_line(t, "a.txt", "×"))
+        assert t.state.inputs == Inputs { artifact: .Some("/b/Next.ipa") }
+        t.state.answer(6, .Done { report: sample_report(0)? })
+        let _ = orders(mut t)
+        tell(mut t, .Suggest { artifact: "/b/Next.ipa", found: found.clone() })
+        assert shows(t, "Found Sample LinkMap")
+        // The table of symbols, which needs one, has the same offer, and says what comes of it.
+        tell(mut t, .ShowTab(.Symbols))
+        assert shows(t, "Xcode has the LinkMap of this build") && shows(t, "will get theirs automatically.")
+        click(mut t, find_from(t, MAP_X, "Use LinkMap"))
+        assert t.state.inputs.finds_maps && orders(mut t) == [Order.Job(.Start { job: 7 })]
+        // An answer from before that is no offer anymore.
+        t.state.answer(7, .Done { report: sample_report(0)? })
+        tell(mut t, .Suggest { artifact: "/b/Next.ipa", found: Inputs { project: .Some("/work/sample"), ..found } })
+        assert t.state.found == Inputs { project: .Some("/work/sample") } && shows(t, "Found project sample") && shows(t, "Xcode has no LinkMap of this build")
+    }
+}
+
+/// An archive that Xcode made while the window was open.
+priv fn made(number: str) -> Arrival { Arrival { path: "/a/$number.xcarchive", app: "Sample", id: "com.acme.sample", version: "4.13.0 ($number)", when: "Today, 21:04" } }
+
+test "a new archive of the app on screen is analyzed by itself, and is one click away" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 0)?
+        tell(mut t, .Arrive { archive: made("1900") })
+        assert orders(mut t) == [Order.Keep { path: "/a/1900.xcarchive" }]
+        // It says what the Mac is busy with, and the app stays as it was.
+        assert shows(t, "Analyzing Sample 4.13.0 (1900)") && shows(t, "New 4.13.0 (1900)") && shows(t, "Findings 3") && t.state.note.is_empty()
+        tell(mut t, .Kept { end: .Kept })
+        assert shows(t, "Analyzed Sample 4.13.0 (1900)") && t.state.keeping().is_none() && orders(mut t).is_empty()
+        // The next one takes the place of the last on the button. Another app is none of its business.
+        tell(mut t, .Arrive { archive: made("1901") })
+        tell(mut t, .Arrive { archive: Arrival { path: "/a/tides.xcarchive", app: "Tides", id: "com.example.tides" } })
+        assert orders(mut t) == [Order.Keep { path: "/a/1901.xcarchive" }] && shows(t, "New 4.13.0 (1901)") && !shows(t, "New 4.13.0 (1900)")
+        tell(mut t, .Kept { end: .Failed })
+        // What went wrong with something that nobody asked for is no news, and the next one has its turn.
+        assert t.state.note == "Analyzed Sample 4.13.0 (1900)" && orders(mut t) == [Order.Keep { path: "/a/tides.xcarchive" }] && shows(t, "Analyzing Tides")
+        tell(mut t, .Kept { end: .Kept })
+        click(mut t, in_line(t, "New 4.13.0 (1901)", "Open"))
+        assert orders(mut t) == [Order.Open { path: "/a/1901.xcarchive" }]
+        // It comes back from the host like any app, and is not offered beside itself.
+        tell(mut t, .Open { place: Place { inputs: Inputs { artifact: .Some("/a/1901.xcarchive") }, title: "" } })
+        assert orders(mut t) == [Order.Job(.Start { job: 2 })]
+        t.state.answer(2, .Done { report: sample_report(0)? })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        assert t.state.newest().is_none() && !shows(t, "New 4.13.0")
+        // One with the version on screen is told apart by its time.
+        tell(mut t, .Arrive { archive: Arrival { version: "4.12.0 (1842)", ..made("1902") } })
+        assert shows(t, "New from Today, 21:04")
+    }
+}
+
+test "several new archives are worth one word, once all of them had their turn" {
+    let t = open_window(1_240.0, 780.0)
+    for number in ["1900", "1901", "1902"] { tell(mut t, .Arrive { archive: made(number) }) }
+    assert orders(mut t) == [Order.Keep { path: "/a/1900.xcarchive" }] && shows(t, "Analyzing Sample 4.13.0 (1900)")
+    tell(mut t, .Kept { end: .Kept })
+    tell(mut t, .Kept { end: .Failed })
+    // The last one is stopped for the user, and goes on after that.
+    tell(mut t, .Give { files: [(.Artifact, "/b/Broken.ipa")] })
+    tell(mut t, .Kept { end: .Stopped })
+    t.state.answer(1, .Failed { error: "no" })
+    assert t.state.note.is_empty() && t.state.backlog.at_work() == .Some(3)
+    tell(mut t, .Kept { end: .Kept })
+    assert shows(t, "Analyzed 2 new archives") && t.state.kept.is_empty()
+    // The next one is one again.
+    tell(mut t, .Arrive { archive: made("1903") })
+    tell(mut t, .Kept { end: .Kept })
+    assert shows(t, "Analyzed Sample 4.13.0 (1903)")
+}
+
+/// Has an archive analyzed that takes `bytes`, after one that took `before`.
+priv fn keep(mut t: Window, archive: Arrival, bytes: Option<u64>, before: Option<u64>) {
+    tell(mut t, .Arrive { archive: archive.clone() })
+    tell(mut t, .Kept { end: .Kept, bytes, before })
+}
+
+/// The word at the bottom of the window.
+priv fn word(t: Window) -> str { std.text.join([x.text.clone() for x in texts(t) if x.text.starts_with("Analyzed ")], " | ") }
+
+test "the word about a new archive says how much it grew" {
+    let t = open_window(1_240.0, 780.0)
+    let was = tenths(907) ?? 0
+    keep(mut t, made("1900"), .Some(was + 61 * ir.MB / 10 + 1), .Some(was))
+    assert word(t) == "Analyzed Sample 4.13.0 (1900), +6.1 MB"
+    keep(mut t, made("1901"), .Some(was - ir.MB / 2), .Some(was))
+    assert word(t) == "Analyzed Sample 4.13.0 (1901), −512 KB"
+    keep(mut t, made("1902"), .Some(was), .Some(was))
+    assert word(t) == "Analyzed Sample 4.13.0 (1902), same size"
+    // The first one of an app grew from nothing. Its size is the news then.
+    keep(mut t, made("1903"), .Some(was), .None)
+    assert word(t) == "Analyzed Sample 4.13.0 (1903), 90.7 MB"
+    // Without a size there is none to say.
+    keep(mut t, made("1904"), .None, .Some(was))
+    assert word(t) == "Analyzed Sample 4.13.0 (1904)"
+    // A long name makes room for the size, whatever window that is.
+    for w in [760.0f32, 1_240.0] {
+        let t = open_window(w, 480.0)
+        let long = Arrival { app: "An app with a name that goes on and on ".replace(" ", "  "), ..made("1905") }
+        long.app = "${long.app}${long.app}${long.app}"
+        keep(mut t, long, .Some(was + 61 * ir.MB / 10 + 1), .Some(was))
+        assert word(t).ends_with("…, +6.1 MB")
+        for x in texts(t) { assert x.at.x >= 0.0 && x.at.x + x.at.w <= w }
+    }
+}
+
+test "beside the app on screen, a new archive has its size when that is the difference to it" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 0)?
+        let own = if t.state.report() is .Some(r) && r.analysis.artifact is .Some(a) { a.install_bytes } else { 0 }
+        assert own > 0
+        keep(mut t, made("1900"), .Some(own + 3 * ir.MB), .Some(own))
+        assert shows(t, "New 4.13.0 (1900), +3.0 MB")
+        click(mut t, in_line(t, "New 4.13.0 (1900), +3.0 MB", "Open"))
+        assert orders(mut t).contains(Order.Open { path: "/a/1900.xcarchive" })
+        // The next one grew by little, and is still much larger than this one.
+        keep(mut t, made("1901"), .Some(own + 3 * ir.MB + 5_000), .Some(own + 3 * ir.MB))
+        assert word(t) == "Analyzed Sample 4.13.0 (1901), +4 KB" && texts(t).any({ x => x.text == "New 4.13.0 (1901)" })
+        // Half a size would be another one.
+        keep(mut t, Arrival { version: "2026.12.26.14 (20261226140512)", ..made("1902") }, .Some(own + 3 * ir.MB), .Some(own))
+        assert !texts(t).any({ x => x.text.starts_with("New 2026") && x.text.contains(",") })
+    }
+}
+
+test "several new archives have a line each, the latest first" {
+    for (w, h) in [(760.0f32, 480.0f32), (1_240.0, 780.0)] {
+        let t = open_window(w, h)
+        let was = tenths(300) ?? 0
+        for i in 0u64..8 {
+            // Those that were missed come newest first, and those that Xcode makes now the other way around.
+            tell(mut t, .Arrive { archive: Arrival { app: "App ${[5u64, 2, 0, 1, 3, 4, 6, 7][i]}", made: 100 + [5u64, 2, 0, 1, 3, 4, 6, 7][i], ..made("$i") } })
+        }
+        for i in 0u64..8 {
+            tell(mut t, .Kept { end: .Kept, bytes: .Some(was + [5u64, 2, 0, 1, 3, 4, 6, 7][i] * ir.MB), before: .Some(was) })
+            if i < 7 { assert t.state.note.is_empty() }
+        }
+        assert word(t) == "Analyzed 8 new archives" && t.state.kept.is_empty()
+        let lines = [x.clone() for x in texts(t) if x.text.starts_with("App ")]
+        assert [x.text[0..5].clone() for x in lines] == ["App 7", "App 6", "App 5", "App 4", "App 3"] && shows(t, "and 3 more")
+        for i in 0..5 { let _ = in_line(t, lines[i].text, "+${7 - i}.0 MB") }
+    }
+    // Six fit as they are.
+    let t = open_window(1_240.0, 780.0)
+    for i in 0u64..6 { tell(mut t, .Arrive { archive: made("$i") }) }
+    for _ in 0..6 { tell(mut t, .Kept { end: .Kept, bytes: tenths(300), before: tenths(300) }) }
+    assert !shows(t, "more") && [x.text.clone() for x in texts(t) if x.text == "same size"].len() == 6
+}
+
+/// The words that go by themselves after `msg`, each with the milliseconds until then.
+priv fn timers(mut s: State, move msg: Msg) -> Vec<(u64, u64)> {
+    let cmds = ui.Cmds.new<Msg>()
+    update(mut s, move msg, mut cmds)
+    let out: Vec<(u64, u64)> = []
+    while cmds.pop() is .Some(effect) { if effect is .After { delay_ns, msg: .Forget { note } } { out.push((note, delay_ns / 1_000_000)) } }
+    out
+}
+
+/// What the state lets the user know when an archive that takes `bytes` comes after one of `before`.
+priv fn noticed(mut s: State, archive: Arrival, bytes: Option<u64>, before: Option<u64>, earlier: Option<str>) -> Vec<Notice> {
+    let _ = timers(mut s, .Arrive { archive: archive.clone() })
+    let _ = timers(mut s, .Kept { end: .Kept, bytes, before, earlier: earlier.clone() })
+    let out: Vec<Notice> = []
+    for order in std.mem.take(mut s.orders) { if order is .Notify(n) { out.push(n.clone()) } }
+    out
+}
+
+test "somebody who works with another app hears of an archive that grew by more than a megabyte" {
+    let s = State.new(true)
+    let was = tenths(907) ?? 0
+    let earlier = Option<str>.Some("/a/1899.xcarchive")
+    let (large, small): (Option<u64>, Option<u64>) = (.Some(was + 61 * ir.MB / 10 + 1), .Some(was + ir.MB))
+    // Who sits in front of the window reads it there.
+    assert noticed(mut s, made("1900"), large, .Some(was), earlier) == []
+    let _ = timers(mut s, .Attend { here: false })
+    let told = noticed(mut s, made("1901"), large, .Some(was), earlier)
+    assert told == [Notice { title: "Sample grew by 6.1 MB", text: "4.13.0 (1901) takes 96.8 MB installed, up from 90.7 MB. Click to see what changed.", path: "/a/1901.xcarchive", earlier: earlier.clone() }]
+    // A megabyte is not more than one, and what shrinks, stays as it is or is new grew by nothing.
+    assert noticed(mut s, made("1902"), small, .Some(was), earlier) == [] && noticed(mut s, made("1903"), .Some(was + ir.MB + 1), .Some(was), earlier).len() == 1
+    for (bytes, before) in [(Option<u64>.Some(was), large), (.Some(was), .Some(was)), (large, .None), (.None, .Some(was)), (.Some(0), .Some(std.u64.MAX))] { assert noticed(mut s, made("1904"), bytes, before, earlier) == [] }
+    // There is nothing to see beside an archive that is gone, and an app need not say its version.
+    let bare = noticed(mut s, Arrival { version: "", ..made("1905") }, large, .Some(was), .None)
+    assert bare.len() == 1 && bare[0].text == "It takes 96.8 MB installed, up from 90.7 MB." && bare[0].earlier.is_none()
+    // One that could not be analyzed says nothing, and neither does one that was stopped.
+    for end in [Keeping.Failed, .Stopped] {
+        let _ = timers(mut s, .Arrive { archive: made("1906") })
+        let _ = timers(mut s, .Kept { end, bytes: large, before: .Some(was) })
+        assert !std.mem.take(mut s.orders).any({ order => order is .Notify(_) })
+    }
+}
+
+test "a word waits until the user is back, and what comes meanwhile joins it" {
+    let s = State.new(true)
+    let size = tenths(300)
+    // Somebody who is there has the time that it takes to read it.
+    assert timers(mut s, .Arrive { archive: made("1900") }) == [] && timers(mut s, .Kept { end: .Kept, bytes: size, before: size }) == [(1, 3_090)]
+    assert s.note == "Analyzed Sample 4.13.0 (1900)" && s.note_size == "same size" && s.kept.is_empty()
+    assert timers(mut s, .Forget { note: 1 }) == [] && s.note.is_empty()
+    // Then they are in Xcode.
+    assert timers(mut s, .Attend { here: false }) == [] && s.absent
+    for number in ["1901", "1902"] {
+        assert timers(mut s, .Arrive { archive: Arrival { made: 7, ..made(number) } }) == [] && timers(mut s, .Kept { end: .Kept, bytes: size, before: size }) == []
+    }
+    assert s.note == "Analyzed 2 new archives" && s.note_lines.len() == 2 && s.notes == 3 && s.kept.len() == 2
+    // One is at work when they come back. It is not in the word yet, and has one of its own then.
+    assert timers(mut s, .Arrive { archive: made("1903") }) == []
+    let read = timers(mut s, .Attend { here: true })
+    assert read.len() == 1 && read[0].0 == 3 && read[0].1 > 5_000 && s.kept.is_empty()
+    assert timers(mut s, .Attend { here: true }) == []
+    assert timers(mut s, .Kept { end: .Kept, bytes: size, before: .None }).len() == 1 && s.note == "Analyzed Sample 4.13.0 (1903)" && s.note_lines.is_empty()
+    // The time for the word before is over, and that says nothing about this one.
+    let _ = timers(mut s, .Forget { note: 3 })
+    assert !s.note.is_empty()
+    // One that is done and waits for another one is not lost when they come and go in between.
+    let _ = timers(mut s, .Forget { note: 4 })
+    for number in ["1904", "1905"] { let _ = timers(mut s, .Arrive { archive: made(number) }) }
+    let _ = timers(mut s, .Attend { here: false })
+    assert timers(mut s, .Kept { end: .Kept, bytes: size, before: size }) == [] && s.note.is_empty() && s.kept.len() == 1
+    assert timers(mut s, .Attend { here: true }) == [] && s.kept.len() == 1
+    assert timers(mut s, .Kept { end: .Kept, bytes: size, before: size }).len() == 1 && s.note == "Analyzed 2 new archives"
+}
+
+test "new archives make room for the user, and nothing on screen is analyzed twice" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Arrive { archive: made("1900") })
+        assert orders(mut t) == [Order.Keep { path: "/a/1900.xcarchive" }]
+        // The archive stops before the user's own job starts.
+        tell(mut t, .Give { files: [(.Artifact, "/a/1900.xcarchive")] })
+        assert orders(mut t) == [Order.StopKeeping, Order.Job(.Start { job: 1 })]
+        tell(mut t, .Arrive { archive: made("1901") })
+        // Told to stop, it is no longer what the Mac is busy with.
+        assert t.state.keeping().is_none() && !shows(t, "Analyzing Sample")
+        tell(mut t, .Kept { end: .Stopped })
+        assert orders(mut t).is_empty() && !shows(t, "Analyzed")
+        // The user has the first one on screen now, so only the second is left.
+        t.state.answer(1, .Done { report: sample_report(0)? })
+        assert orders(mut t) == [Order.Keep { path: "/a/1901.xcarchive" }]
+        tell(mut t, .Compare { base: "/a/1901.xcarchive", linkmaps: [] })
+        assert orders(mut t) == [Order.StopKeeping, Order.Base(.Start { job: 1 })]
+        tell(mut t, .Kept { end: .Stopped })
+        t.state.answer_base(1, .Done { report: report_on(harness.older_ipa(), 0)? })
+        assert orders(mut t).is_empty() && t.state.backlog == Backlog {}
+        // Xcode is done with an archive after the user has it on screen already.
+        t.state.inputs.artifact = .Some("/a/1902.xcarchive")
+        tell(mut t, .Arrive { archive: made("1902") })
+        assert orders(mut t).is_empty() && t.state.arrived.len() == 3
+        // Of an analysis that failed or was cancelled the archive is still to be kept.
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Give { files: [(.Artifact, "/a/1900.xcarchive")] })
+        tell(mut t, .Arrive { archive: made("1900") })
+        tell(mut t, .Cancel)
+        let _ = orders(mut t)
+        t.state.answer(1, .Stopped)
+        assert orders(mut t) == [Order.Keep { path: "/a/1900.xcarchive" }]
+    }
+}
+
+test "the start screen says that new archives are analyzed, and where to turn that off" {
+    let t = open_window(1_240.0, 780.0)
+    // Without any archive there is nothing to say about them.
+    assert !shows(t, "analyzed automatically")
+    let place = Place { inputs: Inputs { artifact: .Some("/a/Nimbus.xcarchive") }, title: "Nimbus", about: "7.4.0 (4120)", when: "Today, 21:04" }
+    tell(mut t, .Offer { archives: [place], opened: [] })
+    assert shows(t, "New archives are analyzed automatically.")
+    tell(mut t, .Arrive { archive: made("1900") })
+    assert orders(mut t).len() == 1 && shows(t, "Analyzing Sample 4.13.0 (1900)")
+    click(mut t, find_from(t, 0.0, "Turn off"))
+    assert orders(mut t) == [Order.StopKeeping] && !t.state.backlog.wanted && shows(t, "New archives wait until you open them.")
+    tell(mut t, .Kept { end: .Stopped })
+    tell(mut t, .Arrive { archive: made("1901") })
+    assert orders(mut t).is_empty() && !shows(t, "Analyzing")
+    click(mut t, find_from(t, 0.0, "Turn on"))
+    assert t.state.backlog == Backlog {} && shows(t, "New archives are analyzed automatically.")
+    tell(mut t, .Arrive { archive: made("1902") })
+    assert orders(mut t) == [Order.Keep { path: "/a/1902.xcarchive" }]
+}
+
+test "a build whose LinkMap is gone has its modules from the snapshot, and says so" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Open { place: Place { inputs: Inputs { artifact: .Some("/b/Sample.ipa"), finds_maps: true }, title: "" } })
+        // The modules of a LinkMap, and no symbols.
+        let known = sample_report(3)?
+        t.state.answer(1, .Done { report: Report.of(known.analysis, [])? })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        assert shows(t, "Modules from its snapshot") && shows(t, "Lottie")
+        tell(mut t, .ShowTab(.Symbols))
+        assert shows(t, "The LinkMap of this build is gone") && shows(t, "Choose a LinkMap")
+        let _ = orders(mut t)
+        // They come by themselves like a LinkMap, and go the same way.
+        click(mut t, in_line(t, "Modules from its snapshot", "×"))
+        assert t.state.inputs == Inputs { artifact: .Some("/b/Sample.ipa") } && orders(mut t) == [Order.Job(.Start { job: 2 })] && shows(t, "no longer added automatically")
+    }
+}
+
+test "only an earlier build is offered to compare with, and the others are on the list" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 0)?
+        let later = Place { later: true, ..build("/a/1900.xcarchive", "4.13.0", "1900") }
+        tell(mut t, .OfferBuilds { artifact: "/b/Sample.ipa", builds: [later.clone()] })
+        assert t.state.suggested().is_none() && !shows(t, "Found 4.13.0")
+        tell(mut t, .OfferBuilds { artifact: "/b/Sample.ipa", builds: [later, build("/a/1790.xcarchive", "4.11.0", "1790")] })
+        assert shows(t, "Found 4.11.0 (1790)")
+        tell(mut t, .ShowTab(.Changes))
+        assert shows(t, "4.13.0 (1900)") && shows(t, "4.11.0 (1790)")
+        // Beside the snapshots it says where they come from, and new archives can be turned off here as well.
+        assert shows(t, "New archives are analyzed automatically.")
+        click(mut t, find_from(t, MAP_X, "Turn off"))
+        assert !t.state.backlog.wanted && shows(t, "New archives wait until you open them.")
+    }
+}
+
+test "a LinkMap that does not fit can be replaced by the one that Xcode has" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 0)?
+        tell(mut t, .ShowTab(.Symbols))
+        assert t.state.inputs.linkmaps.len() == 1 && shows(t, "Choose a LinkMap")
+        tell(mut t, .Suggest { artifact: "/b/Sample.ipa", found: Inputs { linkmaps: ["/x/Sample-LinkMap-normal-arm64.txt", "/x/Kit-LinkMap-normal-arm64.txt"] } })
+        assert shows(t, "Xcode has the LinkMaps of this build") && shows(t, "Choose another")
+        click(mut t, find_from(t, MAP_X, "Use LinkMaps"))
+        assert t.state.inputs.finds_maps && t.state.inputs.linkmaps == ["/b/Sample-LinkMap.txt"]
+    }
+}
+
+test "the LinkMap of the other build comes by itself too, and goes with that of the app" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Open { place: Place { inputs: Inputs { artifact: .Some("/b/Sample.ipa"), base: .Some("/b/Older.ipa"), finds_maps: true }, title: "" } })
+        assert t.state.inputs.for_base() == Inputs { artifact: .Some("/b/Older.ipa"), finds_maps: true }
+        let (app, older) = (sample_report(3)?, report_on(harness.older_ipa(), 0)?)
+        app.linkmaps = ["/x/Sample-LinkMap-normal-arm64.txt"]
+        older.linkmaps = ["/x/old.txt", "/x/kit.txt"]
+        t.state.answer(1, .Done { report: app })
+        t.state.answer_base(1, .Done { report: older })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        assert shows(t, "Sample LinkMap from Xcode") && shows(t, "with 2 LinkMaps from Xcode")
+        // Only what somebody gave to the other build can be taken from it.
+        let row = find_from(t, 0.0, "with 2 LinkMaps from Xcode")
+        assert !texts(t).any({ x => x.text == "×" && x.at.y < row.y + row.h && x.at.y + x.at.h > row.y })
+        tell(mut t, .Give { files: [(.BaseMap, "/b/mine.txt")] })
+        t.state.answer_base(2, .Done { report: report_on(harness.older_ipa(), 0)? })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        click(mut t, in_line(t, "with mine.txt", "×"))
+        assert t.state.inputs.base_linkmaps.is_empty() && t.state.inputs.finds_maps
+    }
+}
+
+test "a job that was replaced or cancelled has no say anymore" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa")] })
+        tell(mut t, .Give { files: [(.Artifact, "/b/Other.ipa")] })
+        assert orders(mut t) == [Order.Job(.Start { job: 1 }), Order.Job(.Stop { job: 1 }), Order.Job(.Start { job: 2 })]
+        t.state.answer(1, .Done { report: sample_report(0)? })
+        assert t.state.report().is_none() && shows(t, "Analyzing") && shows(t, "Other.ipa")
+        click(mut t, find_from(t, 0.0, "Cancel"))
+        assert orders(mut t) == [Order.Job(.Stop { job: 2 })] && shows(t, "Stopping")
+        t.state.answer(2, .Stopped)
+        t.scene.invalidate()
+        pass(mut t, 20)
+        assert shows(t, "Drop an app here") && !t.state.jobs.is_busy()
+    }
+}
+
+test "an app that cannot be read says why, and can be tried again" {
+    let t = open_window(1_240.0, 780.0)
+    tell(mut t, .Give { files: [(.Artifact, "/b/Broken.ipa")] })
+    t.state.answer(1, .Failed { error: "Broken.ipa: not a ZIP archive, or cut short: it has no central directory" })
+    t.scene.invalidate()
+    pass(mut t, 20)
+    assert shows(t, "Broken.ipa could not be analyzed") && shows(t, "not a ZIP archive")
+    let _ = orders(mut t)
+    click(mut t, find_from(t, 0.0, "Try again"))
+    assert orders(mut t) == [Order.Job(.Start { job: 2 })]
+    t.state.answer(2, .Failed { error: "again" })
+    t.scene.invalidate()
+    pass(mut t, 20)
+    click(mut t, find_from(t, 0.0, "Dismiss"))
+    assert shows(t, "Drop an app here")
+    tell(mut t, .Refuse { name: "/b/notes.txt" })
+    assert shows(t, "notes.txt is nothing Littmann can read")
+}
+
+test "a table of many symbols scrolls to its end, and finds a name" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 2_000)?
+        click(mut t, find_from(t, 0.0, "Symbols"))
+        assert shows(t, "_symbol_0") && shows(t, "2,000 symbols") && !shows(t, "_symbol_1999")
+        point(mut t, ui.engine.EV_MOVE, 700.0, 500.0)
+        // The event says how far the content moves, so down is negative.
+        for _ in 0..40 { point(mut t, ui.engine.EV_SCROLL, 0.0, -2_000.0) }
+        pass(mut t, 50)
+        assert shows(t, "_symbol_1999") && !shows(t, "_symbol_0")
+        tell(mut t, .Search { text: "_symbol_77" })
+        // 77, 770 to 779, and the list is at its start again.
+        assert shows(t, "11 of 2,000 symbols") && shows(t, "_symbol_779")
+        click(mut t, find_from(t, 0.0, "Module"))
+        assert t.state.symbol_sort == SymbolSort.Module && t.state.symbol_rows.len() == 11
+    }
+}
+
+/// The sample app on screen beside the release before it.
+priv fn with_comparison(w: f32, h: f32) -> Window needs { std.tasks.Tasks } fails { engine.Error, parsers.symbols.Error } {
+    let t = with_report(w, h, 0)?
+    tell(mut t, .Compare { base: "/b/Older.ipa", linkmaps: [] })
+    assert orders(mut t) == [Order.Base(.Start { job: 1 })]
+    t.state.answer_base(1, .Done { report: report_on(harness.older_ipa(), 0)? })
+    t.scene.invalidate()
+    pass(mut t, 100)
+    t
+}
+
+/// The names of the changes that the list has, in its order.
+priv fn listed(t: Window) -> Vec<str> {
+    let .Some(c) = t.state.comparison() else { return [] }
+    [c.tree.nodes[x.to_u64()].name.clone() for x in t.state.changed]
+}
+
+priv fn build(path: str, version: str, number: str) -> Place { Place { inputs: Inputs { artifact: .Some(path.clone()) }, title: "$version ($number)", about: "Archive from Xcode", when: "Dec 18, 16:40", version: version.clone() } }
+
+test "what changed since the last release is two clicks away, and the app stays usable meanwhile" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 0)?
+        click(mut t, find_from(t, 0.0, "Changes"))
+        assert t.state.tab == Tab.Changes && shows(t, "What changed since another build?") && !shows(t, "Other builds of")
+        // The legend is still about the app.
+        assert shows(t, "Main executable") && shows(t, "Earlier build")
+        click(mut t, find_from(t, MAP_X, "Choose a build"))
+        assert orders(mut t) == [Order.Pick(.Base)]
+        tell(mut t, .OfferBuilds { artifact: "/b/Other.ipa", builds: [build("/x", "1.0", "1")] })
+        assert !shows(t, "Other builds of")
+        tell(mut t, .OfferBuilds { artifact: "/b/Sample.ipa", builds: [build("/a/1841.xcarchive", "4.12.0", "1841"), build("/a/1790.xcarchive", "4.11.0", "1790")] })
+        // The last release is a better guess than the last build.
+        assert shows(t, "Other builds of Sample") && shows(t, "4.12.0 (1841)") && shows(t, "Found 4.11.0 (1790)")
+        click(mut t, find_from(t, MAP_X, "4.11.0 (1790)"))
+        assert orders(mut t) == [Order.Base(.Start { job: 1 })] && t.state.inputs.base == .Some("/a/1790.xcarchive")
+        assert shows(t, "Analyzing 1790.xcarchive") && shows(t, "vs. 1790.xcarchive")
+        click(mut t, find_from(t, 0.0, "Map"))
+        assert shows(t, "Findings 3") && t.state.comparison().is_none()
+        t.state.answer_base(1, .Done { report: report_on(harness.older_ipa(), 0)? })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        // It says so on every tab, and the way there is a click on it.
+        click(mut t, find_from(t, 0.0, "+92 KB vs. 4.11.0 (1790)"))
+        assert t.state.tab == Tab.Changes && shows(t, "Changes 5") && listed(t) == ["Lottie.json", "intro.mp4", "clip.mp4", "Sample", "model.dat"]
+    }
+}
+
+test "the build that made the app grow stands out, and what changed in it is two clicks away" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 0)?
+        tell(mut t, .OfferHistory { artifact: "/b/Other.ipa", history: five_builds() })
+        assert !t.state.traced
+        click(mut t, find_from(t, 0.0, "History"))
+        assert t.state.tab == Tab.History && !shows(t, "only build") && !shows(t, "Installed size")
+        tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: five_builds() })
+        assert orders(mut t).is_empty() && shows(t, "5 builds since Dec 1010, 16:40") && shows(t, "4.11.0 (1130) grew the most: +4.5 MB")
+        // The colors have a legend, and the latest build comes first in the list.
+        let _ = in_line(t, "Grew", "2 builds")
+        let _ = in_line(t, "Grew", "+5.5 MB")
+        let _ = in_line(t, "Shrank", "−1.5 MB")
+        let _ = in_line(t, "Same size", "1 build")
+        let rows = [x.text.clone() for x in texts(t) if x.at.x > PANEL_X && x.text.starts_with("4.")]
+        assert rows == ["4.12.0 (1242)", "4.11.0 (1140)", "4.11.0 (1130)", "4.11.0 (1120)", "4.10.0 (1010)"]
+        // The pointer has to be above or below a build, and not on anything.
+        for y in [40.0f32, 300.0, 640.0] {
+            let (x, at) = on_chart(t, 2, y)
+            point(mut t, ui.engine.EV_MOVE, x, at)
+            pass(mut t, 20)
+            assert t.state.pointed == .Some(2) && shows(t, "35.5 MB, +4.5 MB")
+        }
+        let (x, _) = on_chart(t, 1, 0.0)
+        point(mut t, ui.engine.EV_MOVE, x, 300.0)
+        pass(mut t, 20)
+        assert shows(t, "31.0 MB, +1.0 MB") && shows(t, "Dec 1120, 16:40  ·  snapshot")
+        point(mut t, ui.engine.EV_MOVE, 100.0, 300.0)
+        pass(mut t, 20)
+        assert t.state.pointed.is_none()
+        let at = on_chart(t, 2, 300.0)
+        click_at(mut t, at)
+        assert t.state.past == .Some(2) && shows(t, "35.5 MB installed") && shows(t, "+4.5 MB since 4.11.0 (1120)") && shows(t, "On screen: −1.5 MB vs. this build")
+        click(mut t, find_from(t, PANEL_X, "See changes"))
+        assert orders(mut t) == [Order.Open { path: "/a/1130.xcarchive", base: .Some("/shelf/1120.json") }]
+        // Not the button above, which asks for a file.
+        let open = [x.at for x in texts(t) if x.text == "Open"]
+        assert open.len() == 1
+        click(mut t, open[0])
+        assert orders(mut t) == [Order.Open { path: "/a/1130.xcarchive" }]
+        // The app on screen is there already, so its changes come at once.
+        click(mut t, find_from(t, PANEL_X, "4.12.0 (1242)"))
+        assert t.state.past == .Some(4) && !shows(t, "On screen:")
+        click(mut t, find_from(t, PANEL_X, "See changes"))
+        assert t.state.tab == Tab.Changes && t.state.inputs.base == .Some("/a/1140.xcarchive") && orders(mut t) == [Order.Base(.Start { job: 1 })]
+    }
+}
+
+test "every build says what there is of it, and the keys go from one to the next" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_history(1_240.0, 780.0)?
+        // The way to the build that grew the most is also a word above the chart.
+        click(mut t, find_from(t, 0.0, "grew the most"))
+        assert t.state.past == .Some(2)
+        press(mut t, ui.engine.HOST_KEY_LEFT)
+        // Of this one there is a snapshot, which can be compared and not opened. The one before it is gone.
+        assert t.state.past == .Some(1) && shows(t, KEPT_ABOUT) && !shows(t, "See changes") && !texts(t).any({ x => x.text == "Open" })
+        click(mut t, find_from(t, PANEL_X, "Compare"))
+        assert t.state.inputs.base == .Some("/shelf/1120.json") && t.state.inputs.base_when == "Dec 1120, 16:40" && t.state.tab == Tab.Changes
+        let t = with_history(1_240.0, 780.0)?
+        // Without a build that is looked at, it begins with the one on screen.
+        press(mut t, ui.engine.HOST_KEY_LEFT)
+        assert t.state.past == .Some(4)
+        for _ in 0..9 { press(mut t, ui.engine.HOST_KEY_DOWN) }
+        assert t.state.past == .Some(0) && shows(t, GONE_ABOUT) && !shows(t, "since 4.") && !texts(t).any({ x => x.text == "Compare" })
+        press(mut t, ui.engine.HOST_KEY_UP)
+        press(mut t, ui.engine.HOST_KEY_RIGHT)
+        press(mut t, ui.engine.HOST_KEY_RIGHT)
+        assert t.state.past == .Some(3) && shows(t, "Same size as 4.11.0 (1130)")
+        for _ in 0..9 { press(mut t, ui.engine.HOST_KEY_RIGHT) }
+        assert t.state.past == .Some(4)
+        let root = t.state.root
+        press(mut t, ui.engine.HOST_KEY_ESCAPE)
+        assert t.state.past.is_none() && t.state.root == root
+        // Another one is on screen: what was looked at there is over.
+        tell(mut t, .Again)
+        assert t.state.history.is_empty() && !t.state.traced
+    }
+}
+
+test "sizes that are missing are found out once somebody looks, and fill the chart as they come" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 0)?
+        let history = five_builds()
+        history[2].bytes = .None
+        history[3].bytes = .None
+        tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: history.clone() })
+        assert orders(mut t).is_empty()
+        tell(mut t, .ShowTab(.History))
+        assert orders(mut t) == [Order.Measure] && shows(t, "Measuring 2 more") && !shows(t, "grew the most")
+        tell(mut t, .ShowBuild { build: 2, room: 300.0 })
+        assert shows(t, "Not measured yet")
+        // Looking elsewhere and coming back asks for nothing twice.
+        tell(mut t, .ShowTab(.Map))
+        tell(mut t, .ShowTab(.History))
+        assert orders(mut t).is_empty()
+        tell(mut t, .Measured { sizes: [("/a/1130.xcarchive", tenths(355)), ("/a/9999.xcarchive", tenths(1))] })
+        assert shows(t, "Measuring 1 more") && shows(t, "+4.5 MB since 4.11.0 (1120)")
+        // One that cannot be opened has no size, and is not in the next history.
+        tell(mut t, .Measured { sizes: [("/a/1140.xcarchive", .None)] })
+        assert shows(t, "Measuring 1 more")
+        let whole = five_builds()
+        let _ = whole.remove(3)?
+        tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: whole })
+        assert t.state.past == .Some(2) && !t.state.measuring && orders(mut t).is_empty() && shows(t, "4 builds since") && shows(t, "grew the most")
+        // A new archive moves the others, and the user keeps the one they look at.
+        let more: Vec<Place> = [past("1000", tenths(290))]
+        more.append_move(five_builds())
+        tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: more })
+        assert t.state.past == .Some(3)
+    }
+}
+
+test "without two builds there is no chart, and the reason is there instead" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 0)?
+        tell(mut t, .ShowTab(.History))
+        let own = five_builds()[4].clone()
+        tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: [own] })
+        assert shows(t, "This is the only build so far") && !shows(t, "Installed size") && !shows(t, "From build to build")
+        press(mut t, ui.engine.HOST_KEY_LEFT)
+        assert t.state.past.is_none()
+        // An .app from Xcode is not in its own history.
+        tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: [] })
+        assert shows(t, "No archive of this app is known yet")
+        tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: five_builds()[0..4].to_vec() })
+        assert shows(t, "Without the .app on screen") && shows(t, "4 builds since")
+        press(mut t, ui.engine.HOST_KEY_LEFT)
+        assert t.state.past == .Some(3) && !shows(t, "On screen:")
+        // The search is on the map.
+        tell(mut t, .FindSomething)
+        assert t.state.tab == Tab.Map
+    }
+}
+
+test "no word on the chart covers another one, however many builds there are" {
+    provide { std.tasks.PoolTasks } {
+        for w in [760.0f32, 900.0, 1_240.0, 2_560.0] {
+            let t = with_report(w, 600.0, 0)?
+            tell(mut t, .ShowTab(.History))
+            for count in [2u64, 3, 7, 13, 40, 120] {
+                for turn in 0u64..3 {
+                    let all: Vec<Place> = []
+                    for i in 0..count - 1 { all.push(Place { version: "${1 + i / (turn + 1)}.${turn}.0", ..past("${1_000 + i}", .Some(30_000_000 + (i * 7_919 * (turn + 3)) % 5_000_000)) }) }
+                    all.push(five_builds()[4].clone())
+                    tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: all })
+                    let p = plan_of(t.state, t.w, t.h)
+                    let left = if p.has_left { LEFT + 1.0 } else { 0.0 }
+                    let seen = [x.clone() for x in texts(t) if x.at.x >= left && x.at.x < left + p.w && x.at.y > TOP && !x.text.is_empty()]
+                    assert seen.len() > 4 && seen.any({ x => x.text == "34.0 MB" })
+                    for i in 0..seen.len() {
+                        assert !is_cut_number(seen[i].text) && seen[i].at.x + seen[i].at.w <= left + p.w + 0.5
+                        for j in 0..i { assert !meet(seen[i].at, seen[j].at) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "a click on the offer beside the app compares at once" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 0)?
+        tell(mut t, .OfferBuilds { artifact: "/b/Sample.ipa", builds: [build("/a/1790.xcarchive", "4.11.0", "1790")] })
+        click(mut t, find_from(t, 0.0, "Compare"))
+        assert orders(mut t) == [Order.Base(.Start { job: 1 })] && t.state.tab == Tab.Changes && shows(t, "Analyzing 1790.xcarchive")
+        // An app is no other build of itself.
+        tell(mut t, .Compare { base: "/b/Sample.ipa", linkmaps: [] })
+        assert orders(mut t).is_empty() && shows(t, "That is the build on screen") && t.state.inputs.base == .Some("/a/1790.xcarchive")
+    }
+}
+
+test "a change says what it was, what it is, and where to look" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_comparison(1_240.0, 780.0)?
+        for text in ["All 5", "New 2", "Grew 2", "Removed 1", "+60 KB", "−53 KB", "PlugIns/Share.appex  ·  new", "Media.bundle  ·  removed", "was 21 KB"] { assert shows(t, text) }
+        // No group without a change in it.
+        assert !shows(t, "Shrank")
+        click(mut t, find_from(t, PANEL_X, "intro.mp4"))
+        assert shows(t, "53 KB installed before, now removed") && t.state.root == 0
+        click(mut t, find_from(t, PANEL_X, "Show in Finder"))
+        // What the app no longer has is shown in the build that had it.
+        assert orders(mut t) == [Order.Reveal { path: "Media.bundle/intro.mp4", root: .Base }]
+        // The arrows go through the list. Below clip.mp4 comes the executable, which says what grew in it.
+        for _ in 0..2 { press(mut t, ui.engine.HOST_KEY_DOWN) }
+        assert shows(t, "644 KB → 683 KB installed, +39 KB") && shows(t, "Code +39 KB")
+        press(mut t, ui.engine.HOST_KEY_UP)
+        assert shows(t, "39 KB installed, new")
+        press(mut t, ui.engine.HOST_KEY_ESCAPE)
+        assert t.state.selected == NOBODY && !shows(t, "39 KB installed, new")
+        // The same from the map.
+        click(mut t, find_from(t, MAP_X, "model.dat"))
+        assert t.state.selected != NOBODY && shows(t, "21 KB → 29 KB installed, +7 KB") && shows(t, "+7 KB")
+    }
+}
+
+test "the list of changes can be cut down to a kind, a category, or a name" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_comparison(1_240.0, 780.0)?
+        click(mut t, find_from(t, PANEL_X, "New 2"))
+        assert listed(t) == ["Lottie.json", "clip.mp4"] && shows(t, "2 of 5") && t.state.lit.contains(false)
+        click(mut t, find_from(t, PANEL_X, "All 5"))
+        assert listed(t).len() == 5 && t.state.lit.is_empty()
+        // Left are the categories with what each of them grew.
+        assert shows(t, "Extensions") && shows(t, "−14 KB")
+        click(mut t, find_from(t, 0.0, "Extensions"))
+        assert listed(t) == ["Lottie.json"]
+        // Command F puts the cursor into the search here as well.
+        send(mut t, ui.engine.EV_KEY, 1, 'f', 0)
+        pass(mut t, 20)
+        for c in std.bytes.of_str("MO") { send(mut t, ui.engine.EV_TEXT, 0, 0, c.to_i32()) }
+        pass(mut t, 20)
+        assert t.state.find == "MO" && listed(t) == ["model.dat"] && t.state.focus == Focus.Matches
+        tell(mut t, .Find { text: "nothing like it" })
+        assert listed(t).is_empty() && shows(t, "No change is called nothing like it.")
+        tell(mut t, .Back)
+        assert listed(t).len() == 5 && t.state.find.is_empty()
+    }
+}
+
+test "the findings that came, got worse or are gone are told apart" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_comparison(1_240.0, 780.0)?
+        click(mut t, find_from(t, PANEL_X, "Findings 1"))
+        // There were two copies, and now there are three. Nothing of that is fixed.
+        assert shows(t, "3 identical copies") && shows(t, "Got worse") && !shows(t, "Fixed since") && !shows(t, "2 identical copies")
+        click(mut t, find_from(t, PANEL_X, "3 identical copies"))
+        assert t.state.focus == Focus.Finding(1) && shows(t, "Copy agent query") && listed(t) == ["Lottie.json"]
+        // Seen from the older build, the later one has a copy more, and that is no finding here.
+        let back = with_report(1_240.0, 780.0, 0)?
+        back.state.inputs.artifact = .Some("/b/Older.ipa")
+        tell(mut back, .Again)
+        back.state.answer(2, .Done { report: report_on(harness.older_ipa(), 0)? })
+        tell(mut back, .Compare { base: "/b/Sample.ipa", linkmaps: [] })
+        back.state.answer_base(1, .Done { report: sample_report(0)? })
+        tell(mut back, .ShowSide(.Findings))
+        assert shows(back, "Findings 0") && shows(back, "No finding came or went.") && shows(back, "−92 KB vs. 4.12.0 (1842)")
+    }
+}
+
+test "what is looked at on one map is looked at on the other, and each keeps its place" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_comparison(1_240.0, 780.0)?
+        click(mut t, find_from(t, MAP_X, "model.dat"))
+        click(mut t, find_from(t, 0.0, "Map"))
+        assert t.state.report() is .Some(r) && r.tree.nodes[t.state.selected.to_u64()].name == "model.dat"
+        assert shows(t, "29 KB installed") && shows(t, "+7 KB vs. 4.11.0 (1790)")
+        // An image has not changed, so there the other map is as it was left.
+        click(mut t, find_from(t, MAP_X, "hero"))
+        assert shows(t, "Size unchanged since 4.11.0 (1790)")
+        click(mut t, find_from(t, 0.0, "Changes"))
+        assert t.state.comparison() is .Some(c) && c.tree.nodes[t.state.selected.to_u64()].name == "model.dat"
+        tell(mut t, .Back)
+        // A folder on one map does not move the other.
+        tell(mut t, .ShowTab(.Map))
+        tell(mut t, .Back)
+        click(mut t, find_from(t, MAP_X, "PlugIns"))
+        let inside = t.state.root
+        assert inside != 0
+        tell(mut t, .ShowTab(.Changes))
+        assert t.state.root == 0
+        tell(mut t, .ShowTab(.Symbols))
+        tell(mut t, .ShowTab(.Map))
+        assert t.state.root == inside
+    }
+}
+
+test "the other build comes, goes and fails without the app" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 0)?
+        tell(mut t, .Compare { base: "/b/Older.ipa", linkmaps: [] })
+        tell(mut t, .Compare { base: "/b/Oldest.ipa", linkmaps: ["/b/Oldest.txt"] })
+        assert orders(mut t) == [Order.Base(.Start { job: 1 }), Order.Base(.Stop { job: 1 }), Order.Base(.Start { job: 2 })]
+        // Too late: this is not what was asked for anymore.
+        t.state.answer_base(1, .Done { report: report_on(harness.older_ipa(), 0)? })
+        assert t.state.comparison().is_none()
+        t.state.answer_base(2, .Failed { error: "Oldest.ipa: not a ZIP archive" })
+        t.scene.invalidate()
+        pass(mut t, 20)
+        assert shows(t, "Oldest.ipa could not be analyzed") && shows(t, "not a ZIP archive")
+        click(mut t, find_from(t, MAP_X, "Try again"))
+        assert orders(mut t) == [Order.Base(.Start { job: 3 })]
+        click(mut t, find_from(t, MAP_X, "Cancel"))
+        assert orders(mut t) == [Order.Base(.Stop { job: 3 })] && t.state.inputs.base.is_none() && shows(t, "What changed since another build?")
+        t.state.answer_base(3, .Stopped)
+        assert !t.state.jobs.is_busy() && t.state.report().is_some()
+        // The same files again are both builds again, and a file beside the app is beside both.
+        let t = with_comparison(1_240.0, 780.0)?
+        send(mut t, ui.engine.EV_KEY, 1, 'r', 0)
+        assert orders(mut t) == [Order.Job(.Start { job: 2 }), Order.Base(.Start { job: 2 })] && t.state.comparison().is_none()
+        t.state.answer_base(2, .Done { report: report_on(harness.older_ipa(), 0)? })
+        assert t.state.comparison().is_none()
+        t.state.answer(2, .Done { report: sample_report(0)? })
+        assert t.state.comparison().is_some() && t.state.tab == Tab.Changes && listed(t).len() == 5
+        // The name of the other build is the way to another one, and out of the comparison.
+        t.scene.invalidate()
+        pass(mut t, 20)
+        click(mut t, find_from(t, MAP_X, "vs. 4.11.0 (1790)"))
+        assert t.state.choosing && shows(t, "Stop comparing")
+        press(mut t, ui.engine.HOST_KEY_ESCAPE)
+        assert !t.state.choosing && shows(t, "Changes 5")
+        tell(mut t, .ChooseBase { open: true })
+        click(mut t, find_from(t, MAP_X, "Stop comparing"))
+        assert t.state.comparison().is_none() && t.state.inputs.base.is_none() && orders(mut t).is_empty() && !shows(t, "vs. 4.11.0")
+        // It is a click away still, with everything that belongs to it, and it is offered once.
+        assert shows(t, "Found 4.11.0 (1790)") && shows(t, "Older.ipa") && t.state.builds.len() == 1
+        click(mut t, find_from(t, 0.0, "Compare"))
+        assert orders(mut t) == [Order.Base(.Start { job: 3 })] && t.state.inputs.base == .Some("/b/Older.ipa")
+        tell(mut t, .Take { kind: .Base, name: "/b/Older.ipa" })
+        assert t.state.builds.len() == 1
+        // Another app takes nothing along.
+        let t = with_comparison(1_240.0, 780.0)?
+        tell(mut t, .Open { place: Place { inputs: Inputs { artifact: .Some("/b/Tides.ipa") }, title: "Tides" } })
+        assert orders(mut t) == [Order.Job(.Start { job: 2 })] && t.state.comparison().is_none() && t.state.jobs.base.phase is .Idle
+    }
+}
+
+test "a build to compare with waits for its app, and builds without a difference say so" {
+    provide { std.tasks.PoolTasks } {
+        let t = open_window(1_240.0, 780.0)
+        tell(mut t, .Compare { base: "/b/4.11.json", linkmaps: [] })
+        assert orders(mut t).is_empty() && shows(t, "compared with 4.11.json")
+        tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa")] })
+        assert orders(mut t) == [Order.Job(.Start { job: 1 }), Order.Base(.Start { job: 1 })]
+        // Sources alone are no build of anything.
+        let sources = open_window(1_240.0, 780.0)
+        tell(mut sources, .Compare { base: "/b/4.11.json", linkmaps: [] })
+        tell(mut sources, .Give { files: [(.Project, "/work/sample")] })
+        assert orders(mut sources) == [Order.Job(.Start { job: 1 })]
+        tell(mut sources, .Compare { base: "/b/4.10.json", linkmaps: [] })
+        assert orders(mut sources).is_empty()
+        // The app could not be read, so nobody needs the other build.
+        t.state.answer(1, .Failed { error: "no" })
+        assert orders(mut t) == [Order.Base(.Stop { job: 1 })]
+        let t = with_report(1_240.0, 780.0, 0)?
+        tell(mut t, .Compare { base: "/b/Copy.ipa", linkmaps: [] })
+        t.state.answer_base(1, .Done { report: sample_report(0)? })
+        t.scene.invalidate()
+        pass(mut t, 20)
+        // Both have one version, so the name of the file says which is which.
+        assert shows(t, "Nothing changed its size") && shows(t, "Every file is as large as in Copy.ipa.") && shows(t, "0 bytes vs. Copy.ipa")
+        // With one name for both files, their folders are.
+        tell(mut t, .Compare { base: "/builds/yesterday/Sample.ipa", linkmaps: [] })
+        assert shows(t, "Analyzing yesterday/Sample.ipa") && shows(t, "vs. yesterday/Sample.ipa")
+    }
+}
+
+test "a snapshot of the same app says when it was open, and shows no file that nobody has" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        let earlier = Place { inputs: Inputs { artifact: .Some("/shelf/Sample 4.12.0 (1842) 0123456789abcdef.json") }, title: "4.12.0 (1842)", about: KEPT_ABOUT, when: "Today, 14:02", version: "4.12.0", kept: true }
+        tell(mut t, .OfferBuilds { artifact: "/b/Sample.ipa", builds: [earlier] })
+        // Its version is that of the app on screen, and would not say which one it is.
+        assert shows(t, "From Today, 14:02")
+        click(mut t, find_from(t, 0.0, "Changes"))
+        assert shows(t, "Snapshot kept by Littmann") && shows(t, "Littmann keeps a snapshot of every build it analyzes.")
+        click(mut t, find_from(t, MAP_X, "Show in Finder"))
+        assert orders(mut t) == [Order.Reveal { path: "", root: .Shelf }]
+        click(mut t, find_from(t, MAP_X, "4.12.0 (1842)"))
+        assert shows(t, "Analyzing the snapshot of Today, 14:02") && shows(t, "vs. Today, 14:02")
+        // The app before the last changes: it had other files, and the same version.
+        let before = report_on(harness.older_ipa(), 0)?
+        if before.analysis.artifact is .Some(a) { before.analysis.artifact = .Some(ir.Artifact { version: .Some("4.12.0"), build: .Some("1842"), ..a.clone() }) }
+        before.analysis.modules = [ir.Module { name: "Core", binary: "Other", install_bytes: 5, symbols: 1, dead_stripped_bytes: 0, runs_at_load: false, package: .None, owner: .None }]
+        t.state.answer_base(1, .Done { report: before })
+        t.scene.invalidate()
+        pass(mut t, 50)
+        assert shows(t, "+92 KB vs. Today, 14:02") && shows(t, "Modules from its snapshot")
+        click(mut t, find_from(t, PANEL_X, "intro.mp4"))
+        // The file is gone, and the snapshot has only its name and size.
+        assert shows(t, "53 KB installed before, now removed") && shows(t, "Copy path") && !shows(t, "Show in Finder")
+        click(mut t, find_from(t, PANEL_X, "model.dat"))
+        assert shows(t, "Show in Finder")
+        tell(mut t, .ShowTab(.Map))
+        tell(mut t, .GoTo(findable(t, "Assets.car")))
+        assert shows(t, "Size unchanged since Today, 14:02")
+        // Put away, it is offered as what it is.
+        tell(mut t, .Take { kind: .Base, name: "/shelf/Sample 4.12.0 (1842) 0123456789abcdef.json" })
+        assert t.state.builds.len() == 1 && t.state.builds[0].kept && shows(t, "From Today, 14:02")
+    }
+}
+
+/// The part of the app on screen that is called `name`.
+priv fn findable(t: Window, name: str) -> u32 {
+    let .Some(tree) = t.state.tree() else { return NOBODY }
+    (tree.nodes.find_index({ n => n.name == name }) ?? NOBODY.to_u64()).to_u32()
+}
+
+test "whatever comes too late, for the other map or for a report before, does no harm" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_comparison(1_240.0, 780.0)?
+        let late = [Msg.Scroll { list: .Contents, by: 40.0, room: 100.0 }, .ScrollTo { list: .Contents, part: 1.0, room: 100.0 }, .Scroll { list: .Changes, by: 40.0, room: 100.0 }, .Scroll { list: .Apart, by: 40.0, room: 100.0 }, .Choose { finding: 9_999, room: 100.0 }, .Show { node: 9_999, map: (500.0, 500.0), room: 100.0 }, .Select(9_999), .GoTo(9_999), .Enter(9_999), .Put(.Owner(9_999)), .Put(.Finding(9_999)), .Step { down: true, room: 100.0 }, .Back]
+        // A folder of the map of changes that the app has no number for.
+        for _ in 0..3 {
+            for tab in [Tab.Changes, .Map, .Binaries, .Changes, .Symbols, .Map] {
+                tell(mut t, .ShowTab(tab))
+                t.state.root = if t.state.tree() is .Some(x) { (x.nodes.len() - 1).to_u32() } else { 0 }
+                for msg in late { tell(mut t, msg.clone()) }
+                // The map on screen is always the one of the tab.
+                assert (t.state.tab != Tab.Map || !t.state.on_changes) && (t.state.tab != Tab.Changes || t.state.on_changes)
+            }
+            tell(mut t, .Take { kind: .Base, name: "/b/Older.ipa" })
+            for msg in late { tell(mut t, msg.clone()) }
+            tell(mut t, .Compare { base: "/b/Older.ipa", linkmaps: [] })
+            t.state.answer_base(t.state.jobs.base.last, .Done { report: report_on(harness.older_ipa(), 0)? })
+            t.scene.invalidate()
+        }
+        assert t.state.comparison().is_some()
+    }
+}
+
+test "a text is wrapped between its words, and loses none of them" {
+    let v = ui.View.new<Msg>(16, 1_000.0, 500.0)
+    let font = plain(13.0)
+    let text = "Xcode wrote the next one over it.  The modules come from the snapshot of /a/path/that/is/longer/than/any/line/can/be and that is all."
+    for w in [60.0f32, 150.0, 300.0, 464.0, 5_000.0] {
+        let lines = wrapped(mut v, text, font, w, 99)
+        for x in lines { assert !x.is_empty() && x.trim() == x && v.measure_text(x, font) <= w + 0.5 }
+        // Only a word that is longer than a line is divided.
+        let words = [x.clone() for x in text.split(" ") if !x.is_empty()]
+        assert std.text.join(lines, "").replace(" ", "") == std.text.join(words, "")
+        // No line ends before it has to.
+        for i in 1..lines.len() { assert v.measure_text("${lines[i - 1]} ${lines[i].split(" ")[0]}", font) > w - 0.5 }
+        let few = wrapped(mut v, text, font, w, 2)
+        assert few.len() <= 2 && (lines.len() <= 2 || (few[0] == lines[0] && few[1].ends_with("…") && v.measure_text(few[1], font) <= w + 0.5))
+    }
+    assert wrapped(mut v, "", font, 100.0, 3) == [] && wrapped(mut v, "  ", font, 100.0, 3) == [] && wrapped(mut v, "one", font, 100.0, 3) == ["one"]
+    // Narrower than a letter, it still comes to an end.
+    assert wrapped(mut v, "ab cd", font, 1.0, 99) == ["ab", "cd"]
+}
+
+/// A size that lost its end: `429…` would be read as another number.
+priv fn is_cut_number(text: str) -> bool {
+    let bytes = std.bytes.of_str(text)
+    text.contains("…") && bytes[0] >= '0' && bytes[0] <= '9' && text.len() <= 11
+}
+
+test "every screen can be drawn in every size, and cuts no number" {
+    provide { std.tasks.PoolTasks } {
+        for (w, h) in [(320.0f32, 240.0f32), (660.0, 400.0), (760.0, 480.0), (899.0, 1_200.0), (900.0, 300.0), (1_240.0, 780.0), (2_560.0, 1_440.0)] {
+            let t = with_report(w, h, 200)?
+            tell(mut t, .OfferBuilds { artifact: "/b/Sample.ipa", builds: [build("/a/1790.xcarchive", "4.11.0", "1790")] })
+            tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: five_builds() })
+            for dark in [true, false] {
+                t.state.dark = dark
+                // Without another build, with one on its way, and with one that is there.
+                for step in 0u64..3 {
+                    if step == 1 { tell(mut t, .Compare { base: "/a/1790.xcarchive", linkmaps: [] }) }
+                    if step == 2 {
+                        t.state.answer_base(t.state.jobs.base.last, .Done { report: report_on(harness.older_ipa(), 0)? })
+                        t.scene.invalidate()
+                    }
+                    for msg in [Msg.ShowTab(.Changes), .Show { node: 2, map: (w, h), room: 60.0 }, .ShowSide(.Findings), .Choose { finding: 1, room: 80.0 }, .ShowSide(.Notes), .ShowSide(.Contents), .Find { text: "o" }, .Back, .Put(.Change(.New)), .Back, .Enter(1), .Back, .Say { note: "LinkMaps of this app are no longer added automatically" }, .PaintBy(.Owner), .PaintBy(.Category), .ChooseBase { open: true }, .ShowTab(.Map), .ChooseBase { open: false }, .Select(4), .ShowTab(.Changes), .Select(4), .ShowTab(.Map)] {
+                        tell(mut t, msg.clone())
+                        let seen = texts(t)
+                        assert seen.len() > 0 && !seen.any({ x => is_cut_number(x.text) })
+                        if w >= 760.0 { assert !seen.any({ x => x.at.x < -0.5 || x.at.x + x.at.w > w + 0.5 }) }
+                    }
+                }
+                tell(mut t, .Take { kind: .Base, name: "/a/1790.xcarchive" })
+                for msg in [Msg.ShowTab(.Map), .ShowSide(.Contents), .Select(5), .Find { text: "e" }, .GoTo(7), .Back, .Back, .Enter(0), .ShowSide(.Notes), .ShowSide(.Findings), .Filter(.Some(.Build)), .Filter(.None), .Choose { finding: 0, room: 80.0 }, .Select(4), .CountBy(.Download), .PaintBy(.Owner), .Put(.Owner(0)), .Hold { over: true }, .ShowTab(.History), .PointAt { build: .Some(0) }, .ShowBuild { build: 1, room: 60.0 }, .PointAt { build: .Some(4) }, .ShowBuild { build: 4, room: 60.0 }, .Back, .ShowTab(.Binaries), .ShowTab(.Symbols), .Say { note: "LinkMaps of this app are now added automatically" }, .Hold { over: false }] {
+                    tell(mut t, msg.clone())
+                    let seen = texts(t)
+                    assert seen.len() > 0 && !seen.any({ x => is_cut_number(x.text) })
+                    // From the smallest window of the app on, nothing leaves it sideways.
+                    if w >= 760.0 { assert !seen.any({ x => x.at.x < -0.5 || x.at.x + x.at.w > w + 0.5 }) }
+                }
+            }
+        }
+    }
+}
+
+/// The words on screen whose contrast to what is behind them is too low.
+priv fn pale(t: Window) -> Vec<str> {
+    let found: Vec<ui.LayoutFinding> = []
+    ui.lint_contrast(t.scene, ui.ContrastConfig { theme: if t.state.dark { .Dark } else { .Light } }, mut found)
+    let seen = texts(t)
+    [(if seen.find_index({ x => x.at.x == f.rect.x && x.at.y == f.rect.y }) is .Some(i) { seen[i].text.clone() } else { f.detail.clone() }) for f in found]
+}
+
+test "no word on any screen is too pale, by day or by night" {
+    provide { std.tasks.PoolTasks } {
+        for dark in [true, false] {
+            let start = open_window(1_240.0, 780.0)
+            start.state.dark = dark
+            for msg in [Msg.Give { files: [(.LinkMap, "/b/Sample-LinkMap.txt")] }, .Offer { archives: [archive("4120", tenths(907), tenths(912))], opened: [] }, .Hold { over: true }, .Give { files: [(.Artifact, "/b/Sample.ipa")] }] {
+                tell(mut start, msg.clone())
+                assert pale(start) == []
+            }
+            let t = with_comparison(1_240.0, 780.0)?
+            t.state.dark = dark
+            for msg in [Msg.ShowTab(.Changes), .Show { node: 2, map: (600.0, 600.0), room: 60.0 }, .ShowSide(.Findings), .Choose { finding: 1, room: 80.0 }, .Put(.All), .Say { note: "Copied" }, .ShowTab(.Map), .ShowSide(.Contents), .Select(5), .Find { text: "e" }, .Back, .Back, .ShowSide(.Findings), .Choose { finding: 0, room: 80.0 }, .PaintBy(.Owner), .ShowTab(.Binaries), .ShowTab(.Symbols), .ShowTab(.History)] {
+                tell(mut t, msg.clone())
+                assert pale(t) == []
+            }
+        }
+    }
+}
+
+test "the map says how much of a part can go, and that of the changes does not" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_comparison(1_240.0, 780.0)?
+        tell(mut t, .ShowTab(.Map))
+        let at = find_from(t, MAP_X, "Lottie.json")
+        point(mut t, ui.engine.EV_MOVE, at.x + 5.0, at.y + 5.0)
+        pass(mut t, 50)
+        // Two of its three copies can go, and nobody says which.
+        assert shows(t, "60 KB, 4.5%") && shows(t, "40 KB of it can go")
+        point(mut t, ui.engine.EV_MOVE, find_from(t, MAP_X, "model.dat").x + 5.0, find_from(t, MAP_X, "model.dat").y + 5.0)
+        pass(mut t, 50)
+        assert shows(t, "29 KB, 2.2%") && !shows(t, "of it can go")
+        tell(mut t, .ShowTab(.Changes))
+        let new = find_from(t, MAP_X, "Lottie.json")
+        point(mut t, ui.engine.EV_MOVE, new.x + 5.0, new.y + 5.0)
+        pass(mut t, 50)
+        assert t.state.hovered.is_some() && !shows(t, "of it can go")
+    }
+}
+
+test "what this build does not have is no red cell, does not count, and says so" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        let sum = "Up to 340 KB can go"
+        assert shows(t, sum) && !shows(t, "not in this build") && !shows(t, "size in the project")
+        if t.state.report() is .Some(r) {
+            let a = r.analysis.clone()
+            let gone = ir.Finding { rule: .UnusedXcasset, reclaimable_install_bytes: 900_000, reclaimable_basis: .Source, bundle_paths: [], source_paths: ["M.xcassets/old.imageset"], summary: "'old' is in the asset catalog", ..a.findings[0].clone() }
+            let all: Vec<ir.Finding> = [gone.clone(), ir.Finding { rule: .MultiTargetResource, summary: "shared.json is copied into 2 bundles", ..gone }]
+            all.append_cloned(a.findings)
+            a.findings = all
+            tell(mut t, .Again)
+            t.state.answer(2, .Done { report: Report.of(a, [])? })
+        }
+        t.scene.invalidate()
+        pass(mut t, 100)
+        assert shows(t, "Findings 5") && shows(t, "'old' is in") && shows(t, "not in this build") && shows(t, "size in the project") && shows(t, sum)
+        // What it says about others stays, and without an app every size is one of the project.
+        if t.state.report() is .Some(r) {
+            assert is_here(r.analysis, r.analysis.findings[2]) && !is_here(r.analysis, r.analysis.findings[0]) && largest(r.analysis) < 900_000
+            let alone = r.analysis.clone()
+            alone.artifact = .None
+            assert is_here(alone, alone.findings[0]) && largest(alone) == 900_000
+        }
+    }
+}
+
+test "a cell for many small parts has the red of all of them" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        if t.state.report() is .Some(r) {
+            let root = r.tree.children(0, .Install)
+            for more in [1u64, 3, root.len()] {
+                let (red, all) = (0u64, 0u64)
+                for n in root[root.len() - more..] {
+                    red += r.spare[n.to_u64()]
+                    all += r.tree.nodes[n.to_u64()].install_bytes
+                }
+                assert spare_of(t.state, r.tree, 0, more.to_u32()) == (red, all)
+            }
+            assert spare_of(t.state, r.tree, 0, 0) == (r.spare[0], r.tree.nodes[0].install_bytes) && r.spare[0] > 0
+        }
+    }
+}
+
+test "blood flows only while there is work, and stands still for those who want that" {
+    provide { std.tasks.PoolTasks } {
+        for calm in [false, true] {
+            let t = open_window(1_240.0, 780.0)
+            t.state.calm = calm
+            t.scene.invalidate()
+            pass(mut t, 50)
+            assert !t.scene.slab.v.decl.drifting()
+            tell(mut t, .Hold { over: true })
+            assert !t.scene.slab.v.decl.drifting()
+            tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa")] })
+            assert t.scene.slab.v.decl.drifting() == !calm
+            t.state.answer(1, .Done { report: sample_report(3)? })
+            t.scene.invalidate()
+            pass(mut t, 100)
+            for tab in TABS {
+                tell(mut t, .ShowTab(tab))
+                assert !t.scene.slab.v.decl.drifting()
+            }
+            // The other build has a tab of its own, and the others stay still.
+            tell(mut t, .Compare { base: "/a/1790.xcarchive", linkmaps: [] })
+            tell(mut t, .ShowTab(.Changes))
+            assert t.scene.slab.v.decl.drifting() == !calm
+            tell(mut t, .ShowTab(.Map))
+            assert !t.scene.slab.v.decl.drifting()
+        }
+    }
+}
+
+/// The report on the sample app with a project in which nothing uses its images `hero` and `logo`, nor a file that is not in
+/// the app, and in which code may ask for another file by a name that it builds.
+priv fn unused_report() -> Report needs { std.tasks.Tasks } fails { engine.Error, parsers.symbols.Error } { Report.of(unused_with("Image(\"flag_\\(code)\")")?, [])? }
+
+/// The analysis behind it, when the code of the project is `code`.
+priv fn unused_with(code: str) -> ir.Analysis needs { std.tasks.Tasks } fails { engine.Error } {
+    let target = harness.XcodeTarget { name: "Sample", folders: [("App", ["Info.plist"])] }
+    let files: Vec<(str, Vec<u8>)> = [("Sample.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes()), ("App/a.swift", std.bytes.of_str(code)), ("App/tour.json", harness.filler(5_000, 1)), ("App/flag_de.png", harness.filler(4_000, 2))]
+    for name in ["hero", "logo"] { files.append_move(harness.imageset("App/Assets.xcassets", name, ["2x"], 40_000, name.byte(0).to_u64())) }
+    let request = engine.Request { artifact: .Some(engine.ArtifactRef { kind: .Ipa, name: "Sample.ipa" }), project: .Some("/work/nimbus") }
+    let run = provide { ir.ArtifactSource.Memory(harness.sample_ipa()), ir.ProjectSource.Memory(move files), Cars } { engine.run(request, engine.Options {})? }
+    run.analysis
+}
+
+/// The window with that report, on its list of unused files. `artifact` is where the app is.
+priv fn with_unused(artifact: str, project: bool) -> Window needs { std.tasks.Tasks } fails { engine.Error, parsers.symbols.Error } { with_these(artifact, project, unused_report()?) }
+
+priv fn with_these(artifact: str, project: bool, move report: Report) -> Window {
+    let t = open_window(1_240.0, 780.0)
+    let files: Vec<(InputKind, str)> = [(.Artifact, artifact.clone())]
+    if project { files.push((.Project, "/work/nimbus")) }
+    tell(mut t, .Give { files })
+    t.state.answer(1, .Done { report })
+    t.scene.invalidate()
+    pass(mut t, 50)
+    let _ = orders(mut t)
+    t
+}
+
+/// Where the finding is that says `text`, and its id.
+priv fn found_as(t: Window, text: str) -> (u64, str) {
+    let .Some(r) = t.state.report() else { return (0, "") }
+    let i = r.analysis.findings.view_of().find_index({ f => f.summary.contains(text) }) ?? 0
+    (i, r.analysis.findings[i].id.clone())
+}
+
+/// How much can go, and how much the next build does not have.
+priv fn left(t: Window) -> (u64, u64) { if t.state.report() is .Some(r) { (r.spare[0], r.saved) } else { (0, 0) } }
+
+priv fn command(mut t: Window, key: i32) {
+    send(mut t, ui.engine.EV_KEY, 1, key, 0)
+    pass(mut t, 20)
+}
+
+test "what nothing uses goes to the Trash with one click, and comes back with another" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_unused("/b/Sample.ipa", true)?
+        let (at, id) = found_as(t, "'hero'")
+        let before = left(t)
+        click(mut t, find_from(t, PANEL_X, "'hero'"))
+        assert t.state.focus == Focus.Finding(at) && shows(t, "Delete hero.imageset") && shows(t, "Copy agent query") && shows(t, "Show in Finder")
+        click(mut t, find_from(t, PANEL_X, "Move to Trash"))
+        assert orders(mut t) == [Order.Sweep { findings: [(id.clone(), .High)] }]
+        // Somebody looks at the project now. Until then, nothing else can go.
+        assert shows(t, "Checking the project") && !shows(t, "Move to Trash") && left(t) == before
+        command(mut t, ui.engine.HOST_KEY_BACKSPACE)
+        assert orders(mut t).is_empty()
+        tell(mut t, .Swept { gone: [id.clone()], stay: [], projects: ["Sample.xcodeproj"] })
+        let bytes = before.0 - left(t).0
+        assert bytes > 0 && left(t).1 == bytes
+        for text in ["Moved hero to the Trash and out of Sample.xcodeproj", "The next build is ${engine.size_text(bytes)} smaller", "In the Trash", "This is in the Trash.", "Put back", "Show in Trash", "Undo"] { assert "$text: ${shows(t, text)}" == "$text: true" }
+        assert !shows(t, "Move to Trash") && !shows(t, "Copy agent query")
+        // The way back is a click, on the word about it.
+        click(mut t, find_from(t, 0.0, "Undo"))
+        assert orders(mut t) == [Order.PutBack { findings: [id.clone()] }]
+        tell(mut t, .IsBack { back: [id.clone()], stay: [] })
+        assert shows(t, "hero is back in the project") && !shows(t, "Undo") && !shows(t, "In the Trash") && shows(t, "Move to Trash") && left(t) == before
+        // Or a key, as in the Finder, and the same for the way back.
+        command(mut t, ui.engine.HOST_KEY_BACKSPACE)
+        assert orders(mut t) == [Order.Sweep { findings: [(id.clone(), .High)] }]
+        tell(mut t, .Swept { gone: [id.clone()], stay: [], projects: [] })
+        command(mut t, 'z')
+        assert orders(mut t) == [Order.PutBack { findings: [id.clone()] }]
+        // Its old place is taken.
+        tell(mut t, .IsBack { back: [], stay: [id.clone()] })
+        assert shows(t, "hero is still in the Trash") && shows(t, "Put back") && left(t).1 == bytes
+        click(mut t, find_from(t, PANEL_X, "Put back"))
+        assert orders(mut t) == [Order.PutBack { findings: [id] }]
+    }
+}
+
+test "all unused files go together, and what is not certain stays" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_unused("/b/Sample.ipa", true)?
+        assert !shows(t, "Move all to Trash")
+        click(mut t, find_from(t, PANEL_X, "Unused 4"))
+        let ids: Vec<str> = [found_as(t, "'hero'").1, found_as(t, "'logo'").1, found_as(t, "'tour.json'").1]
+        assert shows(t, "3 certain, ") && shows(t, "'flag_de.png'")
+        // One that code may ask for has no such button.
+        click(mut t, find_from(t, PANEL_X, "'flag_de.png'"))
+        assert !shows(t, "Move to Trash") && shows(t, "Copy agent query")
+        command(mut t, ui.engine.HOST_KEY_BACKSPACE)
+        assert orders(mut t).is_empty()
+        click(mut t, find_from(t, PANEL_X, "Move all to Trash"))
+        let asked = orders(mut t)
+        assert asked.len() == 1 && asked[0] is .Sweep { findings } && findings.len() == 3 && ids.all({ id => findings.contains((id.clone(), .High)) })
+        // Two of them go, and somebody uses the third by now.
+        tell(mut t, .Swept { gone: [ids[0].clone(), ids[2].clone()], stay: [(ids[1].clone(), .Changed)], projects: ["Sample.xcodeproj"] })
+        for text in ["Moved 2 unused files to the Trash and out of Sample.xcodeproj", "logo stays, because the project has changed", "Undo"] { assert "$text: ${shows(t, text)}" == "$text: true" }
+        // With one left there is nothing to do for all of them.
+        assert !shows(t, "Move all to Trash") && texts(t).filter({ x => x.text == "In the Trash" }).len() == 2 && t.state.sweepable().len() == 1
+        // What went together comes back together.
+        command(mut t, 'z')
+        assert orders(mut t) == [Order.PutBack { findings: [ids[0].clone(), ids[2].clone()] }]
+        tell(mut t, .IsBack { back: [ids[0].clone(), ids[2].clone()], stay: [] })
+        assert shows(t, "2 unused files are back in the project") && shows(t, "Move all to Trash") && t.state.swept.is_empty()
+        command(mut t, 'z')
+        assert orders(mut t).is_empty()
+        // None of them goes, each for a reason of its own.
+        tell(mut t, .Sweep { findings: t.state.sweepable() })
+        tell(mut t, .Swept { gone: [], stay: [(ids[0].clone(), .Changed), (ids[1].clone(), .Refused), (ids[2].clone(), .Tangled { project: "Sample.xcodeproj" })], projects: [] })
+        for text in ["Nothing was moved to the Trash", "hero stays, because", "logo could not be moved", "tour.json stays. Delete it in Xcode"] { assert "$text: ${shows(t, text)}" == "$text: true" }
+        assert !shows(t, "Undo") && left(t).1 == 0
+    }
+}
+
+test "only what is certain on this Mac can go, and a key in a search field moves nothing" {
+    provide { std.tasks.PoolTasks } {
+        // Without its project nobody knows where the files are, and a snapshot can be from another Mac.
+        for (artifact, project) in [("/b/Sample.ipa", false), ("/b/Sample.littmann.json", true)] {
+            let t = with_unused(artifact, project)?
+            click(mut t, find_from(t, PANEL_X, "'hero'"))
+            assert !shows(t, "Move to Trash") && shows(t, "Copy agent query") && t.state.sweepable().is_empty()
+            tell(mut t, .Sweep { findings: [0, 1, 2, 3, 99] })
+            assert orders(mut t).is_empty()
+        }
+        let t = with_unused("/b/Sample.ipa", true)?
+        click(mut t, find_from(t, PANEL_X, "'hero'"))
+        // Command and Backspace delete a line of text in a field, and Command Z brings that back.
+        command(mut t, 'f')
+        command(mut t, ui.engine.HOST_KEY_BACKSPACE)
+        for c in std.bytes.of_str("ab") { send(mut t, ui.engine.EV_TEXT, 0, 0, c.to_i32()) }
+        pass(mut t, 20)
+        command(mut t, ui.engine.HOST_KEY_BACKSPACE)
+        assert orders(mut t).is_empty() && !t.state.sweeping
+        // An answer that comes once another analysis has begun is about files that this one does not know.
+        let id = found_as(t, "'hero'").1
+        tell(mut t, .Sweep { findings: [found_as(t, "'hero'").0] })
+        tell(mut t, .Again)
+        t.state.answer(2, .Done { report: unused_report()? })
+        tell(mut t, .Swept { gone: [id], stay: [], projects: [] })
+        assert shows(t, "Moved to the Trash") && !shows(t, "Undo") && t.state.swept.is_empty() && left(t).1 == 0
+    }
+}
+
+test "whoever has looked moves a file that may be in use, one at a time" {
+    provide { std.tasks.PoolTasks } {
+        // Any image could be meant here.
+        let t = with_these("/b/Sample.ipa", true, Report.of(unused_with("UIImage(named: name)")?, [])?)
+        let (at, id) = found_as(t, "'hero'")
+        click(mut t, find_from(t, PANEL_X, "Unused 4"))
+        click(mut t, find_from(t, PANEL_X, "'hero'"))
+        assert shows(t, "check first") && t.state.can_sweep(at) && !t.state.sweepable().contains(at)
+        // The first button, which is the red one, is not the one that moves it.
+        let (ask, sweep) = (find_from(t, PANEL_X, "Copy agent query"), find_from(t, PANEL_X, "Move to Trash"))
+        assert ask.y == sweep.y && ask.x < sweep.x
+        click(mut t, sweep)
+        assert orders(mut t) == [Order.Sweep { findings: [(id, .Medium)] }]
+        // Beside one that nobody has to look at, it is the other way around.
+        let sure = with_unused("/b/Sample.ipa", true)?
+        click(mut sure, find_from(sure, PANEL_X, "'hero'"))
+        assert find_from(sure, PANEL_X, "Move to Trash").x < find_from(sure, PANEL_X, "Copy agent query").x
+    }
+}
+
+test "the way back from the Trash stays for a while" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_unused("/b/Sample.ipa", true)?
+        let (at, id) = found_as(t, "'hero'")
+        tell(mut t, .Sweep { findings: [at] })
+        let gone = timers(mut t.state, .Swept { gone: [id.clone()], stay: [], projects: [] })
+        tell(mut t, .PutBack { findings: [id.clone()] })
+        // What cannot be taken back is only there to be read.
+        let back = timers(mut t.state, .IsBack { back: [id], stay: [] })
+        assert gone.len() == 1 && gone[0].1 == 8_000 && back.len() == 1 && back[0].1 < 4_000
+    }
+}
+
+/// The ids of the findings that are done.
+priv fn settled(r: Report) -> Vec<str> { [r.analysis.findings[i].id.clone() for i in 0..r.done.len() if r.done[i]] }
+
+test "what else was found about files in the Trash has settled itself, and nothing else" {
+    provide { std.tasks.PoolTasks } {
+        let a = unused_with("let a = 1")?
+        let i = a.findings.view_of().find_index({ f => f.summary.contains("'hero'") }) ?? 0
+        let hero = a.findings[i].clone()
+        let set = hero.source_paths[0].clone()
+        assert set.ends_with("/hero.imageset")
+        // A picture in it, the set and another file, sets whose names begin like this one, and one without a file.
+        let others: Vec<Vec<str>> = [["$set/hero@2x.png"], [set.clone(), "App/tour.json"], ["$set-old/a.png"], ["${set}2"], []]
+        for n in 0..others.len() { a.findings.push(ir.Finding { id: "other:$n", source_paths: others[n].clone(), ..hero.clone() }) }
+        let r = Report.of(a, [])?
+        assert settled(r).is_empty()
+        r.settle([hero.id.clone()])
+        assert settled(r) == [hero.id.clone(), "other:0"]
+        let tour = r.analysis.findings.view_of().find_index({ f => f.summary.contains("'tour.json'") }) ?? 0
+        r.settle([hero.id.clone(), r.analysis.findings[tour].id.clone()])
+        assert settled(r).len() == 4 && settled(r).contains("other:1") && !settled(r).contains("other:2") && !settled(r).contains("other:3")
+        r.settle([])
+        assert settled(r).is_empty() && r.saved == 0
+    }
+}

@@ -1,0 +1,451 @@
+/// Package manifests in the forms people write them, and lock files of every version.
+namespace parsers.swiftpm
+
+priv const MANIFEST: str = """
+// swift-tools-version: 6.0
+import PackageDescription
+
+let shared = ["Core", "UI"]
+let more: [Target.Dependency] = ["Core"]
+
+let package = Package(
+    name: "Kit",
+    platforms: [.iOS("16.0")],
+    products: [
+        .library(name: "Kit", targets: ["Core"]),
+        .library(name: "KitAll", type: .dynamic, targets: shared), // .library(name: "Not", targets: ["X"])
+    ],
+    dependencies: [
+        .package(url: "https://github.com/airbnb/lottie-ios.git", from: "4.0.0"),
+        .package(path: "../Other"),
+    ],
+    targets: [
+        .target(name: "Core", dependencies: [], resources: [.process("Resources"), .copy("Raw")]),
+        .target(
+            name: "UI",
+            dependencies: ["Core", .target(name: "Core"), "Other", .product(name: "Lottie", package: "lottie-ios", condition: .when(platforms: [.iOS]))],
+            path: "UICode",
+            exclude: ["Old", "notes.md"]
+        ),
+        .binaryTarget(name: "Blob", url: "https://x.test/b.zip", checksum: "1"),
+        .testTarget(name: "CoreTests", dependencies: ["Core"]),
+    ]
+)
+package.targets.append(.executableTarget(name: "tool", dependencies: ["Core"]))
+"""
+
+priv fn built(move files: Vec<(str, Vec<u8>)>) -> (parsers.build.Build, parsers.tree.Tree) {
+    files.push(("Kit/Package.swift", std.bytes.of_str(MANIFEST)))
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let out = parsers.build.Build {}
+        read("Kit/Package.swift", tree, mut out)
+        out.finish()
+        (out, tree)
+    }
+}
+
+test "targets, products and what they need" {
+    let (b, _) = built([])
+    assert [t.name.clone() for t in b.targets] == ["Core", "UI", "Blob", "CoreTests", "tool"]
+    assert [t.product for t in b.targets] == [.Library, .Library, .Library, .Test, .Other]
+    assert b.targets[0].bundle == "Kit_Core.bundle" && b.targets[0].defined_in == "Kit/Package.swift"
+    assert b.targets[1].depends_on == [0] && b.targets[3].depends_on == [0]
+    // `Other` is no target of this package, so it is a product of another one.
+    assert b.targets[1].uses == [parsers.build.Use { product: "Other", package: "" }, parsers.build.Use { product: "Lottie", package: "lottie-ios", on: .Some([""]) }]
+    assert b.products == [parsers.build.PackageProduct { name: "Kit", targets: [0] }, parsers.build.PackageProduct { name: "KitAll", targets: [0, 1] }]
+}
+
+test "an app of Swift Playgrounds is an app" {
+    let products = "products: [.iOSApplication(name: \"My App\", targets: [\"AppModule\"], bundleIdentifier: \"com.nimbus.my\", appIcon: .asset(\"AppIcon\"), supportedDeviceFamilies: [.pad, .phone])]"
+    let manifest = "// swift-tools-version: 5.9\nimport PackageDescription\nimport AppleProductTypes\nlet package = Package(name: \"My App\", platforms: [.iOS(\"16.0\")], $products, targets: [.executableTarget(name: \"AppModule\", dependencies: [\"Core\"], path: \".\"), .target(name: \"Core\"), .executableTarget(name: \"tool\")])\n"
+    provide { ir.ProjectSource.Memory([("My.swiftpm/Package.swift", std.bytes.of_str(manifest)), ("My.swiftpm/App.swift", b"")]), std.tasks.Tasks.Deterministic } {
+        let b = parsers.build.Build {}
+        read("My.swiftpm/Package.swift", parsers.tree.walk(parsers.tree.Options {}), mut b)
+        b.finish()
+        assert [t.product for t in b.targets] == [.App, .Library, .Other] && [t.ships for t in b.targets] == [true, true, false] && [t.is_tool for t in b.targets] == [false, false, true]
+        assert b.targets[0].called == [parsers.build.Calling { id: "com.nimbus.my", file: "My App.app" }] && b.targets[0].bundle == "My App.app" && !b.vague
+        // It runs on nothing but iOS, and so does what it is made of.
+        assert b.systems() == [[""], [""], ["macOS"]]
+    }
+}
+
+test "a manifest for other compilers adds what it says" {
+    let more = "// swift-tools-version: 6.0\nlet package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Core\", \"Extra\"]), .library(name: \"New\", targets: [\"Extra\"])], targets: [.target(name: \"Core\", dependencies: [\"Extra\"], swiftSettings: [.define(\"SHOP\")]), .target(name: \"Extra\"), .target(name: \"UI\", path: \"UICode\")])\n"
+    let (b, tree) = built([("Kit/Package@swift-6.0.swift", std.bytes.of_str(more)), ("Kit/Sources/Core/A.swift", []), ("Kit/Sources/Extra/B.swift", []), ("Kit/UICode/Old/C.swift", []), ("Kit/Other/Package@swift-6.0.swift", std.bytes.of_str(more))])
+    assert [t.name.clone() for t in b.targets] == ["Core", "UI", "Blob", "CoreTests", "Extra", "tool"] || [t.name.clone() for t in b.targets] == ["Core", "UI", "Blob", "CoreTests", "tool", "Extra"]
+    let extra = [i for i in 0..b.targets.len() if b.targets[i].name == "Extra"][0]
+    assert b.targets[0].depends_on == [extra]
+    // The builds of both count, each with its own flags, and a file that only one of them leaves out is compiled.
+    assert b.targets[0].variants.len() == 48 && b.targets[0].variants.view_of().any({ v => v.swift.contains("SHOP") }) && b.targets[0].variants.view_of().any({ v => !v.swift.contains("SHOP") })
+    let compiled = [tree.files[m.file].clone() for m in b.compiled]
+    assert compiled.contains("Kit/Sources/Extra/B.swift") && compiled.contains("Kit/UICode/Old/C.swift")
+    assert b.products == [parsers.build.PackageProduct { name: "Kit", targets: [0, extra] }, parsers.build.PackageProduct { name: "KitAll", targets: [0, 1] }, parsers.build.PackageProduct { name: "New", targets: [extra] }]
+}
+
+test "which manifest a compiler of today reads" {
+    assert read_today(50_900, []) == (true, [])
+    let cases: Vec<(u64, Vec<(str, u64)>, str)> = [
+        (50_900, [("5.7", 50_700)], "true false"), (50_500, [("5.9", 50_900)], "false true"), (50_500, [("5.9", 50_500)], "true false"), (50_900, [("6.0", 60_000)], "false true"), (60_000, [("6.0", 60_000)], "true true"), (60_000, [("6", 60_000)], "true true"),
+        (50_500, [("5.7", 50_700), ("5.9", 50_900)], "false false true"), (60_100, [("6.0", 60_000)], "true true"), (50_900, [("6.1.2", 60_100)], "true true"), (50_500, [("5.9", 50_900), ("6.1", 50_500)], "true true true"), (0, [("4.2", 0), ("5", 0)], "true false false"),
+    ]
+    for (tools, others, expected) in cases {
+        let (first, more) = read_today(tools, others)
+        assert "$tools $others: $first${std.text.join([" $x" for x in more], "")}" == "$tools $others: $expected"
+    }
+    let versions: Vec<(str, u64)> = [("5.9", 50_900), ("5.9.swift", 50_900), (" 5", 0), ("6\n", 60_000), ("5.10.1", 51_001), ("", 0), ("5.", 50_000), ("999999999999999999999999", 990_000)]
+    for (text, version) in versions { assert "$text ${tools_in(text)}" == "$text $version" }
+    // What only an old one is built on is not missing, and neither its flags nor its targets are in any build, nor is a file that the one of today leaves out.
+    let old = "// swift-tools-version: 5.0\nlet package = Package(name: \"Kit\", products: [.library(name: \"Compat\", targets: [\"Compat\"])], targets: [.target(name: \"Core\", dependencies: [.product(name: \"Gone\", package: \"gone\")], swiftSettings: [.define(\"OLD\")]), .target(name: \"UI\", dependencies: [.product(name: \"Lottie\", package: \"lottie-ios\")], path: \"UICode\"), .target(name: \"Compat\")])\n"
+    let (b, tree) = built([("Kit/Package@swift-5.0.swift", std.bytes.of_str(old)), ("Kit/UICode/u.swift", []), ("Kit/UICode/Old/o.swift", []), ("Kit/Sources/Compat/c.swift", [])])
+    assert [tree.files[m.file].clone() for m in b.compiled] == ["Kit/UICode/u.swift"] && [t.name.clone() for t in b.targets] == ["Core", "UI", "Blob", "CoreTests", "tool"] && [x.name.clone() for x in b.products] == ["Kit", "KitAll"]
+    assert !b.targets[0].variants.view_of().any({ v => v.swift.contains("OLD") })
+    let uses: Vec<parsers.build.Use> = []
+    for t in b.targets { uses.append_cloned(t.uses) }
+    assert [u.product.clone() for u in uses if u.product is "Gone" | "Lottie"] == ["Lottie"]
+}
+
+/// The flags of the first target of `manifest` in the build with the configuration `config` for the system `system`: for Swift, and behind a `/` for C.
+priv fn flags_in(settings: str, system: str, config: str) -> str {
+    let b = parsers.build.Build {}
+    provide { ir.ProjectSource.Memory([("Package.swift", std.bytes.of_str("// swift-tools-version:6.1\nlet package = Package(name: \"Kit\", targets: [.target(name: \"Kit\", $settings)])\n"))]), std.tasks.Tasks.Deterministic } { read("Package.swift", parsers.tree.walk(parsers.tree.Options {}), mut b) }
+    let v = [x.clone() for x in b.targets[0].variants if x.system == system && x.name == config && !x.in_simulator][0]
+    assert v.swift[v.swift.len() - 1] == "SWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE"
+    "${std.text.join(v.swift.view_of()[0..v.swift.len() - 1].to_vec(), " ")} / ${std.text.join(v.c, " ")}${if v.version == 60_000 { "" } else { " in ${v.version}" }}${if v.open_in_swift { " ..." } else { "" }}"
+}
+
+test "what the settings of a package say in each language, for each system, as SwiftPM and Xcode take them" {
+    for (settings, system, config, expected) in [
+        ("path: \"A\"", "", "release", "SWIFT_PACKAGE Xcode / SWIFT_PACKAGE Xcode"), ("path: \"A\"", "macOS", "debug", "SWIFT_PACKAGE DEBUG Xcode / SWIFT_PACKAGE DEBUG Xcode"),
+        // One for C is none for Swift, and the other way around.
+        ("cSettings: [.define(\"A\")], cxxSettings: [.define(\"B\", to: \"2\")], swiftSettings: [.define(\"C\")]", "", "release", "SWIFT_PACKAGE Xcode C / SWIFT_PACKAGE Xcode A B=2"),
+        // For some systems, or for one configuration. An app for a Mac that comes from iOS is neither one for iOS nor one for a Mac.
+        ("swiftSettings: [.define(\"A\", .when(platforms: [.macOS])), .define(\"B\", .when(platforms: [.iOS, .tvOS]))]", "", "release", "SWIFT_PACKAGE Xcode B / SWIFT_PACKAGE Xcode"), ("swiftSettings: [.define(\"A\", .when(platforms: [.macOS])), .define(\"B\", .when(platforms: [.iOS, .tvOS]))]", "macOS", "release", "SWIFT_PACKAGE Xcode A / SWIFT_PACKAGE Xcode"),
+        ("swiftSettings: [.define(\"A\", .when(platforms: [.macOS])), .define(\"B\", .when(platforms: [.iOS, .tvOS]))]", "macCatalyst", "release", "SWIFT_PACKAGE Xcode / SWIFT_PACKAGE Xcode"), ("swiftSettings: [.define(\"A\", .when(platforms: [.iOS], configuration: .debug))]", "", "release", "SWIFT_PACKAGE Xcode / SWIFT_PACKAGE Xcode"), ("swiftSettings: [.define(\"A\", .when(platforms: [.iOS], configuration: .debug))]", "", "debug", "SWIFT_PACKAGE DEBUG Xcode A / SWIFT_PACKAGE DEBUG Xcode"),
+        // Whoever uses the package switches a trait on or not, so nobody can say that it is set.
+        ("swiftSettings: [.define(\"A\", .when(traits: [\"Fancy\"]))]", "", "release", "SWIFT_PACKAGE Xcode / SWIFT_PACKAGE Xcode"),
+        // As flags of the compiler, where one with a value is none.
+        ("swiftSettings: [.unsafeFlags([\"-DA\", \"-D\", \"B\", \"-DC=1\", \"-swift-version\", \"5\"])]", "", "release", "SWIFT_PACKAGE Xcode A B / SWIFT_PACKAGE Xcode in 50000"),
+    ] { assert "$settings $system $config: ${flags_in(settings, system, config)}" == "$settings $system $config: $expected" }
+    // A target can ask whether it has resources: some that the manifest names, or a catalog, which it need not name.
+    let files: Vec<(str, Vec<u8>)> = [("Kit/Sources/Core/Resources/r.json", b"x"), ("Kit/Sources/tool/M.xcassets/i.imageset/i.png", b"x"), ("Kit/UICode/loose.json", b"x")]
+    assert ["${t.name} ${t.variants[0].swift.contains("SWIFT_MODULE_RESOURCE_BUNDLE_AVAILABLE")}" for t in built(files).0.targets if t.name is "Core" | "tool" | "UI"] == ["Core true", "UI false", "tool true"]
+    // One of the two builds for a Mac is that of a SwiftPM which does not set the flag of Xcode.
+    let b = built([]).0
+    assert ["${v.swift.contains("Xcode")}" for v in b.targets[0].variants if v.system == "macOS" && v.name == "release"] == ["true", "false"]
+}
+
+/// What `flags_in` has none of: the flags for Swift and for C of which nobody here knows whether the first target has them, in a manifest with `more` at its top and in the call of its package,
+/// and at the end three dots for a language in which it can have any.
+priv fn maybe_in(top: str, more: str, settings: str) -> str {
+    let b = parsers.build.Build {}
+    provide { ir.ProjectSource.Memory([("Package.swift", std.bytes.of_str("// swift-tools-version:6.1\n$top\nlet package = Package(name: \"Kit\", ${more}targets: [.target(name: \"Kit\", $settings)])\n"))]), std.tasks.Tasks.Deterministic } { read("Package.swift", parsers.tree.walk(parsers.tree.Options {}), mut b) }
+    std.text.join(["${v.name}: ${std.text.join([w.clone() for w in v.swift if w is "A" | "B"], " ")}? ${std.text.join(v.maybe_in_swift, " ")}${if v.open_in_swift { "..." } else { "" }} / ${std.text.join(v.maybe_in_c, " ")}${if v.open_in_c { "..." } else { "" }}" for v in b.targets[0].variants if v.system.is_empty() && !v.in_simulator], ", ")
+}
+
+test "for which builds a flag of a package is, as far as its manifest says it" {
+    for (top, more, settings, expected) in [
+        // A constant says the condition.
+        ("let some: BuildSettingCondition = .when(configuration: .debug)", "", "swiftSettings: [.define(\"A\", some)]", "release: ?  / , debug: A?  / "), ("extension BuildSettingCondition { static let some = when(platforms: [.macOS]) }", "", "swiftSettings: [.define(\"A\", .some)]", "release: ?  / , debug: ?  / "),
+        // It is worked out, or for a list of systems of which nobody here knows all.
+        ("let some = pick()", "", "swiftSettings: [.define(\"A\", some)]", "release: ? A / , debug: ? A / "), ("", "", "swiftSettings: [.define(\"A\", .when(platforms: all))]", "release: ? A / , debug: ? A / "), ("", "", "cSettings: [.define(\"A\", to: \"1\", .when(traits: [\"T\"]))]", "release: ?  / A, debug: ?  / A"),
+        ("let on: [Platform] = [.macOS]", "", "swiftSettings: [.define(\"A\", .when(platforms: on)), .define(\"B\", .when(platforms: [.iOS] + on))]", "release: B?  / , debug: B?  / "),
+        // The settings are worked out, so that it has any of the flags that the manifest says, or any at all.
+        ("func on(_ x: Bool) -> [SwiftSetting] { x ? [.define(\"B\")] : [] }", "", "swiftSettings: on(true)", "release: ? B / , debug: ? B / "), ("func on(_ x: String) -> [SwiftSetting] { [.define(\"IS_\\(x)\")] }", "", "swiftSettings: [.define(\"A\")] + on(\"B\")", "release: A? A... / , debug: A? A... / "),
+        // Whoever uses the package can switch on each of its traits.
+        ("", "traits: [.trait(name: \"T\"), \"U\", .default(enabledTraits: [\"T\"])], ", "path: \"A\"", "release: ? T U / T U, debug: ? T U / T U"), ("", "traits: Set(names.map { .trait(name: $$0) }), ", "path: \"A\"", "release: ? ... / ..., debug: ? ... / ..."),
+    ] { assert "$top $more $settings: ${maybe_in(top, more, settings)}" == "$top $more $settings: $expected" }
+}
+
+/// For which systems each target of a package is built, with `iOS` for that. An app for `apps` uses its product `Kit`.
+priv fn systems_in(platforms: str, targets: str, apps: [str]) -> str {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "App", packages: [("Kit", "Kit")], settings: [("SDKROOT", a.clone())], debug: [("SDKROOT", a.clone())] } for a in apps] }
+    let files: Vec<(str, Vec<u8>)> = [("Kit/Package.swift", std.bytes.of_str("// swift-tools-version:5.9\nlet package = Package(name: \"Kit\", ${platforms}products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [$targets])\n"))]
+    if !apps.is_empty() { files.push(("A.xcodeproj/project.pbxproj", project.bytes())) }
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let b = parsers.build.Build {}
+        if !apps.is_empty() { parsers.xcode.read("A.xcodeproj/project.pbxproj", tree, mut b) }
+        read("Kit/Package.swift", tree, mut b)
+        b.finish()
+        let all = b.systems()
+        std.text.join(["${b.targets[i].name}: ${std.text.join([if s.is_empty() { "iOS" } else { s.clone() } for s in all[i]], " ")}" for i in 0..b.targets.len() if b.targets[i].is_of_package()], ", ")
+    }
+}
+
+test "a package is built for what is built on it, its tools run on the Mac, and alone it is for the systems that it names" {
+    let (kit, named) = (".target(name: \"Kit\", dependencies: [\"Base\"]), .target(name: \"Base\")", "platforms: [.iOS(.v16), .macOS(.v13)], ")
+    for (platforms, targets, apps, expected) in [
+        (named.clone(), kit.clone(), "iphoneos", "Kit: iOS, Base: iOS"), ("", kit.clone(), "iphoneos watchos", "Kit: iOS watchOS, Base: iOS watchOS"), ("", kit.clone(), "macosx", "Kit: macOS, Base: macOS"),
+        // What such a tool needs is there on both sides. Its own part is not, and neither is a macro, whatever the app is for.
+        (named.clone(), "$kit, .executableTarget(name: \"tool\", dependencies: [\"Base\", \"Own\"]), .target(name: \"Own\")", "iphoneos", "Kit: iOS, Base: iOS macOS, tool: macOS, Own: macOS"), ("", ".target(name: \"Kit\", dependencies: [\"KitMacros\"]), .macro(name: \"KitMacros\")", "iphoneos", "Kit: iOS, KitMacros: macOS"),
+        // Tests run on the Mac as well, unless the package is not for that. And nobody here knows who else a library is for.
+        (named.clone(), ".target(name: \"Kit\"), .testTarget(name: \"KitTests\", dependencies: [\"Kit\"])", "iphoneos", "Kit: iOS macOS, KitTests: iOS macOS"), ("platforms: [.iOS(.v16)], ", ".target(name: \"Kit\"), .testTarget(name: \"KitTests\", dependencies: [\"Kit\"])", "iphoneos", "Kit: iOS, KitTests: iOS"), (named.clone(), "$kit, .target(name: \"More\"), .testTarget(name: \"MoreTests\", dependencies: [\"More\"])", "iphoneos", "Kit: iOS, Base: iOS, More: iOS macOS, MoreTests: iOS macOS"),
+        // Without an app beside it.
+        (named.clone(), kit.clone(), "", "Kit: iOS macOS, Base: iOS macOS"), ("", kit.clone(), "", "Kit: iOS macOS, Base: iOS macOS"), ("platforms: [.iOS(.v16), .tvOS(.v16)], ", kit.clone(), "", "Kit: iOS tvOS, Base: iOS tvOS"), ("platforms: [.iOS(.v16)], ", kit.clone(), "", "Kit: iOS, Base: iOS"),
+        // What a target is only built on for some systems is for these. When nobody here knows which ones, or somebody else is built on it for all, it is like any other.
+        (named.clone(), ".target(name: \"Kit\", dependencies: [.target(name: \"Mac\", condition: .when(platforms: [.macOS])), .byName(name: \"Phone\", condition: .when(platforms: [.iOS]))]), .target(name: \"Mac\", dependencies: [\"Deep\"]), .target(name: \"Phone\"), .target(name: \"Deep\")", "iphoneos", "Kit: iOS, Mac: macOS, Phone: iOS, Deep: macOS"),
+        (named.clone(), ".target(name: \"Kit\", dependencies: [.target(name: \"Mac\", condition: .when(platforms: [.macOS])), .byName(name: \"Phone\", condition: .when(platforms: [.iOS]))]), .target(name: \"Mac\"), .target(name: \"Phone\")", "iphoneos macosx", "Kit: iOS macOS, Mac: macOS, Phone: iOS"),
+        (named.clone(), ".target(name: \"Kit\", dependencies: [.target(name: \"Mac\", condition: .when(platforms: some))]), .target(name: \"Mac\")", "iphoneos", "Kit: iOS, Mac: iOS"), (named.clone(), ".target(name: \"Kit\", dependencies: [.target(name: \"Mac\", condition: .when(platforms: [.macOS]))]), .target(name: \"Mac\"), .target(name: \"More\", dependencies: [\"Mac\"])", "iphoneos", "Kit: iOS, Mac: iOS, More: iOS"),
+        (named.clone(), ".target(name: \"Kit\", dependencies: [.target(name: \"Mac\", condition: .when(platforms: [.macOS]))]), .target(name: \"Mac\"), .target(name: \"More\", dependencies: some)", "iphoneos", "Kit: iOS, Mac: iOS macOS, More: iOS"),
+        // A tool shares something with a library that is for others.
+        ("platforms: [.iOS(.v16)], ", "$kit, .executableTarget(name: \"tool\", dependencies: [\"Base\", \"Own\"]), .target(name: \"Own\")", "", "Kit: iOS, Base: iOS macOS, tool: macOS, Own: macOS"),
+    ] { assert "$platforms$targets for $apps: ${systems_in(platforms, targets, std.text.split_whitespace(apps))}" == "$platforms$targets for $apps: $expected" }
+}
+
+test "files go to the target whose folder they are in" {
+    let names = [
+        "Kit/Sources/Core/a.swift", "Kit/Sources/Core/Resources/r.json", "Kit/Sources/Core/Raw/deep/x.json", "Kit/Sources/Core/loose.json",
+        "Kit/Sources/Core/en.lproj/L.strings", "Kit/Sources/Core/M.xcassets/i.imageset/i.png", "Kit/UICode/u.swift", "Kit/UICode/Old/o.swift",
+        "Kit/UICode/notes.md", "Kit/Tests/CoreTests/t.swift", "Kit/README.md",
+    ]
+    let (b, tree) = built([(n.clone(), b"x") for n in names])
+    let compiled = [(tree.files[m.file].clone(), m.target) for m in b.compiled]
+    assert compiled == [("Kit/Sources/Core/a.swift", 0), ("Kit/Tests/CoreTests/t.swift", 3), ("Kit/UICode/u.swift", 1)]
+    // A loose file the manifest does not mention is left out of the build.
+    let copied = [(tree.files[m.file].clone(), m.in_folder) for m in b.copied]
+    assert copied == [("Kit/Sources/Core/Raw/deep/x.json", true), ("Kit/Sources/Core/Resources/r.json", false), ("Kit/Sources/Core/en.lproj/L.strings", false)]
+    assert b.catalogs.len() == 1 && b.catalogs[0].target == 0
+}
+
+/// Every file that goes into a target of the package in `folder`, and that target.
+priv fn members(folder: str, manifest: str, files: [str]) -> Vec<str> {
+    let all: Vec<(str, Vec<u8>)> = [("${folder}Package.swift", std.bytes.of_str(manifest))]
+    for f in files { all.push(("$folder$f", b"x")) }
+    provide { ir.ProjectSource.Memory(move all), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let b = parsers.build.Build {}
+        read("${folder}Package.swift", tree, mut b)
+        b.finish()
+        let out = ["${b.targets[m.target].name} ${tree.files[m.file]}" for m in b.compiled]
+        for c in b.catalogs { out.push("${b.targets[c.target].name} ${c.catalog}") }
+        out
+    }
+}
+
+/// What each target of the package at `path` is made of although the walk of the project in the folder `ios` has left it out.
+priv fn left_out(path: str, manifest: str, files: [str]) -> Vec<str> {
+    let all: Vec<(str, Vec<u8>)> = [(path.clone(), std.bytes.of_str(manifest))]
+    for f in files { all.push((f.clone(), b"x")) }
+    provide { ir.ProjectSource.Memory(move all), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        tree.home = "/w/ios"
+        // The rest of its repository, and nothing that lies beside that.
+        let b = parsers.build.Build {}
+        read(path, tree.with(parsers.tree.rest_of(parsers.tree.Options {}, "ios")), mut b)
+        ["${b.targets[w.target].name} ${w.path}" for w in b.unlisted]
+    }
+}
+
+test "a target has what the walk has left out in its folder, as far as SwiftPM takes that" {
+    let kit = "let package = Package(name: \"Kit\", targets: [.target(name: \"Kit\", exclude: [\"build/Old\"], resources: [.process(\"Lists\")]), .target(name: \"build\"), .target(name: \"Look\", path: \"Carthage/Checkouts/Look\"), .target(name: \"Some\", path: \"Some\", sources: [\"In\"])])"
+    let files = [
+        // A file that is no source has to be called a resource, and what is behind a dot is nobody's.
+        "Sources/Kit/k.swift", "Sources/Kit/build/b.swift", "Sources/Kit/build/b.h", "Sources/Kit/build/b.json", "Sources/Kit/build/b.stencil", "Sources/Kit/build/Old/o.swift", "Sources/Kit/Lists/build/l.json", "Sources/Kit/Lists/build/l.level", "Sources/Kit/.gen/g.swift",
+        "Sources/build/m.swift", "Carthage/Checkouts/Look/l.swift", "Carthage/Checkouts/Other/o.swift", "Some/In/build/i.swift", "Some/build/s.swift", "Some/s.swift",
+    ]
+    assert left_out("Package.swift", kit, files) == ["Kit Sources/Kit/Lists/build/l.json", "Kit Sources/Kit/Lists/build/l.level", "Kit Sources/Kit/build/b.h", "Kit Sources/Kit/build/b.swift", "build Sources/build/m.swift", "Look Carthage/Checkouts/Look/l.swift", "Some Some/In/build/i.swift"]
+    // A package above the project has the same files by the paths that they have here. Of one in another repository only the description is read, as long as nobody
+    // reads that along.
+    let above = "let package = Package(name: \"Kit\", targets: [.target(name: \"Kit\", path: \"ios/Kit\")])"
+    assert left_out("../Package.swift", above, ["Kit/k.swift", "Kit/build/b.swift", "Mine/build/m.swift"]) == ["Kit Kit/build/b.swift"]
+    assert left_out("../Package.swift", above.replace("ios/Kit", "ios"), ["Kit/k.swift", "Kit/build/b.swift"]) == ["Kit Kit/build/b.swift"]
+    assert left_out("../../Kit/Package.swift", above.replace(", path: \"ios/Kit\"", ""), ["../../Kit/Sources/Kit/build/b.swift"]).is_empty()
+}
+
+test "a target needs nothing but its name" {
+    let files = ["Sources/Kit/k.swift", "Sources/Kit/K.xcassets/i.imageset/i.png", "Sources/Look/l.swift", "Tests/KitTests/t.swift"]
+    let short = "let package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\"), .target(name: \"Look\", dependencies: [.target(name: \"Kit\")]), .testTarget(name: \"KitTests\")])"
+    assert members("", short, files) == ["Kit Sources/Kit/k.swift", "Look Sources/Look/l.swift", "KitTests Tests/KitTests/t.swift", "Kit Sources/Kit/K.xcassets"]
+    // Outside of that list it may be what a target depends on.
+    let constant = "let kit: Target.Dependency = .target(name: \"Kit\")\nlet package = Package(name: \"P\", targets: [.target(name: \"Look\", dependencies: [kit])])"
+    assert [t.name.clone() for t in parse(constant, "Package.swift").targets] == ["Look"]
+    assert parse("let package = Package(name: \"P\", targets: [.target(name: name), .target(\"x\"), .library(name: \"L\"), .target()] + others)", "Package.swift").targets.is_empty()
+}
+
+test "the only target of its kind may have the whole folder" {
+    let one = "let package = Package(name: \"Kit\", targets: [.target(name: \"Kit\"), .testTarget(name: \"KitTests\"), .binaryTarget(name: \"B\", path: \"B.xcframework\")])"
+    assert members("Kit/", one, ["Sources/k.swift", "Sources/UI/u.swift", "Tests/t.swift", "Other/o.swift"]) == ["Kit Kit/Sources/UI/u.swift", "Kit Kit/Sources/k.swift", "KitTests Kit/Tests/t.swift"]
+    // With a folder of its own it has that one, and with a second target nobody has all of it.
+    assert members("", one, ["Sources/k.swift", "Sources/Kit/k.swift"]) == ["Kit Sources/Kit/k.swift"]
+    assert members("", one.replace(".target(name: \"Kit\")", ".target(name: \"Kit\"), .executableTarget(name: \"tool\")"), ["Sources/k.swift", "Tests/t.swift"]) == ["KitTests Tests/t.swift"]
+}
+
+test "a package ships when an app uses one of its products" {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "App", packages: [("Kit", "Kit")] }] }
+    let files: Vec<(str, Vec<u8>)> = [("A.xcodeproj/project.pbxproj", project.bytes()), ("Kit/Package.swift", std.bytes.of_str(MANIFEST))]
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let b = parsers.build.Build {}
+        parsers.xcode.read("A.xcodeproj/project.pbxproj", tree, mut b)
+        read("Kit/Package.swift", tree, mut b)
+        b.finish()
+        assert [(t.name.clone(), t.ships) for t in b.targets] == [("App", true), ("Core", true), ("UI", false), ("Blob", false), ("CoreTests", false), ("tool", false)]
+    }
+}
+
+/// A manifest whose target `Kit` and whose product `P` have the names from `from` up to `to`, with `more`, beside as many other targets as `targets` says.
+priv fn long_manifest(from: u64, to: u64, more: str, targets: u64) -> str {
+    let list = std.text.join(["\"D$i\"" for i in from..to], ", ")
+    "let package = Package(name: \"Kit\", products: [.library(name: \"P\", targets: [$list$more])], targets: [.target(name: \"Kit\", dependencies: [$list$more])${std.text.join([", .target(name: \"T$i\")" for i in 0..targets], "")}])"
+}
+
+test "thousands of names in two manifests of one package are all taken in, each of them once" {
+    let (first, second) = (long_manifest(0, 40_000, "", 6_000), long_manifest(20_000, 60_000, ", \"T7\"", 6_010))
+    let files: Vec<(str, Vec<u8>)> = [("Kit/Package.swift", std.bytes.of_str(first)), ("Kit/Package@swift-6.0.swift", std.bytes.of_str(second)), ("Kit/Sources/Kit/k.swift", b"")]
+    provide { ir.ProjectSource.Memory(move files), std.tasks.PoolTasks } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let b = parsers.build.Build {}
+        read("Kit/Package.swift", tree, mut b)
+        assert b.targets.len() == 6_011 && b.targets[0].uses.len() == 60_000 && b.targets[0].uses[59_999].product == "D59999" && b.targets[0].depends_on == [8]
+        assert b.products.len() == 1 && b.products[0].targets == [8]
+    }
+}
+
+test "three thousand products that share one list of a constant" {
+    let names = std.text.join(["\"M$i\"" for i in 0..20_000u64], ", ")
+    let products = std.text.join([".library(name: \"P$i\", targets: all)" for i in 0..3_000u64], ", ")
+    let m = parse("let all = [$names]\nlet package = Package(name: \"Kit\", products: [$products], targets: [.target(name: \"M7\")])", "Package.swift")
+    // The first ones have all of it, and nobody says anymore what the last ones have.
+    assert m.products.len() == 3_000 && m.products[0].1.len() == 20_000 && m.products[2_999].1.is_empty() && m.vague
+    let few = parse("let all = [\"A\", \"B\"]\nlet package = Package(name: \"Kit\", products: [.library(name: \"P\", targets: all)], targets: [.target(name: \"A\", exclude: all)])", "Package.swift")
+    assert few.products == [("P", ["A", "B"])] && few.targets[0].exclude == ["A", "B"] && !few.vague
+}
+
+/// A manifest that says its names and paths in constants, and paths with more in them than one needs.
+priv const IN_CONSTANTS: str = """
+// swift-tools-version: 5.9
+import PackageDescription
+let kit = "Kit"
+let root = "Code"
+let all = [kit, "Look"]
+let onMac: BuildSettingCondition = .when(platforms: [.macOS], configuration: .debug)
+let shared: [SwiftSetting] = [.define("SHARED"), .define("LATE", onMac)]
+let mac: Platform = .macOS
+extension String {
+    static let base = "Base"
+    enum Inner { static let base = "InnerBase" }
+}
+extension Target.Dependency {
+    static let base = byName(name: .base)
+}
+extension Target {
+    static let look = target(name: "Look", dependencies: [.base], path: "\\(root)/Look")
+}
+enum Names { static let more = "More" }
+func plain(_ title: String) -> Target { .target(name: title, path: "Plain") }
+let package = Package(
+    name: "P",
+    products: [.library(name: kit, targets: all), .library(name: Names.more, targets: [Names.more] + [.Inner.base])],
+    targets: [
+        .target(name: kit, dependencies: [.base, .byName(name: "Look", condition: .when(platforms: [mac]))], path: root + "/Kit", swiftSettings: shared + [.define("OWN")]),
+        .target(name: .base, path: "./\\(root)/Base/", exclude: ["./Old"], sources: ["./In", "Top.swift"], resources: [.copy("./Lists")]),
+        .target(name: .Inner.base, path: "", exclude: [root, "Tests", "Plain"], sources: ["Top.swift"]),
+        .target(name: Names.more, path: (root + "/More")),
+        .look,
+        .testTarget(name: "\\(kit)Tests", dependencies: [.target(name: kit)]),
+        plain("Plain"),
+    ]
+)
+"""
+
+/// For which builds something is: nothing for all of them, and `?` when nobody here knows it.
+priv fn builds_said(w: When) -> str { if w.is_open { "?" } else if w.systems.is_empty() && w.config.is_empty() { "" } else { "(${std.text.join(w.systems, " ")} ${w.config})" } }
+
+/// What the manifest `m` says of each target: its name and its folder, what it leaves out, where its sources are, what the app gets as it is, what it is built on, and its flags, each
+/// with the builds that this is for.
+priv fn said_of(m: Manifest) -> Vec<str> {
+    ["${t.name} in ${t.path}: -${std.text.join(t.exclude, " ")} +${std.text.join(t.sources, " ")} ${std.text.join(["${r.0} ${r.1}" for r in t.resources], " ")} on ${std.text.join(["${w.name}${builds_said(w.when)}" for w in t.wants], " ")} with ${std.text.join(["${std.text.join(x.words, " ")}${builds_said(x.when)}" for x in t.told], " ")}" for t in m.targets]
+}
+
+test "what a manifest says in constants is what SwiftPM hears" {
+    let m = parse(IN_CONSTANTS, "Package.swift")
+    // As `swift package dump-package` has it, but for what a function makes.
+    assert m.products == [("Kit", ["Kit", "Look"]), ("More", ["More", "InnerBase"])] && !m.vague
+    assert said_of(m) == [
+        "Look in Code/Look: - +  on Base with ", "Kit in Code/Kit: - +  on Base Look(macOS ) with SHARED LATE(macOS debug) OWN", "Base in Code/Base: -Old +In Top.swift copy Lists on  with ",
+        "InnerBase in .: -Code Tests Plain +Top.swift  on  with ", "More in Code/More: - +  on  with ", "KitTests in : - +  on Kit with ",
+    ]
+    // A constant that something is added to is not all that it says, and what a function is given is no constant.
+    let late = parse("var names = [\"A\"]\nnames.append(\"B\")\nlet more = \"C\"\nfunc f(_ more: String) -> Target { .target(name: more, path: more) }\nlet package = Package(name: \"P\", products: [.library(name: \"L\", targets: names)], targets: [.target(name: \"A\", exclude: names), f(\"D\")])", "Package.swift")
+    assert late.products == [("L", ["A"])] && said_of(late) == ["A in : -A +  on  with "] && late.hides_targets
+}
+
+test "targets whose names a manifest works out are found by their folders" {
+    let files = ["Sources/Core/Core.swift", "Sources/Home/Home.swift", "Sources/Home/Deep/d.swift", "Sources/Tool/main.swift", "Sources/notes/n.md", "Tests/HomeTests/t.swift", "Other/In/o.swift"]
+    for text in [
+        // By a function, in a loop, from the cases of an enumeration, and from a list.
+        "extension Product {\n    static func singleTargetLibrary(_ name: String) -> Product { .library(name: name, targets: [name]) }\n}\nextension Target {\n    static func feature(_ name: String, dependencies: [Target.Dependency] = []) -> Target { .target(name: name, dependencies: dependencies, path: \"Sources/\\(name)\") }\n}\nlet package = Package(name: \"Kit\", products: [.singleTargetLibrary(\"Home\")], targets: [.feature(\"Home\", dependencies: [\"Core\"]), .feature(\"Core\")])",
+        "let package = Package(name: \"Kit\", platforms: [.iOS(.v16)])\nfor (name, deps) in [(\"Core\", []), (\"Home\", [\"Core\"])] as [(String, [Target.Dependency])] {\n    package.targets.append(.target(name: name, dependencies: deps))\n    package.products.append(.library(name: name, targets: [name]))\n}",
+        "enum Module: String, CaseIterable {\n    case Core, Home\n    var deps: [Target.Dependency] { self == .Home ? [.target(name: \"Core\")] : [] }\n    var target: Target { .target(name: rawValue, dependencies: deps) }\n}\nlet package = Package(name: \"Kit\", products: Module.allCases.map { .library(name: $$0.rawValue, targets: [$$0.rawValue]) }, targets: Module.allCases.map(\\.target))",
+        "let all: [(String, [Target.Dependency])] = [(\"Core\", []), (\"Home\", [\"Core\"])]\nlet package = Package(name: \"Kit\", products: [.library(name: \"Home\", targets: [\"Home\"])], targets: all.map { .target(name: $$0.0, dependencies: $$0.1) })",
+    ] {
+        assert "$text ${std.text.join(members("", text, files), " ")}" == "$text Core Sources/Core/Core.swift Home Sources/Home/Deep/d.swift Home Sources/Home/Home.swift Tool Sources/Tool/main.swift"
+        provide { ir.ProjectSource.Memory([("Package.swift", std.bytes.of_str(text)), ("Sources/Home/Home.swift", b"x"), ("Other/In/o.swift", b"x")]), std.tasks.Tasks.Deterministic } {
+            let b = parsers.build.Build {}
+            read("Package.swift", parsers.tree.walk(parsers.tree.Options {}), mut b)
+            b.finish()
+            // Nobody knows its flags, or what it is built on. And any other folder with code in it can be a module as well.
+            let t = b.targets[b.targets.len() - 1]
+            assert t.name == "Home" && t.hides_some && t.variants.view_of().all({ v => v.swift.contains("SWIFT_PACKAGE") }) && b.hinted == ["In", "Other"]
+        }
+    }
+    // Where all names are known, nobody has the other folders.
+    assert members("", "let core = \"Core\"\nlet package = Package(name: \"Kit\", targets: [.target(name: core)])", files) == ["Core Sources/Core/Core.swift"]
+}
+
+test "paths of a manifest with more in them than one needs, and code that the app gets as it is" {
+    let files = ["Sources/Kit/Kit.swift", "Sources/Kit/Old/o.swift", "Sources/Kit/Shown/View.swift", "Sources/Kit/Shown/v.json", "Sources/Kit/Look/look.swift"]
+    for (more, expected) in [
+        ("sources: [\"./Old\"]", "Old/o.swift"), ("sources: [\"Old/\", \"./Kit.swift\"]", "Kit.swift Old/o.swift"), ("exclude: [\"./Old\", \"Shown/\"]", "Kit.swift Look/look.swift"), ("exclude: [\"Old/../Look\"]", "Kit.swift Old/o.swift Shown/View.swift"), ("exclude: [\"Ol\"]", "Kit.swift Look/look.swift Old/o.swift Shown/View.swift"),
+        // SwiftPM compiles none of what it calls a resource.
+        ("resources: [.copy(\"Shown/View.swift\")]", "Kit.swift Look/look.swift Old/o.swift"), ("resources: [.process(\"./Shown\")]", "Kit.swift Look/look.swift Old/o.swift"), ("resources: [.copy(\"Shown\"), .embedInCode(\"Look/look.swift\")]", "Kit.swift Old/o.swift"), ("resources: [.process(\"Shown/v.json\")]", "Kit.swift Look/look.swift Old/o.swift Shown/View.swift"),
+    ] {
+        let manifest = "let package = Package(name: \"Kit\", targets: [.target(name: \"Kit\", $more)])"
+        assert "$more: ${std.text.join([x["Kit Sources/Kit/".len()..].clone() for x in members("", manifest, files)], " ")}" == "$more: $expected"
+    }
+    // The folder of the package itself, by each of its names, there and in the folder above.
+    for path in ["", ".", "./", "Sources/.."] { for folder in ["", "Kit/"] { assert "$path $folder ${std.text.join(members(folder, "let package = Package(name: \"Kit\", targets: [.target(name: \"Kit\", path: \"$path\", exclude: [\"./Old\"])])", ["k.swift", "In/i.swift", "Old/o.swift"]), " ")}" == "$path $folder Kit ${folder}In/i.swift Kit ${folder}k.swift" } }
+}
+
+test "of lists that are added together, what is written down counts" {
+    let m = parse("let package = Package(name: \"M\", products: Support.products + [\n.library(name: \"P\", targets: [\"A\"] + more)\n], targets: Support.targets\n  + [.target(name: \"A\", path: \"S\" + \"x\")])", "Package.swift")
+    assert m.products == [("P", ["A"])]
+    assert m.targets.len() == 1 && m.targets[0].name == "A" && m.targets[0].path == "Sx"
+}
+
+test "a manifest that is cut or strange adds what it can" {
+    for text in ["", "let package = Package(name: \"A\", targets: [.target(name: \"B\", path: \"x\"", "}}}) ]] ,,, .target(", "let x", "${std.text.repeat("[(", 20_000)}"] {
+        let m = parse(text, "Package.swift")
+        assert m.targets.len() <= 1
+    }
+    assert parse("let package = Package(name: \"A\", targets: [.target(name: \"B\", path: \"x\"", "P/Package.swift").targets[0].name == "B"
+    assert parse(".target(name: \"\\(x)\", path: \"y\")", "Package.swift").targets.len() == 0
+}
+
+test "what a package gets from a server that is no source" {
+    let said = from_server("let package = Package(name: \"M\", targets: [.target(name: \"A\"), .binaryTarget(name: \"Ads\", url: \"https://x.test/Ads.zip\", checksum: \"0\"), .binaryTarget(name: \"Lint\", url: \"https://x.test/Lint.artifactbundle.zip\", checksum: \"0\"), .binaryTarget(name: \"Own\", path: \"Own.xcframework\")])")
+    assert said.libraries == ["Ads"] && said.programs == ["Lint"] && !said.hides_names
+    for text in ["let names = [\"Core\", \"Login\"]\nlet package = Package(name: \"M\", targets: names.map { .binaryTarget(name: $0, url: \"https://x.test/\\($0).zip\", checksum: \"0\") })", "func closed(_ name: String) -> Target { .binaryTarget(name: name, url: url(name), checksum: \"0\") }\nlet package = Package(name: \"M\", targets: [closed(\"Core\")])"] {
+        let hidden = from_server(text)
+        assert hidden.hides_names && hidden.libraries.is_empty()
+    }
+    assert !from_server("let package = Package(name: \"M\", targets: [.target(name: \"A\")])").hides_names && !from_server("").hides_names
+}
+
+test "pins of every version of the lock file" {
+    let third = pins("{\"originHash\":\"x\",\"pins\":[{\"identity\":\"Zeta\",\"kind\":\"remoteSourceControl\",\"location\":\"https://x.test/zeta\",\"state\":{\"revision\":\"a\",\"version\":\"1.2.3\"}},{\"identity\":\"alpha\",\"location\":\"https://x.test/alpha\",\"state\":{\"branch\":\"main\",\"revision\":\"b\"}}],\"version\":3}")?
+    assert third == [
+        ir.Package { identity: "alpha", location: "https://x.test/alpha", version: .None },
+        ir.Package { identity: "zeta", location: "https://x.test/zeta", version: .Some("1.2.3") },
+    ]
+    let first = pins("{\"object\":{\"pins\":[{\"package\":\"Lottie\",\"repositoryURL\":\"https://github.com/airbnb/Lottie-iOS.git\",\"state\":{\"version\":\"3.0.0\"}}]},\"version\":1}")?
+    assert first == [ir.Package { identity: "lottie-ios", location: "https://github.com/airbnb/Lottie-iOS.git", version: .Some("3.0.0") }]
+    assert (try pins("{\"pins\":[],\"version\":4}")) == .Err(Error.UnknownVersion { version: 4 })
+    for bad in ["", "[]", "{\"version\":2}", "{\"version\":\"2\",\"pins\":[]}", "{\"version\":2,\"pins\":[1]}"] { assert (try pins(bad)) == .Err(Error.Malformed) }
+}
+
+test "identities come from the last part of a location" {
+    assert identity_of("https://github.com/Alamofire/Alamofire.git") == "alamofire" && identity_of("../Packages/Core/") == "core"
+    assert identity_of("git@github.com:a/B.git") == "b" && identity_of("Solo") == "solo"
+}

@@ -1,0 +1,223 @@
+/// Which declarations are in use. What is outside of all declarations is, and so is whatever something in use mentions.
+/// All of one name are in use together: nobody here knows which one is meant.
+namespace dead
+
+/// Where marking is.
+priv struct Marks {
+    /// By node.
+    alive: Vec<bool>,
+    /// By word: in which places something in use mentions it.
+    heard: Vec<u8>,
+    /// Nodes that were reached, and whose words are still to be heard.
+    left: Vec<u64> = [],
+}
+
+/// The nodes in each node.
+priv fn insides(c: Code) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in c.nodes]
+    for n in 0..c.nodes.len() { if c.nodes[n].outer != NOWHERE_ELSE { out[c.nodes[n].outer].push(n) } }
+    out
+}
+
+/// Whether what was `heard` means the node `n`: one word for each part of its name.
+priv fn is_asked_for(n: Node, heard: [u8]) -> bool {
+    n.asks.is_empty() || n.asks.view_of().all({ group => group.view_of().any({ a => heard[a.word] & a.places != 0 }) })
+}
+
+/// Reaches the node `n`, if it is in use now.
+priv fn wake(c: Code, mut m: Marks, n: u64) {
+    if m.alive[n] { return }
+    let node = c.nodes[n]
+    if node.outer != NOWHERE_ELSE && !m.alive[node.outer] && node.lifted_by.view_of().any({ a => m.heard[a.word] & a.places != 0 }) {
+        // Whoever finds it by a name of its own needs what it is in all the same.
+        let at = node.outer
+        while at != NOWHERE_ELSE && !m.alive[at] {
+            m.alive[at] = true
+            m.left.push(at)
+            at = c.nodes[at].outer
+        }
+    } else if node.outer != NOWHERE_ELSE && !m.alive[node.outer] {
+        // `__attribute__((constructor)) static void Start(void)` runs, whatever becomes of the class around it.
+        if !node.is_loose || !(is_asked_for(node, m.heard) || (node.is_root && node.sort == .Free)) { return }
+    } else if !node.is_root && !is_asked_for(node, m.heard) { return }
+    m.alive[n] = true
+    m.left.push(n)
+}
+
+/// Notes that something in use mentions a word in `place`.
+priv fn hear_word(c: Code, mut m: Marks, word: u64, place: u8) {
+    if m.heard[word] & place == place { return }
+    m.heard[word] = m.heard[word] | place
+    for n in c.asked[word] { wake(c, mut m, n) }
+}
+
+/// What is in use, for the app alone or for its tests as well.
+priv fn mark(c: Code, inside: [Vec<u64>], with_tests: bool) -> Vec<bool> { mark_all(c, inside, with_tests).alive }
+
+/// The same with what all of that mentions.
+priv fn mark_all(c: Code, inside: [Vec<u64>], with_tests: bool) -> Marks {
+    let m = Marks { alive: [false for _ in c.nodes], heard: [0 for _ in 0..c.words.len()] }
+    for (word, place) in c.aloud { hear_word(c, mut m, word, place) }
+    if with_tests { for (word, place) in c.tested { hear_word(c, mut m, word, place) } }
+    for n in 0..c.nodes.len() { wake(c, mut m, n) }
+    while (try m.left.pop()).ok() is .Some(n) {
+        for (word, place) in c.says[n] { hear_word(c, mut m, word, place) }
+        for i in inside[n] { wake(c, mut m, i) }
+    }
+    m
+}
+
+/// The outermost dead node around `n`, which is dead itself.
+priv fn whole_of(c: Code, alive: [bool], n: u64) -> u64 {
+    let at = n
+    while c.nodes[at].outer != NOWHERE_ELSE && !alive[c.nodes[at].outer] { at = c.nodes[at].outer }
+    at
+}
+
+/// Who needs whom among the dead nodes that are in no other.
+priv struct Users {
+    /// The others that mention each of them, or something in it.
+    all: Map<u64, Vec<u64>> = Map.new(),
+    /// Those that mention itself.
+    named: Map<u64, Vec<u64>> = Map.new(),
+    /// Those of `all` that only do so in quotes. They build without it.
+    quoted: Map<u64, Vec<u64>> = Map.new(),
+    /// Those whose name so many others have that nobody can say who means them.
+    crowded: Set<u64> = Set.new(),
+}
+
+/// By word, who has something of that name that is no node of its own, such as what a class stores: the dead node that it is in, or
+/// [[NOWHERE_ELSE]] for one that is in use.
+priv fn whose_words(c: Code, alive: [bool]) -> Map<u64, Vec<u64>> {
+    let out: Map<u64, Vec<u64>> = Map.new()
+    for s in c.sources {
+        for i in 0..s.outline.parts.len() {
+            // What a class stores has the node of that class.
+            let around = s.outline.parts[i].outer
+            if s.nodes[i] != NOWHERE_ELSE && (around == parsers.outline.TOP || s.nodes[around] != s.nodes[i]) || s.outline.parts[i].name.is_empty() { continue }
+            let word = c.words.find(s.outline.parts[i].name) ?? continue
+            let k = i
+            while s.nodes[k] == NOWHERE_ELSE && s.outline.parts[k].outer != parsers.outline.TOP { k = s.outline.parts[k].outer }
+            let n = s.nodes[k]
+            let of = if n == NOWHERE_ELSE || alive[n] { NOWHERE_ELSE } else { whole_of(c, alive, n) }
+            if !has_user(out, word, of) { out.push_entry(word, of) }
+        }
+    }
+    out
+}
+
+/// Whether `n` is one of `all` for `of`.
+priv fn has_user(all: Map<u64, Vec<u64>>, of: u64, n: u64) -> bool { if (try all.index_of(of)).ok() is .Some(i) { all.values_view()[i].contains(n) } else { false } }
+
+/// By node of a function or a statement of C that stands in the lines of something else, the files that it is in. Whoever says its name in one of
+/// these files means it.
+priv fn loose_files(c: Code) -> Map<u64, Vec<u64>> {
+    let out: Map<u64, Vec<u64>> = Map.new()
+    for n in 0..c.nodes.len() { if c.nodes[n].is_loose && c.nodes[n].outer != NOWHERE_ELSE { for s in c.nodes[n].spots { out.push_entry(n, c.sources[s.source].file) } } }
+    out
+}
+
+/// By word and file, whether something like that has the word for its name there.
+priv fn loose_words(c: Code, loose: Map<u64, Vec<u64>>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for i in 0..loose.len() { for group in c.nodes[loose.keys_view()[i]].asks { for a in group { for f in loose.values_view()[i] { let _ = out.insert((f << 32) | a.word) } } } }
+    out
+}
+
+/// More things than this never have one name that nobody uses, but in a file that was made to keep somebody waiting.
+priv const MANY_NAMESAKES: u64 = 1_000
+
+/// Whom `word` can mean among the dead: see [[users_of]].
+priv fn whom(c: Code, alive: [bool], word: u64, loose: Map<u64, Vec<u64>>, others: Map<u64, Vec<u64>>) -> (Vec<u64>, Vec<u64>) {
+    let (tops, inner): (Vec<u64>, Vec<u64>) = ([], [])
+    // The only row that has something of that name, or [[NOWHERE_ELSE]] when there are several, or one that is in use.
+    let only: Option<u64> = .None
+    for y in c.asked[word] {
+        let row = if alive[y] { NOWHERE_ELSE } else { whole_of(c, alive, y) }
+        only = if only is .Some(x) && x != row { .Some(NOWHERE_ELSE) } else { .Some(row) }
+        if alive[y] { continue }
+        if row == y || loose.contains(y) { tops.push(y) } else { inner.push(y) }
+    }
+    let row = only ?? NOWHERE_ELSE
+    if row == NOWHERE_ELSE || (others.get_cloned(word) ?? []).view_of().any({ z => z != row }) { inner = [] }
+    (tops, inner)
+}
+
+/// Notes that `n` mentions something of the row `other`, that row itself when it is `named`, and in code or only in quotes. All notes about one
+/// `n` come one after the other, so the last user of a row tells whether it is one of them already.
+priv fn note_user(mut out: Users, other: u64, n: u64, named: bool, in_code: bool) {
+    let is_new: bool = !ends_with_user(out.all, other, n)
+    if is_new { out.all.push_entry(other, n) }
+    if in_code {
+        if ends_with_user(out.quoted, other, n) { if (try out.quoted.index_of(other)).ok() is .Some(i) { out.quoted.with_value_mut(i) { mut v => v.truncate(v.len() - 1) } } }
+    } else if is_new { out.quoted.push_entry(other, n) }
+    if named && !ends_with_user(out.named, other, n) { out.named.push_entry(other, n) }
+}
+
+/// Whether the last of `all` for `of` is `n`.
+priv fn ends_with_user(all: Map<u64, Vec<u64>>, of: u64, n: u64) -> bool {
+    let .Some(i) = (try all.index_of(of)).ok() else { return false }
+    let mine = all.values_view()[i].view_of()
+    mine.len() > 0 && mine[mine.len() - 1] == n
+}
+
+/// For each dead node that is in no other, the others of these that mention it. A name of something in it says that only when nothing else has
+/// it: four screens with a `viewDidLoad` have nothing to do with each other. Whoever means what is in it all the same has it from somebody
+/// who names it, and is found by that. Nobody has to name a class to call a function of C between its methods, so there the name is enough.
+priv fn users_of(c: Code, alive: [bool], inside: [Vec<u64>], system: Option<Names>) -> Users {
+    let out = Users {}
+    let others = whose_words(c, alive)
+    let loose = loose_files(c)
+    let of_file = loose_words(c, loose)
+    let heard: Vec<u8> = [0 for _ in 0..c.words.len()]
+    let coded: Vec<u8> = [0 for _ in 0..c.words.len()]
+    // By word, whom it can mean among the dead: those that are rows, or stand loose in the lines of one, and what is in the only row that has
+    // something of that name.
+    let meant: Map<u64, (Vec<u64>, Vec<u64>)> = Map.new()
+    for n in 0..c.nodes.len() {
+        if alive[n] || whole_of(c, alive, n) != n { continue }
+        // All that it says, with everything in it.
+        let said: Vec<u64> = []
+        let left: Vec<u64> = [n]
+        while (try left.pop()).ok() is .Some(x) {
+            for (word, place) in c.says[x] {
+                if heard[word] == 0 { said.push(word) }
+                heard[word] = heard[word] | place
+                if place & IN_QUOTES == 0 { coded[word] = coded[word] | place }
+            }
+            left.append_copy(inside[x])
+        }
+        for word in said {
+            if !meant.contains(word) { meant.insert(word, whom(c, alive, word, loose, others)) }
+            let Some((tops, inner)) = meant.get_cloned(word) else { continue }
+            // Nobody can tell so many apart, nor see who means which.
+            if tops.len() > MANY_NAMESAKES {
+                for y in tops { let _ = out.crowded.insert(whole_of(c, alive, y)) }
+                continue
+            }
+            for y in inner {
+                let other = whole_of(c, alive, y)
+                if other == n || !is_asked_for(c.nodes[y], heard) { continue }
+                // Of a file that nobody compiles, only what it says by its whole name counts.
+                if c.nodes[n].sort == .File { continue }
+                if system is .Some(has) && (has.selectors.contains(c.nodes[y].short) || has.members.contains(c.nodes[y].short)) { continue }
+                note_user(mut out, other, n, false, is_asked_for(c.nodes[y], coded))
+            }
+            for y in tops {
+                let other = whole_of(c, alive, y)
+                if other == n || !is_asked_for(c.nodes[y], heard) { continue }
+                if loose.get_cloned(y) is .Some(there) {
+                    // Another file can have one of the same name for itself, and then means that.
+                    let mine = files_of_node(c, n)
+                    if !mine.view_of().any({ f => there.contains(f) }) && (is_own(c, y) || mine.len() > 0 && mine.view_of().all({ f => of_file.contains((f << 32) | word) })) { continue }
+                }
+                note_user(mut out, other, n, other == y, is_asked_for(c.nodes[y], coded))
+            }
+        }
+        for word in said {
+            heard[word] = 0
+            coded[word] = 0
+        }
+    }
+    out
+}

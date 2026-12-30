@@ -1,0 +1,144 @@
+/// What this Mac knows about the builds of an app, from the first to the last: archives
+/// and `.ipa` files that are there, the sizes that are remembered of those that are not, and snapshots.
+namespace viewer.mac
+
+/// How many archives of an app are looked for.
+priv const PAST_ARCHIVES: u64 = 200
+
+/// A build in a history.
+@derive(Eq, Show)
+priv struct Past {
+    build: Weight,
+    /// Whether its file is where it was.
+    there: bool,
+    /// The snapshot that is left of it.
+    snapshot: Option<str> = Option<str>.None,
+}
+
+priv fn is_same_number(a: Weight, b: Weight) -> bool { a.version == b.version && a.number == b.number }
+
+priv fn is_earlier(a: Weight, b: Weight) -> bool { a.made < b.made || (a.made == b.made && a.path < b.path) }
+
+/// The archive that the `.ipa` on screen was exported from. When nobody counts the builds, several
+/// archives have the same number, and it could be any of them.
+priv fn source_in(there: [Weight], shown: str) -> Option<u64> {
+    let own = there.find_index({ w => w.path == shown })?
+    if is_archive(shown) { return .None }
+    let same = [i for i in 0..there.len() if is_archive(there[i].path) && is_same_number(there[i], there[own])]
+    if same.len() == 1 { .Some(same[0]) } else { .None }
+}
+
+/// Whether one of `there` says all that the `.ipa` `w` would say: the archive it was exported from, or
+/// another copy of it.
+priv fn is_twice(there: [Weight], w: Weight, shown: str) -> bool {
+    if is_archive(w.path) || w.path == shown { return false }
+    there.any({ x => is_same_number(x, w) && (is_archive(x.path) || (x.path != w.path && x.bytes == w.bytes && w.bytes.is_some() && (x.path == shown || is_earlier(x, w)))) })
+}
+
+/// The builds of one app in the order they were made. `there` are those whose file is there, each once,
+/// `gone` those that are remembered, and `kept` the snapshots of the app. `shown` is the file on screen.
+priv fn history_of(there: [Weight], gone: [Weight], kept: [Kept], shown: str) -> Vec<Past> {
+    let out: Vec<Past> = []
+    let source = source_in(there, shown)
+    for i in 0..there.len() {
+        if source == .Some(i) || is_twice(there, there[i], shown) { continue }
+        let build = there[i].clone()
+        // It was built when its archive was.
+        if build.path == shown && source is .Some(n) { build.made = there[n].made }
+        out.push(Past { build, there: true })
+    }
+    for archives in [true, false] {
+        for w in gone {
+            if w.bytes.is_none() || is_archive(w.path) != archives { continue }
+            // A file that was moved, or one that is not measured yet and may be the same.
+            let known = out.any({ p => is_same_number(p.build, w) && (p.build.bytes.is_none() || p.build.bytes == w.bytes || (!archives && is_archive(p.build.path))) })
+            if !known { out.push(Past { build: w.clone(), there: false }) }
+        }
+    }
+    for k in kept {
+        let l = k.label
+        if !is_release(l.name) { continue }
+        // It does not say when its build was made.
+        let w = Weight { path: l.name.clone(), made: 0, bytes: .Some(l.install_bytes), app: l.bundle_id.clone(), version: l.version.clone(), number: l.build.clone() }
+        if out.find_index({ p => is_same_number(p.build, w) && (p.build.bytes == w.bytes || p.build.bytes.is_none()) }) is .Some(i) {
+            if !out[i].there && out[i].snapshot.is_none() { out[i].snapshot = .Some(k.path.clone()) }
+            continue
+        }
+        if !is_archive(w.path) && out.any({ p => is_archive(p.build.path) && is_same_number(p.build, w) }) { continue }
+        out.push(Past { build: w, there: false, snapshot: .Some(k.path.clone()) })
+    }
+    in_order(out)
+}
+
+/// `all` in the order of their times. A build without one has its place by its version and number,
+/// before those that have the same: what is gone is mostly older than what is there.
+priv fn in_order(all: [Past]) -> Vec<Past> {
+    let same = std.time.Timestamp { ns: 0 }
+    let out = [p.clone() for p in all if p.build.made > 0]
+    out.sort_by { a, b => a.build.made.cmp(b.build.made).then(a.build.path.cmp(b.build.path)) }
+    let rest = [p.clone() for p in all if p.build.made == 0]
+    rest.sort_by { a, b => host.macos.build_order(build_of(a.build), same, build_of(b.build), same).then(a.build.path.cmp(b.build.path)) }
+    let done: Vec<Past> = []
+    let next: u64 = 0
+    for p in out {
+        while next < rest.len() && host.macos.build_order(build_of(rest[next].build), same, build_of(p.build), same) != .Greater {
+            done.push(rest[next].clone())
+            next += 1
+        }
+        done.push(p.clone())
+    }
+    while next < rest.len() {
+        done.push(rest[next].clone())
+        next += 1
+    }
+    done
+}
+
+/// What the window shows of `p`.
+priv fn place_of(home: str, p: Past, visits: [Visit]) -> viewer.Place needs { Dates, std.sys.Fs } {
+    let b = p.build
+    let file = std.path.file_name(b.path) ?? b.path.clone()
+    let text = build_of(b).text()
+    let about = if p.there { if host.macos.is_from_xcode(home, b.path) { "Archive from Xcode" } else { file.clone() } } else if p.snapshot.is_some() { viewer.KEPT_ABOUT } else { viewer.GONE_ABOUT }
+    viewer.Place {
+        inputs: viewer.Inputs { artifact: if p.there { .Some(b.path.clone()) } else { p.snapshot.clone() }, linkmaps: if p.there { linkmaps_of(visits, b.path) } else { [] } },
+        title: if text.is_empty() { file } else { text },
+        about,
+        when: if b.made > 0 { date_text(b.made) } else { "" },
+        version: b.version.clone() ?? "",
+        kept: !p.there && p.snapshot.is_some(),
+        bytes: b.bytes,
+    }
+}
+
+/// The history of the app `shown`, which calls itself `name`, and the builds in it whose size nobody
+/// knows yet. `archives` are its archives, and `known` is what is remembered of all builds.
+priv fn look_back(home: str, shown: Weight, name: str, archives: [host.macos.Archive], known: [Weight], kept: [Kept], visits: [Visit]) -> (Vec<viewer.Place>, Vec<Weight>) needs { Dates, std.sys.Fs } {
+    let (there, unknown): (Vec<Weight>, Vec<Weight>) = ([], [])
+    if is_release(shown.path) { there.push(shown.clone()) }
+    let found = [weight_in(a) for a in archives]
+    for v in visits {
+        let .Some(path) = v.artifact.clone() else { continue }
+        if v.name != name || !is_release(path) || found.any({ w => w.path == path }) { continue }
+        let build = host.macos.build_at(path)
+        // Without its file an app says nothing about itself.
+        if shown.app.is_some() && build.bundle_id == shown.app { found.push(Weight { path: path.clone(), made: seconds(host.macos.built(path)), app: build.bundle_id.clone(), version: build.version.clone(), number: build.number.clone() }) }
+    }
+    for w in found {
+        if there.any({ x => x.path == w.path }) { continue }
+        if place_in_ledger(known, w) is .Some(i) {
+            // One that cannot be opened is no build that anybody could compare with.
+            if known[i].bytes.is_some() { there.push(known[i].clone()) }
+        } else {
+            unknown.push(w.clone())
+            there.push(w.clone())
+        }
+    }
+    let gone: Vec<Weight> = []
+    for w in known {
+        if shown.app.is_none() || w.app != shown.app || place_in_ledger(there, w).is_some() { continue }
+        if w.bytes.is_some() && w.made > 0 && seconds(host.macos.built(w.path)) == w.made && !there.any({ x => x.path == w.path }) { there.push(w.clone()) } else { gone.push(w.clone()) }
+    }
+    let mine = [k.clone() for k in kept if shown.app.is_some() && k.label.bundle_id == shown.app]
+    ([place_of(home, p, visits) for p in history_of(there, gone, mine, shown.path)], unknown)
+}

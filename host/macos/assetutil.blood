@@ -1,0 +1,113 @@
+/// Apple's `assetutil`, run on a copy of a catalog. The copy is a linear value, so
+/// code that forgets to remove it does not compile.
+namespace host.macos
+
+/// How long one catalog may take before it is given up.
+pub const ASSETUTIL_SECONDS: u64 = 15
+
+/// A program that finds the tools of the selected Xcode. Its full path keeps a file of the same
+/// name in some folder of `PATH` out of the way.
+priv const XCRUN: str = "/usr/bin/xcrun"
+
+/// Runs `xcrun assetutil --info` for at most `seconds` seconds on each catalog. Copies go to the
+/// folder `scratch`: workers may not read the environment, so whoever starts them looks it up.
+pub layer XcrunAssetUtil(scratch: str, seconds: u64): parsers.assetutil.AssetCatalogTool needs { ir.ArtifactSource, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    fn inspect(car: parsers.bundle.Member) -> Vec<u8> fails { parsers.assetutil.Error } { inspect_copy(car, scratch, seconds)? }
+}
+
+/// The folder for these copies, in that of the system for temporary files. Other programs leave hundreds of thousands of files in that one, so nobody
+/// should have to look through it for the few of this tool.
+pub const ROOM: str = "dev.littmann.catalogs"
+
+/// What the names of these copies begin with. macOS shows no file with a dot in front.
+priv const COPY: str = "littmann-car-"
+
+/// A copy that is older than this is of no run that is still at work.
+priv const OLD_NS: i64 = 3_600_000_000_000
+
+/// Makes room for copies in the folder `scratch`, and answers where. What a run has left there that somebody stopped is gone then, since nothing that it
+/// wanted to do at its end has happened.
+pub fn make_room(scratch: str) -> str needs { std.sys.Fs } {
+    let room = "$scratch/$ROOM"
+    std.sys.Fs.make_dir_all(room) ?? ()
+    // In a folder that several people share, somebody else can have put something in its place, or may write into it (the bits 0x12).
+    let is_own = if (try std.sys.Fs.stat_os(std.path.OsPath.from_str(room))) is .Ok(s) { s.kind is .Dir && (s.mode & 0x12) == 0 } else { false }
+    if !is_own { return scratch.clone() }
+    // The clock of the disk says how late it is.
+    let mine: std.fs_ops.TempFile = new_copy(room) ?? (return scratch.clone())
+    defer std.fs_ops.TempFile.remove(move mine)
+    let now = changed(mine.path())
+    for e in std.sys.Fs.list(room) ?? [] {
+        let path = "$room/${e.name}"
+        if (e.name.starts_with(COPY) || e.name.starts_with(".$COPY")) && now.ns - changed(path).ns > OLD_NS { std.sys.Fs.remove(path) ?? () }
+    }
+    room
+}
+
+/// An empty file in the folder `scratch` that only this user can read.
+priv fn new_copy(scratch: str) -> std.fs_ops.TempFile needs { std.sys.Fs } fails { std.sys.IoError } {
+    let env = std.sys.EnvMap.from([("TMPDIR", scratch.clone())]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move env) } { std.fs_ops.TempFile.create(COPY)? }
+}
+
+priv fn failed(reason: str) -> parsers.assetutil.Error { .Failed { reason: reason.clone() } }
+
+/// Copies `car` out of the artifact, asks the tool about the copy, and removes it whatever
+/// happened.
+priv fn inspect_copy(car: parsers.bundle.Member, scratch: str, seconds: u64) -> Vec<u8> needs { ir.ArtifactSource, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { parsers.assetutil.Error } {
+    let copy: std.fs_ops.TempFile = try { new_copy(scratch)? } catch { e => fail failed("no temporary file: ${e.kind.message()}") }
+    defer std.fs_ops.TempFile.remove(move copy)
+    write_copy(car, copy)?
+    ask_in_time(copy.path(), seconds)?
+}
+
+/// Runs the tool on the file at `path`, and gives up on it after `seconds` seconds. The system
+/// stops the tool at that limit. One second later this stops waiting for a system that does not.
+priv fn ask_in_time(path: str, seconds: u64) -> Vec<u8> needs { std.sys.Process, std.tasks.Tasks } fails { parsers.assetutil.Error } {
+    try { with_timeout(std.time.seconds(seconds.to_i64() + 1)) { run_tool(path, seconds)? } } catch {
+        std.tasks.Timeout { .. } => fail .TimedOut { seconds },
+        e => fail e,
+    }
+}
+
+priv fn write_copy(car: parsers.bundle.Member, copy: std.fs_ops.TempFile) -> () needs { ir.ArtifactSource, std.sys.Fs } fails { parsers.assetutil.Error } {
+    let trouble: Option<str> = .None
+    try {
+        car.stream { piece =>
+            if (try copy.write_all(piece)).err() is .Some(e) { trouble = .Some(e.kind.message()) }
+            trouble.is_none()
+        }?
+    } catch {
+        ir.SourceError { reason, .. } => fail failed("cannot read the catalog: $reason"),
+        e => fail failed("cannot read the catalog: ${e.message()}"),
+    }
+    if trouble is .Some(why) { fail failed("cannot copy the catalog: $why") }
+}
+
+/// Runs the tool on the file at `path` and answers what it prints.
+priv fn run_tool(path: str, seconds: u64) -> Vec<u8> needs { std.sys.Process } fails { parsers.assetutil.Error } {
+    let cmd = std.sys.command(XCRUN)
+    for a in ["assetutil", "--info", path.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        e => fail match e.kind {
+            .NotFound => parsers.assetutil.Error.Unavailable,
+            // How the system says that the limit was reached.
+            .TimedOut => parsers.assetutil.Error.TimedOut { seconds },
+            _ => failed(e.kind.message()),
+        },
+    }
+    if out.timed_out { fail .TimedOut { seconds } }
+    if out.status is .Code { code: 0 } { return std.bytes.of_str(out.stdout) }
+    // xcrun says so when the selected developer folder has no such tool.
+    if out.stderr.contains("unable to find utility") || out.stderr.contains("xcode-select") { fail .Unavailable }
+    // The copy has another name in every run, and a report must not depend on that.
+    fail failed(last_line(out.stderr.replace(path, "the file")))
+}
+
+/// The last line of `text` that says something, which is where tools put the reason.
+priv fn last_line(text: str) -> str {
+    let found = "it gave no reason"
+    for line in text.lines() { if !line.trim().is_empty() { found = line.trim() } }
+    found
+}

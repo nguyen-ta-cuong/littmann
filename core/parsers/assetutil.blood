@@ -1,0 +1,164 @@
+/// Asset catalogs in the app. Only Apple's own `assetutil` reads the format, so this
+/// is the service that runs it, and a reader for the JSON it prints.
+namespace parsers.assetutil
+
+/// Why a catalog was not read.
+@derive(Eq, Show)
+pub enum Error {
+    /// This machine has no `assetutil`.
+    Unavailable,
+    TimedOut { seconds: u64 },
+    /// It ran and refused the catalog, or the catalog could not be handed to it.
+    Failed { reason: str },
+}
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Unavailable => "xcrun assetutil is not available: install Xcode and select it with xcode-select",
+        .TimedOut { seconds } => "xcrun assetutil did not finish in $seconds seconds",
+        .Failed { reason } => "xcrun assetutil failed: $reason",
+    }
+}
+
+/// The tool that lists what is in an `Assets.car`.
+pub shareable service AssetCatalogTool {
+    /// What `assetutil --info` prints for the catalog `car`.
+    fn inspect(car: parsers.bundle.Member) -> Vec<u8> fails { Error };
+}
+
+/// No tool: a machine without Xcode.
+pub layer AssetCatalogTool.Absent: AssetCatalogTool {
+    fn inspect(_car: parsers.bundle.Member) -> Vec<u8> fails { Error } { fail .Unavailable }
+}
+
+/// The entries `json` lists for the catalog at `catalog` in the app, in order. The first element
+/// describes the file itself. Small pictures have their share of the sheets that they lie in, and those
+/// sheets are not among the entries: every byte of the catalog counts once.
+pub fn renditions(json: [u8], catalog: str) -> Vec<ir.Rendition> fails { Error } {
+    try { read(json, catalog)? } catch { std.json.Bad { .. } => fail .Failed { reason: "its output is not the list it usually prints" } }
+}
+
+/// The type of a sheet that Xcode packs small pictures into. Its name is something like `ZZZZPackedAsset-2.1.0-gamut0`.
+pub const SHEET: str = "PackedImage"
+
+/// A picture in a sheet leaves an entry of 330 to 342 bytes, which says where in the sheet it is. The smallest pictures
+/// with an entry of their own, a few pixels each, take 350.
+priv const MAX_REFERENCE_BYTES: u64 = 349
+
+/// How much longer such an entry is for a picture that is stretched, like that of a button: 16 bytes for each of its
+/// parts but the first. `insets` says how much of it stays as it is on every side, `top:8.000 left:8.000 bottom:9.000 right:8.000`.
+priv fn slice_bytes(insets: str) -> u64 {
+    let (across, down): (bool, bool) = (false, false)
+    for side in insets.split(" ") {
+        if std.bytes.of_str(side).view_of().any({ b => b >= '1' && b <= '9' }) {
+            if side.starts_with("left") || side.starts_with("right") { across = true } else { down = true }
+        }
+    }
+    if across && down { MAX_SLICE_BYTES } else if across || down { 2 * 16 } else { 0 }
+}
+
+/// For nine parts, which is the most.
+priv const MAX_SLICE_BYTES: u64 = 8 * 16
+
+/// What says which sheets a picture can be in, besides whether it has colors.
+priv const KIND: [str; 7] = ["Scale", "Idiom", "Subtype", "Opaque", "DisplayGamut", "Appearance", "Localization"]
+
+/// The kind of the entry `item`, a sheet or a picture in one. The two have it in common.
+priv fn kind_of(item: std.json.Cursor, encoding: str) -> str fails { std.json.Bad } {
+    let out = if encoding.starts_with("Gray") || encoding.starts_with("GRAY") { "gray" } else { "color" }
+    for key in KIND {
+        out.push("\n")
+        if item.opt_field(key)? is .Some(value) { out.push(std.text.from_utf8_lossy(value.raw()?)) }
+    }
+    out
+}
+
+/// The sheets of one kind, and the pictures in them.
+@derive(Copy)
+priv struct Sheets {
+    bytes: u64 = 0,
+    pixels: u64 = 0,
+    /// The pixels of the pictures that have their share already.
+    passed: u64 = 0,
+}
+
+/// Gives each picture that lies in a sheet its share of the sheets of its kind, and takes those out of `all`. Which of
+/// several sheets a picture is in, nothing says, and they are alike. `kinds` has the kind of each entry, or nothing for
+/// one that is neither. Where no picture has pixels to go by, the sheets stay what they are.
+priv fn share_out(move all: Vec<ir.Rendition>, kinds: [str]) -> Vec<ir.Rendition> {
+    let known: Map<str, u64> = Map.new()
+    let sheets: Vec<Sheets> = []
+    for i in 0..all.len() {
+        if all[i].asset_type != SHEET { continue }
+        let at = known.lookup_str(kinds[i]) ?? sheets.len()
+        if at == sheets.len() {
+            known.insert(kinds[i].clone(), at)
+            sheets.push(Sheets {})
+        }
+        sheets[at].bytes = std.u64.saturating_add(sheets[at].bytes, all[i].bytes)
+    }
+    if sheets.is_empty() { return all }
+    for i in 0..all.len() {
+        if all[i].asset_type == SHEET { continue }
+        let .Some(at) = known.lookup_str(kinds[i]) else { continue }
+        all[i].sheet_pixels = std.u64.saturating_mul(all[i].width, all[i].height)
+        sheets[at].pixels = std.u64.saturating_add(sheets[at].pixels, all[i].sheet_pixels)
+    }
+    // The shares are the pieces between one picture and the next, so together they are all of it.
+    for i in 0..all.len() {
+        if all[i].sheet_pixels == 0 { continue }
+        let .Some(at) = known.lookup_str(kinds[i]) else { continue }
+        let s = sheets[at]
+        let next = std.num.min(std.u64.saturating_add(s.passed, all[i].sheet_pixels), s.pixels)
+        all[i].sheet_bytes = ir.part_of(s.bytes, next, s.pixels) - ir.part_of(s.bytes, s.passed, s.pixels)
+        all[i].bytes = std.u64.saturating_add(all[i].bytes, all[i].sheet_bytes)
+        sheets[at].passed = next
+    }
+    let is_shared_out = [all[i].asset_type == SHEET && known.lookup_str(kinds[i]) is .Some(at) && sheets[at].pixels > 0 for i in 0..all.len()]
+    [all[i].clone() for i in 0..all.len() if !is_shared_out[i]]
+}
+
+/// A number that may be written as text or be missing.
+priv fn count(item: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } {
+    let .Some(value) = item.opt_field(key)? else { return 0 }
+    value.as_u64() ?? 0
+}
+
+/// A text that may be missing, or be something else in another version of the tool.
+priv fn text_in(item: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    let .Some(value) = item.opt_field(key)? else { return "" }
+    value.as_str() ?? ""
+}
+
+priv fn read(json: [u8], catalog: str) -> Vec<ir.Rendition> fails { std.json.Bad } {
+    let list = std.json.Cursor.new(json)
+    let out: Vec<ir.Rendition> = []
+    let kinds: Vec<str> = []
+    let first: bool = true
+    while list.next_elem()? is .Some(item) {
+        if first {
+            first = false
+            continue
+        }
+        out.push(ir.Rendition {
+            catalog: catalog.clone(),
+            name: item.str_or("Name", "")?,
+            rendition_name: item.str_or("RenditionName", "")?,
+            asset_type: item.str_or("AssetType", "")?,
+            idiom: item.str_or("Idiom", "")?,
+            scale: count(item, "Scale")?,
+            compression: item.str_or("Compression", "")?,
+            encoding: item.str_or("Encoding", "")?,
+            width: count(item, "PixelWidth")?,
+            height: count(item, "PixelHeight")?,
+            bytes: count(item, "SizeOnDisk")?,
+            sha1_digest: item.str_or("SHA1Digest", "")?,
+        })
+        let r = out[out.len() - 1]
+        let is_short: bool = r.bytes <= MAX_REFERENCE_BYTES || (r.bytes <= MAX_REFERENCE_BYTES + MAX_SLICE_BYTES && r.bytes <= MAX_REFERENCE_BYTES + slice_bytes(text_in(item, "EdgeInsets")?))
+        let is_small: bool = r.asset_type is "Image" | "Icon Image" && r.bytes > 0 && is_short
+        kinds.push(if is_small || r.asset_type == SHEET { kind_of(item, r.encoding)? } else { "" })
+    }
+    share_out(move out, kinds)
+}

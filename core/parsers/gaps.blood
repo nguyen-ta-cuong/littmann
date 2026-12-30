@@ -1,0 +1,215 @@
+/// Which parts of a project are not in the folder that was scanned. Only what a target that ships
+/// needs counts, and only when the project itself says so: a name that nothing explains is most likely from a
+/// package of somebody else.
+namespace parsers.gaps
+
+/// Something that the app is made of and the scan did not see.
+@derive(Eq, Show)
+pub struct Part {
+    /// Its path as seen from the project folder, or its name.
+    pub name: str,
+    /// It is a path. Of a name, nothing says where that is.
+    pub placed: bool,
+    /// What there is to read of it.
+    pub leads: Vec<Lead> = [],
+}
+
+/// A folder or a file with a part of the app.
+@derive(Eq, Ord, Show)
+pub struct Lead {
+    pub place: str,
+    /// The file that makes the folder what the project takes it for, or nothing.
+    pub sign: str = "",
+    pub fit: Fit = Fit.Sure,
+}
+
+/// Whether a place has what is missing. A project often shows several packages and says only the name of the
+/// product that it needs.
+@derive(Eq, Ord, Show, Copy)
+pub enum Fit {
+    Sure,
+    /// It computes what it makes.
+    Maybe,
+    /// Nobody has looked at its `sign` yet.
+    Unknown,
+}
+
+/// The part of the app that the file, or the `folder`, at `path` belongs to: what lies together outside of
+/// the project folder is one thing.
+pub fn piece_of(path: str, folder: bool) -> str {
+    let up: u64 = 0
+    while path[up..].starts_with("../") { up += 3 }
+    let end = path.len()
+    if up > 0 { end = path.find_from("/", up) ?? end } else if !folder { end = path.rfind("/") ?? end }
+    path[0..end].clone()
+}
+
+/// Whether `path` leads to where tools put what is from somebody else. Every scan leaves that out.
+priv fn is_foreign(path: str) -> bool {
+    for part in path.split("/") {
+        if part is "Pods" | "node_modules" || (part.starts_with(".") && part != "..") { return true }
+    }
+    path.contains("Carthage/")
+}
+
+/// Whether the package that `used` is from comes with the project instead of from a server. `git@github.com:acme/Kit.git` is the address of a server, and
+/// `../@acme/Kit` a folder.
+pub fn is_local(used: parsers.build.Use) -> bool { !used.package.contains("://") && !(used.package.contains("@") && used.package.contains(":")) }
+
+/// Whether some package in the folder offers `product`, or may offer it.
+priv fn is_offered(b: parsers.build.Build, product: str) -> bool {
+    if b.vague || b.products.view_of().any({ p => p.name == product }) { return true }
+    b.targets.view_of().any({ t => (t.levels.is_empty() && t.name == product) || t.uses.view_of().any({ u => u.product == product && !u.package.is_empty() && !is_local(u) }) })
+}
+
+/// Whether `name` is something a target links or embeds. Generated sources are in the same place.
+priv fn is_product(name: str) -> bool {
+    for ending in [".framework", ".xcframework", ".a", ".dylib", ".appex", ".app", ".bundle"] {
+        if name.ends_with(ending) { return true }
+    }
+    false
+}
+
+/// Whether CocoaPods makes `name`.
+priv fn is_pod(b: parsers.build.Build, name: str) -> bool {
+    let stem = name[0..name.rfind(".") ?? name.len()]
+    let bare = std.text.strip_prefix(stem, "lib") ?? stem
+    bare.starts_with("Pods_") || bare.starts_with("Pods-") || b.neighbours.pods.contains(bare)
+}
+
+/// Whether the package or project at `path` makes one of `names`, as far as somebody has looked, or `.None`
+/// when it does not.
+priv fn fit_of(tree: parsers.tree.Tree, path: str, names: [str]) -> Option<Fit> {
+    let i = tree.peeks.view_of().find_index({ p => p.path == path }) ?? (return .Some(.Unknown))
+    if names.any({ n => tree.peeks[i].makes.contains(n) }) { .Some(.Sure) } else if tree.peeks[i].vague { .Some(.Maybe) } else { .None }
+}
+
+/// Looks at the one file that says what `lead` makes. Nothing else there is read, and what comes of it goes
+/// to [[parsers.tree.Tree]].
+pub fn peek(path: str, lead: Lead, tree: parsers.tree.Tree) -> parsers.tree.Peek needs { ir.ProjectSource } {
+    let b = parsers.build.Build {}
+    let package = lead.sign.ends_with("/Package.swift")
+    if package { parsers.swiftpm.read(lead.sign, tree, mut b) } else { parsers.xcode.read(lead.sign, tree, mut b) }
+    let makes = if package { [p.name.clone() for p in b.products] } else { b.made.clone() }
+    for t in b.targets { makes.push(if package { t.name.clone() } else { t.bundle.clone() }) }
+    // Of a file that could not be understood in full, nobody knows what else is in it.
+    parsers.tree.Peek { path: path.clone(), makes, vague: b.vague || b.partial.len() > 0 }
+}
+
+/// The places among `all` with nothing in them that the scan could see.
+priv fn unseen(all: [str], tree: parsers.tree.Tree) -> Vec<str> {
+    let out: Vec<str> = []
+    for path in all {
+        let (from, to) = tree.below(path)
+        if (!tree.covers(path) || (from == to && !path.is_empty())) && !is_foreign(path) { out.push(path.clone()) }
+    }
+    out
+}
+
+/// The part that is a package in the folder `path`.
+priv fn package_at(path: str, fit: Fit) -> Part { Part { name: path.clone(), placed: true, leads: [Lead { place: path.clone(), sign: "$path/Package.swift", fit }] } }
+
+/// The part that is the Xcode project at `path`, with the folder around it. Where that has this project in it
+/// too, the other one is read alone, and says itself which files it needs.
+priv fn project_at(path: str, fit: Fit) -> Part {
+    let folder = std.path.parent(path) ?? ""
+    Part { name: path.clone(), placed: true, leads: [Lead { place: if parsers.tree.is_around(folder) { path.clone() } else { folder }, sign: "$path/project.pbxproj", fit }] }
+}
+
+/// Whether the sources of the Xcode project at `path` are here and it is not, so that a tool has yet to
+/// make it.
+priv fn is_ungenerated(path: str, tree: parsers.tree.Tree) -> bool {
+    if parsers.tree.is_outside(path) || tree.index_of("$path/project.pbxproj").is_some() { return false }
+    let (from, to) = tree.below(std.path.parent(path) ?? "")
+    from < to
+}
+
+/// `parts` by name, each once with all that leads to it.
+priv fn merged(move parts: Vec<Part>) -> Vec<Part> {
+    parts.sort_by { x, y => x.name.cmp(y.name).then(x.placed.cmp(y.placed)) }
+    let out: Vec<Part> = []
+    for p in move parts {
+        let last = out.len()
+        if last > 0 && out[last - 1].name == p.name && out[last - 1].placed == p.placed { out[last - 1].leads.append_cloned(p.leads) } else { out.push(p) }
+    }
+    for p in mut out {
+        p.leads.sort()
+        p.leads.dedup()
+    }
+    out
+}
+
+/// Whether something is not here, or was not read, that only other apps than the opened one are made of.
+pub fn others_lack(b: parsers.build.Build) -> bool {
+    b.away.view_of().any({ w => w.target != parsers.build.NOBODY && b.targets[w.target].whose == .Others && !is_foreign(w.path) }) || b.targets.view_of().any({ t => t.whose == .Others && t.uses.view_of().any({ u => is_local(u) && !is_offered(b, u.product) }) })
+}
+
+/// The parts that targets need and the scan did not see, sorted by name: those outside of the folder first.
+pub fn find(b: parsers.build.Build, tree: parsers.tree.Tree) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let names: Vec<str> = []
+    let ships = b.targets.view_of().any({ t => t.ships })
+    for w in b.away {
+        if is_foreign(w.path) || !(if w.target == parsers.build.NOBODY { ships && !tree.covers(w.path) } else { b.targets[w.target].ships }) { continue }
+        if w.own {
+            out.push(Part { name: piece_of(w.path, w.folder), placed: true, leads: [Lead { place: w.path.clone() }] })
+        } else if w.target == parsers.build.NOBODY {
+            // A pod has no file that all pods have.
+            out.push(Part { name: w.path.clone(), placed: true, leads: [Lead { place: w.path.clone() }] })
+        } else {
+            out.push(package_at(w.path, .Sure))
+        }
+    }
+    // Products of local packages, and of other projects, that nothing in the folder makes.
+    let products: Vec<parsers.build.Use> = []
+    let files: Vec<str> = []
+    for t in b.targets {
+        if !t.ships || t.levels.is_empty() { continue }
+        for u in t.uses { if is_local(u) && !is_offered(b, u.product) { products.push(u.clone()) } }
+        for name in t.embeds {
+            if is_product(name) && !b.made.contains(name) && !b.targets.view_of().any({ x => x.bundle == name }) && !is_pod(b, name) { files.push(name.clone()) }
+        }
+    }
+    if products.len() > 0 {
+        let places = unseen(b.neighbours.packages, tree)
+        let folders = unseen(b.neighbours.folders, tree)
+        let wanted = [u.product.clone() for u in products]
+        places.retain { p => fit_of(tree, p, wanted).is_some() }
+        folders.retain { f => fit_of(tree, f, wanted).is_some() }
+        for f in folders { if products.view_of().any({ u => parsers.swiftpm.plain(u.product) == parsers.swiftpm.plain(std.path.file_name(f) ?? "") }) { places.push(f.clone()) } }
+        if places.is_empty() { for f in folders { if parsers.tree.is_outside(f) { places.push(f.clone()) } } }
+        if places.is_empty() { for u in products { names.push(u.product.clone()) } }
+        for p in places { out.push(package_at(p, fit_of(tree, p, wanted) ?? .Unknown)) }
+    }
+    if files.len() > 0 {
+        let places = [p.clone() for p in unseen(b.neighbours.projects, tree) if !is_ungenerated(p, tree) && fit_of(tree, p, files).is_some()]
+        // What these make is not known: Carthage and npm bring some along, and others are not made yet.
+        let unread = b.neighbours.projects.view_of().any({ p => (is_foreign(p) && !p.contains("Pods/")) || is_ungenerated(p, tree) })
+        for p in places { out.push(project_at(p, fit_of(tree, p, files) ?? .Unknown)) }
+        if places.is_empty() && !unread { names.append_move(files) }
+    }
+    for name in names { out.push(Part { name: name.clone(), placed: false }) }
+    merged(out)
+}
+
+/// The folders of packages that targets get from a server, and that are on this disk too, in the project or
+/// the workspace: under the same name, that is the one which Xcode builds. None of them is missing without it.
+pub fn stand_ins(b: parsers.build.Build, tree: parsers.tree.Tree) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let shown = unseen(b.neighbours.packages, tree)
+    shown.append_move(unseen(b.neighbours.folders, tree))
+    if shown.is_empty() { return out }
+    for t in b.targets {
+        if !t.ships { continue }
+        for u in t.uses {
+            // One that comes with the project is missing when it is not here, and [[find]] says that.
+            if (is_local(u) && !t.levels.is_empty()) || b.products.view_of().any({ p => p.name == u.product }) { continue }
+            let id = parsers.swiftpm.identity_of(if u.package.is_empty() { u.product } else { u.package })
+            for path in shown {
+                if parsers.swiftpm.identity_of(path) != id || b.away.view_of().any({ w => w.path == path }) { continue }
+                if fit_of(tree, path, [u.product.clone()]) is .Some(fit) { out.push(package_at(path, fit)) }
+            }
+        }
+    }
+    merged(out)
+}

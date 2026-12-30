@@ -1,0 +1,142 @@
+/// `--format github`: what `dead-code` found, as notes that GitHub shows at the lines they are about. A job gives them to its log,
+/// as `::error file=App/Note.swift,line=3::...`.
+namespace littmann
+
+/// So many notes of one level GitHub takes from one step. It drops all others without a word.
+priv const MOST_NOTES: u64 = 10
+
+/// How many names a note about several has at most.
+priv const MOST_NAMES: u64 = 10
+
+@derive(std.Eq, Copy)
+priv enum NoteLevel {
+    Error,
+    Warning,
+    Notice,
+}
+
+priv struct Note {
+    level: NoteLevel,
+    /// The file, as the repository has it, and the line. Without them it is about the whole run.
+    path: str = "",
+    line: u64 = 0,
+    title: str,
+    text: str,
+}
+
+/// `text` as GitHub takes it in a note: on one line, and as a `value` in front of the text without what ends one.
+priv fn escaped(text: str, is_value: bool) -> str {
+    let out = text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+    if is_value { out.replace(":", "%3A").replace(",", "%2C") } else { out }
+}
+
+/// The note on a line of its own.
+priv fn note_line(n: Note) -> str {
+    let word = match n.level { .Error => "error", .Warning => "warning", .Notice => "notice" }
+    let at = if n.path.is_empty() { "" } else { "file=${escaped(n.path, true)}${if n.line > 0 { ",line=${n.line}" } else { "" }}," }
+    "::$word ${at}title=${escaped(n.title, true)}::${escaped(engine.plain_text(n.text), false)}\n"
+}
+
+/// The notes about one matter, all of one level, what each of them is about, and how many there are, which can be more.
+priv struct Matter {
+    notes: Vec<Note> = [],
+    names: Vec<str> = [],
+    total: u64 = 0,
+    /// What stands between two of the names.
+    between: str = ", ",
+}
+
+/// `names` as a sentence has them, with how many more there are of `total`.
+priv fn named(names: [str], total: u64, between: str) -> str {
+    let shown = std.text.join(names[0..std.num.min(MOST_NAMES, names.len())].to_vec(), between)
+    let more = std.u64.saturating_sub(total, std.num.min(MOST_NAMES, names.len()))
+    if more > 0 { "$shown and $more more" } else { shown }
+}
+
+/// The notes of `m`, `room` of them at most. The last one stands for all that do not fit, and says which these are.
+priv fn fitting(m: Matter, room: u64) -> Vec<Note> {
+    if m.total <= room && m.notes.len() == m.total { return m.notes.clone() }
+    let first = std.num.min(room - 1, m.notes.len())
+    let out = m.notes.view_of()[0..first].to_vec()
+    let left = m.names.view_of()[std.num.min(first, m.names.len())..]
+    let text = if left.is_empty() { "This page of the list ends here. A larger --limit has more of it" } else { "There is no room for these here: ${named(left, m.total - first, m.between)}" }
+    out.push(Note { level: m.notes[0].level, title: "${m.total - first} more", text })
+    out
+}
+
+/// What `all` say, as far as GitHub takes it. It counts the notes of each level by themselves, and two matters of one level share these: each has half of them, and what the other
+/// one leaves.
+priv fn share(all: [Matter]) -> Vec<Note> {
+    let out: Vec<Note> = []
+    for level in [NoteLevel.Error, NoteLevel.Warning] {
+        let mine = [m.clone() for m in all if m.notes.len() > 0 && m.notes[0].level == level]
+        let last = if mine.len() > 1 { std.num.min(mine[1].total, std.num.max(MOST_NOTES / 2, std.u64.saturating_sub(MOST_NOTES, mine[0].total))) } else { 0 }
+        for i in 0..mine.len() { out.append_move(fitting(mine[i], if i == 0 { MOST_NOTES - last } else { last })) }
+    }
+    out
+}
+
+/// What the note about `d` says.
+priv fn note_text(d: ir.DeadCodeRow) -> str {
+    let news = match d.cause {
+        .Some(.Added) => "${d.name} is new, and nothing uses it. ",
+        .Some(.UnusedSince) => "Nothing uses ${d.name} since this change. ",
+        .Some(.KeptBefore) => "Nothing uses ${d.name}, and nobody keeps it since this change. ",
+        .None => "Nothing uses ${d.name}. ",
+    }
+    let why = if d.reason == "Nothing refers to it" { "" } else { "${ir.as_sentence(d.reason)} " }
+    // An interface file has no place for a comment, and what is a file as a whole is kept by its name.
+    let keep = if d.kind is .InterfaceFile | .SourceFile { "put its name under keep in .littmann-dead-code.json, and why" } else { "write // littmann:keep and why above it" }
+    "$news$why${if d.check is .Some(c) { "${ir.as_sentence(c)} " } else { "" }}Take it out, or $keep"
+}
+
+/// What `r` says, for the log of a job at GitHub. `front` is the folder of the repository that the project is in.
+priv fn dead_notes(r: ir.DeadCodeReport, front: str) -> str {
+    let has_failed: bool = (r.gate is .Some(g) && g.failed)
+    let level: NoteLevel = if has_failed { .Error } else { .Warning }
+    let title = if r.gate.is_some() { "New dead code" } else { "Dead code" }
+    let notes = [Note { level, path: if d.places.is_empty() { "" } else { parsers.tree.join(front, d.places[0].path) }, line: if d.places.is_empty() { 0 } else { d.declared_line }, title: match d.cause { .Some(.UnusedSince) => "Not used anymore", .Some(.KeptBefore) => "Not kept anymore", _ => title.clone() }, text: note_text(d) } for d in r.rows]
+    let entries = Matter { notes, names: [d.name.clone() for d in r.rows], total: r.rows_total }
+    let left = Matter {}
+    if r.verification is .Some(v) {
+        left.notes = [Note { level: .Error, path: p.clone(), title: "Not taken out", text: "It is as it was before the patch, or still there" } for p in v.unpatched_files]
+        left.notes.append_move([Note { level: .Error, path: l.path.clone(), line: l.line, title: "Not taken out", text: "${l.name} is still here" } for l in v.leftovers])
+        left.names = v.unpatched_files.clone()
+        left.names.append_move([l.name.clone() for l in v.leftovers])
+        left.total = v.unpatched_files_total + v.leftovers_total
+    }
+    // What limits the answers comes first, and lines of a list that nobody needs anymore last.
+    let said: Vec<Note> = []
+    let lost = [d.clone() for d in r.doubts if d.kind is .MissingSource | .MissingLibrary]
+    if lost.len() > 0 {
+        // With a gate, only what is new is listed.
+        let total = if r.gate.is_some() { lost.len() } else { std.num.max(lost.len(), r.inputs.missing_sources + r.inputs.missing_libraries) }
+        said.push(Note { level: .Warning, title: "Something is missing", text: "${named([d.path.clone() for d in lost], total, ", ")} ${if total == 1 { "is" } else { "are" }} not here and could use code, so less is certain than could be. ${ir.as_sentence("${lost[0].path}: ${lost[0].text}")} Fetch or make ${if total == 1 { "it" } else { "them" }}" })
+    }
+    for is_old in [false, true] { for w in r.warnings { if (w.code == ir.W_DECISION_GONE) == is_old { said.push(Note { level: .Warning, title: w.code.clone(), text: w.message.clone() }) } } }
+    let all = share([entries, left, Matter { names: [n.text.clone() for n in said], total: said.len(), between: "; ", notes: said }])
+    if r.gate is .Some(g) {
+        if g.less_certain_total > 0 { all.push(Note { level: .Notice, title: "Less certain", text: "${named([x.name.clone() for x in g.less_certain], g.less_certain_total, ", ")}: new as well, and nothing here uses ${if g.less_certain_total == 1 { "it" } else { "them" }}, but somebody has to look first" }) }
+    }
+    if r.verification is .Some(v) { if v.unseen_names_total > 0 { all.push(Note { level: .Notice, title: "Not seen", text: "The app does not say whether it still has ${named(v.unseen_names, v.unseen_names_total, ", ")}" }) } }
+    let out = std.text.join([note_line(n) for n in all], "")
+    out.push("${verdict_of(r)}\n")
+    out
+}
+
+/// What `r` comes to, in a sentence for each thing that was asked.
+priv fn verdict_of(r: ir.DeadCodeReport) -> str {
+    let out: Vec<str> = []
+    if r.gate is .Some(g) { out.push(verdict_on_new(g)) }
+    if r.verification is .Some(v) { out.push(verdict_on_gone(v)) }
+    if out.is_empty() { "${counted(r.rows_total, "declaration")} that nothing uses" } else { std.text.join(out, ". ") }
+}
+
+/// What a comparison with another state comes to.
+priv fn verdict_on_new(g: ir.DeadGate) -> str {
+    if g.new_total == 0 { return if g.less_certain_total == 0 { "No new dead code" } else { "No new dead code that is ${ir.wire_name(g.level)}" } }
+    "${counted(g.new_total, "declaration")} that nothing uses ${if g.new_total == 1 { "is" } else { "are" }} new"
+}
+
+/// What a look for what was taken out comes to.
+priv fn verdict_on_gone(v: ir.Verification) -> str { if !v.passed { "Not all of it is gone" } else if v.unseen_names_total > 0 { "All of it is gone from the project, and the app says nothing about ${counted(v.unseen_names_total, "name")}" } else { "All of it is gone" } }

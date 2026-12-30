@@ -1,0 +1,77 @@
+/// The window on the website: that it shows two builds that were measured, goes to every tab, and hands
+/// the page what it cannot do itself.
+namespace site.demo
+
+/// A small app, measured by the engine, as the page has it: a snapshot.
+priv fn snapshot(more: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { engine.Error } {
+    let files = harness.sample_files()
+    if more > 0 { files.push(("extra.dat", harness.filler(more, 31))) }
+    let request = engine.Request { artifact: .Some(engine.ArtifactRef { kind: .Ipa, name: "Sample.ipa" }) }
+    let run = provide { ir.ArtifactSource.Memory(harness.ipa(harness.SAMPLE_APP, files, harness.ZipStyle {})), ir.ProjectSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } { engine.run(request, engine.Options {})? }
+    std.bytes.of_str(engine.write_snapshot(ir.Snapshot { schema_version: ir.SCHEMA_VERSION, tool_version: ir.TOOL_VERSION, symbols: .None, analysis: run.analysis }))
+}
+
+test "a page shows two builds, goes to every tab, and gets what the window orders" {
+    provide { std.tasks.PoolTasks } {
+        let (app, base) = (snapshot(90_000)?, snapshot(0)?)
+        let p = open_page(1_180.0, 742.0, true)
+        assert p.state.calm
+        assert show(mut p, app, [], base, std.bytes.of_str("1.0\t9\tDec 1 at 10:00\t700000\n1.1\t4120\tToday\t800000\nbad line\n"), b"{}")
+        assert p.state.report().is_some() && p.state.comparison().is_some() && p.state.history.len() == 2
+        // What the visitor likes stays as it was.
+        assert p.state.tab == .Map && p.state.orders.is_empty() && p.state.calm && p.state.dark
+        for tab in TABS {
+            tell(mut p, .ShowTab(tab))
+            let h = step(mut p, 1_000_000, ui.engine.EV_MOVE, 0, 4_000, 4_000)
+            assert p.state.tab == tab && h.quads > 0
+        }
+        tell(mut p, .CopyText { text: "littmann" })
+        let wishes: Vec<Wish> = [w for o in p.state.orders if wish_of(p.state, o) is .Some(w)]
+        assert wishes.len() == 1 && wishes[0].what == "copy" && wishes[0].text == "littmann"
+        // What would take a worker is asked of the page, which shows both builds again on the same tab.
+        for (msg, what) in [(viewer.Msg.Again, "work"), (viewer.Msg.Compare { base: BASE, linkmaps: [] }, "work"), (viewer.Msg.Compare { base: "/Archives/Nimbus 9.xcarchive", linkmaps: [] }, "other")] {
+            p.state.orders.clear()
+            tell(mut p, .ShowTab(.Changes))
+            tell(mut p, msg.clone())
+            assert std.text.join([w.what.clone() for o in p.state.orders if wish_of(p.state, o) is .Some(w)], " ").ends_with(what)
+            assert show(mut p, app, [], base, [], []) && p.state.tab == .Changes && p.state.comparison().is_some()
+        }
+        // What nothing uses goes to a Trash that is only told of, and comes back from there.
+        let found = ir.Finding { id: "unused_xcasset:0a0b0c0d", rule: .UnusedXcasset, severity: .High, confidence: .High, reclaimable_install_bytes: 9_000, reclaimable_basis: .Source, owner: .None, bundle_paths: [], source_paths: ["App/A.xcassets/old.imageset"], summary: "'old' (9 KB) is in the asset catalog, and nothing refers to it", remediation: "Delete old.imageset" }
+        let s = viewer.State.new(true)
+        s.inputs = viewer.Inputs { artifact: .Some(APP), project: .Some("/nimbus-ios") }
+        let _ = s.jobs.on(.Analyze { compare: false })
+        let .Some(r) = report_in(app, []) else { assert false }
+        r.analysis.findings.push(found)
+        s.answer(1, .Done { report: viewer.Report.of(r.analysis, [])? })
+        let at = s.listed.len() - 1
+        for (msg, gone) in [(viewer.Msg.Sweep { findings: [at] }, true), (viewer.Msg.PutBack { findings: ["unused_xcasset:0a0b0c0d"] }, false)] {
+            let _ = on(mut s, msg.clone(), ui.Cmds.new<viewer.Msg>())
+            assert s.can_sweep(at) == !gone && s.swept.len() == (if gone { 1 } else { 0 }) && s.orders.is_empty()
+        }
+        // Something that is no snapshot leaves the window as it was.
+        assert !show(mut p, std.bytes.of_str("{}"), [], base, [], []) && p.state.report().is_some()
+    }
+}
+
+test "code that nothing uses shows its lines in a page, goes, and comes back" {
+    provide { std.tasks.PoolTasks } {
+        let (app, base) = (snapshot(0)?, snapshot(0)?)
+        let saved = engine.read_snapshot(std.text.from_utf8_lossy(app))?
+        let a = saved.snapshot.analysis.clone()
+        a.project = .Some(ir.Project { root_path: "nimbus-ios", scanned_source_files: 1, scanned_xcassets: 0, dynamic_reference_warnings: 0 })
+        let row = ir.DeadCode { id: "dead_code:a", kind: .Struct, name: "LegacyBanner", confidence: .High, places: [ir.CodePlace { path: "App/Old.swift", line: 2, end_line: 4 }], lines: 3, reason: "Nothing refers to it", check: "", doubts: [], needs: [] }
+        a.dead_code = .Some(ir.DeadCodeScan { sdk: .None, read_files: 1, skipped_files: 0, all: [row], doubts: [] })
+        let with = std.bytes.of_str(engine.write_snapshot(ir.Snapshot { schema_version: ir.SCHEMA_VERSION, tool_version: ir.TOOL_VERSION, symbols: .None, analysis: a }))
+        let p = open_page(1_180.0, 742.0, true)
+        assert show(mut p, with, [], base, [], std.bytes.of_str("{\"App/Old.swift\":\"import UIKit\\nstruct LegacyBanner {\\n    let a = 1\\n}\\n\"}"))
+        tell(mut p, .ShowTab(.Code))
+        tell(mut p, .ShowCode { at: 0, room: 500.0 })
+        give_code(mut p)
+        assert p.state.orders.is_empty() && p.state.code.lines.view_of().any({ l => l is .Text { text, inside: true, .. } && text == "struct LegacyBanner {" })
+        for (msg, left) in [(viewer.Msg.TickAll, 1u64), (viewer.Msg.Bury, 0), (viewer.Msg.Unbury, 1)] {
+            let _ = on(mut p.state, msg.clone(), ui.Cmds.new<viewer.Msg>())
+            assert p.state.code.listed.len() == left && !p.state.code.busy
+        }
+    }
+}

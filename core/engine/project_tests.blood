@@ -1,0 +1,1028 @@
+/// The project rules, each with what it has to find and what it must leave alone.
+namespace engine
+
+/// An `assetutil` that prints the given JSON for each catalog, by its path in the app.
+priv layer Printed(move catalogs: Vec<(str, Vec<u8>)>): parsers.assetutil.AssetCatalogTool {
+    fn inspect(car: parsers.bundle.Member) -> Vec<u8> fails { parsers.assetutil.Error } {
+        for c in catalogs { if c.0 == car.path { return c.1.clone() } }
+        fail .Failed { reason: "no such catalog" }
+    }
+}
+
+priv fn text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// The project `project` with `files`, analyzed alone.
+priv fn scan(project: harness.XcodeProject, move files: Vec<(str, Vec<u8>)>) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    begin(mut files)
+    files.push(("A.xcodeproj/project.pbxproj", project.bytes()))
+    provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+        analyze(Request { project: .Some("./A") }, Options {})?
+    }
+}
+
+/// Gives the app among `files` a source in which it begins, unless it has one. Without that, a part of it would be missing.
+priv fn begin(mut files: Vec<(str, Vec<u8>)>) {
+    if files.view_of().any({ f => f.0.ends_with("/main.swift") || f.0.ends_with("/main.m") || std.bytes.find(f.1, 0, f.1.len(), "@main") < f.1.len() }) { return }
+    files.push(("App/main.swift", text("run()")))
+}
+
+/// The same beside the app `A.app` that has `app` in it, and the content of its catalogs.
+priv fn scan_both(project: harness.XcodeProject, move files: Vec<(str, Vec<u8>)>, app: [(str, Vec<u8>)], move catalogs: Vec<(str, Vec<u8>)>, move linkmaps: Vec<Companion>) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    begin(mut files)
+    files.push(("A.xcodeproj/project.pbxproj", project.bytes()))
+    let bytes = harness.ipa("A.app", app, harness.ZipStyle {})
+    provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Memory(move files), Printed(move catalogs) } {
+        analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "A.ipa" }), project: .Some("./A"), linkmaps }, Options {})?
+    }
+}
+
+/// One line for each finding of `rule`: its confidence, its bytes, and the last names of its files.
+priv fn shown(a: ir.Analysis, rule: ir.Rule) -> str {
+    let out = ["${ir.wire_name(f.confidence)} ${f.reclaimable_install_bytes} ${std.text.join([base_name(p) for p in f.source_paths], "+")}" for f in a.findings if f.rule == rule]
+    out.sort()
+    std.text.join(out, "; ")
+}
+
+/// The files of each finding of `rule` as they are listed, each with what it takes, and what all of them do.
+priv fn sizes_in(a: ir.Analysis, rule: ir.Rule) -> str {
+    std.text.join(["${std.text.join(["${f.source_paths[i][4..]} ${f.source_paths_install_bytes.get_cloned(i) ?? 0}" for i in 0..f.source_paths.len()], ", ")} = ${f.reclaimable_install_bytes}" for f in a.findings if f.rule == rule], "; ")
+}
+
+priv fn one_app(move target: harness.XcodeTarget) -> harness.XcodeProject { harness.XcodeProject { targets: [target] } }
+
+/// An app target that takes everything in the folder `App`, which is synchronized.
+priv fn synced() -> harness.XcodeTarget { harness.XcodeTarget { name: "A", folders: [("App", ["Info.plist", "Left/out.png"])] } }
+
+test "unused_xcasset finds what nothing names, and leaves names in every form alone" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/a.swift", text("import SwiftUI\nImage(\"by_text\"); Image(.bySymbol); enum I: String { case by_case }\n// Image(\"old\")")),
+            ("App/Info.plist", harness.xml_plist([("UIImageName", "by_plist")])),
+            ("App/v.xib", text("<imageView image=\"by_xib\"/>")),
+            ("App/AppIcon.txt", text("x")),
+            ("App/M.xcassets/AppIcon.appiconset/icon.png", harness.filler(900, 9)),
+            ("App/M.xcassets/AccentColor.colorset/Contents.json", text("{}")),
+        ]
+        for name in ["by_text", "by_symbol", "by_case", "by_plist", "by_xib", "old"] { files.append_move(harness.imageset("App/M.xcassets", name, ["2x"], 1_000, name.len())) }
+        // A preview's pictures never ship, and neither does a catalog that no target has.
+        files.append_move(harness.imageset("App/Preview Content/P.xcassets", "sample", ["2x"], 500, 50))
+        files.append_move(harness.imageset("Elsewhere/N.xcassets", "stranger", ["2x"], 500, 51))
+        let a = scan(one_app(synced()), move files)?
+        assert shown(a, .UnusedXcasset) == "high 1000 old.imageset"
+        let f = a.findings.filter({ f => f.rule == .UnusedXcasset })[0].clone()
+        assert f.source_paths == ["App/M.xcassets/old.imageset"] && f.reclaimable_basis == ir.Basis.Source && f.severity == ir.Severity.Medium
+        assert f.summary == "'old' (1000 bytes) is in the asset catalog, and nothing refers to it" && f.remediation == "Delete old.imageset"
+        assert a.mode == ir.Mode.Project && a.artifact.is_none()
+        assert a.project == .Some(ir.Project { root_path: "./A", scanned_source_files: 4, scanned_xcassets: 3, dynamic_reference_warnings: 0 })
+    }
+}
+
+test "build output inside the project does not make an asset look used" {
+    provide { std.tasks.PoolTasks } {
+        let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+        files.push(("App/a.swift", text("let a = 1")))
+        // What Xcode generates names every asset, and lists the inputs of the build.
+        files.push(("out/obj/A.build/DerivedSources/GeneratedAssetSymbols.swift", text("static let old = DeveloperToolsSupport.ImageResource(name: \"old\", bundle: resourceBundle)")))
+        files.push(("out/obj/XCBuildData/x.xcbuilddata/manifest.json", text("[\"old\"]")))
+        assert shown(scan(one_app(synced()), move files)?, .UnusedXcasset) == "high 1000 old.imageset"
+        // Code that a target compiles is read wherever it is.
+        let far = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+        far.push(("App/a.swift", text("let a = 1")))
+        far.push((".gen/names.swift", text("let names = [\"old\"]")))
+        let target = harness.XcodeTarget { sources: [".gen/names.swift"], ..synced() }
+        assert shown(scan(one_app(target), move far)?, .UnusedXcasset) == ""
+    }
+}
+
+test "an asset that only a source names which a walk leaves out is used, when a target is made of it" {
+    provide { std.tasks.PoolTasks } {
+        for (path, expected) in [
+            // SwiftGen has written it, and git ignores that. The others lie in folders that are called like those of a tool or of a build.
+            ("App/Made/names.swift", ""), ("App/build/names.swift", ""), ("App/.gen/a/b/c/d/e/f/g/h/names.swift", ""), ("App/Index.noindex/names.swift", ""), ("Carthage/Checkouts/Kit/names.swift", ""),
+            // No target has these.
+            ("Made/names.swift", "high 1000 old.imageset"), ("App/Left/build/names.level", "high 1000 old.imageset"),
+        ] {
+            let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+            files.append_move([("App/a.swift", text("let a = 1")), (".gitignore", text("Made/\n")), (path.clone(), text("let names = [\"old\"]"))])
+            let folders: Vec<(str, Vec<str>)> = [("App", ["Left"])]
+            if path.starts_with("Carthage") { folders.push(("Carthage/Checkouts/Kit", [])) }
+            let project = one_app(harness.XcodeTarget { name: "A", folders })
+            assert "$path ${shown(scan(project, files.clone())?, .UnusedXcasset)}" == "$path $expected"
+            // Of a file that nobody here can read, the name in it is all that there is to go by.
+            files[files.len() - 1] = (path.replace(".swift", ".level"), text("sprite old 1 2"))
+            assert "$path ${shown(scan(project, move files)?, .UnusedXcasset)}" == "$path ${if expected.is_empty() { "medium 1000 old.imageset" } else { expected }}"
+        }
+        // A project from before Xcode 16 has a header by its name, and only what takes that in is compiled.
+        // Without the other one, nothing here says what the constant is.
+        for (at, expected) in [("Made/Names.h", ""), ("Made/Other.h", "medium 1000 old.imageset")] {
+            let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+            files.append_move([("App/a.m", text("#import \"../Made/Names.h\"\nid a() { return [UIImage imageNamed:kOld]; }\n")), (".gitignore", text("Made/\n")), (at.clone(), text("#define kOld @\"old\"\n"))])
+            assert "$at ${shown(scan(harness.XcodeProject { targets: [synced()], shown: [("sourcecode.c.h", "Made/Names.h")] }, move files)?, .UnusedXcasset)}" == "$at $expected"
+        }
+    }
+}
+
+test "a snapshot saved inside the project does not make an asset look used" {
+    provide { std.tasks.PoolTasks } {
+        let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+        files.push(("App/a.swift", text("let a = 1")))
+        let first = scan(one_app(synced()), files.clone())?
+        assert shown(first, .UnusedXcasset) == "high 1000 old.imageset" && first.project is .Some(p) && p.scanned_source_files == 2
+        let snapshot = write_snapshot(ir.Snapshot { schema_version: ir.SCHEMA_VERSION, tool_version: "0.1.0", symbols: .None, analysis: first.clone() })
+        files.push(("base.json", text(snapshot)))
+        files.push(("out/report.json", text(std.json.encode(summarize(first, "0.1.0", Page {}, .None)))))
+        files.push(("out/pretty.json", text("{\n    \"schema_version\": \"1.0\",\n    \"tool_version\": \"0.1.0\",\n    \"rows\": [\"old\"]\n}")))
+        assert scan(one_app(synced()), files.clone())? == first
+        // Neither do an owner for that picture, and a patch for the code that has shown it.
+        files.append_move([(".littmann-owners.json", text("{\"rules\": [{\"path\": \"App/M.xcassets/old.imageset\", \"owner\": \"@a\"}]}")), ("dead.patch", text("diff --git a/App/b.swift b/App/b.swift\n--- a/App/b.swift\n+++ b/App/b.swift\n@@ -1 +0,0 @@\n-Image(\"old\")\n"))])
+        assert shown(scan(one_app(synced()), files.clone())?, .UnusedXcasset) == "high 1000 old.imageset"
+        // Any other JSON may be where a name comes from.
+        files.push(("App/list.json", text("{\"schema_version\": 3, \"image\": \"old\"}")))
+        assert shown(scan(one_app(synced()), move files)?, .UnusedXcasset) == ""
+    }
+}
+
+test "a doubtful finding says which file to look at, and claims no more than it knows" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/Home/Flags.swift", text("Image(\"flag_\\(code)\")")), ("App/Intro.swift", text("load(\"onboarding\"); UIImage(named: name)")),
+            ("App/onboarding.json", harness.filler(100, 1)), ("App/onboarding_backup.json", harness.filler(200, 2)),
+        ]
+        files.append_move(harness.imageset("App/M.xcassets", "flag_de", ["2x"], 1_000, 1))
+        let a = scan(one_app(synced()), move files)?
+        let said = [f.summary.clone() for f in a.findings if f.rule is .UnusedXcasset | .UnusedLooseResource]
+        assert said == [
+            "'flag_de' (1000 bytes) is named nowhere, but Flags.swift builds names like 'flag_*'",
+            "'onboarding_backup.json' (200 bytes) is named nowhere, but Intro.swift uses 'onboarding', and code may add the rest",
+        ]
+        for f in a.findings { if f.rule is .UnusedXcasset | .UnusedLooseResource { assert f.confidence == .Low } }
+        assert a.warnings[0].message == "1 lookup by variable (in Intro.swift) and 1 name pattern may load resources that nothing names"
+    }
+}
+
+test "icons and colors are traced to their sets as well" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/a.swift", b""), ("App/M.xcassets/AppIcon.appiconset/Contents.json", b"{}"), ("App/M.xcassets/AppIcon.appiconset/i.png", harness.filler(9, 1)),
+            ("App/M.xcassets/AccentColor.colorset/Contents.json", b"{}"), ("Other/N.xcassets/AppIcon.appiconset/Contents.json", b"{}"), (".github/CODEOWNERS", b"/App/M.xcassets/ @design"),
+        ]
+        let info = harness.car_info([harness.CarImage { name: "AppIcon", bytes: 700 }, harness.CarImage { name: "AccentColor", bytes: 9 }])
+        let a = scan_both(one_app(synced()), move files, [("A", harness.Macho {}.bytes()), ("Assets.car", harness.filler(2_000, 1))], [("Assets.car", info)], [])?
+        assert ["${x.name} ${std.text.join(x.source_paths, ",")} ${x.owner ?? ""}" for x in a.assets] == ["AppIcon App/M.xcassets/AppIcon.appiconset @design", "AccentColor App/M.xcassets/AccentColor.colorset @design"]
+    }
+}
+
+test "names built at run time make a finding doubtful, and lookups by variable make all of them less sure" {
+    provide { std.tasks.PoolTasks } {
+        let assets: Vec<(str, Vec<u8>)> = []
+        for name in ["flag_de", "other", "season-winter"] { assets.append_move(harness.imageset("App/M.xcassets", name, ["2x"], 1_000, name.len())) }
+        let built = assets.clone()
+        built.push(("App/a.swift", text("UIImage(named: \"flag_\\(code)\"); let base = \"season-\"")))
+        let a = scan(one_app(synced()), move built)?
+        assert shown(a, .UnusedXcasset) == "high 1000 other.imageset; low 1000 flag_de.imageset; low 1000 season-winter.imageset"
+        assert a.project.is_some() && codes(a) == ir.W_PROJECT_DYNAMIC_REFS
+        let blind = assets.clone()
+        blind.push(("App/a.swift", text("UIImage(named: name)")))
+        assert shown(scan(one_app(synced()), move blind)?, .UnusedXcasset) == "medium 1000 flag_de.imageset; medium 1000 other.imageset; medium 1000 season-winter.imageset"
+        // What tests look up says nothing about the app.
+        let tested = assets.clone()
+        tested.push(("AppTests/t.swift", text("UIImage(named: name)")))
+        assert shown(scan(one_app(synced()), move tested)?, .UnusedXcasset).starts_with("high 1000 flag_de")
+    }
+}
+
+test "in an app, an unused asset costs what its catalog says" {
+    provide { std.tasks.PoolTasks } {
+        let files = harness.imageset("App/M.xcassets", "old", ["2x", "3x"], 1_000, 1)
+        let info = harness.car_info([harness.CarImage { name: "old", scale: 2, bytes: 150_000 }, harness.CarImage { name: "old", scale: 3, bytes: 90_000 }, harness.CarImage { name: "kept", bytes: 5 }])
+        let a = scan_both(one_app(synced()), move files, [("A", harness.Macho {}.bytes()), ("Assets.car", harness.filler(300_000, 1))], [("Assets.car", info)], [])?
+        let f = a.findings.filter({ f => f.rule == .UnusedXcasset })[0].clone()
+        assert f.reclaimable_install_bytes == 240_000 && f.reclaimable_basis == ir.Basis.Artifact && f.bundle_paths == ["Assets.car"]
+        assert f.severity == ir.Severity.High && f.confidence == ir.Confidence.High && a.mode == ir.Mode.Combined
+        assert a.capabilities.assets_car == ir.Capability.Ok && a.capabilities.project_scan == ir.Capability.Ok
+        // Both scales are one asset, and the largest asset comes first.
+        assert ["${x.name} ${x.install_bytes} ${x.renditions}" for x in a.assets] == ["old 240000 2", "kept 5 1"]
+    }
+}
+
+test "unused_loose_resource finds files that nothing opens" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/a.swift", text("Bundle.main.url(forResource: \"intro\", withExtension: \"json\"); load(\"clips/hello.mp4\"); fonts(forResourcesWithExtension: \"ttf\")")),
+            ("App/intro.json", harness.filler(100, 1)), ("App/hello.mp4", harness.filler(100, 2)), ("App/Inter.ttf", harness.filler(100, 3)),
+            ("App/Default-568h@2x.png", harness.filler(100, 4)), ("App/Left/out.png", harness.filler(100, 5)), ("App/S.bundle/in.json", harness.filler(100, 6)),
+            ("App/dead.json", harness.filler(300_000, 7)), ("App/pic@2x.png", harness.filler(20, 8)), ("App/pic@3x.png", harness.filler(30, 9)),
+            ("App/ping.mp3", harness.filler(40, 10)), ("Other/far.json", harness.filler(50, 11)), ("Tests/t.json", harness.filler(60, 12)),
+        ]
+        let project = harness.XcodeProject { targets: [synced(), harness.XcodeTarget { name: "Tests", kind: "bundle.unit-test", folders: [("Tests", [])] }] }
+        let a = scan(project, move files)?
+        // A push message can name a sound, so silence about it proves less.
+        assert shown(a, .UnusedLooseResource) == "high 300000 dead.json; high 50 pic@3x.png+pic@2x.png; medium 40 ping.mp3"
+        assert a.findings.view_of().any({ f => f.remediation == "Check that no push notification plays it, then delete ping.mp3" })
+        assert a.findings[0].severity == ir.Severity.High && a.findings[0].summary == "'dead.json' (292 KB) is in the app, and nothing refers to it"
+    }
+}
+
+test "resources that a project lists one by one follow the same rules" {
+    provide { std.tasks.PoolTasks } {
+        let project = one_app(harness.XcodeTarget { name: "A", resources: ["R/dead.json", "R/Folder", "R/used.json", "R/M.xcassets"] })
+        let files: Vec<(str, Vec<u8>)> = [("a.swift", text("\"used\"")), ("R/dead.json", b"1"), ("R/used.json", b"22"), ("R/Folder/x.json", b"333"), ("R/unlisted.json", b"4444")]
+        files.append_move(harness.imageset("R/M.xcassets", "old", ["2x"], 10, 1))
+        let a = scan(project, move files)?
+        assert shown(a, .UnusedLooseResource) == "high 1 dead.json" && shown(a, .UnusedXcasset) == "high 10 old.imageset"
+    }
+}
+
+test "what a build script reads has to stay, and still need not be in the app" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [("App/a.swift", text("let a = 1")), ("Scripts/in.xcfilelist", text("$(SRCROOT)/App/seed.json\n$(SRCROOT)/App/metrics.yaml\n")), ("App/seed.json", harness.filler(500, 1)), ("App/metrics.yaml", text("a: 1")), ("App/other.json", harness.filler(500, 2))]
+        let a = scan(one_app(synced()), files.clone())?
+        assert shown(a, .UnusedLooseResource) == "high 500 other.json" && shown(a, .NonAppFileInBundlePhase) == "high 4 metrics.yaml"
+        // Unless the app reads it as well.
+        files.push(("App/b.swift", text("load(\"metrics.yaml\")")))
+        assert shown(scan(one_app(synced()), files)?, .NonAppFileInBundlePhase) == ""
+        // Whichever comes first, code says more than a list, and so does a script.
+        let listed: Vec<(str, Vec<u8>)> = [("0/in.xcfilelist", text("App/metrics.yaml\n")), ("App/a.swift", text("let a = 1")), ("App/metrics.yaml", text("a: 1"))]
+        let run = harness.XcodeTarget { scripts: [("echo", ["App/metrics.yaml"])], ..synced() }
+        for project in [one_app(synced()), one_app(run.clone())] { assert shown(scan(project, listed.clone())?, .NonAppFileInBundlePhase) == "high 4 metrics.yaml" }
+        let by_script = harness.XcodeTarget { scripts: [("cp App/metrics.yaml out", [])], ..synced() }
+        assert shown(scan(one_app(by_script), listed.clone())?, .NonAppFileInBundlePhase) == ""
+        listed.push(("App/b.swift", text("load(\"metrics.yaml\")")))
+        for project in [one_app(synced()), one_app(run)] { assert shown(scan(project, listed.clone())?, .NonAppFileInBundlePhase) == "" }
+    }
+}
+
+test "a file is in use when a case, a name for one screen, or an app icon stands for it" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [
+            // The name of a case is what its raw value says, and code loads the sound with that.
+            ("App/Sounds.swift", text("enum Effect: String, CaseIterable { case pull, tootSent }\nfor e in Effect.allCases { _ = Bundle.main.url(forResource: e.rawValue, withExtension: \"m4a\") }")),
+            ("App/pull.json", harness.filler(500, 1)), ("App/tootSent.json", harness.filler(500, 2)), ("App/push.json", harness.filler(500, 3)),
+            ("App/Bar.m", text("[UIImage imageNamed:@\"arrow@2x\"]; [UIImage imageNamed:@\"wing@3x.png\"];")),
+            ("App/arrow.png", harness.filler(500, 4)), ("App/arrow@2x.png", harness.filler(600, 5)), ("App/wing@3x.png", harness.filler(700, 6)), ("App/tail@2x.png", harness.filler(800, 7)),
+            // What Icon Composer writes is made into the icon, and lies in no app as it is here.
+            ("App/Night.icon/icon.json", text("{\"groups\": []}")), ("App/Night.icon/Assets/Oval 1.svg", harness.filler(9_000, 8)), ("App/Night.icon/Assets/Oval 2.svg", harness.filler(9_000, 8)),
+        ]
+        let listed = harness.XcodeTarget { name: "A", sources: ["App/Sounds.swift", "App/Bar.m"], resources: ["App/pull.json", "App/tootSent.json", "App/push.json", "App/arrow.png", "App/arrow@2x.png", "App/wing@3x.png", "App/tail@2x.png", "App/Night.icon"] }
+        for project in [one_app(synced()), one_app(listed)] {
+            let a = scan(project, files.clone())?
+            assert shown(a, .UnusedLooseResource) == "medium 500 push.json; medium 800 tail@2x.png" && shown(a, .DuplicateSourceResource) == ""
+        }
+    }
+}
+
+test "non_app_file_in_bundle_phase finds notes and tools, and not what the app shows" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/a.swift", text("show(\"Credits.md\"); x(forResource: \"words\", withExtension: \"txt\")")),
+            ("App/README.md", b"12345"), ("App/run.sh", b"123"), ("App/art.psd", b"1234"), ("App/Credits.md", b"1"), ("App/words.txt", b"1"),
+            ("App/Info.plist", b"<plist/>"), ("App/a.h", b""),
+        ]
+        let a = scan(one_app(synced()), files.clone())?
+        assert shown(a, .NonAppFileInBundlePhase) == "high 3 run.sh; high 4 art.psd; high 5 README.md"
+        // The target's own Info.plist is processed by the build. Copying it as well ships it twice.
+        let listed = one_app(harness.XcodeTarget { name: "A", resources: ["App/Info.plist", "App/README.md"], settings: [("INFOPLIST_FILE", "App/Info.plist")] })
+        assert shown(scan(listed, files.clone())?, .NonAppFileInBundlePhase) == "high 5 README.md; high 8 Info.plist"
+        // A lookup by variable may open a text, and never a script.
+        files.push(("App/b.swift", text("Bundle.main.path(forResource: page, ofType: \"md\")")))
+        assert shown(scan(one_app(synced()), move files)?, .NonAppFileInBundlePhase) == "high 4 art.psd; medium 3 run.sh; medium 5 README.md"
+    }
+}
+
+test "duplicate_source_resource finds copies under any name, and not the sizes of one asset" {
+    provide { std.tasks.PoolTasks } {
+        let files = harness.imageset("App/M.xcassets", "one", ["2x"], 60_000, 7)
+        files.append_move(harness.imageset("App/N.xcassets", "two", ["2x"], 60_000, 7))
+        // Both files of this set are the same picture, for light and dark.
+        let same = harness.filler(80_000, 3)
+        files.push(("App/M.xcassets/both.imageset/l.png", same.clone()))
+        files.push(("App/M.xcassets/both.imageset/d.png", same))
+        files.push(("App/M.xcassets/both.imageset/Contents.json", harness.imageset_json([("l.png", "2x"), ("d.png", "3x")], "")))
+        files.push(("App/small1.json", harness.filler(2_000, 5)))
+        files.push(("App/small2.json", harness.filler(2_000, 5)))
+        files.push(("AppTests/one.png", harness.filler(60_000, 7)))
+        files.push(("App/a.swift", text("\"one\" \"two\" \"both\" \"small1\" \"small2\"")))
+        let a = scan(one_app(synced()), move files)?
+        assert shown(a, .DuplicateSourceResource) == "high 60000 one@2x.png+two@2x.png"
+        assert a.findings[0].reclaimable_basis == ir.Basis.Source
+    }
+}
+
+test "copies that the app already shows are one finding, with both sides of it" {
+    provide { std.tasks.PoolTasks } {
+        let clip = harness.filler(70_000, 1)
+        let files: Vec<(str, Vec<u8>)> = [("App/clip.json", clip.clone()), ("Share/clip.json", clip.clone()), ("App/a.swift", text("\"clip\""))]
+        let project = harness.XcodeProject { targets: [
+            harness.XcodeTarget { name: "A", folders: [("App", [])], embeds: ["Share"] },
+            harness.XcodeTarget { name: "Share", kind: "app-extension", folders: [("Share", [])] },
+        ] }
+        let app = [("A", harness.Macho {}.bytes()), ("clip.json", clip.clone()), ("PlugIns/Share.appex/clip.json", clip)]
+        let a = scan_both(project, move files, app, [], [])?
+        assert shown(a, .DuplicateSourceResource) == "" && shown(a, .DuplicateBundleFiles) == "high 70000 clip.json+clip.json"
+        let f = a.findings[0].clone()
+        assert f.source_paths == ["App/clip.json", "Share/clip.json"] && f.bundle_paths == ["PlugIns/Share.appex/clip.json", "clip.json"]
+    }
+}
+
+test "multi_target_resource finds what several bundles of one app each bring" {
+    provide { std.tasks.PoolTasks } {
+        let project = harness.XcodeProject { targets: [
+            harness.XcodeTarget { name: "A", resources: ["R/big.json", "R/L/en.lproj/L.json", "R/L/fr.lproj/L.json", "R/watch.json", "R/tiny.json"], embeds: ["W", "Watch"], packages: [("Kit", "Kit")] },
+            harness.XcodeTarget { name: "W", kind: "app-extension", resources: ["R/big.json", "R/L/en.lproj/L.json", "R/L/fr.lproj/L.json", "R/tiny.json"], packages: [("Kit", "Kit")] },
+            harness.XcodeTarget { name: "Watch", resources: ["R/watch.json"], settings: [("SDKROOT", "watchos")] },
+        ] }
+        let files: Vec<(str, Vec<u8>)> = [
+            ("R/big.json", harness.filler(90_000, 1)), ("R/L/en.lproj/L.json", harness.filler(30_000, 2)), ("R/L/fr.lproj/L.json", harness.filler(30_000, 3)),
+            ("R/watch.json", harness.filler(90_000, 4)), ("R/tiny.json", harness.filler(1_000, 5)), ("a.swift", text("import Kit\n\"big\" \"L\" \"watch\" \"tiny\" \"kit\"")),
+            ("Kit/Package.swift", text("let package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\", resources: [.process(\"R\")])])")),
+            ("Kit/Sources/Kit/k.swift", b""), ("Kit/Sources/Kit/R/kit.json", harness.filler(70_000, 6)),
+        ]
+        let a = scan(project, move files)?
+        // Xcode copies a package's resources into every bundle that links it. A Watch app is
+        // installed on another device, so it needs its own copy.
+        assert shown(a, .MultiTargetResource) == "high 60000 L.json+L.json; high 70000 kit.json; high 90000 big.json"
+        assert a.findings[0].summary == "big.json (87 KB) is copied into 2 bundles of A: A, W"
+    }
+}
+
+test "redundant_1x_asset needs a sharper picture, a new enough iOS, and no Mac" {
+    provide { std.tasks.PoolTasks } {
+        let files = harness.imageset("App/M.xcassets", "three", ["1x", "2x", "3x"], 1_000, 1)
+        files.append_move(harness.imageset("App/M.xcassets", "single", ["1x"], 5_000, 20))
+        files.append_move(harness.imageset("App/M.xcassets", "plain", [""], 5_000, 30))
+        files.push(("App/a.swift", text("\"three\" \"single\" \"plain\"")))
+        assert shown(scan(one_app(synced()), files.clone())?, .Redundant1xAsset) == "high 1000 three.png"
+        for settings in [("IPHONEOS_DEPLOYMENT_TARGET", "11.0"), ("SUPPORTS_MACCATALYST", "YES"), ("IPHONEOS_DEPLOYMENT_TARGET", "$(MIN)")] {
+            let t = synced()
+            t.settings = [settings.clone()]
+            assert shown(scan(one_app(t), files.clone())?, .Redundant1xAsset) == ""
+        }
+    }
+}
+
+test "a finding that adds up several files has the largest first, and says what each of them takes" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/a.swift", text("\"both\" \"one\"")), ("App/pic.png", harness.filler(10, 1)), ("App/pic@2x.png", harness.filler(30, 2)), ("App/pic@3x.png", harness.filler(20, 3)),
+            ("App/de.lproj/words.json", harness.filler(40, 4)), ("App/en.lproj/words.json", harness.filler(40, 5)), ("App/fr.lproj/words.json", harness.filler(50, 6)),
+            ("App/M.xcassets/both.imageset/pad.png", harness.filler(7, 7)), ("App/M.xcassets/both.imageset/phone.png", harness.filler(9, 8)), ("App/M.xcassets/both.imageset/sharp.png", harness.filler(90, 9)),
+            ("App/M.xcassets/both.imageset/Contents.json", text("{\"images\":[{\"filename\":\"phone.png\",\"idiom\":\"iphone\",\"scale\":\"1x\"},{\"filename\":\"pad.png\",\"idiom\":\"ipad\",\"scale\":\"1x\"},{\"filename\":\"sharp.png\",\"idiom\":\"iphone\",\"scale\":\"2x\"}]}")),
+        ]
+        files.append_move(harness.imageset("App/M.xcassets", "one", ["1x", "2x"], 8, 10))
+        let alone = scan(one_app(synced()), files.clone())?
+        // Without an app, what counts is how long they are. Those of one length are in order.
+        assert sizes_in(alone, .UnusedLooseResource) == "fr.lproj/words.json 50, de.lproj/words.json 40, en.lproj/words.json 40 = 130; pic@2x.png 30, pic@3x.png 20, pic.png 10 = 60"
+        assert sizes_in(alone, .Redundant1xAsset) == "M.xcassets/both.imageset/phone.png 9, M.xcassets/one.imageset/one.png 8, M.xcassets/both.imageset/pad.png 7 = 24"
+        let info = harness.car_info([
+            harness.CarImage { name: "both", file: "pad.png", scale: 1, bytes: 700 }, harness.CarImage { name: "both", file: "phone.png", scale: 1, bytes: 300 }, harness.CarImage { name: "both", file: "sharp.png", bytes: 5_000 },
+            harness.CarImage { name: "one", file: "one.png", scale: 1, bytes: 400 }, harness.CarImage { name: "one", file: "renamed.png", scale: 1, bytes: 100 }, harness.CarImage { name: "one", file: "one@2x.png", bytes: 6_000 },
+        ])
+        let app: Vec<(str, Vec<u8>)> = [
+            ("A", harness.Macho {}.bytes()), ("Assets.car", harness.filler(9, 1)), ("pic.png", harness.filler(900, 1)), ("pic@2x.png", harness.filler(300, 2)),
+            ("en.lproj/words.json", harness.filler(400, 5)), ("de.lproj/words.json", harness.filler(500, 4)), ("PlugIns/W.appex/en.lproj/words.json", harness.filler(400, 5)),
+        ]
+        let both = scan_both(one_app(synced()), move files, app, [("Assets.car", info)], [])?
+        // In the app they can be smaller or larger. What is not in it takes nothing there, and each picture counts once.
+        assert sizes_in(both, .UnusedLooseResource) == "en.lproj/words.json 800, de.lproj/words.json 500, fr.lproj/words.json 0 = 1300; pic.png 900, pic@2x.png 300, pic@3x.png 0 = 1200"
+        assert sizes_in(both, .Redundant1xAsset) == "M.xcassets/both.imageset/pad.png 700, M.xcassets/one.imageset/one.png 500, M.xcassets/both.imageset/phone.png 300 = 1500"
+        // Of one file, the finding has said it already, and copies are all of one size.
+        let two = [("App/lone.json", harness.filler(70, 11)), ("App/M.xcassets/old.imageset/old.png", harness.filler(60_000, 12)), ("App/M.xcassets/old.imageset/Contents.json", harness.imageset_json([("old.png", "2x")], "")), ("App/N.xcassets/copy.imageset/copy.png", harness.filler(60_000, 12)), ("App/N.xcassets/copy.imageset/Contents.json", harness.imageset_json([("copy.png", "2x")], ""))]
+        let others = scan(one_app(synced()), two.to_vec())?
+        assert std.text.join(["${ir.wire_name(f.rule)} ${f.source_paths.len()}" for f in others.findings], ", ") == "duplicate_source_resource 2, unused_xcasset 1, unused_xcasset 1, unused_loose_resource 1"
+        assert others.findings.view_of().all({ f => f.source_paths_install_bytes.is_empty() })
+    }
+}
+
+test "uncompressed_xcasset asks about big PNGs, and an app answers better" {
+    provide { std.tasks.PoolTasks } {
+        let files = harness.imageset("App/M.xcassets", "big", ["2x"], 200_000, 1)
+        files.append_move(harness.imageset("App/M.xcassets", "small", ["2x"], 100_000, 2))
+        files.push(("App/M.xcassets/done.imageset/done@2x.png", harness.filler(200_000, 3)))
+        files.push(("App/M.xcassets/done.imageset/Contents.json", harness.imageset_json([("done@2x.png", "2x")], "\"compression-type\" : \"lossy\"")))
+        // `actool` keeps a JPEG as it is, whatever the catalog says.
+        files.push(("App/M.xcassets/photo.imageset/p.jpg", harness.filler(400_000, 4)))
+        files.push(("App/M.xcassets/photo.imageset/Contents.json", harness.imageset_json([("p.jpg", "2x")], "")))
+        files.push(("App/a.swift", text("\"big\" \"small\" \"done\" \"photo\"")))
+        let alone = scan(one_app(synced()), files.clone())?
+        assert shown(alone, .UncompressedXcasset) == "medium 30000 big.imageset"
+        let info = harness.car_info([
+            harness.CarImage { name: "big", bytes: 300_000 }, harness.CarImage { name: "done", bytes: 300_000, compression: "hevc" },
+            harness.CarImage { name: "photo", bytes: 400_000, encoding: "JPEG", compression: "" }, harness.CarImage { name: "small", bytes: 204_799 },
+            harness.CarImage { name: "AppIcon", bytes: 500_000 },
+        ])
+        let both = scan_both(one_app(synced()), move files, [("A", harness.Macho {}.bytes()), ("Assets.car", harness.filler(9, 1))], [("Assets.car", info)], [])?
+        assert shown(both, .UncompressedXcasset) == "" && shown(both, .UncompressedCarRenditions) == "medium 60000 big.imageset"
+    }
+}
+
+test "an asset that nothing uses is to be deleted, and not also packed better" {
+    provide { std.tasks.PoolTasks } {
+        let files = harness.imageset("App/M.xcassets", "old", ["1x", "2x"], 300_000, 1)
+        files.push(("App/a.swift", b""))
+        let info = harness.car_info([harness.CarImage { name: "old", bytes: 300_000 }, harness.CarImage { name: "old", scale: 1, bytes: 80_000 }])
+        let a = scan_both(one_app(synced()), move files, [("A", harness.Macho {}.bytes()), ("Assets.car", harness.filler(9, 1))], [("Assets.car", info)], [])?
+        assert [f.rule for f in a.findings] == [ir.Rule.UnusedXcasset] && a.findings[0].reclaimable_install_bytes == 380_000
+    }
+}
+
+/// Runs the audit on an app target with `settings`, beside a project with none.
+priv fn audited(move settings: Vec<(str, str)>) -> str needs { std.tasks.Tasks } fails { Error } {
+    let a = scan(one_app(harness.XcodeTarget { name: "A", settings }), [("a.swift", b"")])?
+    let out = ["${ir.wire_name(f.severity)} ${f.summary[0..f.summary.find(" ") ?? 0]}" for f in a.findings if f.rule == .SuboptimalReleaseBuildSetting]
+    for w in a.warnings { out.push(w.code.clone()) }
+    std.text.join(out, " ")
+}
+
+test "suboptimal_release_build_setting reports what is set, and never what is not" {
+    provide { std.tasks.PoolTasks } {
+        // The harness's Debug configuration sets all of these.
+        assert audited([])? == "" && audited([("COPY_PHASE_STRIP", "NO"), ("DEAD_CODE_STRIPPING", "YES"), ("SWIFT_OPTIMIZATION_LEVEL", "-Osize")])? == ""
+        assert audited([("DEAD_CODE_STRIPPING", "NO")])? == "medium DEAD_CODE_STRIPPING" && audited([("ENABLE_BITCODE", "YES")])? == "low ENABLE_BITCODE"
+        assert audited([("SWIFT_OPTIMIZATION_LEVEL", "-Onone")])? == "medium SWIFT_OPTIMIZATION_LEVEL"
+        assert audited([("SWIFT_OPTIMIZATION_LEVEL", "-O")])? == "low SWIFT_OPTIMIZATION_LEVEL"
+        assert audited([("DEAD_CODE_STRIPPING", "$(STRIP)")])? == ir.W_BUILD_SETTING_UNRESOLVED
+        assert audited([("DEAD_CODE_STRIPPING[sdk=iphoneos*]", "NO")])? == ir.W_BUILD_SETTING_UNRESOLVED
+    }
+}
+
+test "the binary outranks the project about stripping" {
+    provide { std.tasks.PoolTasks } {
+        let project = one_app(harness.XcodeTarget { name: "A", settings: [("STRIP_INSTALLED_PRODUCT", "NO")] })
+        let stripped = scan_both(project, [("a.swift", b"")], [("A", harness.Macho { local_symbols: 5 }.bytes())], [], [])?
+        assert shown(stripped, .SuboptimalReleaseBuildSetting) == ""
+        let kept = scan_both(project, [("a.swift", b"")], [("A", harness.Macho { local_symbols: 500, linkedit_bytes: 9_000 }.bytes())], [], [])?
+        assert shown(kept, .SuboptimalReleaseBuildSetting) == "high 0 project.pbxproj"
+    }
+}
+
+test "unused_spm_dependency reports direct products that nothing imports" {
+    provide { std.tasks.PoolTasks } {
+        let project = one_app(harness.XcodeTarget { name: "A", folders: [("App", [])], packages: [
+            ("Alamofire", "https://x.test/Alamofire.git"), ("Collections", "https://x.test/swift-collections"), ("Dusty", "https://x.test/dusty"),
+            ("plugin:Lint", "https://x.test/lint"), ("Own", "Own"), ("Wrap", "Wrap"),
+        ] })
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/a.swift", text("import Alamofire\nimport OrderedCollections\nimport PromiseKit\nimport SwiftUI")),
+            // A pin nobody asked for came with another package.
+            ("A.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved", text("{\"pins\":[{\"identity\":\"swift-nio\",\"location\":\"https://x.test/swift-nio\",\"state\":{\"version\":\"2.0.0\"}}],\"version\":3}")),
+            ("Own/Package.swift", text("let package = Package(name: \"Own\", products: [.library(name: \"Own\", targets: [\"Own\"])], targets: [.target(name: \"Own\", path: \"S\"), .testTarget(name: \"OwnTests\", dependencies: [\"Own\"], path: \"T\")])")),
+            ("Own/S/o.swift", b"let x = 1"), ("Own/T/t.swift", text("@testable import Own")),
+            // A package may exist to pass on another one.
+            ("Wrap/Package.swift", text("let package = Package(name: \"Wrap\", products: [.library(name: \"Wrap\", targets: [\"Wrap\"])], targets: [.target(name: \"Wrap\", dependencies: [.product(name: \"PromiseKit\", package: \"PromiseKit\")], path: \"S\")])")),
+            ("Wrap/S/w.swift", text("@_exported import PromiseKit")),
+        ]
+        let a = scan(project, move files)?
+        let found = ["${ir.wire_name(f.confidence)} ${f.summary}" for f in a.findings if f.rule == .UnusedSpmDependency]
+        found.sort()
+        assert found == ["high A depends on the package product Own, and nothing imports it", "medium A depends on the package product Dusty, and nothing imports it"]
+        assert a.packages.len() == 1 && a.packages[0].identity == "swift-nio" && a.capabilities.package_resolved == ir.Capability.Ok
+    }
+}
+
+test "an import that nothing explains may be what an unused package provides" {
+    provide { std.tasks.PoolTasks } {
+        let project = one_app(harness.XcodeTarget { name: "A", folders: [("App", [])], packages: [("FacebookShare", "https://x.test/facebook-ios-sdk")] })
+        let a = scan(project, [("App/a.swift", text("import FBSDKShareKit"))])?
+        let f = a.findings[0].clone()
+        assert f.confidence == ir.Confidence.Low && f.remediation == "Remove FacebookShare from A if none of these imports needs it: FBSDKShareKit"
+    }
+}
+
+test "a LinkMap says what an unused package costs, and whether it runs on its own" {
+    provide { std.tasks.PoolTasks } {
+        let project = one_app(harness.XcodeTarget { name: "A", folders: [("App", [])], packages: [("Dusty", "https://x.test/dusty")] })
+        for at_load in [false, true] {
+            let symbols: Vec<(str, u64, u64, str)> = [("__text", 1, 5_000, "_a"), ("__text", 2, 7_000, "_b"), ("__bss", 2, 9_000, "_zero")]
+            if at_load { symbols.push(("__objc_nlclslist", 2, 8, "anon")) }
+            let map = harness.LinkMap { path: "/b/A.app/A", objects: ["/b/A.build/Objects-normal/arm64/a.o", "/b/Release-iphoneos/Dusty.o"], symbols }
+            let a = scan_both(project, [("App/a.swift", b"let a = 1")], [("A", harness.Macho {}.bytes())], [], [Companion { name: "m.txt", data: map.bytes() }])?
+            let f = a.findings.filter({ f => f.rule == .UnusedSpmDependency })[0].clone()
+            assert f.reclaimable_install_bytes == (if at_load { 7_008 } else { 7_000 }) && f.reclaimable_basis == ir.Basis.Artifact && f.bundle_paths == ["A"]
+            assert f.confidence == (if at_load { ir.Confidence.Low } else { ir.Confidence.Medium })
+        }
+    }
+}
+
+test "a project that cannot be read in full says so, and is less sure" {
+    provide { std.tasks.PoolTasks } {
+        let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+        files.push(("App/a.swift", b""))
+        files.push(("Broken.xcodeproj/project.pbxproj", b"<<<<<<< HEAD"))
+        let a = scan(one_app(synced()), move files)?
+        assert a.capabilities.project_scan == ir.Capability.Partial && a.warnings[0].code == ir.W_PBXPROJ_PARSE_PARTIAL
+        assert shown(a, .UnusedXcasset) == "medium 1000 old.imageset"
+        let gone = provide { ir.ArtifactSource.Absent, ir.ProjectSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } { try analyze(Request { project: .Some("x") }, Options {}) }
+        assert gone.is_err()
+    }
+}
+
+test "the same input gives the same analysis, whatever the workers do" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [("App/a.swift", text("\"k1\" UIImage(named: \"n_\\(x)\")"))]
+        for i in 0..40 { files.append_move(harness.imageset("App/M$i.xcassets", "k$i", ["1x", "2x"], 60_000, i / 2)) }
+        let first = scan(one_app(synced()), files.clone())?
+        for _ in 0..5 { assert scan(one_app(synced()), files.clone())? == first }
+        assert first.findings.len() > 40
+    }
+}
+
+test "a picture in another form of Unicode, for one device, or in a series is in use" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [("App/a.swift", text("Image(\"\u{1ea3}nh n\u{1ec1}n\"); UIImage(named: \"bar~ipad\"); UIImage.animatedImageNamed(\"spin\", duration: 1); Image(\"photo\")"))]
+        // Xcode takes `ảnh nền` apart when it makes the folder.
+        files.append_move(harness.imageset("App/M.xcassets", "a\u{309}nh n\u{ea}\u{300}n", ["2x"], 500, 1))
+        for name in ["spin0", "spin1", "spin2", "photo2", "alone"] { files.append_move(harness.imageset("App/M.xcassets", name, ["2x"], 500, name.byte(4).to_u64())) }
+        // A name that code builds is compared in the same way.
+        files.push(("App/c.swift", text("Image(\"c\u{1edd}_\\(code)\")")))
+        files.append_move(harness.imageset("App/M.xcassets", "co\u{31b}\u{300}_vn", ["2x"], 500, 9))
+        for name in ["bar.png", "bar~ipad.png", "run_01.png", "run_02.png"] { files.push(("App/$name", harness.filler(500, name.len()))) }
+        files.push(("App/b.m", text("[UIImage animatedImageNamed:@\"run_\" duration:1];")))
+        let a = scan(one_app(synced()), files)?
+        // `photo2` is a second try of `photo`, and there is no `photo1`.
+        assert shown(a, .UnusedXcasset) == "high 500 alone.imageset; high 500 photo2.imageset; low 500 co\u{31b}\u{300}_vn.imageset; low 500 spin0.imageset; low 500 spin1.imageset; low 500 spin2.imageset"
+        assert shown(a, .UnusedLooseResource) == "low 500 run_01.png; low 500 run_02.png"
+    }
+}
+
+test "before something is certain, files of kinds that nobody knows are searched for its name" {
+    provide { std.tasks.PoolTasks } {
+        let base: Vec<(str, Vec<u8>)> = [("App/a.swift", text("let a = 1")), ("App/ship.png", harness.filler(500, 1))]
+        base.append_move(harness.imageset("App/M.xcassets", "hero", ["2x"], 700, 2))
+        assert shown(scan(one_app(synced()), base.clone())?, .UnusedLooseResource) == "high 500 ship.png"
+        // Where the name is a word of its own in a text, or anywhere in something else, somebody has to look.
+        let library: Vec<u8> = [0, 0, 88]
+        library.push_bytes(std.bytes.of_str("ship.pngY"))
+        library.push(0)
+        for (path, data) in [("Kit/libGame.a", library), ("Tools/pack.lisp", text("(load ship)")), ("Makefile", text("cp App/ship.png build"))] {
+            let files = base.clone()
+            files.push((path.clone(), data.clone()))
+            let a = scan(one_app(synced()), files)?
+            assert shown(a, .UnusedLooseResource) == "medium 500 ship.png" && shown(a, .UnusedXcasset) == "high 700 hero.imageset"
+            for f in a.findings {
+                if f.rule != .UnusedLooseResource { continue }
+                let place = std.path.file_name(path) ?? ""
+                assert f.summary == "'ship.png' (500 bytes) is in the app, and only $place has its name in it" && f.remediation == "Check whether $place asks for it, then delete ship.png"
+            }
+        }
+        // Part of a word, and what only talks about files.
+        for (path, data) in [("Tools/pack.lisp", text("(ownership shipping my_ship)")), ("README.md", text("![ship](App/ship.png)")), ("App/.DS_Store", text("ship.png")), ("Docs/ship.pdf", text("ship")), ("A.xcodeproj/xcshareddata/xcschemes/A.xcscheme", text("ship.png"))] {
+            let files = base.clone()
+            files.push((path.clone(), data.clone()))
+            assert "$path ${shown(scan(one_app(synced()), files)?, .UnusedLooseResource)}" == "$path high 500 ship.png"
+        }
+    }
+}
+
+test "scenes, pages and other languages use what they name, and an atlas is one thing" {
+    provide { std.tasks.PoolTasks } {
+        for (path, data) in [("App/One.sks", harness.bplist([("a", "ship.png")])), ("App/help.html", text("<img src=ship.png>")), ("App/help.css", text(".a { background: url(ship.png) }")), ("App/tank.dae", text("<image><init_from>textures/ship.png</init_from></image>")), ("App/tank.mtl", text("map_Kd ship.png")), ("App/one.tmx", text("<image source=\"ship.png\"/>")), ("Shared/Art.kt", text("UIImage.imageNamed(\"ship\")")), ("App/Art.hh", text("static NSString *a = @\"ship.png\";"))] {
+            let files: Vec<(str, Vec<u8>)> = [("App/a.swift", text("let a = 1")), ("App/ship.png", harness.filler(500, 1)), (path.clone(), data.clone())]
+            assert "$path ${shown(scan(one_app(synced()), files)?, .UnusedLooseResource)}" == "$path "
+        }
+        let files: Vec<(str, Vec<u8>)> = [("App/a.swift", text("SKTextureAtlas(named: \"hero\").textureNames")), ("App/hero.atlas/idle.png", harness.filler(500, 1)), ("App/hero.atlas/jump.png", harness.filler(500, 2)), ("App/other.png", harness.filler(500, 3))]
+        assert shown(scan(one_app(synced()), files)?, .UnusedLooseResource) == "high 500 other.png"
+    }
+}
+
+test "whoever may ask for an image by any name makes all of them less sure" {
+    provide { std.tasks.PoolTasks } {
+        for (code, expected) in [
+            // A function that is handed on, a type that only the compiler knows, and what an object says.
+            ("let all = names.compactMap(UIImage.init(named:))", "medium"), ("func icon(_ name: String) -> Image { .init(name) }", "medium"), ("Image(Theme.current.icon)", "medium"), ("UIImage.animatedImageNamed(name, duration: 1)", "medium"),
+            // A constant that is a text is a name in the code like any other. One that a server fills is none, and neither is one that nobody here declares.
+            ("UIImage(named: Names.logo)", "high"), ("UIImage(named: Names.mood)", "medium"), ("UIImage(named: Names.lost)", "medium"), ("UIImage(named: Names.logo + size)", "medium"), ("UIImage(named: dark ? Names.logo : \"sun\")", "high"),
+            ("UIImage(named: \"sun\")", "high"), ("UIColor(named: name)", "high"), ("Image(systemName: name)", "high"),
+        ] {
+            let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+            files.append_move([("App/a.swift", text("import SwiftUI\n$code\n")), ("App/Names.swift", text("enum Names {\n    static let logo = \"app-logo\"\n    static var mood: String { store.mood }\n}\n"))])
+            assert "$code ${shown(scan(one_app(synced()), move files)?, .UnusedXcasset)}" == "$code $expected 1000 old.imageset"
+        }
+        // The same for a film, which code can also open by a path.
+        for (code, expected) in [("open(Bundle.main.bundleURL.appendingPathComponent(name))", "medium"), ("open(Bundle.main.bundleURL.appendingPathComponent(\"new.mp4\"))", "high"), ("Bundle.main.paths(forResourcesOfType: kind, inDirectory: nil)", "medium"), ("Bundle.main.url(forResource: Names.film, withExtension: \"mp4\")", "high"), ("SKScene(fileNamed: name)", "medium")] {
+            let files: Vec<(str, Vec<u8>)> = [("App/old.mp4", text("film")), ("App/a.swift", text("import SwiftUI\n$code\n")), ("App/Names.swift", text("enum Names { static let film = \"new\" }\n"))]
+            assert "$code ${shown(scan(one_app(synced()), move files)?, .UnusedLooseResource)}" == "$code $expected 4 old.mp4"
+        }
+    }
+}
+
+test "an image that something in use names in another way is never certain" {
+    provide { std.tasks.PoolTasks } {
+        let names = ("App/Names.swift", text("enum Names {\n    @AppStorage(\"banner\") static var banner = \"spring\"\n    @MainActor static var logo = \"app-logo\"\n}\n"))
+        for (path, code, expected) in [
+            // Calls of MapKit and of what SwiftGen writes, and a constant that a property wrapper changes.
+            ("App/Use.swift", "Marker(\"Pier\", image: name, coordinate: there)", "medium"), ("App/Use.swift", "ImageAsset(name: person.avatar).image", "medium"), ("App/Use.swift", "Image(Names.banner)", "medium"), ("App/Use.swift", "Image(Names.logo)", "high"),
+            // The app has the first one, whatever its folder is called.
+            ("App/Screens/Tests/List.swift", "Image(question.picture)", "medium"), ("AppTests/List.swift", "Image(question.picture)", "high"),
+        ] {
+            let files = with([(path.clone(), text("import SwiftUI\n$code\n")), names.clone()])
+            let tests = harness.XcodeTarget { name: "AppTests", kind: "bundle.unit-test", folders: [("AppTests", [])] }
+            assert "$path $code ${shown(scan(harness.XcodeProject { targets: [synced(), tests] }, files)?, .UnusedXcasset)}" == "$path $code $expected 1000 old.imageset"
+        }
+        for (path, data) in [("App/Order.intentdefinition", text("<key>INIntentDefaultImageName</key><string>old</string>")), ("App/Tabs.plist", harness.bplist([("a", "old")])), ("App/b.swift", text("Markdown(\"![A dog](old)\")"))] {
+            assert "$path ${shown(scan(one_app(synced()), with([(path.clone(), data.clone())]))?, .UnusedXcasset)}" == "$path "
+        }
+        // A slip in the list of decisions is no reason to forget what is not here.
+        let pointer = text("version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n")
+        assert shown(scan(one_app(synced()), with([("App/Feature.swift", pointer), (".littmann-dead-code.json", text("{\"kept\": []}"))]))?, .UnusedXcasset) == "medium 1000 old.imageset"
+    }
+}
+
+test "a file that code lists by its extension is in use, and the settings of an SDK are not those of the app" {
+    provide { std.tasks.PoolTasks } {
+        // A camera writes its names in capitals.
+        for (code, expected) in [("Bundle.main.paths(forResourcesOfType: \"JPG\", inDirectory: nil)", ""), ("Bundle.main.paths(forResourcesOfType: \"jpg\", inDirectory: nil)", ""), ("Bundle.main.paths(forResourcesOfType: \"png\", inDirectory: nil)", "high 3 IMG_1.JPG")] {
+            assert "$code ${shown(scan(one_app(synced()), [("App/a.swift", text("let all = $code")), ("App/IMG_1.JPG", b"123")])?, .UnusedLooseResource)}" == "$code $expected"
+        }
+        let files: Vec<(str, Vec<u8>)> = [("App/a.swift", text("Bundle.main.urls(forResourcesWithExtension: \"md\", subdirectory: nil)")), ("App/Poem.md", b"12345"), ("App/words.txt", b"1"), ("App/GoogleService-Info.plist", b"<plist/>"), ("Info.plist", b"<plist/>")]
+        assert shown(scan(one_app(harness.XcodeTarget { settings: [("INFOPLIST_FILE", "Info.plist")], ..synced() }), move files)?, .NonAppFileInBundlePhase) == "high 1 words.txt"
+    }
+}
+
+/// The image `old` that nothing names, a source, and `more`.
+priv fn with(move more: Vec<(str, Vec<u8>)>) -> Vec<(str, Vec<u8>)> {
+    let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+    files.push(("App/a.swift", text("@main struct A {}")))
+    files.append_move(more)
+    files
+}
+
+test "what is missing for the code may use an image as well" {
+    provide { std.tasks.PoolTasks } {
+        // A source that the target has by its name, and one that Git LFS has left out.
+        let a = scan(one_app(harness.XcodeTarget { sources: ["Feature/Lost.swift"], ..synced() }), with([]))?
+        assert shown(a, .UnusedXcasset) == "medium 1000 old.imageset" && a.capabilities.project_scan == .Partial
+        assert [w.message.clone() for w in a.warnings if w.code == ir.W_PROJECT_PARTIAL] == ["the scan did not find Feature/Lost.swift, a part of the app that may use what looks unused"]
+        assert a.findings.view_of().any({ f => f.remediation == "Delete old.imageset only if the code that was not scanned does not name it" })
+        let pointer = text("version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n")
+        assert shown(scan(one_app(synced()), with([("App/Feature.swift", pointer.clone())]))?, .UnusedXcasset) == "medium 1000 old.imageset"
+        // A package from a server knows nothing of the images of an app.
+        assert shown(scan(one_app(synced()), with([("App/b.swift", text("import Alamofire\nlet b = AF.session"))]))?, .UnusedXcasset) == "high 1000 old.imageset"
+        // Whoever takes something out of the project hears the same.
+        provide { ir.ArtifactSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } {
+            let files = with([])
+            files.push(("A.xcodeproj/project.pbxproj", one_app(harness.XcodeTarget { sources: ["Feature/Lost.swift"], ..synced() }).bytes()))
+            let id = a.findings.filter({ f => f.rule == .UnusedXcasset })[0].id.clone()
+            provide { ir.ProjectSource.Memory(move files) } {
+                let plan = plan_removals(Request { project: .Some("./A") }, Options {}, [(id, ir.Confidence.High)])?
+                assert plan.len() == 1 && plan[0].1 == .Err(.Changed)
+            }
+        }
+    }
+}
+
+test "the code of others can ask for an image of the app" {
+    provide { std.tasks.PoolTasks } {
+        let binary = text("\u{0}\u{1}Promo\u{0}old\u{0}other\u{0}")
+        for (path, data, place) in [
+            ("Vendor/Promo.framework/Promo", binary.clone(), "Promo"), ("Vendor/Promo.xcframework/ios-arm64/Promo.framework/Promo", binary.clone(), "Promo"), ("Vendor/libPromo.a", binary.clone(), "libPromo.a"),
+            ("Pods/Kit/names.swift", text("let names = [\"old\"]"), "names.swift"), ("Pods/Kit/names.m", text("id a() { return [UIImage imageNamed:@\"img/old.png\"]; }"), "names.m"), (".demo/names.swift", text("let names = [\"old\"]"), "names.swift"),
+            // A pod can have its names in files of other kinds.
+            ("Pods/Theme/theme.json", text("{\"logo\": \"old\"}"), "theme.json"), ("Pods/Theme/Theme.bundle/Info.plist", text("<plist><dict><key>Logo</key><string>old</string></dict></plist>"), "Info.plist"), ("Pods/Theme/Top.xib", text("<image name=\"old\" width=\"3\"/>"), "Top.xib"), ("Pods/Theme/web/top.js", text("show('old')"), "top.js"), ("Pods/Theme/theme.yml", text("logo: old\n"), "theme.yml"),
+            ("Vendor/Promo.framework/theme.json", text("{\"logo\": \"old\"}"), "theme.json"),
+            ("Pods/Theme/theme.plist", text("<plist><dict><key>Logo</key><string>old.png</string></dict></plist>"), "theme.plist"), ("Pods/Theme/theme.xml", text("<logo>\n  img/old\n</logo>"), "theme.xml"), ("Pods/Theme/main.jsbundle", text("var a={uri:\"old\"};"), "main.jsbundle"),
+            // The lists of its own catalogs have words of Xcode, and what lies beside its manifest is for whoever works on it.
+            ("Pods/Theme/M.xcassets/old.imageset/Contents.json", text("{\"images\": [{\"filename\": \"old.png\"}], \"info\": {\"author\": \"old\"}}"), ""), ("Pods/Theme/.lint.yml", text("- old\n"), ""),
+            // What builds it says nothing, and neither does a key.
+            ("Pods/Theme/build.sh", text("cp old.png there\n"), ""), ("Pods/Theme/theme.plist", text("<plist><dict><key>is-old</key><string>Not old</string></dict></plist>"), ""),
+            // A word of such code means something of its own.
+            ("Pods/Kit/names.swift", text("let old = 1 // old\nfunc f(old: Int) {}"), ""), ("Pods/Kit/names.m", text("- (void)f { self->old.x = 1; }"), ""), ("Vendor/Promo.framework/Promo", text("\u{0}\u{1}Promo\u{0}other\u{0}"), ""),
+        ] {
+            let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+            files.append_move([("App/a.swift", text("let a = 1")), (path.clone(), data.clone())])
+            let a = scan(one_app(synced()), move files)?
+            assert "$path $place ${shown(a, .UnusedXcasset)}" == "$path $place ${if place.is_empty() { "high" } else { "medium" }} 1000 old.imageset"
+            if !place.is_empty() { assert a.findings.view_of().any({ f => f.summary.ends_with("and only $place has its name in it") }) }
+        }
+        // A pod is told what to show, and puts names together in its lists as well.
+        for (path, data, expected) in [("Pods/Theme/a.js", "UIImage.imageNamed(name)", "high"), ("Pods/Theme/a.json", "{\"logo\": \"flag_%@\"}", "low")] { assert "$path ${about_flag(synced(), [(path.clone(), text(data))])?.split(" ")[0]}" == "$path $expected" }
+        // An app of React Native has its images in the folder `ios`, and asks for them from the other half of the repository.
+        for (code, expected) in [("export const Logo = () => <Image source={{uri: 'old'}} />", "medium"), ("const old = 1 // old", "high")] {
+            let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+            files.append_move([("App/a.swift", text("@main struct A {}")), ("../src/Logo.jsx", text(code)), ("A.xcodeproj/project.pbxproj", one_app(synced()).bytes())])
+            provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+                let a = analyze(Request { project: .Some("ios"), home: "/work/shop/ios", above: .Some(1) }, Options {})?
+                assert "$code ${shown(a, .UnusedXcasset)}" == "$code $expected 1000 old.imageset"
+            }
+        }
+    }
+}
+
+/// How sure it is that nothing uses the image `flag_de`, beside `more`, in the app of the target `target`.
+priv fn about_flag(move target: harness.XcodeTarget, move more: Vec<(str, Vec<u8>)>) -> str needs { std.tasks.Tasks } fails { Error } {
+    let files = harness.imageset("App/M.xcassets", "flag_de", ["2x"], 1_000, 1)
+    files.push(("App/a.swift", text("import SwiftUI\n@main struct A { let a = 1 }\n")))
+    files.append_move(more)
+    let a = scan(one_app(move target), move files)?
+    std.text.join(["${ir.wire_name(f.confidence)} ${f.summary}" for f in a.findings if f.rule == .UnusedXcasset], "; ").replace("'flag_de' (1000 bytes) is ", "")
+}
+
+test "a name that a setting, a script, a page or another language puts together is doubtful" {
+    provide { std.tasks.PoolTasks } {
+        for (path, data, expected) in [
+            ("App/Info.plist", "<plist><dict><key>UIImageName</key><string>flag_$(CODE)</string></dict></plist>", "low named nowhere, but Info.plist builds names like 'flag_*'"),
+            ("Brand.xcconfig", "FLAG = flag_$(CODE)\n", "low named nowhere, but Brand.xcconfig builds names like 'flag_*'"),
+            ("Scripts/brand.sh", "cp \"$$ROOT/img/flag_$$CODE.png\" there\n", "low named nowhere, but brand.sh builds names like '*/img/flag_*.png'"),
+            ("src/Flag.tsx", "<Image source={{uri: `flag_$${code}`}} />", "low named nowhere, but Flag.tsx builds names like 'flag_*'"),
+            ("src/Flag.tsx", "const name = 'flag_' + code", "low named nowhere, but Flag.tsx builds names like 'flag_*'"),
+            ("shared/Images.kt", "val flag = UIImage.imageNamed(\"flag_$$code\")", "low named nowhere, but Images.kt builds names like 'flag_*'"),
+            ("App/b.m", "#define kFlag @\"flag\"\nid b() { return [UIImage imageNamed:kFlag @\"_de\"]; }", "low named nowhere, but b.m builds names like '*_de'"),
+            ("App/b.json", "{\"icon\": \"flag_{country}\"}", "low named nowhere, but b.json builds names like 'flag_*'"),
+            // Any name at all, and none of the app.
+            ("src/Flag.tsx", "<Image source={{uri: icon}} />", "medium in the asset catalog, and nothing refers to it"), ("shared/Images.kt", "UIImage.imageNamed(name)", "medium in the asset catalog, and nothing refers to it"),
+            ("src/Flag.tsx", "<Image source={{uri: `https://a.test/$${id}`}} />", "high in the asset catalog, and nothing refers to it"), ("Brand.xcconfig", "PATHS = $(SRCROOT)/Flags $(inherited)\n", "high in the asset catalog, and nothing refers to it"),
+        ] { assert "$path $data: ${about_flag(synced(), [(path.clone(), text(data))])?}" == "$path $data: $expected" }
+        // The same in the project itself.
+        assert about_flag(harness.XcodeTarget { settings: [("SPLASH", "flag_$(CODE)")], ..synced() }, [])? == "low named nowhere, but a build setting builds names like 'flag_*'"
+        assert about_flag(harness.XcodeTarget { scripts: [("cp img/flag_$$CODE.png there", [])], ..synced() }, [])? == "low named nowhere, but a build setting builds names like 'img/flag_*.png'"
+    }
+}
+
+test "the other half of the repository puts names together as well" {
+    provide { std.tasks.PoolTasks } {
+        for (path, code, expected) in [
+            ("../src/Flag.tsx", "<Image source={{uri: `flag_$${code}`}} />", "low"), ("../src/Flag.tsx", "<Image source={{uri: icon}} />", "medium"), ("../src/Flag.tsx", "<Image source={{uri: 'flag_fr'}} />", "high"),
+            ("../shared/Images.kt", "UIImage.imageNamed(\"flag_$$code\")", "low"), ("../shared/Images.kt", "UIImage.imageNamed(name)", "medium"),
+            // The code of a library is told what to show.
+            ("Pods/Kit/Kit.swift", "func show(_ name: String) { view.image = UIImage(named: name) }", "high"), ("Pods/Kit/Kit.swift", "UIImage(named: \"flag_\\(code)\")", "low"),
+        ] {
+            let files = harness.imageset("App/M.xcassets", "flag_de", ["2x"], 1_000, 1)
+            files.append_move([("App/a.swift", text("@main struct A {}")), (path.clone(), text(code)), ("A.xcodeproj/project.pbxproj", one_app(synced()).bytes())])
+            provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+                let a = analyze(Request { project: .Some("ios"), home: "/work/shop/ios", above: .Some(1) }, Options {})?
+                assert "$path $code ${shown(a, .UnusedXcasset)}" == "$path $code $expected 1000 flag_de.imageset"
+            }
+        }
+    }
+}
+
+test "an image that a list of all images has, a page shows, or a struct names is not called unused for sure" {
+    provide { std.tasks.PoolTasks } {
+        let made = "// Generated using SwiftGen\nenum Asset {\n    static let flagDe = ImageAsset(name: \"flag_de\")\n    static let allImages: [ImageAsset] = [flagDe]\n}\n"
+        let cases: Vec<(Vec<(str, str)>, str)> = [
+            // SwiftGen writes such a list, and only who goes through it uses all of them.
+            ([("App/Assets.swift", made.clone()), ("App/b.swift", "Image(uiImage: Asset.allImages.randomElement()!.image)")], "medium"), ([("App/Assets.swift", made.clone()), ("App/b.swift", "let n = Asset.other")], "high"), ([("App/b.swift", "show(post.allImages)")], "high"),
+            // A raw value is written down in an enum. In a struct it can be anything.
+            ([("App/b.swift", "enum Icon: String { case home }\nlet i = Image(Icon.home.rawValue)")], "high"), ([("App/b.swift", "struct Icon: RawRepresentable { let rawValue: String\n    static let home = Icon(rawValue: store.icon) }\nlet i = Image(Icon.home.rawValue)")], "medium"),
+            ([("App/b.swift", "struct Icon: RawRepresentable { let rawValue: String\n    static let home = Icon(rawValue: \"house\") }\nlet i = Image(Icon.home.rawValue)")], "high"), ([("App/b.swift", "let i = Image(Icon.lost.rawValue)")], "medium"),
+            // Another name for `Image`, in another file.
+            ([("App/b.swift", "typealias Picture = SwiftUI.Image"), ("App/c.swift", "Picture(person.icon)")], "medium"), ([("App/b.swift", "typealias Picture = SwiftUI.Image"), ("App/c.swift", "Picture(\"sun\")")], "high"),
+            // What the app shows to people, and what only lies in the repository.
+            ([("App/help.md", "![Germany](flag_de)")], ""), ([("App/help.txt", "The flag_de of it")], "high"), ([("README.md", "![Germany](flag_de)")], "high"),
+        ]
+        for (files, expected) in cases {
+            let more = [(f.0.clone(), text(f.1)) for f in files]
+            let first = files[files.len() - 1].1.clone()
+            assert "$first: ${about_flag(synced(), move more)?.split(" ")[0]}" == "$first: $expected"
+        }
+        // An app that runs scripts has some of its own.
+        for (name, code, expected) in [("a.py", "Bundle.main.path(forResource: name, ofType: \"py\")", "medium"), ("a.py", "let a = 1", "high"), ("a.sh", "Bundle.main.path(forResource: name, ofType: nil)", "medium"), ("a.psd", "Bundle.main.path(forResource: name, ofType: nil)", "high")] {
+            let files: Vec<(str, Vec<u8>)> = [("App/b.swift", text(code)), ("App/$name", b"12345")]
+            assert "$name $code ${shown(scan(one_app(synced()), move files)?, .NonAppFileInBundlePhase)}" == "$name $code $expected 5 $name"
+        }
+    }
+}
+
+test "a library whose code is not here can ask for an image or a file of the app" {
+    provide { std.tasks.PoolTasks } {
+        let target = harness.XcodeTarget { packages: [("Kit", "https://x.test/Kit.git")], ..synced() }
+        let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+        files.append_move([("App/a.swift", text("import Kit\n@main struct A { let a = Kit.start() }")), ("App/kit.json", b"{}"), ("A.xcodeproj/project.pbxproj", one_app(target.clone()).bytes())])
+        // Its code can lie in a folder that somebody names, as Xcode checks it out.
+        for (code, expected, remedy) in [
+            ("", "medium", "Check whether Kit, whose code is not here, asks for it, then delete old.imageset"),
+            ("import UIKit\npublic func start() { show(UIImage(named: \"old\")) }", "medium", "Check whether Kit.swift asks for it, then delete old.imageset"),
+            ("import UIKit\npublic func start() { show(UIImage(named: \"new\")) }", "high", "Delete old.imageset"),
+        ] {
+            let all = files.clone()
+            if !code.is_empty() { all.append_move([("/P/checkouts/Kit/Package.swift", text("// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])\n")), ("/P/checkouts/Kit/Sources/Kit/Kit.swift", text(code))]) }
+            provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move all), parsers.assetutil.AssetCatalogTool.Absent } {
+                let a = analyze(Request { project: .Some("./A"), packages: if code.is_empty() { [] } else { ["/P/checkouts"] } }, Options {})?
+                assert "$code ${shown(a, .UnusedXcasset)}" == "$code $expected 1000 old.imageset"
+                assert [f.remediation.clone() for f in a.findings if f.rule == .UnusedXcasset] == [remedy.clone()]
+                assert "$code ${shown(a, .UnusedLooseResource)}" == "$code ${if code.is_empty() { "medium" } else { "high" }} 2 kit.json"
+            }
+        }
+    }
+}
+
+test "a library that is in no app says nothing about an image" {
+    provide { std.tasks.PoolTasks } {
+        // Another app in the repository, a tool, tests, and a file that no target has import what is not here.
+        let tool = harness.XcodeTarget { name: "Gen", kind: "tool", sources: ["Tools/gen.swift"] }
+        let tests = harness.XcodeTarget { name: "ATests", kind: "bundle.unit-test", sources: ["Tests/t.swift"] }
+        let kit = harness.XcodeTarget { name: "Kit", kind: "framework", sources: ["Kit/k.swift"] }
+        for (path, expected) in [("../mac/App/App.swift", ""), ("Tools/gen.swift", ""), ("Tests/t.swift", ""), ("Other/loose.swift", ""), ("App/b.swift", "Zorro"), ("Kit/k.swift", "Zorro")] {
+            let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+            for name in ["Tools/gen.swift", "Tests/t.swift", "Kit/k.swift", "App/b.swift", "Other/loose.swift", "../mac/App/App.swift"] { files.push((name.clone(), text(if name == path { "import Zorro\nfunc one() { Zorro.start() }\n" } else { "func one() {}\n" }))) }
+            files.append_move([("App/a.swift", text("@main struct A {}\n")), ("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [synced(), tool.clone(), tests.clone(), kit.clone()] }.bytes())])
+            // Only with an SDK does anybody know that no part of iOS is called like that.
+            files.append_move(small_sdk())
+            provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(with_imports(files)), parsers.assetutil.AssetCatalogTool.Absent } {
+                let a = analyze(Request { project: .Some("ios"), home: "/work/shop/ios", above: .Some(1), platforms: "/P" }, Options {})?
+                // Nothing says where the tool begins, and that is no part of the app either.
+                let said = std.text.join([w.message.split(" ")[3].replace(",", "") for w in a.warnings], " ")
+                assert "$path $said ${shown(a, .UnusedXcasset)}" == "$path $expected ${if expected.is_empty() { "high" } else { "medium" }} 1000 old.imageset"
+            }
+        }
+    }
+}
+
+test "a closed library of a package lies beside the checkouts, and may be missing" {
+    provide { std.tasks.PoolTasks } {
+        let closed = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.binaryTarget(name: \"Kit\", url: \"https://x.test/Kit.zip\", checksum: \"0\")])\n"
+        let open = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], dependencies: [.package(url: \"https://x.test/Deep.git\", from: \"1.0.0\")], targets: [.target(name: \"Kit\")])\n"
+        let tool = closed.replace("Kit.zip", "Kit.artifactbundle.zip")
+        let binary = "/P/artifacts/kit/Kit/Kit.xcframework/ios-arm64/Kit.framework/Kit"
+        let source = ("/P/checkouts/kit/Sources/Kit/Kit.swift", "public func start() {}")
+        let cases: Vec<(Vec<(str, str)>, str, str)> = [
+            // Xcode has fetched it, and it has the name of the file in it, or it has not.
+            ([("/P/checkouts/kit/Package.swift", closed.clone()), (binary.clone(), "\u{0}\u{1}old\u{0}")], "medium", ""), ([("/P/checkouts/kit/Package.swift", closed.clone()), (binary.clone(), "\u{0}\u{1}other\u{0}")], "high", ""),
+            // Only its manifest is here.
+            ([("/P/checkouts/kit/Package.swift", closed.clone())], "medium", "Kit"),
+            // One that only another package needs, and a program that builds the app.
+            ([("/P/checkouts/kit/Package.swift", open.clone()), source.clone(), ("/P/checkouts/deep/Package.swift", closed.replace("Kit", "Deep"))], "medium", "Deep"),
+            ([("/P/checkouts/kit/Package.swift", open.clone()), source.clone(), ("/P/checkouts/deep/Package.swift", closed.replace("Kit", "Deep")), ("/P/artifacts/deep/Deep/Deep.xcframework/ios-arm64/Deep.framework/Deep", "\u{0}\u{1}other\u{0}")], "high", ""),
+            ([("/P/checkouts/kit/Package.swift", open.clone()), source.clone(), ("/P/checkouts/lint/Package.swift", tool.replace("Kit", "Lint"))], "high", ""),
+        ]
+        // Xcode makes a folder for each before it fetches that. When the server does not answer, that stays empty. What it unpacked is gone, and a program is no library.
+        let empty = "/P/artifacts/kit/Kit/.keep"
+        cases.append_move([
+            ([("/P/checkouts/kit/Package.swift", closed.clone()), (empty.clone(), "")], "medium", "Kit"),
+            ([("/P/checkouts/kit/Package.swift", closed.replace("name: \"Kit\", url", "name: name, url")), (empty.clone(), "")], "medium", "Kit"),
+            ([("/P/checkouts/kit/Package.swift", open.clone()), source.clone(), ("/P/checkouts/lint/Package.swift", tool.replace("Kit", "Lint")), ("/P/artifacts/lint/Lint/.keep", ""), ("/P/artifacts/extract/kit/.keep", "")], "high", ""),
+            // Nobody has fetched any, and the manifest works out what they are called.
+            ([("/P/checkouts/kit/Package.swift", open.clone()), source.clone(), ("/P/checkouts/deep/Package.swift", closed.replace("name: \"Kit\", url", "name: name, url"))], "medium", "deep"),
+        ])
+        for (more, expected, missing) in cases {
+            let target = harness.XcodeTarget { packages: [("Kit", "https://x.test/Kit.git")], ..synced() }
+            let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+            files.append_move([("App/a.swift", text("import Kit\n@main struct A { let a = Kit.start() }")), ("A.xcodeproj/project.pbxproj", one_app(target).bytes())])
+            for (path, data) in more { files.push((path.clone(), text(data))) }
+            for folder in ["/P/checkouts", "/P"] {
+                provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(files.clone()), parsers.assetutil.AssetCatalogTool.Absent } {
+                    let a = analyze(Request { project: .Some("./A"), packages: [folder.clone()] }, Options {})?
+                    assert "$folder ${more.len()} $missing ${shown(a, .UnusedXcasset)}" == "$folder ${more.len()} $missing $expected 1000 old.imageset"
+                    assert [w.message.split(" ")[3].replace(",", "") for w in a.warnings if w.code == ir.W_PROJECT_LIBRARIES_MISSING] == (if missing.is_empty() { [] } else { [missing.clone()] })
+                }
+            }
+        }
+    }
+}
+
+test "a closed library is known by what is in it, whatever its folder is called" {
+    provide { std.tasks.PoolTasks } {
+        // A package of the project gets one from a server that has another name than its target, or has it packed beside the manifest.
+        let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Voice\", products: [.library(name: \"Voice\", targets: [\"Voice\"])], targets: [.binaryTarget(name: \"Voice\", PLACE)])\n"
+        for (place, library, expected) in [
+            ("url: \"https://x.test/avs.zip\", checksum: \"0\"", "/P/artifacts/voice/Voice/avs.xcframework/ios-arm64/avs.framework/avs", "high"), ("url: \"https://x.test/avs.zip\", checksum: \"0\"", "/P/artifacts/voice/Voice/Voice.xcframework/ios-arm64/avs.framework/avs", "high"),
+            ("path: \"avs.xcframework.zip\"", "/P/artifacts/voice/Voice/avs.xcframework/ios-arm64/avs.framework/avs", "high"), ("url: \"https://x.test/avs.zip\", checksum: \"0\"", "/P/artifacts/voice/Voice/.keep", "medium"),
+        ] {
+            for folder in ["/P/checkouts", "/P"] {
+                let target = harness.XcodeTarget { packages: [("Voice", "Voice")], ..synced() }
+                let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+                files.append_move([("App/a.swift", text("import avs\n@main struct A { let a = call() }")), ("Voice/Package.swift", text(manifest.replace("PLACE", place))), ("Voice/avs.xcframework.zip", b"PK"), ("A.xcodeproj/project.pbxproj", one_app(target).bytes())])
+                files.append_move([(library.clone(), text("\u{0}\u{1}call\u{0}")), ("/P/checkouts/other/a.txt", b"")])
+                provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+                    let a = analyze(Request { project: .Some("./A"), packages: [folder.clone()] }, Options {})?
+                    assert "$folder $place $library ${shown(a, .UnusedXcasset)}" == "$folder $place $library $expected 1000 old.imageset"
+                    // Whoever has named the folder already needs Xcode, and no option.
+                    let said = [w.message.clone() for w in a.warnings if w.code == ir.W_PROJECT_LIBRARIES_MISSING]
+                    assert said.is_empty() == (expected == "high") && said.view_of().all({ m => m.ends_with("Let Xcode fetch it") })
+                }
+            }
+        }
+    }
+}
+
+test "what lies beside the manifest of a package is for whoever works on it" {
+    provide { std.tasks.PoolTasks } {
+        let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\", path: \".\", exclude: [\"mise.toml\"], resources: [.copy(\"theme.json\")])])\n"
+        for (path, data, expected) in [("codecov.yml", "ignore:\n  - old\n", "high"), ("theme.json", "{\"logo\": \"old\"}", "medium"), ("Kit/theme.json", "{\"logo\": \"old\"}", "medium"), (".github/labels.yml", "- old\n", "high")] {
+            let target = harness.XcodeTarget { packages: [("Kit", "https://x.test/Kit.git")], ..synced() }
+            let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+            files.append_move([("App/a.swift", text("import Kit\n@main struct A { let a = Kit.start() }")), ("/P/checkouts/kit/Package.swift", text(manifest)), ("/P/checkouts/kit/Kit/Kit.swift", text("public func start() {}")), ("/P/checkouts/kit/$path", text(data)), ("A.xcodeproj/project.pbxproj", one_app(target).bytes())])
+            provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } { assert "$path ${shown(analyze(Request { project: .Some("./A"), packages: ["/P/checkouts"] }, Options {})?, .UnusedXcasset)}" == "$path $expected 1000 old.imageset" }
+        }
+    }
+}
+
+test "machine code of Swift that asks for something hides short names" {
+    provide { std.tasks.PoolTasks } {
+        let long = "a-name-of-many-letters"
+        for (code, short_one, long_one) in [
+            ("__swift5_types\u{0}imageNamed:inBundle:\u{0}", "medium", "high"), ("__swift5_types\u{0}viewDidLoad\u{0}mainBundle\u{0}", "high", "high"), ("_OBJC_CLASS_\u{0}imageNamed:\u{0}", "high", "high"), ("__swift5_types\u{0}imageNamed:\u{0}$long\u{0}", "medium", "medium"),
+            // A name that it puts together shows a part of itself.
+            ("_OBJC_CLASS_\u{0}a-name-of-%@\u{0}", "high", "low"), ("__swift5_types\u{0}a-name-of-many-\u{0}", "high", "low"), ("_OBJC_CLASS_\u{0}_letters\u{0}-letter\u{0}", "high", "high"),
+        ] {
+            let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+            files.append_move(harness.imageset("App/M.xcassets", long, ["2x"], 1_000, 2))
+            files.append_move([("App/a.swift", text("let a = 1")), ("Vendor/Kit.framework/Kit", text("\u{0}\u{1}$code"))])
+            let found = shown(scan(one_app(synced()), move files)?, .UnusedXcasset)
+            assert "$code ${found.contains("$long_one 1000 $long.imageset")} ${found.contains("$short_one 1000 old.imageset")}" == "$code true true"
+        }
+        // What the finding says is what is known.
+        let asks = "\u{0}__swift5_types\u{0}imageNamed:\u{0}"
+        for (code, expected) in [(asks.clone(), "Kit may ask for it by a name that cannot be read there"), ("${asks}old\u{0}", "only Kit has its name in it")] {
+            let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+            files.append_move([("App/a.swift", text("let a = 1")), ("Vendor/Kit.framework/Kit", text(code))])
+            assert [f.summary.clone() for f in scan(one_app(synced()), move files)?.findings if f.rule == .UnusedXcasset] == ["'old' (1000 bytes) is in the asset catalog, and $expected"]
+        }
+    }
+}
+
+test "a name in a folder of a catalog, and one that several files put together, is in use" {
+    provide { std.tasks.PoolTasks } {
+        // A folder with a namespace is a part of the name.
+        for (code, expected) in [("Image(\"Flags/\\(code)\")", "low"), ("UIImage(named: \"Flags/\" + code)", "low"), ("Image(\"Teams/\\(code)\")", "high"), ("load(\"https://a.test/\\(code)\")", "high"), ("UIImage(named: \"\\(code).png\")", "medium"), ("UIImage(named: \"Flags/d\\(code).png\")", "low"), ("UIImage(named: \"Flags/f\\(code).png\")", "high"), ("UIImage(named: \"Flags/de.png\")", ""), ("UIImage(named: \"Flags/fr.png\")", "high")] {
+            let files = harness.imageset("App/M.xcassets/Flags", "de", ["2x"], 1_000, 1)
+            files.append_move([("App/M.xcassets/Flags/Contents.json", harness.folder_json("\"provides-namespace\" : true")), ("App/a.swift", text("import SwiftUI\n$code\n"))])
+            assert "$code ${shown(scan(one_app(synced()), move files)?, .UnusedXcasset)}" == "$code ${if expected.is_empty() { "" } else { "$expected 1000 de.imageset" }}"
+        }
+        // One file says that a row has an image, and another one gives it a name.
+        for (label, expected) in [("icon", "medium"), ("title", "high")] {
+            let files = with([("App/Row.swift", text("import SwiftUI\nstruct Row: View { let icon: Image; let title: String }")), ("App/List.swift", text("import SwiftUI\nlet r = Row($label: .init(load()))"))])
+            assert "$label ${shown(scan(one_app(synced()), files)?, .UnusedXcasset)}" == "$label $expected 1000 old.imageset"
+        }
+        // A setting with a space in its value.
+        let files = harness.imageset("App/M.xcassets", "Launch Logo", ["2x"], 1_000, 1)
+        files.append_move([("App/a.swift", text("let a = 1")), ("App/Info.plist", text("<plist><dict><key>UIImageName</key><string>$(LAUNCH_LOGO)</string></dict></plist>"))])
+        assert shown(scan(one_app(harness.XcodeTarget { settings: [("LAUNCH_LOGO", "Launch Logo")], ..synced() }), files.clone())?, .UnusedXcasset) == ""
+        // What nobody sets here can come from whoever starts the build.
+        let cases: Vec<(Vec<(str, str)>, str, str)> = [
+            ([], "", "medium"), ([("LAUNCH_LOGO", "Other Logo")], "", "high"), ([("LAUNCH_LOGO", "$(BRAND_LOGO)"), ("BRAND_LOGO", "Launch Logo")], "", ""), ([("LAUNCH_LOGO", "$(BRAND_LOGO)")], "BRAND_LOGO = Other Logo\n", "high"), ([("LAUNCH_LOGO", "$(BRAND_LOGO)")], "BRAND_LOGO[config=Debug] = Launch Logo // for us\n", ""),
+            ([("LAUNCH_LOGO", "$(BRAND) $(KIND)")], "BRAND = A\nKIND = B\n", "medium"), ([("LAUNCH_LOGO", "$(LAUNCH_LOGO)")], "", "high"), ([("LAUNCH_LOGO", "$(inherited)")], "LAUNCH_LOGO = $(BRAND) Logo\n", "low"), ([("OTHER", "$(BRAND)-$(KIND)")], "LAUNCH_LOGO = Other Logo\n", "high"),
+        ]
+        for (settings, config, expected) in cases {
+            let all = files.clone()
+            if !config.is_empty() { all.push(("Brand.xcconfig", text(config))) }
+            assert "$settings $config ${shown(scan(one_app(harness.XcodeTarget { settings: settings.clone(), ..synced() }), all)?, .UnusedXcasset)}" == "$settings $config ${if expected.is_empty() { "" } else { "$expected 1000 Launch Logo.imageset" }}"
+        }
+    }
+}
+
+test "data of the app that is called like a test is no test" {
+    provide { std.tasks.PoolTasks } {
+        // The questions of a driving test, in the app and beside it.
+        for (path, expected) in [("App/driving_test.json", "low"), ("App/Tests/signs.json", "low"), ("Tests/signs_test.json", "high"), ("App/speed_test.js", "low")] { assert "$path ${about_flag(synced(), [(path.clone(), text("{\"questions\": 30, \"image\": \"flag_%d\"}"))])?.split(" ")[0]}" == "$path $expected" }
+    }
+}
+
+test "what looks like a part of a name and is none leaves an image alone" {
+    provide { std.tasks.PoolTasks } {
+        for (path, data) in [
+            // A translation is for people, a test is no part of the app, and minified code has brackets everywhere.
+            ("App/it.lproj/Localizable.strings", "\"Sunset at %@\" = \"%@_de\";\n\"New\" = \"_de\";\n"), ("AppTests/ShotTests.swift", "let f = \"\\(name)_de\""), ("web/__tests__/flag.test.tsx", "<Image source={{uri: x}} />"), ("web/flag.spec.ts", "const f = `flag_$${x}`"),
+            ("App/web/site.min.css", "a{margin:0}flag{color:red}.nav"), ("App/web/site.min.js", "$.each(\"a\",{},\"l.send\");f(\"flag\",{},\"_x\")"), ("Scripts/gen.py", "name = 'fla' + upper(field)\n"),
+        ] { assert "$path: ${about_flag(synced(), [(path.clone(), text(data))])?}" == "$path: high in the asset catalog, and nothing refers to it" }
+        // An extension says nothing about an image of a catalog, also when nobody knows which it is.
+        for (code, expected) in [("UIImage(named: \"flag_\\(s).\\(type)\")", "low"), ("UIImage(named: \"flax_\\(s).\\(type)\")", "high"), ("UIImage(named: \"flag.\\(s)\")", "high")] { assert "$code ${about_flag(synced(), [("App/b.swift", text("func b(_ s: String, _ type: String) { $code }"))])?.split(" ")[0]}" == "$code $expected" }
+        // Of two that fit, the finding names the one that says more.
+        assert about_flag(synced(), [("App/A.swift", text("func a(_ s: String) -> String { s + \"_de\" }")), ("App/B.swift", text("func b(_ s: String) -> UIImage? { UIImage(named: \"flag_\\(s)\") }"))])? == "low named nowhere, but B.swift builds names like 'flag_*'"
+    }
+}
+
+test "files with a scale or with two dots in their names, and folders that are one thing, are known" {
+    provide { std.tasks.PoolTasks } {
+        for (code, expected) in [("path(forResource: \"emoji_\\(name)@2x\", ofType: \"png\")", "low"), ("path(forResource: \"\\(name)@2x\", ofType: \"png\")", "medium"), ("path(forResource: \"sun@2x\", ofType: \"png\")", "high")] {
+            let files: Vec<(str, Vec<u8>)> = [("App/a.swift", text("let p = Bundle.main.$code")), ("App/emoji_smile@2x.png", harness.filler(500, 1))]
+            assert "$code ${shown(scan(one_app(synced()), move files)?, .UnusedLooseResource)}" == "$code $expected 500 emoji_smile@2x.png"
+        }
+        let files: Vec<(str, Vec<u8>)> = [("App/a.swift", text("let p = Bundle.main.url(forResource: \"countries\", withExtension: \"geo.json\")")), ("App/countries.geo.json", b"{}"), ("App/S.xcstickers/P.stickerpack/smile.sticker/Contents.json", b"{}"), ("App/N.mlmodelc/metadata.json", b"{}"), ("App/T.pkpass/pass.json", b"{}")]
+        assert shown(scan(one_app(synced()), move files)?, .UnusedLooseResource) == ""
+        // The layers of an icon for Apple Vision Pro.
+        let icon = harness.imageset("App/M.xcassets/AppIcon.solidimagestack/Front.solidimagestacklayer", "Content", ["2x"], 1_000, 1)
+        icon.push(("App/a.swift", text("let a = 1")))
+        assert shown(scan(one_app(synced()), move icon)?, .UnusedXcasset) == ""
+        // Whoever reads that nothing opens a file has to be able to rely on it.
+        for (code, expected) in [("let a = 1", "high run.sh (3 bytes) is copied into the app, and the app never opens it"), ("Bundle.main.path(forResource: name, ofType: \"sh\")", "medium run.sh (3 bytes) is copied into the app, and nothing names it")] {
+            let a = scan(one_app(synced()), [("App/a.swift", text(code)), ("App/run.sh", b"123")])?
+            assert ["${ir.wire_name(f.confidence)} ${f.summary}" for f in a.findings if f.rule == .NonAppFileInBundlePhase] == [expected.clone()]
+            assert a.findings.view_of().any({ f => f.remediation.starts_with(if expected.starts_with("high") { "Take it out of the target:" } else { "Check that nothing opens it by a name" }) })
+        }
+    }
+}
+
+test "a page of the app asks for what lies beside it, and one of somebody else does not" {
+    provide { std.tasks.PoolTasks } {
+        for (path, expected) in [("App/page.js", "medium"), ("web/page.js", "high")] {
+            let files: Vec<(str, Vec<u8>)> = [("App/a.swift", text("let a = 1")), ("App/sun.svg", b"<svg/>"), (path.clone(), text("img.src = name"))]
+            assert "$path ${shown(scan(one_app(synced()), move files)?, .UnusedLooseResource)}" == "$path $expected 6 sun.svg"
+        }
+    }
+}
+
+test "a warning says which libraries are not here, and a finding has room for its advice" {
+    provide { std.tasks.PoolTasks } {
+        for (packages, says) in [
+            ([("Kit", "https://x.test/Kit.git")].to_vec(), "the app uses Kit, whose code is not here, so no unused image or file is certain. Give its folder with --packages"),
+            ([("Kit", "https://x.test/Kit.git"), ("Look", "https://x.test/Look.git")].to_vec(), "the app uses Kit and another library whose code is not here, so no unused image or file is certain. Give their folder with --packages"),
+            ([("Kit", "https://x.test/Kit.git"), ("Look", "https://x.test/Look.git"), ("Net", "https://x.test/Net.git")].to_vec(), "the app uses Kit and 2 other libraries whose code is not here, so no unused image or file is certain. Give their folder with --packages"),
+        ] {
+            let a = scan(one_app(harness.XcodeTarget { packages: packages.clone(), ..synced() }), with([("App/b.swift", text("UIImage(named: name)"))]))?
+            assert [w.message.clone() for w in a.warnings if w.code == ir.W_PROJECT_LIBRARIES_MISSING] == [says.clone()] && says.len() <= 160
+            // Whoever has to look at the lookups knows of the libraries from there.
+            assert [f.remediation.clone() for f in a.findings if f.rule == .UnusedXcasset] == ["Check the lookups that take their name from a variable, then delete old.imageset"]
+        }
+        assert !codes(scan(one_app(synced()), with([]))?).contains(ir.W_PROJECT_LIBRARIES_MISSING)
+    }
+}

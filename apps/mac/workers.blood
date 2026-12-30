@@ -1,0 +1,533 @@
+/// What takes time, away from the window: analyses, and looking for files that Xcode
+/// has or makes. A worker runs a job until it is done or told to stop, whichever is first, and answers
+/// when nothing of it is left: no open file, no copy of a catalog, no `assetutil`.
+namespace viewer.mac
+
+/// A job on its way to a worker.
+priv struct Ticket {
+    who: viewer.Who,
+    job: u64,
+    work: host.macos.Job,
+    reach: Reach,
+    /// Closes when nobody wants the job anymore. Nothing is ever sent.
+    stop: std.sync.Channel<()>,
+}
+
+/// What an analysis may find out by itself, beyond the files that the user gave.
+@derive(Eq, Show)
+priv struct Reach {
+    /// The user's folder, where all of this is.
+    home: str,
+    /// The LinkMaps that Xcode wrote for this build.
+    maps: bool = false,
+    /// What the snapshot of this very build says about the modules whose LinkMaps are gone.
+    modules: bool = false,
+    /// The symbols one by one, which only somebody who looks at them needs.
+    symbols: bool = true,
+}
+
+/// Something for a worker to do.
+priv enum Errand {
+    Analyze(Ticket),
+    /// Analyze the archive at `path` for the snapshot of it, unless `stop` closes. `known` are the sizes
+    /// that are remembered.
+    Keep { path: str, known: Vec<Weight>, stop: std.sync.Channel<()> },
+    /// Look for apps that the start screen can offer. `known` are the sizes that are remembered.
+    LookAround { turn: u64, known: Vec<Weight> },
+    /// Find out how large these archives are.
+    Weigh { archives: Vec<Weight> },
+    /// Look for what explains the app at `artifact`: its sources, when the user has none at `project` or there
+    /// is something better and they have no `workspace`, and with `maps` its LinkMaps.
+    Explain { artifact: str, project: Option<str>, workspace: bool, maps: bool },
+    /// Find the sources that the workspace or project at `path` leads to: those of the app at `artifact`.
+    Follow { path: str, artifact: Option<str> },
+    /// Look for other builds of the app `shown`, which calls itself `name`, and for its history. `own`
+    /// is its snapshot, and `known` are the sizes that are remembered.
+    FindBuilds { turn: u64, shown: Weight, name: str, own: Option<str>, known: Vec<Weight> },
+    /// Move what the findings `wanted` of the analysis `job` are about to the Trash, if they are as sure as they were.
+    Sweep { job: host.macos.Job, wanted: Vec<(str, ir.Confidence)> },
+    /// Take back what the findings `wanted` moved out of the project at `root`. `all` is everything that went.
+    PutBack { all: Vec<Swept>, root: str, wanted: Vec<str> },
+    /// Read these files of the project at `root`, for somebody who reviews its dead code.
+    ReadCode { root: str, paths: Vec<str> },
+    /// Take the declarations `wanted` out of the project of `job`, if they are as sure as they were.
+    Bury { job: host.macos.Job, wanted: Vec<(str, ir.Confidence)> },
+    /// Take that back.
+    Unbury { last: Buried },
+    /// Ask the website for a newer version of the app.
+    LookForNewer { turn: u64 },
+    /// Find out what this version means, which the website had the last time.
+    Recall { release: Release },
+    /// Fetch this version, and get it ready.
+    GetNewer { turn: u64, release: Release },
+    /// Put this version in the place of the app, and have it opened with the file `with` once this one has ended.
+    StartNewer { fresh: Fresh, with: str },
+}
+
+/// Gives up something that no worker will do.
+priv fn discard(move e: Errand) {
+    match move e {
+        .Analyze(t) => {
+            let Ticket { stop, .. } = move t
+            stop.release()
+        },
+        .Keep { stop, .. } => stop.release(),
+        .LookAround { .. } | .Weigh { .. } | .Explain { .. } | .Follow { .. } | .FindBuilds { .. } | .Sweep { .. } | .PutBack { .. } | .ReadCode { .. } | .Bury { .. } | .Unbury { .. } | .LookForNewer { .. } | .Recall { .. } | .GetNewer { .. } | .StartNewer { .. } => {},
+    }
+}
+
+/// What a worker has to say.
+priv enum News {
+    /// `kept` is the snapshot of the build that the job was about.
+    Ended { who: viewer.Who, job: u64, end: viewer.End<viewer.Report, str>, kept: Option<str> },
+    /// `unknown` are archives whose size would belong to these places. `turn` is the number of the
+    /// question, because the answer to a later one can come first.
+    Places { turn: u64, archives: Vec<viewer.Place>, opened: Vec<viewer.Place>, unknown: Vec<Weight> },
+    /// Some of the sizes that were asked for, or with `done` the last of them.
+    Weighed { sizes: Vec<Weight>, done: bool },
+    /// `given` is the project folder that the user had when the question was asked.
+    Found { artifact: str, given: Option<str>, inputs: viewer.Inputs },
+    /// The sources that `path` leads to, for the app at `artifact`.
+    Led { path: str, artifact: Option<str>, sources: host.macos.Sources },
+    /// `unknown` are the builds in the history without a size.
+    Builds { turn: u64, artifact: str, builds: Vec<viewer.Place>, history: Vec<viewer.Place>, unknown: Vec<Weight> },
+    /// Xcode made this archive.
+    Arrived { archive: viewer.Arrival },
+    /// Everything that was missed while the app was closed has arrived.
+    CaughtUp,
+    /// What came of the archive that was to be kept.
+    Kept { end: viewer.Keeping, growth: Growth },
+    /// What is in the Trash now, and what is not.
+    Swept(Sweeping),
+    /// What came back, and what is still away.
+    IsBack(Return),
+    /// What these files say, each with nothing when it cannot be read.
+    HaveCode { texts: Vec<(str, Option<str>)> },
+    /// What left the project, and whether what went last is back.
+    Buried(Burying),
+    Unburied { back: bool },
+    /// What the website said about the latest version, and which one that is. An answer that was `recalled` is an old one.
+    Looked { answer: viewer.Answer, release: Option<Release>, recalled: bool },
+    /// The version that was fetched, or why it is not here.
+    GotNewer { turn: u64, got: Result<Fresh, str> },
+    /// The newer version is in the place of the app and starts as soon as this one ends, unless `why` says why not.
+    Replaced { why: Option<str> },
+}
+
+/// Runs errands until there will be no more. `home` is the user's folder, and copies of catalogs
+/// go to the folder `scratch`.
+priv fn work(todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>, home: str, scratch: str) needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Trash, Updates } {
+    loop {
+        let errand = try { todo.recv()? } catch { std.sync.ChannelClosed => return }
+        let said = match move errand {
+            .Analyze(t) => {
+                let Ticket { who, job, work, reach, stop } = move t
+                let end = attend(work, reach, stop, scratch)
+                stop.release()
+                let kept = shelve(home, work.artifact ?? "", end)
+                News.Ended { who, job, end, kept }
+            },
+            .Keep { path, known, stop } => {
+                let end = keep_archive(home, path, stop, scratch)
+                stop.release()
+                News.Kept { end, growth: if end == .Kept { growth_of(home, path, known) } else { Growth {} } }
+            },
+            .LookAround { turn, known } => {
+                let (archives, opened, unknown) = places(home, known)
+                News.Places { turn, archives, opened, unknown }
+            },
+            .Weigh { archives } => News.Weighed { sizes: weigh_all(archives, todo, news), done: true },
+            .Explain { artifact, project, workspace, maps } => {
+                let inputs = viewer.Inputs { linkmaps: if maps { host.macos.linkmaps_for(home, artifact, []) } else { [] } }
+                if project is .Some(given) {
+                    if !workspace {
+                        let (better, helper) = host.macos.better_sources(home, artifact, given)
+                        inputs.project = better
+                        inputs.workspace = helper
+                    }
+                } else if host.macos.sources_of(home, artifact) is .Some(s) {
+                    inputs.project = .Some(s.folder.clone())
+                    inputs.workspace = s.workspace.clone()
+                }
+                News.Found { artifact, given: project, inputs }
+            },
+            .Follow { path, artifact } => {
+                let sources = host.macos.sources_at(path, artifact)
+                News.Led { path, artifact, sources }
+            },
+            .FindBuilds { turn, shown, name, own, known } => {
+                let archives = host.macos.archives_of(home, host.macos.app_name(shown.path), build_of(shown), PAST_ARCHIVES)
+                let (kept, visits) = (kept_builds(home), read_memory(home).visits)
+                let builds = other_builds(shown, name, own, archives, kept, visits)
+                let (history, unknown) = look_back(home, shown, name, archives, known, kept, visits)
+                News.Builds { turn, artifact: shown.path.clone(), builds, history, unknown }
+            },
+            .Sweep { job, wanted } => News.Swept(sweep(job, wanted)),
+            .PutBack { all, root, wanted } => News.IsBack(put_back(all, root, wanted)),
+            .ReadCode { root, paths } => News.HaveCode { texts: [(p.clone(), code_at(source_at(root, p))) for p in paths] },
+            .Bury { job, wanted } => News.Buried(bury(with_packages(home, job), wanted)),
+            .Unbury { last } => News.Unburied { back: unbury(last) },
+            .LookForNewer { turn } => {
+                let (answer, release) = ask_website(turn)
+                News.Looked { answer, release, recalled: false }
+            },
+            .Recall { release } => News.Looked { answer: answer_about(release, ir.TOOL_VERSION, Updates.home()), release: .Some(release), recalled: true },
+            .GetNewer { turn, release } => News.GotNewer { turn, got: fetch(turn, release, Updates.home()) },
+            .StartNewer { fresh, with } => {
+                let at = Updates.home()
+                let there = take_over(fresh, at)
+                News.Replaced { why: if !there { .Some("${viewer.APP} could not be replaced, and is as it was.") } else if !Updates.reopen(at, with) { .Some("${viewer.APP} ${fresh.version} is in place. Quit, and open it again.") } else { .None } }
+            },
+        }
+        let _ = news.send(move said)
+    }
+}
+
+/// How often the window hears how far this is.
+priv const SOME_NS: u64 = 150_000_000
+
+/// Finds out how large `archives` are, one after the other, and answers with those that the window did
+/// not hear of on the way. Nobody waits for the rest once it is closed.
+priv fn weigh_all(archives: [Weight], todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) -> Vec<Weight> needs { std.sys.Fs } {
+    let sizes: Vec<Weight> = []
+    let from = std.perf.now_ns()
+    for a in archives {
+        if todo.is_closed() { break }
+        sizes.push(Weight { bytes: host.macos.install_bytes(a.path), ..a.clone() })
+        if std.perf.now_ns() - from > SOME_NS {
+            let _ = news.send(.Weighed { sizes: std.mem.take(mut sizes), done: false })
+            from = std.perf.now_ns()
+        }
+    }
+    sizes
+}
+
+/// Does `job` unless `stop` closes.
+priv fn attend(job: host.macos.Job, reach: Reach, stop: std.sync.Channel<()>, scratch: str) -> viewer.End<viewer.Report, str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    if stop.is_closed() { return .Stopped }
+    // The first to come back cancels the other, and `race` waits for both.
+    race {
+        analyze(job, reach, scratch),
+        stopped(stop),
+    }
+}
+
+/// Keeps a snapshot of the build at `path` that a job was about, and answers in which file.
+priv fn shelve(home: str, path: str, end: viewer.End<viewer.Report, str>) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    if is_kept(home, path) { return .Some(path.clone()) }
+    // A snapshot that somebody else keeps is theirs.
+    if end is .Done { report } && ir.ArtifactKind.of_path(path).is_some() { keep_build(home, report.analysis) } else { .None }
+}
+
+/// Analyzes the archive at `path` as if the user had opened it, for the snapshot of it alone.
+priv fn keep_archive(home: str, path: str, stop: std.sync.Channel<()>, scratch: str) -> viewer.Keeping needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let inputs = companions(home, read_memory(home), path)
+    let reach = Reach { home: home.clone(), maps: inputs.finds_maps, modules: inputs.finds_maps, symbols: false }
+    // What was given beside the app before may not be readable anymore. Nobody would see why, and the
+    // archive is worth a snapshot without it.
+    for job in [job_of(inputs), host.macos.Job { artifact: .Some(path.clone()) }] {
+        match attend(job, reach, stop, scratch) {
+            .Done { report } => return if keep_build(home, report.analysis).is_some() { .Kept } else { .Failed },
+            .Stopped => return .Stopped,
+            .Failed { .. } => {},
+        }
+    }
+    .Failed
+}
+
+/// How often the app looks for new archives. Once one shows up, it looks four times as often.
+priv const WATCH_NS: u64 = 2_000_000_000
+
+/// Of the archives at `paths` that were missed, the newest first, those that still have something to
+/// lose: the latest of every app, and every other one whose LinkMap Xcode has not written over yet,
+/// when the user wants to have those. One that was opened the last time has a snapshot.
+priv fn worth_keeping(home: str, paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let wanted = read_memory(home).finds_maps
+    let apps: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for path in paths {
+        let id = host.macos.build_at(path).bundle_id ?? ""
+        let latest = apps.insert(id.clone())
+        if (latest || (wanted.contains(id) && host.macos.has_linkmap(home, path))) && snapshot_of(home, path).is_none() { out.push(path.clone()) }
+    }
+    out
+}
+
+/// Says which archives Xcode makes, until `done` closes. Before those come the ones that it made after
+/// `since`, while nobody was looking. The first of all waits a moment, because the window comes first,
+/// and the user may know what they want.
+priv fn watch(home: str, since: Option<u64>, every_ns: u64, done: std.sync.Channel<()>, news: std.sync.Channel<News>) needs { Dates, std.sys.Fs } {
+    let from: Option<std.time.Timestamp> = if since is .Some(s) { .Some(std.time.Timestamp { ns: s.to_i64() * 1_000_000_000 }) } else { .None }
+    let w = host.macos.Watch.new(home, from)
+    let first = true
+    while done.recv_timeout(if w.is_coming() { every_ns / 4 } else { every_ns }) is .Err(.Timeout) {
+        let seen = w.look(home)
+        for path in if first { worth_keeping(home, seen) } else { seen } {
+            let build = host.macos.build_at(path)
+            let made = host.macos.built(path)
+            let archive = viewer.Arrival { path: path.clone(), app: host.macos.app_name(path), id: build.bundle_id.clone() ?? "", version: build.text(), when: time_text(made), made: std.num.max(made.ns, 0).to_u64() }
+            let _ = news.send(.Arrived { archive })
+        }
+        if first { let _ = news.send(.CaughtUp) }
+        first = false
+    }
+}
+
+/// Waits until `stop` closes, or until the job is done and this scope with it.
+priv fn stopped(stop: std.sync.Channel<()>) -> viewer.End<viewer.Report, str> {
+    try {
+        stop.recv()?
+        .Stopped
+    } catch { std.sync.ChannelClosed => .Stopped }
+}
+
+/// The report on the app in the snapshot at `path`, which `littmann summary --save-snapshot` wrote.
+/// It can be from a build that nobody has anymore.
+priv fn read_saved(path: str) -> viewer.End<viewer.Report, str> needs { std.sys.Fs, std.tasks.Tasks } {
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        let saved = engine.read_snapshot(text)?
+        if saved.snapshot.analysis.artifact.is_none() { return .Failed { error: "$path is about a project without its app, and only apps can be compared" } }
+        let made_by = saved.snapshot.tool_version.clone()
+        let report = viewer.Report.of(saved.snapshot.analysis, [])?
+        report.made_by = made_by
+        .Done { report }
+    } catch {
+        std.sys.IoError { kind, .. } => .Failed { error: "cannot read $path: ${kind.message()}" },
+        std.Malformed { .. } => .Failed { error: "$path: ${engine.SnapshotError.NotASnapshot.message()}" },
+        engine.SnapshotError.NotASnapshot => .Failed { error: "$path: ${engine.SnapshotError.NotASnapshot.message()}" },
+        engine.SnapshotError.Version { found } => .Failed { error: "$path: ${engine.SnapshotError.Version { found }.message()}" },
+        engine.SnapshotError.Unknown { tool } => .Failed { error: "$path: ${engine.SnapshotError.Unknown { tool }.message()}" },
+        parsers.symbols.Error.NotASymbolFile | parsers.symbols.Error.Damaged => .Failed { error: "$path has symbols that could not be read" },
+    }
+}
+
+/// The whole job: files on disk to what the window shows.
+priv fn analyze(job: host.macos.Job, reach: Reach, scratch: str) -> viewer.End<viewer.Report, str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    // What has no name of an artifact is a snapshot, as for `littmann diff`.
+    if job.artifact is .Some(path) && ir.ArtifactKind.of_path(path).is_none() { return read_saved(path) }
+    let found: Vec<str> = if reach.maps && job.artifact is .Some(path) { host.macos.linkmaps_for(reach.home, path, job.linkmaps) } else { [] }
+    let known: Vec<ir.Module> = if reach.modules && job.artifact is .Some(path) { modules_kept(reach.home, path) } else { [] }
+    let whole = with_packages(reach.home, job)
+    if found.is_empty() { report_on(whole, known, reach.symbols, scratch) } else { report_with(whole, found, known, reach.symbols, scratch) }
+}
+
+/// The job `job`, with the packages that Xcode checked out for its project. What they ask the app for is in use.
+priv fn with_packages(home: str, job: host.macos.Job) -> host.macos.Job needs { std.sys.Fs } {
+    let .Some(project) = job.project else { return job.clone() }
+    host.macos.Job { packages: host.macos.packages_of(home, project), ..job.clone() }
+}
+
+/// The report on `job` with the LinkMaps `found`, which nobody named. So nothing fails because of
+/// them: Xcode may just be writing the next ones in their place.
+priv fn report_with(job: host.macos.Job, found: Vec<str>, known: Vec<ir.Module>, symbols: bool, scratch: str) -> viewer.End<viewer.Report, str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let whole = job.clone()
+    whole.linkmaps.append_cloned(found)
+    if report_on(whole, known, symbols, scratch) is .Done { report } {
+        report.linkmaps = found.clone()
+        return .Done { report }
+    }
+    report_on(job, known, symbols, scratch)
+}
+
+/// The report on `job`, for whose modules `known` stands in where a LinkMap is missing.
+priv fn report_on(job: host.macos.Job, known: Vec<ir.Module>, keep_symbols: bool, scratch: str) -> viewer.End<viewer.Report, str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    try {
+        let request = job.request()?
+        request.modules = known.clone()
+        let run = job.run(request, engine.Options { keep_symbols }, scratch)?
+        let symbols: Vec<u8> = []
+        if run.has_symbols() { run.write_symbols(request) { piece => symbols.push_bytes(piece) } }
+        let report = viewer.Report.of(run.analysis, move symbols)?
+        report.packages = job.packages.clone()
+        .Done { report }
+    } catch {
+        parsers.symbols.Error.NotASymbolFile | parsers.symbols.Error.Damaged => .Failed { error: "the symbols of the LinkMap could not be read back" },
+        e => .Failed { error: e.message() },
+    }
+}
+
+/// `with nimbus-ios, owners.json, vs. Nimbus-7.3.2.ipa`, or nothing when the app was open alone.
+priv fn beside(i: viewer.Inputs) -> str {
+    let names: Vec<str> = []
+    for kind in [viewer.InputKind.Project, .LinkMap, .Owners, .Resolved] { for path in i.names(kind) { names.push(std.path.file_name(path) ?? path.clone()) } }
+    let parts: Vec<str> = if names.is_empty() { [] } else { ["with ${std.text.join(names, ", ")}"] }
+    if i.base is .Some(base) { parts.push("vs. ${if i.base_when.is_empty() { std.path.file_name(base) ?? base.clone() } else { "${name_kept(base)} of ${i.base_when}" }}") }
+    std.text.join(parts, ", ")
+}
+
+/// A build that the app on screen can be compared with.
+@derive(Eq, Show)
+priv struct Other {
+    path: str,
+    build: host.macos.Build,
+    /// When it was made, or open the last time.
+    time: std.time.Timestamp,
+    /// Whether it is a snapshot that the app kept.
+    kept: bool,
+    about: str,
+    /// Whether it is a later build than the one on screen.
+    later: bool = false,
+}
+
+/// How many of the latest builds are offered whatever they are. After them come the last ones of
+/// other releases.
+priv const LATEST: u64 = 3
+
+/// The builds to offer out of `all`, the latest first. `mine` is the one on screen. Snapshots with its
+/// number are of the app as it was before the last changes, so they stay.
+priv fn worth_offering(all: [Other], mine: host.macos.Build) -> Vec<Other> {
+    let files = [o.build.text() for o in all if !o.kept && !o.build.text().is_empty()]
+    let left: Vec<Other> = []
+    for o in all {
+        let text = o.build.text()
+        // A file is better than the snapshot of it, and one file of a build is enough.
+        let twice = if o.kept { text != mine.text() && files.contains(text) } else { o.build == mine || left.any({ x => x.build.text() == text }) }
+        if text.is_empty() || !twice { left.push(o.clone()) }
+    }
+    left.sort_by { a, b => b.time.ns.cmp(a.time.ns).then(a.path.cmp(b.path)) }
+    let out: Vec<Other> = []
+    for o in left {
+        let first = o.build.version.is_some() && !out.any({ x => x.build.version == o.build.version })
+        if out.len() < LATEST || first { out.push(o.clone()) }
+        if out.len() == viewer.MAX_BUILDS { break }
+    }
+    out
+}
+
+/// Other builds of the app `shown`: those of `archives`, those that were open before, and snapshots of
+/// those that are gone. `own` is the snapshot of the app itself.
+priv fn other_builds(shown: Weight, name: str, own: Option<str>, archives: [host.macos.Archive], kept: [Kept], visits: [Visit]) -> Vec<viewer.Place> needs { Dates, std.sys.Fs } {
+    let artifact = shown.path.clone()
+    let (mine, made) = (build_of(shown), host.macos.built(artifact))
+    let all: Vec<Other> = []
+    for a in archives {
+        if a.path != artifact && a.build != mine { all.push(Other { path: a.path.clone(), build: a.build.clone(), time: a.made, kept: false, about: "Archive from Xcode", later: host.macos.build_order(a.build, host.macos.built(a.path), mine, made) == .Greater }) }
+    }
+    for v in visits {
+        let .Some(path) = v.artifact else { continue }
+        if v.name != name || path == artifact || !(std.sys.Fs.exists(path) ?? false) { continue }
+        let build = host.macos.build_at(path)
+        all.push(Other { path: path.clone(), build: build.clone(), time: std.time.Timestamp { ns: v.opened.to_i64() * 1_000_000_000 }, kept: false, about: std.path.file_name(path) ?? path.clone(), later: host.macos.build_order(build, host.macos.built(path), mine, made) == .Greater })
+    }
+    for k in kept {
+        let l = k.label
+        let same = if l.bundle_id.is_some() && mine.bundle_id.is_some() { l.bundle_id == mine.bundle_id } else { is_build_of(host.macos.app_name(l.name), name) }
+        if !same || own == .Some(k.path.clone()) { continue }
+        let build = host.macos.Build { bundle_id: l.bundle_id.clone(), version: l.version.clone(), number: l.build.clone() }
+        // Its time is that of the last look at it, which says nothing about when it was made.
+        all.push(Other { path: k.path.clone(), build: build.clone(), time: k.seen, kept: true, about: viewer.KEPT_ABOUT.clone(), later: host.macos.build_order(build, made, mine, made) == .Greater })
+    }
+    let out: Vec<viewer.Place> = []
+    for o in worth_offering(all, mine) {
+        let title = if !o.build.text().is_empty() { o.build.text() } else if o.kept { name_kept(o.path) } else { std.path.file_name(o.path) ?? o.path.clone() }
+        out.push(viewer.Place { inputs: viewer.Inputs { artifact: .Some(o.path.clone()), linkmaps: linkmaps_of(visits, o.path) }, title, about: o.about.clone(), when: time_text(o.time), version: o.build.version.clone() ?? "", kept: o.kept, later: o.later })
+    }
+    out
+}
+
+/// How many archives are looked through for the one before another.
+priv const LOOK_BACK: u64 = 60
+
+/// How large the archive `a` is, as far as it is remembered. Otherwise it is one of the `unknown`.
+priv fn size_known(known: [Weight], a: host.macos.Archive, mut unknown: Vec<Weight>) -> Option<u64> {
+    let w = weight_in(a)
+    if place_in_ledger(known, w) is .Some(i) { return known[i].bytes }
+    if !unknown.any({ x => x.path == w.path }) { unknown.push(w) }
+    .None
+}
+
+/// Whether two archives are of one app: they have one id, or one name when they do not say it.
+priv fn is_same_app(a: host.macos.Archive, b: host.macos.Archive) -> bool { if a.build.bundle_id.is_some() || b.build.bundle_id.is_some() { a.build.bundle_id == b.build.bundle_id } else { a.name == b.name } }
+
+/// How large the latest archive before `a` was, when it is gone: as the app remembers it, or else as a
+/// snapshot says. Snapshots do not say when their build was made, so only its version and number tell
+/// that it was earlier. Those of other files do not count: an `.app` may be a debug build, which is much
+/// larger.
+priv fn size_gone(known: [Weight], kept: [Kept], a: host.macos.Archive) -> Option<u64> {
+    let last: Option<u64> = .None
+    for i in 0..known.len() {
+        let w = known[i]
+        if w.app.is_none() || w.app != a.build.bundle_id || w.bytes.is_none() || !is_archive(w.path) || w.made >= seconds(a.made) { continue }
+        if last is .Some(n) && known[n].made >= w.made { continue }
+        last = .Some(i)
+    }
+    if last is .Some(i) { return known[i].bytes }
+    let same = std.time.Timestamp { ns: 0 }
+    let best: Option<(host.macos.Build, u64)> = .None
+    for k in kept {
+        let l = k.label
+        let build = host.macos.Build { bundle_id: l.bundle_id.clone(), version: l.version.clone(), number: l.build.clone() }
+        if !is_archive(l.name) || a.build.bundle_id.is_none() || l.bundle_id != a.build.bundle_id || host.macos.build_order(build, same, a.build, same) != .Less { continue }
+        let better = if best is .Some(b) { host.macos.build_order(b.0, same, build, same) == .Less } else { true }
+        if better { best = .Some((build, l.install_bytes)) }
+    }
+    if best is .Some(b) { .Some(b.1) } else { .None }
+}
+
+/// Which archive in `all` is the one before that at `i`: the next one of the same app further down.
+priv fn earlier_than(all: [host.macos.Archive], i: u64) -> Option<u64> {
+    let earlier = i + 1
+    while earlier < all.len() && !is_same_app(all[i], all[earlier]) { earlier += 1 }
+    if earlier < all.len() { .Some(earlier) } else { .None }
+}
+
+/// How large the archive at `i` in `all` is, and the one before it, or what is known of that when it is
+/// gone. Whatever would have to be found out is in `unknown`.
+priv fn sizes_at(all: [host.macos.Archive], i: u64, known: [Weight], kept: [Kept], mut unknown: Vec<Weight>) -> (Option<u64>, Option<u64>) {
+    let bytes = size_known(known, all[i], mut unknown)
+    (bytes, if earlier_than(all, i) is .Some(n) { size_known(known, all[n], mut unknown) } else { size_gone(known, kept, all[i]) })
+}
+
+/// How large an archive is, and the one before it.
+@derive(Eq, Show)
+priv struct Growth {
+    bytes: Option<u64> = Option<u64>.None,
+    before: Option<u64> = Option<u64>.None,
+    /// Where the archive before it is, if it is there.
+    earlier: Option<str> = Option<str>.None,
+    /// The sizes that nobody knew until now.
+    found: Vec<Weight> = [],
+}
+
+/// How much the archive at `path` grew, as the start screen says it. What is not in `known` is found out.
+priv fn growth_of(home: str, path: str, known: [Weight]) -> Growth needs { std.sys.Fs } {
+    let all = host.macos.recent_archives(home, LOOK_BACK)
+    let .Some(i) = all.find_index({ a => a.path == path }) else { return Growth {} }
+    let kept = kept_builds(home)
+    let unknown: Vec<Weight> = []
+    let _ = sizes_at(all, i, known, kept, mut unknown)
+    let found = [Weight { bytes: host.macos.install_bytes(w.path), ..w.clone() } for w in unknown]
+    let whole = known.to_vec()
+    let _ = learn(mut whole, found)
+    let (bytes, before) = sizes_at(all, i, whole, kept, mut unknown)
+    Growth { bytes, before, earlier: if earlier_than(all, i) is .Some(n) { .Some(all[n].path.clone()) } else { .None }, found }
+}
+
+/// What the start screen can offer: archives, what was open before, and those of the archives whose
+/// size nobody knows yet. `known` are the sizes that are remembered.
+priv fn places(home: str, known: [Weight]) -> (Vec<viewer.Place>, Vec<viewer.Place>, Vec<Weight>) needs { Dates, std.sys.Fs } {
+    let m = read_memory(home)
+    let all = host.macos.recent_archives(home, LOOK_BACK)
+    let kept = kept_builds(home)
+    let archives: Vec<viewer.Place> = []
+    let unknown: Vec<Weight> = []
+    for i in 0..std.num.min(all.len(), viewer.MAX_PLACES) {
+        let a = all[i]
+        let inputs = companions(home, m, a.path)
+        let with = beside(inputs)
+        let version = a.build.text()
+        let about = if version.is_empty() || with.is_empty() { "$version$with" } else { "$version, $with" }
+        let (bytes, before) = sizes_at(all, i, known, kept, mut unknown)
+        archives.push(viewer.Place { inputs, title: a.name.clone(), about, when: time_text(a.made), bytes, before })
+    }
+    let opened: Vec<viewer.Place> = []
+    for v in m.visits {
+        let path = v.artifact ?? v.project ?? ""
+        let listed = archives.any({ p => p.inputs.artifact == v.artifact })
+        if listed || opened.len() == viewer.MAX_PLACES || !(std.sys.Fs.exists(path) ?? false) { continue }
+        let inputs = if v.artifact is .Some(at) { companions(home, m, at) } else { viewer.Inputs { project: v.project.clone(), workspace: if_there(v.workspace), owners: if_there(v.owners) } }
+        opened.push(viewer.Place { title: std.path.file_name(path) ?? path.clone(), about: if v.artifact.is_none() { "a project without its app" } else { beside(inputs) }, inputs, when: date_text(v.opened) })
+    }
+    (archives, opened, unknown)
+}

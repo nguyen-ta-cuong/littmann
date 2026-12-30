@@ -1,0 +1,258 @@
+/// Two builds beside each other: what counts as a change, that everything adds up, and that the
+/// window says the same as `littmann diff`.
+namespace viewer
+
+priv fn module(name: str, binary: str, install_bytes: u64) -> ir.Module {
+    ir.Module { name: name.clone(), binary: binary.clone(), install_bytes, symbols: 1, dead_stripped_bytes: 0, runs_at_load: false, package: .None, owner: .Some(if name == "Core" { "@p" } else { "@a" }) }
+}
+
+priv fn asset(name: str, catalog: str, install_bytes: u64) -> ir.Asset {
+    ir.Asset { name: name.clone(), catalog: catalog.clone(), asset_type: "Image", install_bytes, renditions: 1, compression: "", source_paths: [], owner: .None }
+}
+
+priv fn finding(id: str) -> ir.Finding {
+    ir.Finding { id: id.clone(), rule: .DuplicateBundleFiles, severity: .Low, confidence: .High, reclaimable_install_bytes: 0, reclaimable_basis: .Artifact, owner: .None, bundle_paths: [], source_paths: [], summary: id.clone(), remediation: "" }
+}
+
+priv fn report_of(a: ir.Analysis) -> Report fails { parsers.symbols.Error } { Report.of(a.clone(), [])? }
+
+/// `base` and `app` beside each other.
+priv fn beside(base: ir.Analysis, app: ir.Analysis) -> Comparison fails { parsers.symbols.Error } { Comparison.of(report_of(base)?, report_of(app)?) }
+
+/// The changed parts as `name change net`.
+priv fn told_changes(c: Comparison) -> Vec<str> {
+    ["${c.tree.nodes[x.to_u64()].name} ${c.sizes[x.to_u64()].change().label()} ${c.sizes[x.to_u64()].net()}" for x in c.rows]
+}
+
+/// An app and a later build of it.
+priv fn two_builds() -> (ir.Analysis, ir.Analysis) {
+    let base = app_of([file("A", 1_000), file("Assets.car", 400), file("P/B/x", 30), file("P/B/y", 50), file("P/z", 50), file("old/tour", 70), file("same", 9)])
+    base.modules = [module("Core", "A", 700), module("UI", "A", 200)]
+    base.assets = [asset("hero", "Assets.car", 300), asset("icon", "Assets.car", 90)]
+    let app = app_of([file("A", 1_300), file("Assets.car", 400), file("P/B/x", 80), file("P/B/y", 50), file("P/z", 45), file("new/tour", 500), file("same", 9)])
+    app.modules = [module("Core", "A", 850), module("Radar", "A", 250), module("UI", "A", 180)]
+    app.assets = [asset("hero", "Assets.car", 200), asset("map", "Assets.car", 190)]
+    (base, app)
+}
+
+test "what changed is a tree of its own, with nothing in it that stayed the same" {
+    let (base, app) = two_builds()
+    let c = beside(base, app)?
+    // The areas are what came and what went together. The catalog kept its size and has other images.
+    assert drawn(c.tree, 0, .Install) == "A.ipa 1505(A 500(Radar 250, Core 150, Not in the LinkMap 80, UI 20), new 500(tour 500), Assets.car 380(map 190, hero 100, icon 90), old 70(tour 70), P 55(B 50(x 50), z 5))"
+    assert told_changes(c) == ["tour New 500", "Radar New 250", "map New 190", "Core Grew 150", "hero Shrank -100", "icon Removed -90", "Not in the LinkMap Shrank -80", "tour Removed -70", "x Grew 50", "UI Shrank -20", "z Shrank -5"]
+    assert c.install_delta == 775 && c.sizes[0] == Sizes { was: .Some(1_609), now: .Some(2_384) } && c.notes.is_empty()
+    // A folder has the size of all that is in it, and not only of what changed.
+    assert c.sizes[c.tree.at("P").to_u64()] == Sizes { was: .Some(130), now: .Some(175) }
+    assert c.categories == [(ir.Category.OtherResource, 475), (ir.Category.MainExecutable, 300)]
+}
+
+/// A small picture with a share of `share` bytes in sheets, for `pixels` pixels there.
+priv fn small(name: str, share: u64, pixels: u64) -> ir.Asset { ir.Asset { sheet_bytes: share, sheet_pixels: pixels, ..asset(name, "Assets.car", 334 + share) } }
+
+/// An app with a catalog that has `assets` in it, and an index of `index` bytes.
+priv fn one_catalog(assets: [ir.Asset], index: u64) -> ir.Analysis {
+    let sum = index
+    for x in assets { sum += x.install_bytes }
+    let a = app_of([file("Assets.car", sum)])
+    a.assets = assets.to_vec()
+    a
+}
+
+test "one small picture more leaves all others on the map as they are" {
+    let base = one_catalog([small("a", 1_000, 100), small("b", 2_000, 200), asset("big", "Assets.car", 9_000)], 60)
+    let app = one_catalog([small("a", 1_014, 100), small("b", 2_028, 200), small("c", 1_518, 150), asset("big", "Assets.car", 9_000)], 75)
+    let c = beside(base, app)?
+    assert told_changes(c) == ["c New 1852", "Index and small images Grew 57"] && c.install_delta == 1_909
+    assert c.sizes[c.rows[1].to_u64()] == Sizes { was: .Some(3_060), now: .Some(3_117) }
+    // On the map of the app, each has its share, and the rest is the index.
+    assert drawn(report_of(app)?.tree, 0, .Install) == "A.ipa 14637(Assets.car 14637(big 9000, b 2362, c 1852, a 1348, Index 75))"
+    // The other way around, and where nothing changed but the index.
+    assert told_changes(beside(app, base)?) == ["c Removed -1852", "Index and small images Shrank -57"]
+    assert told_changes(beside(base, one_catalog(base.assets, 90))?) == ["Index and small images Grew 30"]
+    assert told_changes(beside(one_catalog([asset("big", "Assets.car", 9_000)], 60), one_catalog([asset("big", "Assets.car", 9_000)], 90))?) == ["Index Grew 30"]
+}
+
+test "a build from before pictures had shares has the same small pictures" {
+    let sheet = ir.Asset { asset_type: "PackedImage", ..asset("ZZZZPackedAsset-2.0.0-gamut0", "Assets.car", 3_000) }
+    let old = one_catalog([sheet, small("a", 0, 0), small("b", 0, 0)], 60)
+    let app = one_catalog([small("a", 1_010, 100), small("b", 2_020, 200), small("c", 1_515, 150)], 60)
+    assert told_changes(beside(old, one_catalog([small("a", 1_000, 100), small("b", 2_000, 200)], 60))?) == []
+    assert told_changes(beside(old, app)?) == ["c New 1849", "Index and small images Grew 30"]
+    // Of one that is gone, such a snapshot knows the entry.
+    assert told_changes(beside(old, one_catalog([small("a", 1_000, 100)], 60))?) == ["Index and small images Shrank -2000", "b Removed -334"]
+}
+
+test "whatever becomes of small pictures, the changes add up, and the window says what a diff does" (seed: u64, mut t: std.Tape) {
+    let builds: Vec<ir.Analysis> = []
+    for _ in 0..2 {
+        let assets: Vec<ir.Asset> = []
+        for name in ["a", "b", "c", "d", "e"] {
+            match t.pick(4) {
+                0 => {},
+                1 => assets.push(asset(name, "Assets.car", 1 + t.pick(5_000))),
+                _ => {
+                    let x = small(name, 1 + t.pick(3_000), 1 + t.pick(3))
+                    assets.push(ir.Asset { install_bytes: x.install_bytes + t.pick(3) * 4, ..x })
+                },
+            }
+        }
+        // Some are from before there were shares.
+        if t.pick(3) == 0 {
+            let sheets: u64 = 0
+            for x in mut assets {
+                sheets += x.sheet_bytes
+                x.install_bytes -= x.sheet_bytes
+                x.sheet_bytes = 0
+                x.sheet_pixels = 0
+            }
+            assets.push(ir.Asset { asset_type: "PackedImage", ..asset("ZZZZPackedAsset-2.0.0-gamut0", "Assets.car", sheets + 1) })
+        }
+        if assets.is_empty() { assets.push(asset("a", "Assets.car", 7)) }
+        builds.push(one_catalog(assets, t.pick(3) * 40))
+    }
+    let c = beside(builds[0], builds[1])?
+    let sum: i64 = 0
+    for x in c.rows { sum += c.sizes[x.to_u64()].net() }
+    assert sum == c.install_delta
+    let d = engine.compare(engine.Side { source: "b", analysis: builds[0].clone() }, engine.Side { source: "h", analysis: builds[1].clone() }, engine.Budgets {}, engine.Page { rows: 99 }, "0")?
+    let of_diff = ["${r.name} ${r.install_delta}" for r in (d.assets ?? ir.Changes { changed: 0, rows: [] }).rows if r.name != engine.SHEETS]
+    let of_window = ["${c.tree.nodes[x.to_u64()].name} ${c.sizes[x.to_u64()].net()}" for x in c.rows if c.tree.nodes[x.to_u64()].kind == .Asset]
+    of_diff.sort()
+    of_window.sort()
+    assert std.text.join(of_diff, ", ") == std.text.join(of_window, ", ")
+}
+
+test "every change knows where it is in the app, and whose it is" {
+    let (base, app) = two_builds()
+    base.files.push(ir.FileNode { path: "q", owner: .Some("@gone"), ..file("q", 10) })
+    base.owners.push(ir.OwnerTotal { owner: "@gone", ..base.owners[0].clone() })
+    let (b, h) = (report_of(base)?, report_of(app)?)
+    let c = Comparison.of(b, h)
+    for i in 0..c.tree.nodes.len() {
+        let twin = c.twins[i]
+        assert (twin == NOBODY) == c.sizes[i].now.is_none()
+        if twin != NOBODY { assert h.tree.nodes[twin.to_u64()].name == c.tree.nodes[i].name && h.tree.nodes[twin.to_u64()].path == c.tree.nodes[i].path }
+    }
+    let owned = ["${c.tree.nodes[x.to_u64()].name} ${if c.tree.nodes[x.to_u64()].owner == NOBODY { "nobody" } else { c.tree.owners[c.tree.nodes[x.to_u64()].owner.to_u64()].clone() }}" for x in c.rows]
+    assert owned.contains("Core @p") && owned.contains("x @p") && owned.contains("Radar @a") && owned.contains("map nobody") && owned.contains("q @gone")
+    // The owners of the app keep their places, so a choice in one map means the same in the other.
+    assert c.tree.owners == ["@a", "@p", "@gone"]
+}
+
+test "a file that only one build was looked into is compared as a whole, and a note says why" {
+    let (base, app) = two_builds()
+    base.modules = []
+    let c = beside(base, app)?
+    assert told_changes(c).contains("A Grew 300") && !told_changes(c).contains("Radar New 250")
+    assert c.owners.is_empty() && c.notes == ["Modules not compared: the other build has no LinkMap that matches it", "Owners not compared: they depend on the LinkMaps, the asset catalogs and the project, and these differ between the builds or could not be read"]
+    // A file that is new is new with everything in it.
+    app.files.push(file("Frameworks/K", 600))
+    app.modules.push(module("K1", "Frameworks/K", 400))
+    let told = told_changes(beside(base, app)?)
+    assert told.contains("K1 New 400") && told.contains("Not in the LinkMap New 200")
+}
+
+test "an app beside itself has no change" {
+    let (_, app) = two_builds()
+    let c = beside(app, app)?
+    assert c.rows.is_empty() && c.tree.nodes.len() == 1 && c.install_delta == 0 && c.download_delta == .Some(0)
+    assert c.categories.is_empty() && c.owners.is_empty() && c.notes.is_empty()
+}
+
+test "the findings that came and those that are gone are known by their places" {
+    let (base, app) = two_builds()
+    base.findings = [finding("a"), finding("fixed"), finding("b")]
+    app.findings = [finding("new"), finding("b"), finding("a"), finding("newer")]
+    let c = beside(base, app)?
+    assert c.new == [0, 3] && c.fixed == [1] && c.worse == []
+    // Two copies that became three: worse, and by no means fixed.
+    base.findings = [ir.Finding { bundle_paths: ["x", "y"], ..finding("two") }]
+    app.findings = [ir.Finding { bundle_paths: ["x", "y", "z"], ..finding("three") }]
+    let worse = beside(base, app)?
+    assert worse.new == [0] && worse.worse == [0] && worse.fixed == []
+    assert beside(app, base)?.new == [] && beside(app, base)?.fixed == []
+    // A snapshot from a littmann with other rules says nothing about what is new.
+    let older = report_of(base)?
+    older.made_by = "0.0.9"
+    let c = Comparison.of(older, report_of(app)?)
+    assert c.new == [] && c.worse == [] && c.fixed == [] && c.rows.len() > 0
+    assert c.notes == ["Findings not compared: the other build was analyzed by version 0.0.9, whose rules may differ"]
+}
+
+test "a note begins like a sentence, unless it begins with a name" {
+    for (from, to) in [("the scan did not see ../Kit", "The scan did not see ../Kit"), ("m.txt: for arm64", "m.txt: for arm64"), ("1 lookup by variable", "1 lookup by variable"), ("ENABLE_BITCODE of A", "ENABLE_BITCODE of A"), ("", ""), ("état", "état")] { assert as_note(from) == to }
+}
+
+test "the window says what cannot be compared in its own words" {
+    assert plainly("download_bytes not compared: it is an estimate in BASE, and measured in the other") == "Download sizes not compared: it is an estimate in the other build, and measured in this one"
+    assert plainly("download_bytes not compared: it is an estimate in HEAD, and measured in the other") == "Download sizes not compared: it is an estimate in this build, and measured in the other one"
+    assert plainly("assets not compared: the asset catalogs of HEAD could not be read") == "Assets not compared: the asset catalogs of this build could not be read"
+    assert plainly("modules of 1 file not compared: only one side looked into BASEKit") == "Modules of 1 file not compared: only one build shows what is in BASEKit"
+    assert plainly("findings about sources not compared: BASE has those of all apps in the project") == "Findings about sources not compared: the other build has those of all apps in the project"
+    assert plainly("") == ""
+}
+
+/// An app with files, modules and assets out of few, so that two of them meet.
+priv fn some_app(mut t: std.Tape, paths: [str], sizes: [u64]) -> ir.Analysis {
+    let files: Vec<ir.FileNode> = []
+    for p in paths { if t.pick(4) > 0 { files.push(file(p, sizes[t.pick(sizes.len())])) } }
+    let a = app_of(files)
+    if t.bool() { for name in ["Core", "UI", "Radar"] { if t.bool() { a.modules.push(module(name, "A", sizes[t.pick(sizes.len())])) } } }
+    if t.bool() { for name in ["hero", "icon", "Core"] { if t.bool() { a.assets.push(asset(name, "Assets.car", sizes[t.pick(sizes.len())])) } } }
+    a
+}
+
+/// What takes the change `c` back.
+priv fn undone(c: Change) -> Change { match c { .New => .Removed, .Removed => .New, .Grew => .Shrank, .Shrank => .Grew } }
+
+test "whatever two apps are like, the changes add up and are those of littmann diff" (seed: u64, mut t: std.Tape) {
+    let paths = ["A", "Assets.car", "P/B/x", "P/B/y", "P/z", "Q/x", "Q/R/S/x", "z", "de.lproj/L", "fr.lproj/L"]
+    let (base, app) = (some_app(mut t, paths, [1, 5, 5, 300, 1_000, 70_000]), some_app(mut t, paths, [1, 5, 5, 300, 1_000, 70_000]))
+    let c = beside(base, app)?
+    let sum: i64 = 0
+    for x in c.rows {
+        let s = c.sizes[x.to_u64()]
+        assert s.net() != 0 && c.tree.nodes[x.to_u64()].install_bytes == ir.signed_size(s.net())
+        sum += s.net()
+    }
+    assert sum == c.install_delta && c.sizes[0].net() == sum
+    for i in 0..c.tree.nodes.len() {
+        let below: u64 = 0
+        for k in c.tree.children(i.to_u32(), .Install) { below += c.tree.nodes[k.to_u64()].install_bytes }
+        if c.tree.nodes[i].count > 0 { assert below == c.tree.nodes[i].install_bytes }
+    }
+    // The engine lists files by themselves. Every one of them is here, with the same sizes, and any other
+    // file is here for what changed inside of it.
+    let report = engine.compare(engine.Side { source: "", analysis: base.clone() }, engine.Side { source: "", analysis: app.clone() }, engine.Budgets {}, engine.Page { rows: 100 }, "")?
+    let files = (report.files ?? ir.Changes { changed: 0, rows: [] }).rows
+    for f in files {
+        let at = c.tree.at(f.name)
+        assert at != NOBODY && c.sizes[at.to_u64()].net() == f.install_delta && c.sizes[at.to_u64()].was.is_none() == (f.change == .Added)
+    }
+    for n in c.tree.nodes { if n.kind == .File && !files.any({ f => f.name == n.path }) { assert n.count > 0 } }
+    assert report.install_delta == .Some(c.install_delta)
+    let kinds = ["${r.name} ${r.install_delta}" for r in (report.categories ?? ir.Changes { changed: 0, rows: [] }).rows]
+    assert kinds.len() == c.categories.len()
+    for x in c.categories { assert kinds.contains("${ir.wire_name(x.0)} ${x.1}") }
+    // The other way around, everything that came has gone.
+    let back = beside(app, base)?
+    assert back.rows.len() == c.rows.len() && back.tree.nodes.len() == c.tree.nodes.len() && back.install_delta == -c.install_delta
+    let ours = told_changes(c)
+    let theirs = ["${back.tree.nodes[x.to_u64()].name} ${undone(back.sizes[x.to_u64()].change()).label()} ${-back.sizes[x.to_u64()].net()}" for x in back.rows]
+    ours.sort()
+    theirs.sort()
+    assert ours == theirs
+}
+
+test "fuzz: two apps with any names and numbers never trap" (seed: u64, mut t: std.Tape) {
+    // Files with the names of folders, twice, or none at all, as only a crafted snapshot has them.
+    let paths = ["A", "A", "A/B", "", "/", "P", "P/z", "P//z", "../x", "Assets.car", "Assets.car/hero", "é/\n"]
+    let sizes = [0u64, 1, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, std.u64.MAX - 1, std.u64.MAX]
+    let (base, app) = (some_app(mut t, paths, sizes), some_app(mut t, paths, sizes))
+    let c = beside(base, app)?
+    assert c.sizes.len() == c.tree.nodes.len() && c.twins.len() == c.tree.nodes.len()
+    let cells = lay_out(c.tree, 0, ui.Rect { x: 0.0, y: 0.0, w: 640.0, h: 480.0 }, .Install)
+    for x in cells { assert x.node.to_u64() < c.tree.nodes.len() }
+    let _ = plainly(["", "é", " BASE ", "x BASE, HEAD "][t.pick(4)])
+}

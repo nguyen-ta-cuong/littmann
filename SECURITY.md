@@ -1,0 +1,29 @@
+# Security
+
+## Report a problem
+
+Please report it in private, with [Report a vulnerability](https://github.com/nguyen-ta-cuong/littmann/security/advisories/new) on GitHub. Only the maintainers can read that. Do not open an issue for it.
+
+Say which version you have (`littmann --version`), what somebody could do with the problem, and how to see it. A small file or a few commands help more than a long text. Without an account on GitHub, write to security@littmann.dev.
+
+You get an answer within a week. When it is a security problem, the fix and an advisory come out together, with credit to you if you like. When it is none, you learn why. Please keep the details to yourself until the fix is out, or for 90 days.
+
+Fixes go into the newest version. Older versions get none, and the app offers the newest one by itself if its user allowed that.
+
+## What counts
+
+Littmann opens files that strangers may have made, takes files out of Xcode projects, and can replace itself with a newer version. So these are security problems:
+
+- **Input.** An `.ipa`, an asset catalog, a linker map, a project, a source file or a snapshot that makes the program crash, read outside of its memory, run a command, or work without end. The program itself starts nothing but Apple's `assetutil`. The scripts of the [skill](skills/littmann/scripts) also start `git` and `xcodebuild`, and `prove.py` builds the project that it is given, which runs that project's own build scripts. Its macros and plug-ins run as well, and Xcode asks about none of them, so `prove.py` is only for code that you trust.
+- **Changes.** Anything that makes the app delete or change a file which its user did not choose, or a file outside of the project, or that leaves no way back.
+- **Updates.** Anything that lets another program take the place of the app. It takes only what has the same signature as the copy that is running and is notarized by Apple.
+- **The network.** Any connection of `littmann`, and any connection of the app that its user did not allow.
+- **Jobs.** Anything in the [jobs for GitHub](skills/littmann/assets) that lets a pull request, or a script of a build, reach a secret or write to the repository.
+
+Something in use that Littmann calls unused is a serious bug, but not a security problem. Please [open an issue](https://github.com/nguyen-ta-cuong/littmann/issues/new?template=wrongly-unused.yml) for it.
+
+## How it is protected
+
+- The engine has no access to files or the network. It is written in Blood, whose compiler refuses a package every capability that its manifest does not list. [Architecture](docs/architecture.md) says more.
+- Every parser has fuzz tests. CI runs eight cases of each for every change, and once a week each one searches for three minutes. [Testing](docs/testing.md#fuzzing) says how to run them for longer.
+- [The Mac app](docs/mac-app.md) describes what is checked before a new version is installed, and every step of taking files and code out of a project.

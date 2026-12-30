@@ -1,0 +1,1398 @@
+/// Swift packages: what a `Package.swift` in the project builds, and
+/// the pins of `Package.resolved`. A manifest is a program. It is read for the declarations
+/// nearly every manifest is made of, with what its constants were set to. What it computes beyond
+/// that is nothing that anybody knows here, and never nothing at all.
+namespace parsers.swiftpm
+
+/// The longest manifest and lock file worth reading.
+priv const MAX_BYTES: u64 = 16_777_216
+
+/// How deep calls and lists may nest. Those in the manifests of 45 public projects go down to 7.
+priv const MAX_DEPTH: u64 = 12
+
+/// How many names all targets and products of a manifest can have in their lists. Thousands of them can take the same list of thousands from a constant, and whatever a constant
+/// has behind this counts as computed.
+priv const MAX_LISTED: u64 = 1_000_000
+
+/// How long a text can be that a constant has or that is put together, and how many constants and parts are looked at for one.
+priv const LONGEST_TEXT: u64 = 4_096
+priv const MOST_PARTS: u64 = 64
+
+/// A value written in a manifest.
+@derive(Eq)
+priv enum Value {
+    Text { text: str },
+    /// A text with something in it that the manifest works out, the way it stands there: `Sources/\(name)`.
+    Pasted { text: str },
+    /// The name of a constant, or a member such as `.dynamic`, with all that stands in front of it: `home`, `.Prefixed.core`, `Support.targets`.
+    Name { text: str },
+    List { items: Vec<Value> },
+    /// Values that are added together: `shared + [.define("SHOP")]`.
+    Sum { parts: Vec<Value> },
+    Call { name: str, args: Vec<Arg> },
+    /// Anything that would have to be computed.
+    Other,
+}
+
+/// One argument of a call. Its label is empty when it has none.
+@derive(Eq)
+priv struct Arg {
+    label: str,
+    value: Value,
+}
+
+/// A manifest being read, one token ahead.
+priv struct Reader {
+    src: str,
+    l: parsers.lexer.Lexer,
+    t: parsers.lexer.Token,
+    /// The next `{` is no part of a value. It begins what is done under a condition: `if let name = other {`.
+    in_condition: bool = false,
+    /// It went past something that makes a target, where nobody here follows it: `names.map { .target(name: $0) }`.
+    hides_target: bool = false,
+}
+
+priv fn advance(mut r: Reader) { r.t = r.l.next() }
+
+priv fn word(r: Reader) -> str { if r.t.kind == .Word { r.src[r.t.from..r.t.to].clone() } else { "" } }
+
+/// Whether the current token closes a bracket, or stands between two values.
+priv fn is_between(r: Reader) -> bool { r.t.mark is ',' | ')' | ']' | '}' }
+
+/// Whether the current token ends a value: a comma, a closing bracket, or the start of a line that does not go on with it, the way `.map` and `+` do.
+priv fn at_end(r: Reader) -> bool { r.t.kind == .End || is_between(r) || r.in_condition && r.t.mark == '{' || r.t.fresh && !(r.t.mark is '.' | '+' | '?' | ':' | '&' | '|' | '=' | '<' | '>' | '*') }
+
+/// What makes a target that has code in it.
+priv const MAKES_CODE: [str; 4] = ["target", "executableTarget", "testTarget", "macro"]
+
+/// Goes past the current token, or past a bracket with all that is in it.
+priv fn skip_one(mut r: Reader) {
+    let open: u64 = 0
+    while r.t.kind != .End {
+        if r.t.mark is '(' | '[' | '{' { open += 1 }
+        if r.t.mark is ')' | ']' | '}' { open = std.u64.saturating_sub(open, 1) }
+        let is_maker: bool = MAKES_CODE[..].any({ w => w == word(r) })
+        advance(mut r)
+        r.hides_target = r.hides_target || is_maker && r.t.mark == '('
+        if open == 0 { return }
+    }
+}
+
+/// Skips to the end of the value the reader is in.
+priv fn skip_value(mut r: Reader) {
+    while r.t.kind != .End && !is_between(r) {
+        skip_one(mut r)
+        if at_end(r) { return }
+    }
+}
+
+/// Reads one value and stops at the `,` or bracket after it.
+priv fn read_value(mut r: Reader, depth: u64) -> Value {
+    if depth > MAX_DEPTH {
+        skip_value(mut r)
+        return .Other
+    }
+    let from = r.t.from
+    let value = read_part(mut r, depth)
+    // Whatever stands here, reading it moves on.
+    if r.t.from == from && !is_between(r) { advance(mut r) }
+    if r.t.mark == '+' {
+        let parts: Vec<Value> = [value]
+        while r.t.mark == '+' {
+            advance(mut r)
+            parts.push(read_part(mut r, depth))
+        }
+        value = .Sum { parts }
+    }
+    if at_end(r) { return value }
+    // `[...] as [Target]` is what it was.
+    let is_same: bool = word(r) == "as"
+    skip_value(mut r)
+    if is_same { value } else { computed(value) }
+}
+
+/// What is known of `value` once something was done to it: nothing but the calls in there, `[.target(name: "Kit", path: "Kit")].filter { ... }`.
+priv fn computed(value: Value) -> Value {
+    let calls: Vec<Value> = match value { .Call { .. } => [value.clone()], .List { items } => [i.clone() for i in items if i is .Call { .. }], .Sum { parts } => [computed(p) for p in parts], _ => [] }
+    if calls.is_empty() { .Other } else { .Sum { parts: [.List { items: calls }, .Other] } }
+}
+
+/// Reads a string, a list, a call or a name, and what is done to it right there: nobody here knows what comes of `names.map { ... }`.
+priv fn read_part(mut r: Reader, depth: u64) -> Value {
+    let value = read_one(mut r, depth)
+    let is_changed: bool = false
+    while !at_end(r) && r.t.mark is '.' | '(' | '[' | '{' | '!' {
+        is_changed = true
+        let is_name: bool = r.t.mark == '.'
+        skip_one(mut r)
+        if is_name && r.t.kind == .Word { advance(mut r) }
+    }
+    if is_changed { computed(value) } else { value }
+}
+
+priv fn read_one(mut r: Reader, depth: u64) -> Value {
+    if r.t.kind == .Text {
+        let said = r.src[r.t.from..r.t.to].clone()
+        let value: Value = if r.t.computed { .Pasted { text: said } } else { .Text { text: said } }
+        advance(mut r)
+        return value
+    }
+    if r.t.mark == '[' {
+        advance(mut r)
+        return .List { items: read_items(mut r, depth) }
+    }
+    if r.t.mark == '(' {
+        advance(mut r)
+        let all = read_args(mut r, depth)
+        // `(a)` is `a`, and `("Kit", [])` are two in one.
+        return if all.len() == 1 && all[0].label.is_empty() { all[0].value.clone() } else { computed(.List { items: [a.value.clone() for a in all] }) }
+    }
+    if r.t.mark == '{' {
+        skip_one(mut r)
+        return .Other
+    }
+    let is_member: bool = r.t.mark == '.'
+    if is_member { advance(mut r) }
+    let name = word(r)
+    if name.is_empty() { return .Other }
+    let whole = if is_member { ".$name" } else { name.clone() }
+    advance(mut r)
+    while r.t.mark == '.' {
+        advance(mut r)
+        name = word(r)
+        whole = "$whole.$name"
+        advance(mut r)
+    }
+    if r.t.mark != '(' || r.t.fresh { return .Name { text: whole } }
+    advance(mut r)
+    .Call { name, args: read_args(mut r, depth) }
+}
+
+/// Reads values up to the `]` that ends them, and passes it.
+priv fn read_items(mut r: Reader, depth: u64) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let was = r.in_condition
+    r.in_condition = false
+    while r.t.kind != .End && r.t.mark != ']' {
+        out.push(read_value(mut r, depth + 1))
+        if r.t.mark is ',' | ')' | '}' { advance(mut r) }
+    }
+    advance(mut r)
+    r.in_condition = was
+    out
+}
+
+/// Reads arguments up to the `)` that ends them, and passes it.
+priv fn read_args(mut r: Reader, depth: u64) -> Vec<Arg> {
+    let out: Vec<Arg> = []
+    let was = r.in_condition
+    r.in_condition = false
+    while r.t.kind != .End && r.t.mark != ')' {
+        let label = word(r)
+        let ahead = r.l
+        if !label.is_empty() && ahead.next().mark == ':' {
+            advance(mut r)
+            advance(mut r)
+        } else {
+            label = ""
+        }
+        out.push(Arg { label, value: read_value(mut r, depth + 1) })
+        if r.t.mark is ',' | ']' | '}' { advance(mut r) }
+    }
+    advance(mut r)
+    r.in_condition = was
+    out
+}
+
+/// What a constant of a manifest was set to. It is open when it was set to several things, or when something is added to it later.
+priv struct Constant { value: Value, is_open: bool = false }
+
+/// The constants of a manifest by their names, with the type in front that one is a member of: `String.Prefixed.core`.
+priv struct Constants { all: Map<str, Constant> = Map.new() }
+
+/// The last word of `name`: `macOS` of `.macOS`, and of `Platform.macOS`.
+priv fn last_word(name: str) -> str { name[(if (try name.rfind(".")).ok() is .Some(at) { at + 1 } else { 0 })..].clone() }
+
+/// The name by which a constant is kept that stands as `text` in the place of a `kind`: `String.core` for `.core`, and `home` for that.
+priv fn key_of(text: str, kind: str) -> str { if text.starts_with(".") { "$kind$text" } else { (std.text.strip_prefix(text, "PackageDescription.") ?? text).clone() } }
+
+/// The text that `v` is: by itself, in a constant, or put together of some. `.None` when nobody here knows it.
+priv fn text_in(k: Constants, v: Value) -> Option<str> {
+    let left = MOST_PARTS
+    text_within(k, v, mut left)
+}
+
+priv fn text_within(k: Constants, v: Value, mut left: u64) -> Option<str> {
+    if left == 0 { return .None }
+    left -= 1
+    match v {
+        .Text { text } => .Some(text.clone()),
+        .Name { text } => if k.all.get_view_str(key_of(text, "String")) is .Some(c) && !c.is_open { text_within(k, c.value, mut left) } else { .None },
+        .Sum { parts } => {
+            let out = ""
+            for p in parts {
+                let .Some(text) = text_within(k, p, mut left) else { return .None }
+                out.push(text)
+                if out.len() > LONGEST_TEXT { return .None }
+            }
+            .Some(out)
+        },
+        // `\(home)Tests`, and nothing that is done to a constant.
+        .Pasted { text } => {
+            let (out, at): (str, u64) = ("", 0)
+            while (try text.find_from("\\(", at)).ok() is .Some(i) {
+                let end = (try text.find_from(")", i)).ok() ?? (return .None)
+                let .Some(inner) = text_within(k, .Name { text: text[i + 2..end].clone() }, mut left) else { return .None }
+                out.push(text[at..i])
+                out.push(inner)
+                if out.len() > LONGEST_TEXT { return .None }
+                at = end + 1
+            }
+            out.push(text[at..])
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+/// What `args` have for `label`.
+priv fn value_of(args: [Arg], label: str) -> Option<view Value> {
+    for a in args { if a.label == label { return .Some(a.value) } }
+    .None
+}
+
+/// The text that `args` have for `label`, or nothing.
+priv fn text_of(k: Constants, args: [Arg], label: str) -> str { if value_of(args, label) is .Some(v) { text_in(k, v) ?? "" } else { "" } }
+
+/// Hands all that is in the list `v` to `take`, one after the other, with what a constant was set to in place of it. What has to be a `kind` there, `String`, can be a member of that. In
+/// place of what nobody can work out here is `.Other`. `left`: see [[MAX_LISTED]].
+priv fn for_items(k: Constants, v: Value, kind: str, mut left: u64, take: Value -> ()) { for_items_in(k, v, kind, 0, mut left, take) }
+
+priv fn for_items_in(k: Constants, v: Value, kind: str, deep: u64, mut left: u64, take: Value -> ()) {
+    if left == 0 || deep > MAX_DEPTH { return take(.Other) }
+    left -= 1
+    match v {
+        .List { items } => for i in items {
+            if left == 0 { return take(.Other) }
+            left -= 1
+            if i is .Name { text } && k.all.get_view_str(key_of(text, kind)) is .Some(c) {
+                if c.is_open { take(.Other) } else { take(c.value) }
+            } else { take(i) }
+        },
+        .Sum { parts } => for p in parts { for_items_in(k, p, kind, deep + 1, mut left, take) },
+        .Name { text } => if k.all.get_view_str(key_of(text, kind)) is .Some(c) {
+            for_items_in(k, c.value, kind, deep + 1, mut left, take)
+            if c.is_open { take(.Other) }
+        } else { take(.Other) },
+        _ => take(.Other),
+    }
+}
+
+/// The texts in the list `v`, and whether that is all of it.
+priv fn texts_in(k: Constants, v: Value, mut left: u64) -> (Vec<str>, bool) {
+    let (out, is_all): (Vec<str>, bool) = ([], true)
+    for_items(k, v, "String", mut left) { i => if text_in(k, i) is .Some(text) { out.push(text) } else { is_all = false } }
+    (out, is_all)
+}
+
+/// What a manifest declares, before its targets have places.
+priv struct Manifest {
+    path: str,
+    folder: str,
+    name: str = "",
+    targets: Vec<Declared> = [],
+    /// What a manifest for other compilers says about a target of the same name, with the index of that among `targets`.
+    others: Vec<(u64, Declared)> = [],
+    products: Vec<(str, Vec<str>)> = [],
+    /// The packages in other folders that it uses, by name and path. The name can be empty.
+    locals: Vec<(str, str)> = [],
+    /// The names of those from elsewhere, or nothing for one whose place is computed.
+    remotes: Vec<str> = [],
+    /// It computes some of its products.
+    vague: bool = false,
+    /// It makes targets with names that nobody here knows.
+    hides_targets: bool = false,
+    /// It has an `#if`, so that not every build has all that it says.
+    is_split: bool = false,
+    /// How many more things are looked at in its lists: see [[MAX_LISTED]].
+    left: u64 = MAX_LISTED,
+    /// It says it is for the Mac or Apple TV as well.
+    other_platforms: bool = false,
+    /// The systems that it says it is for, with nothing for iOS.
+    systems: Vec<str> = [],
+    /// The targets that it makes programs of, and those that become an app for iOS in Swift Playgrounds, each with what that is called.
+    programs: Vec<str> = [],
+    apps: Vec<(str, parsers.build.Calling)> = [],
+    /// Plug-ins that it gives to its targets once these are declared, in a loop: `target.plugins = [.plugin(name: "Routes")]`. And whether it does the same with their settings for Swift or for
+    /// C, and with what they are built on.
+    late_plugins: Vec<str> = [],
+    late_swift: bool = false,
+    late_c: bool = false,
+    late_wants: bool = false,
+    /// All flags that it says anywhere, and whether it puts one together, so that no word in it says which one that is: `.define("USE_\($0)")`.
+    flags: Vec<str> = [],
+    pastes_flags: bool = false,
+    /// What it offers as a trait, which is a flag as well. Whoever uses the package can switch it on. And whether nobody here knows all of these.
+    traits: Vec<str> = [],
+    hides_traits: bool = false,
+    /// The version of Swift that it is written in, by that of its tools, or 0 when it says something else about that. And the version of these tools, 50900 for 5.9.
+    swift: u64 = 0,
+    tools: u64 = 0,
+}
+
+/// For which builds something is that a manifest says, by its `.when(platforms: [.macOS], configuration: .debug)`.
+@derive(Eq)
+priv struct When {
+    /// The systems, with nothing for iOS, and the configuration. Without any, it is for all.
+    systems: Vec<str> = [],
+    config: str = "",
+    /// Some of these builds have it and some do not: a trait switches it on, or the manifest works it out.
+    is_open: bool = false,
+}
+
+priv fn When.is_always(w: When) -> bool { w == When {} }
+
+/// What a setting of a target says to a compiler: `.define("SHOP", .when(platforms: [.iOS]))`, or `.unsafeFlags(["-DSHOP"])`.
+@derive(Eq)
+priv struct Told {
+    words: Vec<str>,
+    /// Each word is a flag, without a `-D` in front of it.
+    plain: bool,
+    language: parsers.lexer.Language,
+    when: When = When {},
+}
+
+/// Something that a target is built on: a target or a product by its name, and the package that this is from.
+@derive(Eq)
+priv struct Want { name: str, package: str = "", when: When = When {} }
+
+/// One target as it is declared.
+priv struct Declared {
+    kind: str,
+    name: str,
+    /// Its folder in that of the package, `.` for all of that, or nothing when it does not say one.
+    path: str = "",
+    wants: Vec<Want> = [],
+    /// Files and folders in its own, each with what is done with it: `copy`, `process`.
+    resources: Vec<(str, str)> = [],
+    exclude: Vec<str> = [],
+    /// The part of its folder that it takes sources from, or nothing for all of it.
+    sources: Vec<str> = [],
+    /// The part with the headers of its module.
+    headers: str = "include",
+    /// Where a library without its code comes from, when that is a server.
+    url: str = "",
+    /// Plugins that run while it is built.
+    plugins: Vec<str> = [],
+    /// What it is linked with by its settings, as flags for the linker, and what only for some systems, each with these.
+    flags: Vec<str> = [],
+    flags_for: Vec<(str, Vec<str>)> = [],
+    /// What its settings say to a compiler, and the version of Swift that it says itself, or 0.
+    told: Vec<Told> = [],
+    swift: u64 = 0,
+    /// Nobody here knows all of its settings for Swift, or for C, or all that it is built on.
+    hides_swift: bool = false,
+    hides_c: bool = false,
+    hides_wants: bool = false,
+    /// And those that nobody knows can be any flag, for Swift or for C.
+    open_in_swift: bool = false,
+    open_in_c: bool = false,
+    /// It stands in the list of the package, so that every build has it, and the manifest says where it is, if anything.
+    is_sure: bool = false,
+}
+
+/// The path that a manifest says as `text`, for whatever lies in the folder of a target: `Core` for `./Core/`, and a dot for the folder itself, which can be said with nothing.
+priv fn plain_path(text: str) -> str { std.path.normalize(std.text.trim_matches(text, "/")) }
+
+/// The paths in the list that `args` have for `label`, and whether these are all of them.
+priv fn paths_of(k: Constants, args: [Arg], label: str, mut left: u64) -> (Vec<str>, bool) {
+    let .Some(v) = value_of(args, label) else { return ([], true) }
+    let (all, is_all) = texts_in(k, v, mut left)
+    ([plain_path(x) for x in all], is_all)
+}
+
+/// Whether a call of `name` makes a target.
+priv fn is_target(name: str) -> bool { MAKES_CODE[..].any({ w => w == name }) || name is "binaryTarget" | "systemLibrary" | "plugin" }
+
+/// Notes what a call declares. A call that declares nothing may hold others that do.
+priv fn absorb(mut m: Manifest, k: Constants, name: str, args: [Arg]) {
+    match name {
+        // `.target(name:)` with nothing else may only refer to a target.
+        n if is_target(n) => if args.len() > 1 || text_of(k, args, "name").is_empty() { push_target(mut m, k, name, args) },
+        "library" | "executable" => {
+            let declared = text_of(k, args, "name")
+            if declared.is_empty() {
+                m.vague = m.vague || value_of(args, "name").is_some()
+                return
+            }
+            let targets: Vec<str> = if value_of(args, "targets") is .Some(v) { texts_in(k, v, mut m.left).0 } else { [] }
+            m.vague = m.vague || m.left == 0
+            if name == "executable" { m.programs.append_cloned(targets) }
+            m.products.push((declared, targets))
+        },
+        "iOSApplication" => if value_of(args, "targets") is .Some(v) { for t in texts_in(k, v, mut m.left).0 { m.apps.push((t.clone(), parsers.build.Calling { id: text_of(k, args, "bundleIdentifier"), file: "${text_of(k, args, "name")}.app" })) } },
+        "package" => {
+            let place = text_of(k, args, "path")
+            if place.is_empty() { m.remotes.push(plain(identity_of(text_of(k, args, "url")))) } else { m.locals.push((text_of(k, args, "name"), place)) }
+        },
+        "iOS" | "watchOS" | "macOS" | "macCatalyst" | "tvOS" | "visionOS" => {
+            m.other_platforms = m.other_platforms || !(name is "iOS" | "watchOS")
+            m.systems.push(system_of(name))
+        },
+        _ => for a in args {
+            if name == "Package" && a.label == "name" { m.name = text_in(k, a.value) ?? "" } else if name == "Package" && a.label == "targets" { absorb_targets(mut m, k, a.value) } else { absorb_value(mut m, k, a.value) }
+            if name == "Package" && a.label == "products" {
+                let is_all: bool = true
+                for_items(k, a.value, "Product", mut m.left) { i => if !(i is .Call { args: inner, .. } && !text_of(k, inner, "name").is_empty()) { is_all = false } }
+                m.vague = m.vague || !is_all
+            }
+            if name == "Package" && a.label == "traits" { take_traits(mut m, k, a.value) }
+        },
+    }
+}
+
+/// Notes the target that a call of `kind` makes.
+priv fn push_target(mut m: Manifest, k: Constants, kind: str, args: [Arg]) {
+    let .Some(said) = value_of(args, "name") else { return }
+    let name = text_in(k, said) ?? ""
+    if name.is_empty() {
+        m.hides_targets = m.hides_targets || MAKES_CODE[..].any({ w => w == kind })
+        return
+    }
+    let t = declare(k, kind, name, args, mut m.left)
+    m.vague = m.vague || m.left == 0
+    // A library without its code whose place the manifest works out can be anywhere, and nothing says that it is here.
+    if kind != "binaryTarget" || !t.path.is_empty() || !t.url.is_empty() { m.targets.push(t) }
+}
+
+/// Notes what the list `v` offers as traits: `"Fancy"`, or `.trait(name: "Fancy", description: "...")`.
+priv fn take_traits(mut m: Manifest, k: Constants, v: Value) {
+    let (out, is_all): (Vec<str>, bool) = ([], true)
+    for_items(k, v, "Trait", mut m.left) { i => {
+        // `.default(enabledTraits: ["Fancy"])` only says which of them are on.
+        if i is .Call { name, .. } && name == "default" { return }
+        let found = if i is .Call { args, .. } { text_of(k, args, "name") } else { text_in(k, i) ?? "" }
+        if found.is_empty() { is_all = false } else { out.push(found) }
+    } }
+    m.traits.append_move(out)
+    m.hides_traits = m.hides_traits || !is_all
+}
+
+priv fn absorb_value(mut m: Manifest, k: Constants, v: Value) {
+    match v {
+        .Call { name, args } => absorb(mut m, k, name, args),
+        .List { items: all } | .Sum { parts: all } => for i in all { absorb_value(mut m, k, i) },
+        _ => {},
+    }
+}
+
+/// Notes the targets of a package. In that list a name is all that one needs: SwiftPM finds its files by it. All others that a constant has are known from there.
+priv fn absorb_targets(mut m: Manifest, k: Constants, v: Value) {
+    match v {
+        .List { items } => for i in items {
+            let n = m.targets.len()
+            if i is .Call { name, args } && is_target(name) && args.len() == 1 { push_target(mut m, k, name, args) } else if i is .Name { .. } { absorb_named(mut m, k, .List { items: [i.clone()] }) } else { absorb_value(mut m, k, i) }
+            // `path: root + "/Styles"` is a place that nobody here works out.
+            if i is .Call { name, args } && is_target(name) && m.targets.len() == n + 1 { m.targets[n].is_sure = !m.is_split && (!args.view_of().any({ a => a.label == "path" }) || !m.targets[n].path.is_empty()) }
+        },
+        .Sum { parts } => for p in parts { absorb_targets(mut m, k, p) },
+        .Name { .. } => absorb_named(mut m, k, v),
+        _ => absorb_value(mut m, k, v),
+    }
+}
+
+/// The same for those that the constants in `v` have with nothing but a name.
+priv fn absorb_named(mut m: Manifest, k: Constants, v: Value) {
+    let found: Vec<(str, str)> = []
+    for_items(k, v, "Target", mut m.left) { i => if i is .Call { name, args } && is_target(name) && name != "binaryTarget" && args.len() == 1 && !text_of(k, args, "name").is_empty() { found.push((name.clone(), text_of(k, args, "name"))) } }
+    for (kind, name) in found { m.targets.push(Declared { kind: kind.clone(), name: name.clone() }) }
+}
+
+priv fn declare(k: Constants, kind: str, name: str, args: [Arg], mut left: u64) -> Declared {
+    let out = Declared { kind: kind.clone(), name: name.clone(), exclude: paths_of(k, args, "exclude", mut left).0, url: text_of(k, args, "url") }
+    // Without a part of these, more of its folder can be code of it.
+    let (sources, is_all) = paths_of(k, args, "sources", mut left)
+    if is_all { out.sources = sources }
+    for a in args { match a.label {
+        "path" => if text_in(k, a.value) is .Some(text) { out.path = plain_path(text) },
+        // One that nobody can work out is somewhere in its folder.
+        "publicHeadersPath" => out.headers = plain_path(text_in(k, a.value) ?? "."),
+        "plugins" => out.plugins = plugins_of(k, a.value, mut left),
+        "linkerSettings" => for_items(k, a.value, "LinkerSetting", mut left) { i => if i is .Call { name: how, args: inner } && inner.len() > 0 {
+            // `.linkedFramework("Vendor")`, `.linkedLibrary("vendor")`, `.unsafeFlags(["-force_load", "Libs/libvendor.a"])`
+            let first = text_in(k, inner[0].value) ?? ""
+            let found: Vec<str> = []
+            match how {
+                "linkedFramework" => if !first.is_empty() { found.append_move(["-framework", first]) },
+                "linkedLibrary" => if !first.is_empty() { found.push("-l$first") },
+                "unsafeFlags" => if inner[0].value is .List { items: all } { for x in all { if text_in(k, x) is .Some(flag) { found.push(flag) } } },
+                _ => {},
+            }
+            let when = condition_of(k, inner)
+            if when.systems.is_empty() { out.flags.append_move(found) } else if !found.is_empty() { out.flags_for.push((std.text.join(found, " "), when.systems)) }
+        } },
+        "swiftSettings" => out.hides_swift = !take_settings(k, a.value, "SwiftSetting", .Swift, mut left, mut out),
+        "cSettings" => out.hides_c = !take_settings(k, a.value, "CSetting", .C, mut left, mut out) || out.hides_c,
+        "cxxSettings" => out.hides_c = !take_settings(k, a.value, "CXXSetting", .C, mut left, mut out) || out.hides_c,
+        "dependencies" => for_items(k, a.value, "Target.Dependency", mut left) { i => {
+            let want = match i { .Call { args: inner, .. } => Want { name: text_of(k, inner, "name"), package: text_of(k, inner, "package"), when: if value_of(inner, "condition") is .Some(c) { when_in(k, c) } else { When {} } }, _ => Want { name: text_in(k, i) ?? "" } }
+            if want.name.is_empty() { out.hides_wants = true } else { out.wants.push(want) }
+        } },
+        "resources" => for_items(k, a.value, "Resource", mut left) { i => if i is .Call { name: how, args: inner } && inner.len() > 0 && text_in(k, inner[0].value) is .Some(text) { out.resources.push((how.clone(), plain_path(text))) } },
+        _ => {},
+    } }
+    out
+}
+
+/// What SwiftPM has for a setting that says nothing about flags.
+priv const NO_FLAGS: [str; 9] = ["headerSearchPath", "enableUpcomingFeature", "enableExperimentalFeature", "interoperabilityMode", "treatAllWarnings", "treatWarning", "enableWarning", "disableWarning", "defaultIsolation"]
+
+/// Takes the settings in the list `v` into `out`, and answers whether these are all: a function of the manifest can make some as well.
+priv fn take_settings(k: Constants, v: Value, kind: str, language: parsers.lexer.Language, mut left: u64, mut out: Declared) -> bool {
+    let is_all: bool = true
+    for_items(k, v, kind, mut left) { i => if !(i is .Call { name, args } && take_setting(k, name, args, language, mut out)) { is_all = false } }
+    is_all
+}
+
+/// The same for the one that the call of `how` makes: `.define("SHOP")`, `.define("LIMIT", to: "3")`, `.unsafeFlags(["-DSHOP"])`, each with a condition behind that.
+priv fn take_setting(k: Constants, how: str, args: [Arg], language: parsers.lexer.Language, mut out: Declared) -> bool {
+    if args.is_empty() { return how == "strictMemorySafety" }
+    let when = condition_of(k, args)
+    match how {
+        "swiftLanguageMode" | "swiftLanguageVersion" => out.swift = version_said(args[0].value),
+        "define" => {
+            let .Some(name) = text_in(k, args[0].value) else { return false }
+            let to = text_of(k, args, "to")
+            out.told.push(Told { words: [if to.is_empty() { name } else { "$name=$to" }], plain: true, language, when })
+        },
+        "unsafeFlags" => {
+            let (words, is_all): (Vec<str>, bool) = ([], true)
+            let left = MOST_PARTS
+            // `-I\(folder)` is no flag that anybody can ask for.
+            for_items(k, args[0].value, "String", mut left) { i => if text_in(k, i) is .Some(word) { words.push(word) } else if !(i is .Pasted { text } && text.starts_with("-") && !text.starts_with("-D")) { is_all = false } }
+            out.told.push(Told { words, plain: false, language, when })
+            return is_all
+        },
+        _ => return NO_FLAGS[..].any({ w => w == how }),
+    }
+    true
+}
+
+/// The condition of a setting with the arguments `args`, which stands behind what it sets: `.linkedLibrary("ssl", .when(platforms: [.linux]))`.
+priv fn condition_of(k: Constants, args: [Arg]) -> When {
+    let out = When {}
+    for a in args[1..] { if a.label.is_empty() { out = when_in(k, a.value) } }
+    out
+}
+
+/// How a condition calls the system that a manifest calls `name`: with nothing for iOS.
+priv fn system_of(name: str) -> str { if name == "iOS" { "" } else { name.clone() } }
+
+/// For which builds something is that has the condition `v`: `.when(platforms: [.macOS], configuration: .debug)`, by itself or in a constant.
+priv fn when_in(k: Constants, v: Value) -> When {
+    let out = When {}
+    match v {
+        .Call { name, args } => {
+            if name != "when" { return When { is_open: true } }
+            for a in args { match a.label {
+                "platforms" => {
+                    let left = LONGEST_TEXT
+                    for_items(k, a.value, "Platform", mut left) { i => match i {
+                        .Name { text } if text.starts_with(".") || text.starts_with("Platform.") => out.systems.push(system_of(last_word(text))),
+                        // `.custom("haiku")` is no system of Apple.
+                        .Call { .. } => out.systems.push("another"),
+                        _ => out.is_open = true,
+                    } }
+                },
+                "configuration" => if a.value is .Name { text } && last_word(text) is "debug" | "release" { out.config = last_word(text) } else { out.is_open = true },
+                _ => out.is_open = true,
+            } }
+            // One of those that nobody knows can be any.
+            if out.is_open { out.systems.clear() }
+        },
+        .Name { text } => {
+            for kind in ["BuildSettingCondition", "TargetDependencyCondition"] { if k.all.get_view_str(key_of(text, kind)) is .Some(c) && !c.is_open && c.value is .Call { .. } { return when_in(k, c.value) } }
+            out.is_open = true
+        },
+        _ => out.is_open = true,
+    }
+    out
+}
+
+/// The version of Swift that `v` names, 50000 for `.v5` and 60000 for `.version("6")`, or 0.
+priv fn version_said(v: Value) -> u64 {
+    let text = match v { .Name { text } => last_word(text), .Text { text } => text.clone(), .Call { args, .. } => if args.len() > 0 && args[0].value is .Text { text } { text.clone() } else { "" }, _ => "" }
+    // `v5`, `v4_2`, `6.1`
+    let parts = std.text.trim_matches(text, "v").replace("_", ".").split(".")
+    let (first, second) = ((try std.num.parse_u64(parts.get_cloned(0) ?? "")).ok() ?? 0, (try std.num.parse_u64(parts.get_cloned(1) ?? "")).ok() ?? 0)
+    std.num.min(first, 99) * 10_000 + std.num.min(second, 99) * 100
+}
+
+/// The plug-ins that `v` has for a target: `.plugin(name: "Maker")`, or `"Maker"` for one of the same package. One that the manifest works out,
+/// or has a name for, is one all the same.
+priv fn plugins_of(k: Constants, v: Value, mut left: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for_items(k, v, "Target.PluginUsage", mut left) { i => out.push(match i {
+        .Call { name, args } => if text_of(k, args, "name").is_empty() { name.clone() } else { text_of(k, args, "name") },
+        .Name { text } => last_word(text),
+        _ => text_in(k, i) ?? WORKED_OUT.clone(),
+    }) }
+    // What it is called says something about it all the same: `plugins: lintPlugins`.
+    if v is .Name { text } && out == [WORKED_OUT] { [last_word(text)] } else { out }
+}
+
+/// In place of the name of a plug-in that the manifest works out.
+priv const WORKED_OUT: str = "one that the manifest works out"
+
+/// Where stands first in `src` the text `text`, in a line that is no comment.
+priv fn first_in_code(src: str, text: str) -> Option<u64> {
+    let at: u64 = 0
+    while (try src.find_from(text, at)).ok() is .Some(i) {
+        let bytes: [u8] = src
+        if !std.bytes.trim_ascii(bytes[parsers.outline.line_start(bytes, i)..i]).starts_with(b"//") { return .Some(i) }
+        at = i + text.len()
+    }
+    .None
+}
+
+/// The version at the beginning of `text`, 50900 for `5.9`, and for `5.9.swift`.
+priv fn tools_in(text: str) -> u64 {
+    let (out, i): (u64, u64) = (0, 0)
+    for _ in 0..3 {
+        let n: u64 = 0
+        while i < text.len() && std.text.is_ascii_digit(text.byte(i)) {
+            n = std.num.min(n * 10 + (text.byte(i) - '0').to_u64(), 99)
+            i += 1
+        }
+        out = out * 100 + n
+        if i + 1 < text.len() && text.byte(i) == '.' && std.text.is_ascii_digit(text.byte(i + 1)) { i += 1 }
+    }
+    out
+}
+
+/// What a manifest says, one statement after the other, before anybody knows what its constants are.
+priv struct Said {
+    constants: Map<str, Constant> = Map.new(),
+    /// In the order in which it stands there: what is called, and what each constant was set to, by its key and the number of that. Of a constant that is set twice, both can be meant.
+    all: Vec<Value> = [],
+    /// Plug-ins that targets get once they are declared.
+    plugins: Vec<Value> = [],
+    /// For each brace that is open, the type whose members stand in it, `String.Prefixed`, or nothing. And the one whose brace comes next.
+    around: Vec<str> = [],
+    next: str = "",
+    /// The words since the last brace, or since a loop began: `{ name, path in`.
+    words: Vec<str> = [],
+    /// What parameters, loops and values that a type stores are called: `name` is another one each time.
+    given: Set<str> = Set.new(),
+    /// Names of something that is changed after it was set: `settings.append(.define("SHOP"))`.
+    changed: Set<str> = Set.new(),
+}
+
+/// The names of settings, when something is added to those of targets that are declared already.
+priv fn is_settings(name: str) -> bool { name is "swiftSettings" | "cSettings" | "cxxSettings" }
+
+/// The type whose members stand in the brace that the reader is in, or nothing.
+priv fn Said.home(s: Said) -> str { s.around.get_cloned(std.u64.saturating_sub(s.around.len(), 1)) ?? "" }
+
+/// How many words are kept for a loop or a block that has not said yet that they are names.
+priv const MOST_WORDS: u64 = 4_096
+
+/// Reads the next statement of a manifest, or what of it comes first.
+priv fn read_statement(mut r: Reader, mut m: Manifest, mut s: Said) {
+    if r.t.mark is '{' | '}' {
+        if r.t.mark == '{' { s.around.push(std.mem.take(mut s.next)) } else if s.around.len() > 0 { s.around.truncate(s.around.len() - 1) }
+        s.words.clear()
+        r.in_condition = false
+        return advance(mut r)
+    }
+    let name = word(r)
+    // `#if os(Linux)`
+    let is_sign: bool = r.t.mark == '#'
+    advance(mut r)
+    if is_sign {
+        m.is_split = m.is_split || word(r) == "if"
+        return advance(mut r)
+    }
+    match name {
+        "" => {},
+        "let" | "var" => read_constant(mut r, mut s),
+        "func" | "init" => read_parameters(mut r, mut s),
+        "if" | "guard" | "while" | "switch" => r.in_condition = true,
+        "for" => s.words.clear(),
+        "in" => {
+            for w in s.words { let _ = s.given.insert(w.clone()) }
+            s.words.clear()
+        },
+        "extension" | "enum" | "struct" | "class" | "actor" => {
+            let kind = word(r)
+            advance(mut r)
+            while r.t.mark == '.' {
+                advance(mut r)
+                kind = "$kind.${word(r)}"
+                advance(mut r)
+            }
+            s.next = if s.home().is_empty() { key_of(kind, "") } else { "${s.home()}.$kind" }
+        },
+        "plugins" => {
+            // `target.plugins?.append(.plugin(name: "Routes"))`
+            let changes: bool = r.t.mark is '=' | '+' | '.' | '?' | '!'
+            while r.t.kind != .End && r.t.mark is '=' | '+' | '.' | '?' | '!' { advance(mut r) }
+            let adds: bool = word(r) is "append" | "insert"
+            if adds { advance(mut r) }
+            if changes && adds && r.t.mark == '(' {
+                advance(mut r)
+                for a in read_args(mut r, 0) { if a.label != "at" { s.plugins.push(if a.value is .List { .. } | .Sum { .. } { a.value.clone() } else { .List { items: [a.value.clone()] } }) } }
+            } else if changes {
+                let value = read_value(mut r, 0)
+                s.plugins.push(if value is .Call { name: how, .. } && how == "plugin" || value is .Text { .. } { .List { items: [value] } } else { value })
+            }
+        },
+        _ => read_call(name, mut r, mut m, mut s),
+    }
+}
+
+/// What changes a list that is there already.
+priv const CHANGES: [str; 8] = ["append", "insert", "remove", "removeAll", "removeFirst", "removeLast", "popLast", "replaceSubrange"]
+
+/// Reads what is done with `name`: it is called, or something is added to it, `settings.append(.define("SHOP"))`, `target.swiftSettings = [...]`.
+priv fn read_call(name: str, mut r: Reader, mut m: Manifest, mut s: Said) {
+    if s.words.len() == MOST_WORDS { s.words.clear() }
+    let is_added: bool = r.t.mark == '(' && CHANGES[..].any({ w => w == name })
+    if !is_added { s.words.push(name.clone()) }
+    let ahead = r.l
+    let next = ahead.next().mark
+    // The last of these words is what is changed, and the one before that what it belongs to.
+    if (is_added || r.t.mark == '=' && next != '=' || r.t.mark == '+' && next == '=') && s.words.len() > 0 {
+        let what = s.words[s.words.len() - 1].clone()
+        match what {
+            "swiftSettings" => m.late_swift = true,
+            "cSettings" | "cxxSettings" => m.late_c = true,
+            "dependencies" => m.late_wants = m.late_wants || !(s.words.len() > 1 && s.words[s.words.len() - 2] == "package"),
+            _ => {},
+        }
+        let _ = s.changed.insert(what)
+    }
+    if r.t.mark == '(' {
+        advance(mut r)
+        s.all.push(.Call { name: name.clone(), args: read_args(mut r, 0) })
+    }
+}
+
+/// Reads what is set behind a `let`: `let home = "Home"`, or, in a type, `static let home = "Home"`.
+priv fn read_constant(mut r: Reader, mut s: Said) {
+    let name = word(r)
+    // `let (name, path) = pair`
+    if r.t.mark == '(' { while r.t.kind != .End && r.t.mark != ')' {
+        if r.t.kind == .Word { let _ = s.given.insert(word(r)) }
+        advance(mut r)
+    } }
+    advance(mut r)
+    if name.is_empty() { return }
+    // Past the type, if there is one, to the value.
+    while r.t.kind != .End && !r.t.fresh && !(r.t.mark is '=' | '{') { advance(mut r) }
+    if r.t.mark != '=' {
+        // It is worked out, `var target: Target { ... }`, or whoever makes one of these says what it is.
+        if r.t.mark != '{' { let _ = s.given.insert(name) }
+        return
+    }
+    advance(mut r)
+    let value = read_value(mut r, 0)
+    if !(value is .Call { name: how, .. } && how == "Package") {
+        let key = if s.home().is_empty() { name } else { "${s.home()}.$name" }
+        let is_long: bool = value is .Text { text } | .Pasted { text } && text.len() > LONGEST_TEXT
+        let n = s.constants.ensure(key, Constant { value: value.clone(), is_open: is_long })
+        s.constants.with_value_mut(n) { mut c => c.is_open = c.is_open || c.value != value }
+    }
+    s.all.push(value)
+}
+
+/// Goes past the parameters of a function, and notes what they are called: `func feature(_ name: String) -> Target`.
+priv fn read_parameters(mut r: Reader, mut s: Said) {
+    while r.t.kind != .End && !(r.t.mark is '(' | '{' | '}') { advance(mut r) }
+    let (open, last): (u64, str) = (0, "")
+    while r.t.kind != .End && !(open == 0 && r.t.mark is '{' | '}') {
+        if r.t.mark is '(' | '[' { open += 1 } else if r.t.mark is ')' | ']' { open = std.u64.saturating_sub(open, 1) }
+        if r.t.mark == ':' && open == 1 && !last.is_empty() { let _ = s.given.insert(last.clone()) }
+        last = word(r)
+        advance(mut r)
+        if open == 0 { return }
+    }
+}
+
+/// All flags that the manifest `src` says anywhere, and whether nobody has to work one out: `.define("USE_\($0)")`.
+priv fn all_flags(k: Constants, src: str) -> (Vec<str>, bool) {
+    let (out, is_all): (Set<str>, bool) = (Set.new(), true)
+    let l = parsers.lexer.lexer(src, 0, .Swift)
+    let first = l.next()
+    let r = Reader { src: src.clone(), l, t: first }
+    // It stands behind a `-D` that is a text of its own.
+    let is_name: bool = false
+    while r.t.kind != .End {
+        if r.t.kind == .Text {
+            let said = r.src[r.t.from..r.t.to].clone()
+            let flag: str = if is_name { said.clone() } else { (std.text.strip_prefix(said, "-D") ?? "").clone() }
+            if !flag.is_empty() { if r.t.computed { is_all = false } else { let _ = out.insert(flag[0..flag.find("=") ?? flag.len()].clone()) } }
+            is_name = said == "-D"
+        }
+        let is_call: bool = word(r) == "define"
+        advance(mut r)
+        if is_call && r.t.mark == '(' {
+            advance(mut r)
+            if text_in(k, read_value(mut r, 0)) is .Some(name) { let _ = out.insert(name) } else { is_all = false }
+        }
+    }
+    (out.items_view().to_vec(), is_all)
+}
+
+/// Reads the declarations in a manifest.
+priv fn parse(src: str, path: str) -> Manifest {
+    let m = Manifest { path: path.clone(), folder: std.path.parent(path) ?? "" }
+    // `// swift-tools-version: 5.9`, unless it says more about that: `swiftLanguageModes: [.v5]`.
+    if (try src.find("swift-tools-version:")).ok() is .Some(at) {
+        let i = at + "swift-tools-version:".len()
+        while i < src.len() && src.byte(i) is ' ' | '\t' { i += 1 }
+        if i < src.len() && std.text.is_ascii_digit(src.byte(i)) { m.swift = (src.byte(i) - '0').to_u64() * 10_000 }
+        m.tools = tools_in(src[i..])
+    }
+    for key in ["swiftLanguageModes:", "swiftLanguageVersions:"] { if first_in_code(src, key) is .Some(at) {
+        // Of several, the newest that the compiler knows.
+        let i = at + key.len()
+        let newest: u64 = 0
+        while i < src.len() && src.byte(i) != ']' {
+            if std.text.is_ascii_digit(src.byte(i)) && src.byte(i - 1) is 'v' | '"' { newest = std.num.max(newest, (src.byte(i) - '0').to_u64() * 10_000 + (if i + 2 < src.len() && src.byte(i + 1) is '_' | '.' && std.text.is_ascii_digit(src.byte(i + 2)) { (src.byte(i + 2) - '0').to_u64() * 100 } else { 0 })) }
+            i += 1
+        }
+        m.swift = newest
+    } }
+    let l = parsers.lexer.lexer(src, 0, .Swift)
+    let first = l.next()
+    let r = Reader { src: src.clone(), l, t: first }
+    let s = Said {}
+    while r.t.kind != .End { read_statement(mut r, mut m, mut s) }
+    m.hides_targets = r.hides_target
+    // In a function, `name` is what that was given, and not the constant that is called the same.
+    for name in s.given.items_view() { let _ = s.constants.remove(name) }
+    for n in 0..s.constants.len() { if s.changed.contains(last_word(s.constants.keys_view()[n])) { s.constants.with_value_mut(n) { mut c => c.is_open = true } } }
+    let k = Constants { all: std.mem.take(mut s.constants) }
+    for v in s.all { absorb_value(mut m, k, v) }
+    for v in s.plugins { m.late_plugins.append_move(plugins_of(k, v, mut m.left)) }
+    let (flags, is_all) = all_flags(k, src)
+    m.pastes_flags = !is_all || flags.len() > MOST_FLAGS
+    if flags.len() <= MOST_FLAGS { m.flags = flags }
+    if m.traits.len() > MOST_FLAGS {
+        m.traits.clear()
+        m.hides_traits = true
+    }
+    let all = std.mem.take(mut m.targets)
+    for t in mut all { settle(mut t, m) }
+    m.targets = all
+    m
+}
+
+/// How many flags and traits of a manifest are told apart. With more of them, its code can have any.
+priv const MOST_FLAGS: u64 = 1_000
+
+/// Notes for the target `t` what its manifest says about all of them. Where nobody here knows a setting, that can be any flag which stands somewhere in there, and a trait is one that some have.
+priv fn settle(mut t: Declared, m: Manifest) {
+    if t.swift == 0 { t.swift = m.swift }
+    t.hides_wants = t.hides_wants || m.late_wants
+    for language in [parsers.lexer.Language.Swift, parsers.lexer.Language.C] {
+        let is_hidden: bool = if language == .Swift { t.hides_swift || m.late_swift } else { t.hides_c || m.late_c }
+        let words = m.traits.clone()
+        if is_hidden { words.append_cloned(m.flags) }
+        if !words.is_empty() { t.told.push(Told { words, plain: true, language, when: When { is_open: true } }) }
+        let is_open: bool = m.hides_traits || is_hidden && m.pastes_flags
+        if language == .Swift { t.open_in_swift = is_open } else { t.open_in_c = is_open }
+    }
+}
+
+/// `name` in the form in which a package, a product and a module of one library agree: letters and digits
+/// in lower case.
+pub fn plain(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name) { if std.text.is_ascii_alnum(b) { out.push_byte(std.text.ascii_lower(b)) } }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The packages that a manifest uses, by the names in the form of [[plain]] that somebody can have for them: the path of each local one, and the names of all others.
+priv struct Packages {
+    homes: Map<str, str> = Map.new(),
+    remotes: Set<str> = Set.new(),
+}
+
+priv fn packages_of(m: Manifest) -> Packages {
+    let out = Packages {}
+    for l in m.locals {
+        let _ = out.homes.ensure(plain(identity_of(l.1)), l.1.clone())
+        if !l.0.is_empty() { let _ = out.homes.ensure(plain(l.0), l.1.clone()) }
+    }
+    for x in m.remotes { let _ = out.remotes.insert(x.clone()) }
+    out
+}
+
+/// The path of the local package that a target gets `want` from, or `.None` when it is from elsewhere, or
+/// nothing says so.
+priv fn local_of(m: Manifest, packages: Packages, want: Want) -> Option<str> {
+    let name = plain(if want.package.is_empty() { want.name } else { want.package })
+    if packages.homes.lookup_str(name) is .Some(path) { return .Some(path) }
+    // The folder of a package can have any name, such as `..`. A product alone may be from every package.
+    let elsewhere = if want.package.is_empty() { m.remotes.len() > 0 } else { packages.remotes.contains(name) || packages.remotes.contains("") }
+    if m.locals.len() == 1 && !elsewhere { .Some(m.locals[0].1.clone()) } else { .None }
+}
+
+/// Which targets look for their files in the same folder as those of the kind `kind`.
+priv fn room_of(kind: str) -> str {
+    match kind {
+        "testTarget" => "Tests",
+        "plugin" => "Plugins",
+        "binaryTarget" | "systemLibrary" => "",
+        _ => "Sources",
+    }
+}
+
+/// `path` by the name that its place has for the project: a package above that can have a target in there. The folder of the project itself is a dot.
+priv fn placed(path: str, tree: parsers.tree.Tree) -> str {
+    if !parsers.tree.is_outside(path) { return path.clone() }
+    let there = parsers.tree.seen_from(tree.home, path)
+    if there.is_empty() { "." } else { there }
+}
+
+/// Whether there is a folder at `path`, or a link to one, which the walk can have left out.
+priv fn is_folder(path: str, tree: parsers.tree.Tree) -> bool needs { ir.ProjectSource } { tree.covers(path) && (try ir.ProjectSource.list(path)).is_ok() }
+
+/// The folder a target's files are in: the one it names, or the first of the places SwiftPM looks.
+priv fn folder_of(m: Manifest, t: Declared, tree: parsers.tree.Tree) -> str needs { ir.ProjectSource } {
+    if !t.path.is_empty() { return placed(std.path.normalize(parsers.tree.join(m.folder, t.path)), tree) }
+    let places: Vec<str> = match t.kind {
+        "testTarget" => ["Tests", "Sources", "Source", "src", "srcs"],
+        "plugin" => ["Plugins"],
+        _ => ["Sources", "Source", "src", "srcs"],
+    }
+    let own = [placed(parsers.tree.join(m.folder, "$p/${t.name}"), tree) for p in places]
+    for folder in own {
+        let (from, to) = tree.below(folder)
+        if from < to { return folder.clone() }
+    }
+    for folder in own { if is_folder(folder, tree) { return folder.clone() } }
+    // One that is alone there may have the whole folder.
+    if m.hides_targets { return "" }
+    let room = room_of(t.kind)
+    let others: u64 = 0
+    for x in m.targets {
+        if room_of(x.kind) == room { others += 1 }
+        if others > 1 { break }
+    }
+    if !room.is_empty() && others == 1 {
+        for p in places {
+            let folder = placed(parsers.tree.join(m.folder, p), tree)
+            let (from, to) = tree.below(folder)
+            // Tests that are not there do not have the sources instead.
+            if from < to { return if room == "Tests" && p != room { "" } else { folder } }
+        }
+        let folder = placed(parsers.tree.join(m.folder, room), tree)
+        if is_folder(folder, tree) { return folder }
+    }
+    ""
+}
+
+/// Resources Xcode takes from a package without being told to.
+priv fn is_implicit(path: str) -> bool {
+    for s in [".xcstrings", ".storyboard", ".xib", ".mlmodel"] {
+        if path.ends_with(s) { return true }
+    }
+    path.contains(".lproj/") || path.contains(".xcassets/")
+}
+
+/// Whether `path` is `entry`, or in the folder `entry`, which is a [[plain_path]].
+priv fn is_at(path: str, entry: str) -> bool { entry == "." || parsers.tree.is_in(path, entry) }
+
+/// The manifests for other compilers beside that at `path`: `Package@swift-6.0.swift`. Which one counts, the compiler of whoever builds the package decides, and
+/// a team can have several. So all of them do that one of today reads.
+priv fn manifests_beside(path: str, tree: parsers.tree.Tree) -> Vec<str> {
+    let folder = std.path.parent(path) ?? ""
+    let (from, to): (u64, u64) = if folder.is_empty() { (0, tree.files.len()) } else { tree.below(folder) }
+    let front = parsers.tree.join(folder, "Package@swift-")
+    [f.clone() for f in tree.files.view_of()[from..to] if f.starts_with(front) && f.ends_with(".swift") && !f[front.len()..].contains("/")]
+}
+
+/// Which manifests of a package a compiler reads with which somebody can still hand in an app, any 6 or newer: whether that is so for `Package.swift`, whose tools have the version `tools`, and by name for those
+/// beside it, each with its own: `6.0` of `Package@swift-6.0.swift`. As SwiftPM does it, that is the one for exactly this compiler, or else the newest one for an older compiler, if its tools are newer than those of
+/// `Package.swift`, or else that.
+priv fn read_today(tools: u64, others: [(str, u64)]) -> (bool, Vec<bool>) {
+    let (first, out): (bool, Vec<bool>) = (false, [false for _ in others])
+    let compilers: Vec<str> = []
+    for major in 6..9 { for minor in 0..10 { compilers.push("$major.$minor.0") } }
+    for x in others { if x.0.split(".").len() == 3 && tools_in(x.0) >= 60_000 { compilers.push(x.0.clone()) } }
+    for one in compilers {
+        let parts = one.split(".")
+        let exact: Option<u64> = .None
+        for name in [one.clone(), "${parts[0]}.${parts[1]}", parts[0].clone()] { for k in 0..others.len() { if exact.is_none() && others[k].0 == name { exact = .Some(k) } } }
+        if exact is .Some(k) {
+            out[k] = true
+            continue
+        }
+        let newest: Option<u64> = .None
+        for k in 0..others.len() { if tools_in(others[k].0) <= tools_in(one) && (newest is .None || newest is .Some(n) && tools_in(others[k].0) > tools_in(others[n].0)) { newest = .Some(k) } }
+        if newest is .Some(k) && others[k].1 > tools { out[k] = true } else { first = true }
+    }
+    (first, out)
+}
+
+/// What a manifest says already, so that nobody goes through all of it for each thing that another one says too: its targets and its products by their names, and all else.
+priv struct Known {
+    targets: Map<str, u64> = Map.new(),
+    products: Map<str, Vec<u64>> = Map.new(),
+    rest: Set<str> = Set.new(),
+}
+
+priv fn known_of(m: Manifest) -> Known {
+    let out = Known {}
+    for i in 0..m.targets.len() { let _ = out.targets.ensure(m.targets[i].name.clone(), i) }
+    for i in 0..m.products.len() {
+        out.products.push_entry(m.products[i].0.clone(), i)
+        for t in m.products[i].1 { let _ = out.rest.insert("$i has $t") }
+    }
+    for x in m.locals { let _ = out.rest.insert("local ${x.0}\n${x.1}") }
+    for x in m.remotes { let _ = out.rest.insert("remote $x") }
+    for x in m.late_plugins { let _ = out.rest.insert("plug-in $x") }
+    out
+}
+
+/// Adds what `other` says to `m`, a manifest of the same package that has all of `known`.
+priv fn take_in(mut m: Manifest, other: Manifest, mut known: Known) {
+    for t in other.targets {
+        let i = known.targets.lookup_str(t.name) ?? m.targets.len()
+        if i < m.targets.len() { m.others.push((i, t.clone())) } else {
+            known.targets.insert(t.name.clone(), i)
+            m.targets.push(t.clone())
+        }
+    }
+    for (name, targets) in other.products {
+        if !known.products.contains(name) {
+            known.products.push_entry(name.clone(), m.products.len())
+            m.products.push((name.clone(), []))
+        }
+        for i in known.products.get_cloned(name) ?? [] { for t in targets { if known.rest.insert("$i has $t") { m.products[i].1.push(t.clone()) } } }
+    }
+    for x in other.locals { if known.rest.insert("local ${x.0}\n${x.1}") { m.locals.push(x.clone()) } }
+    for x in other.remotes { if known.rest.insert("remote $x") { m.remotes.push(x.clone()) } }
+    for x in other.late_plugins { if known.rest.insert("plug-in $x") { m.late_plugins.push(x.clone()) } }
+    m.vague = m.vague || other.vague
+    m.other_platforms = m.other_platforms || other.other_platforms
+    m.systems.append_cloned(other.systems)
+    m.programs.append_cloned(other.programs)
+    m.apps.append_cloned(other.apps)
+    m.hides_targets = m.hides_targets || other.hides_targets
+    m.flags.append_cloned(other.flags)
+    m.traits.append_cloned(other.traits)
+    m.pastes_flags = m.pastes_flags || other.pastes_flags
+    m.hides_traits = m.hides_traits || other.hides_traits
+}
+
+/// The builds of the target `t` for every system of Apple. Which of these somebody makes, [[parsers.build.Build.systems]] says. SwiftPM and Xcode set
+/// a flag of their own for whatever package they build, but SwiftPM does not build for a phone, and an older one does not set that of Xcode.
+priv fn builds_of(t: Declared) -> Vec<parsers.build.Variant> {
+    let out: Vec<parsers.build.Variant> = []
+    for system in ["", "macOS", "macCatalyst", "watchOS", "tvOS", "visionOS"] { for config in ["release", "debug"] { for is_other in [false, true] {
+        let one = parsers.build.Variant { name: config.clone(), system: system.clone(), in_simulator: is_other && !system.starts_with("mac"), version: t.swift }
+        let flags: Vec<str> = ["SWIFT_PACKAGE"]
+        if config == "debug" { flags.push("DEBUG") }
+        if !(is_other && system == "macOS") { flags.push("Xcode") }
+        for language in [parsers.lexer.Language.Swift, parsers.lexer.Language.C] { parsers.variants.hear(flags, true, language, mut one) }
+        // What only some builds of this kind have.
+        let some = parsers.build.Variant { name: "" }
+        for x in t.told {
+            if !(x.when.config.is_empty() || x.when.config == config) || !(x.when.systems.is_empty() || x.when.systems.contains(system)) { continue }
+            if x.when.is_open { parsers.variants.hear(x.words, x.plain, x.language, mut some) } else { parsers.variants.hear(x.words, x.plain, x.language, mut one) }
+        }
+        one.maybe_in_swift = some.swift
+        one.maybe_in_c = [x[0..x.find("=") ?? x.len()].clone() for x in some.c if !x.starts_with("-")]
+        one.open_in_swift = one.open_in_swift || t.open_in_swift
+        one.open_in_c = one.open_in_c || t.open_in_c
+        out.push(one)
+    } } }
+    out
+}
+
+/// Whether the file at `path` is code that a compiler reads by itself.
+priv fn is_code(path: str) -> bool { parsers.paths.has_ending(path, [".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".s", ".S"]) }
+
+/// The targets of `m` whose names it works out, as far as anybody finds them here: SwiftPM looks for each of them in a folder that is called like it, `Sources/Home`. What they are built on, and
+/// which of its flags they have, nobody here knows.
+priv fn hidden_targets(m: Manifest, tree: parsers.tree.Tree) -> Vec<Declared> needs { ir.ProjectSource } {
+    let out: Vec<Declared> = []
+    if !m.hides_targets { return out }
+    let taken = [folder_of(m, t, tree) for t in m.targets]
+    for (_, t) in m.others { taken.push(folder_of(m, t, tree)) }
+    let seen: Set<str> = Set.new()
+    for t in m.targets { let _ = seen.insert(t.name.clone()) }
+    for front in ["Sources", "Source", "src", "srcs"] {
+        let around = placed(parsers.tree.join(m.folder, front), tree)
+        let (from, to) = tree.below(around)
+        for i in from..to {
+            let path: str = tree.files[i][around.len() + 1..].clone()
+            let end = (try path.find("/")).ok() ?? continue
+            let name: str = path[0..end].clone()
+            let folder = "$around/$name"
+            if !is_code(path) || !seen.insert(name.clone()) || taken.view_of().any({ x => !x.is_empty() && (parsers.tree.is_in(x, folder) || parsers.tree.is_in(folder, x)) }) { continue }
+            let t = Declared { kind: if tree.index_of("$folder/main.swift").is_some() { "executableTarget" } else { "target" }, name, path: "$front/$name", hides_swift: true, hides_c: true, hides_wants: true }
+            settle(mut t, m)
+            out.push(t)
+        }
+    }
+    out
+}
+
+/// What a package gets from a server that is no source.
+pub struct FromServer {
+    /// Libraries without their code.
+    pub libraries: Vec<str> = [],
+    /// Programs that run while the app is built: `SwiftLintBinary-macos.artifactbundle.zip`.
+    pub programs: Vec<str> = [],
+    /// There are some, and the manifest works out what they are called.
+    pub hides_names: bool = false,
+}
+
+/// What the manifest `text` says about that.
+pub fn from_server(text: str) -> FromServer {
+    let out = FromServer {}
+    if !text.contains("binaryTarget") { return out }
+    let all = [t.clone() for t in parse(text, "Package.swift").targets if t.kind == "binaryTarget"]
+    for t in all { if t.url.contains(".artifactbundle") { out.programs.push(t.name.clone()) } else if !t.url.is_empty() { out.libraries.push(t.name.clone()) } }
+    out.hides_names = all.is_empty() && text.contains("binaryTarget(")
+    out
+}
+
+/// Adds the targets and products that the manifest at `path` declares.
+pub fn read(path: str, tree: parsers.tree.Tree, mut into: parsers.build.Build) -> () needs { ir.ProjectSource } {
+    let data = std.bytes.Bytes.new()
+    if (try ir.ProjectSource.read(path, MAX_BYTES, mut data)).err() is .Some(e) {
+        into.partial.push(e.clone())
+        return
+    }
+    let all: Vec<Manifest> = [parse(std.text.from_utf8_lossy(data), path)]
+    let names: Vec<(str, u64)> = []
+    for f in manifests_beside(path, tree) {
+        let more = std.bytes.Bytes.new()
+        if (try ir.ProjectSource.read(f, MAX_BYTES, mut more)).is_err() { continue }
+        let other = parse(std.text.from_utf8_lossy(more), path)
+        let name = parsers.paths.base_name(f)
+        names.push((name["Package@swift-".len()..name.len() - ".swift".len()].clone(), other.tools))
+        all.push(other)
+    }
+    // What only one says that no compiler of today reads is in no build.
+    let (is_read, are_read) = read_today(all[0].tools, names)
+    let read: Vec<u64> = [n for n in 0..all.len() if if n == 0 { is_read } else { are_read[n - 1] }]
+    let m = all[read[0]].clone()
+    let known = if read.len() == 1 { Known {} } else { known_of(m) }
+    for n in read.view_of()[1..] { take_in(mut m, all[n], mut known) }
+    into.projects += 1
+    let first = into.targets.len()
+    let package = if m.name.is_empty() { std.path.file_name(m.folder) ?? "" } else { m.name.clone() }
+    let hidden = hidden_targets(m, tree)
+    if m.hides_targets { note_folders(m, hidden, tree, mut into) }
+    // A product is called like its target, unless somebody knows what else it is called.
+    for t in hidden { if m.vague && !m.products.view_of().any({ p => p.0 == t.name }) { m.products.push((t.name.clone(), [t.name.clone()])) } }
+    m.targets.append_move(hidden)
+    let apps: Map<str, Vec<parsers.build.Calling>> = Map.new()
+    for (name, called) in m.apps { apps.push_entry(name.clone(), called.clone()) }
+    for t in m.targets {
+        let called = apps.get_cloned(t.name) ?? []
+        let is_app: bool = called.len() > 0
+        into.targets.push(parsers.build.Target {
+            name: t.name.clone(),
+            product: if is_app { .App } else { match t.kind {
+                "target" | "binaryTarget" | "systemLibrary" => .Library,
+                "testTarget" => .Test,
+                _ => .Other,
+            } },
+            defined_in: path.clone(),
+            module: parsers.xcode.module_name(t.name),
+            bundle: if is_app { called[0].file.clone() } else if t.kind == "target" { "${package}_${t.name}.bundle" } else { "" },
+            opaque: t.kind == "binaryTarget" || t.kind == "systemLibrary",
+            ships: is_app || t.kind == "target" || t.kind == "binaryTarget",
+            called,
+            other_platforms: m.other_platforms,
+            systems: m.systems.clone(),
+            is_tool: !is_app && (t.kind is "executableTarget" | "macro" | "plugin" || m.programs.contains(t.name)),
+            depends_on: [],
+            hides_some: t.hides_wants,
+            embeds: [],
+            uses: [],
+            levels: [],
+            flags: std.text.join(t.flags, " "),
+            flags_for: t.flags_for.clone(),
+            variants: builds_of(t),
+        })
+    }
+    // Where each target is, by its name, and what it wants already.
+    let (places, wanted): (Map<str, Vec<u64>>, Set<str>) = (Map.new(), Set.new())
+    for i in 0..m.targets.len() {
+        places.push_entry(m.targets[i].name.clone(), first + i)
+        if m.others.is_empty() { continue }
+        for x in m.targets[i].wants { let _ = wanted.insert(mark_of_want(i, x)) }
+        for x in m.targets[i].plugins { let _ = wanted.insert("$i\n$x") }
+    }
+    for (i, t) in m.others {
+        if t.told != m.targets[i].told || t.swift != m.targets[i].swift { into.targets[first + i].variants.append_move(builds_of(t)) }
+        into.targets[first + i].hides_some = into.targets[first + i].hides_some || t.hides_wants
+        for x in t.wants { if wanted.insert(mark_of_want(i, x)) { m.targets[i].wants.push(x.clone()) } }
+        for x in t.plugins { if wanted.insert("$i\n$x") { m.targets[i].plugins.push(x.clone()) } }
+    }
+    let packages = packages_of(m)
+    for i in 0..m.targets.len() {
+        for n in m.targets[i].wants {
+            let own = if n.package.is_empty() { places.get_cloned(n.name) ?? [] } else { [] }
+            let on: Option<Vec<str>> = if n.when.is_always() { .None } else { .Some(n.when.systems.clone()) }
+            if own.len() > 0 {
+                let d = own[own.len() - 1]
+                if on is .Some(some) { into.targets[first + i].partly.push((d, some.clone())) } else { into.targets[first + i].depends_on.push(d) }
+            } else {
+                into.targets[first + i].uses.push(parsers.build.Use { product: n.name.clone(), package: n.package.clone(), on: on.clone() })
+                let .Some(place) = local_of(m, packages, n) else { continue }
+                let .Some(home) = tree.locate(m.folder, place) else { continue }
+                let its = parsers.tree.join(home, "Package.swift")
+                if tree.index_of(its).is_some() { into.leads.push(its) } else { into.away.push(parsers.build.Wanted { path: home, folder: true, target: first + i, own: false }) }
+            }
+        }
+        let before = into.copied.len() + into.catalogs.len()
+        add_files(m, m.targets[i], first + i, tree, mut into)
+        // Whether there is a `Bundle.module`, its code can ask as well.
+        let bundle: str = if into.copied.len() + into.catalogs.len() > before { "SWIFT_MODULE_RESOURCE_BUNDLE_AVAILABLE" } else { "SWIFT_MODULE_RESOURCE_BUNDLE_UNAVAILABLE" }
+        for v in mut into.targets[first + i].variants { v.swift.push(bundle.clone()) }
+        for name in m.targets[i].plugins { into.written.push(parsers.build.Wanted { path: "plugin:$name", target: first + i, own: true }) }
+        if m.targets[i].kind is "target" | "executableTarget" { for name in m.late_plugins { into.written.push(parsers.build.Wanted { path: "plugin:$name", target: first + i, own: true }) } }
+        if m.targets[i].kind == "binaryTarget" {
+            // A program that runs while the app is built, `SwiftLintBinary-macos.artifactbundle.zip`, is no library.
+            let place = std.path.normalize(parsers.tree.join(m.folder, m.targets[i].path))
+            if !m.targets[i].path.is_empty() { into.linked.push(parsers.build.Wanted { path: place, folder: true, target: first + i, own: true }) } else if !m.targets[i].url.is_empty() && !m.targets[i].url.contains(".artifactbundle") { into.fetched.push(parsers.build.Wanted { path: m.targets[i].name.clone(), target: first + i, own: true }) }
+        }
+    }
+    for (i, t) in m.others { if t.path != m.targets[i].path || t.exclude != m.targets[i].exclude || t.sources != m.targets[i].sources || t.resources != m.targets[i].resources { add_files(m, t, first + i, tree, mut into) } }
+    into.vague = into.vague || m.vague
+    for p in m.products {
+        let targets: Vec<u64> = []
+        for x in p.1 { targets.append_move(places.get_cloned(x) ?? []) }
+        targets.sort()
+        targets.dedup()
+        into.products.push(parsers.build.PackageProduct { name: p.0.clone(), targets })
+    }
+}
+
+/// What tells the thing `w` that the target with the index `i` is built on from all others.
+priv fn mark_of_want(i: u64, w: Want) -> str { "$i ${w.package}\n${w.name}\n${std.text.join(w.when.systems, " ")} ${w.when.is_open}" }
+
+/// Notes what the folders of the package `m` are called that have code in them which no target takes, neither one that it names nor one of `hidden`: each can be one whose name it works out.
+priv fn note_folders(m: Manifest, hidden: [Declared], tree: parsers.tree.Tree, mut into: parsers.build.Build) needs { ir.ProjectSource } {
+    let (taken, out): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for t in m.targets { let _ = taken.insert(folder_of(m, t, tree)) }
+    for t in hidden { let _ = taken.insert(folder_of(m, t, tree)) }
+    let (from, to): (u64, u64) = if m.folder.is_empty() { (0, tree.own()) } else { tree.below(m.folder) }
+    for i in from..to {
+        let folder = std.path.parent(tree.files[i]) ?? ""
+        if !is_code(tree.files[i]) || parsers.tree.is_in_one(folder, taken) { continue }
+        while folder != m.folder && !folder.is_empty() && out.insert(folder.clone()) { folder = std.path.parent(folder) ?? "" }
+    }
+    for folder in out.items_view() { into.hinted.push(parsers.paths.base_name(folder)) }
+}
+
+/// Adds the files in the folder of `t` to the target at index `target`.
+priv fn add_files(m: Manifest, t: Declared, target: u64, tree: parsers.tree.Tree, mut into: parsers.build.Build) needs { ir.ProjectSource } {
+    let folder = folder_of(m, t, tree)
+    // Without a plug-in, a package is only built with a warning.
+    if folder.is_empty() && t.is_sure && !m.hides_targets && t.kind is "target" | "executableTarget" | "macro" | "systemLibrary" { into.homeless.push(parsers.build.Wanted { path: placed(parsers.tree.join(m.folder, "Sources/${t.name}"), tree), folder: true, target, own: true }) }
+    if folder.is_empty() || t.kind == "binaryTarget" { return }
+    if !into.whole.view_of().any({ w => w.target == target && w.path == folder }) { into.whole.push(parsers.build.Wanted { path: folder.clone(), folder: true, target, own: true }) }
+    if into.targets[target].headers.is_none() {
+        let place = std.path.normalize(parsers.tree.join(folder, t.headers))
+        into.targets[target].headers = .Some(if place == "." { "" } else { place })
+    }
+    // The dot is the folder of the project itself. A manifest that lies there is code of nobody.
+    let home: str = if folder == "." { "" } else { folder.clone() }
+    let own = parsers.tree.join(m.folder, "Package")
+    let (from, to) = tree.below(home)
+    for i in from..to {
+        let full = tree.files[i]
+        let path: str = if home.is_empty() { full.clone() } else { full[home.len() + 1..].clone() }
+        if t.exclude.view_of().any({ e => is_at(path, e) }) || full == "$own.swift" || full.starts_with("$own@swift-") { continue }
+        if t.sources.len() > 0 && parsers.build.role(path) == .Source && !t.sources.view_of().any({ e => is_at(path, e) }) { continue }
+        let how = ""
+        let whole: bool = false
+        for r in t.resources {
+            if is_at(path, r.1) {
+                how = r.0.clone()
+                whole = r.0 == "copy" && path != r.1
+            }
+        }
+        // What the app gets as it is, `Templates/View.swift`, nobody compiles. And Xcode only makes something of such a file where it knows how.
+        let is_shown: bool = !how.is_empty() && is_code(path)
+        if is_shown && how != "copy" { continue }
+        if parsers.build.role(path) == .Source && !path.ends_with(".mlmodel") && !whole && !is_shown {
+            into.add(i, full, target, .Source, false)
+        } else if !how.is_empty() || is_implicit(path) {
+            into.add(i, full, target, .Resource, whole)
+        }
+    }
+    let rest = tree.rest_in(folder, .Package) { path => t.exclude.view_of().any({ e => is_at(path, e) }) || t.sources.len() > 0 && !t.sources.view_of().any({ e => is_at(path, e) || is_at(e, path) }) && !t.resources.view_of().any({ r => is_at(path, r.1) || is_at(r.1, path) }) }
+    // What is no source has to be called a resource, or look like one that Xcode knows. And what is called one is no source.
+    let shown = [if r.1 == "." { home.clone() } else { parsers.tree.join(home, r.1) } for r in t.resources]
+    rest.files.retain { f => {
+        let is_told: bool = shown.view_of().any({ x => x.is_empty() || parsers.tree.is_in(f, x) })
+        if parsers.build.role(f) == .Resource { is_told || is_implicit(f) } else { !(is_told && is_code(f)) }
+    } }
+    for r in t.resources {
+        let place = std.path.normalize(parsers.tree.join(home, r.1))
+        if r.0 is "process" | "copy" && place != "." && tree.index_of(place).is_none() && tree.below(place).0 == tree.below(place).1 && !rest.files.view_of().any({ f => parsers.tree.is_in(f, place) }) { into.hollow.push(parsers.build.Wanted { path: place, folder: true, target, own: true }) }
+    }
+    into.add_rest(rest, target)
+}
+
+/// Why a lock file cannot be read.
+@derive(Eq, Show, Copy)
+pub enum Error { Malformed, UnknownVersion { version: u64 } }
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Malformed => "not a Package.resolved file",
+        .UnknownVersion { version } => "version $version of Package.resolved, and this build reads 1 to 3",
+    }
+}
+
+/// The pins in a `Package.resolved`, by identity.
+pub fn pins(data: [u8]) -> Vec<ir.Package> fails { Error } {
+    let out = try { read_pins(data)? } catch {
+        std.json.Bad { .. } => fail .Malformed,
+        e => fail e,
+    }
+    out.sort_by { a, b => a.identity.cmp(b.identity) }
+    out
+}
+
+priv fn read_pins(data: [u8]) -> Vec<ir.Package> fails { Error, std.json.Bad } {
+    let c = std.json.Cursor.new(data)
+    let version = c.field("version")?.as_u64()?
+    if version == 0 || version > 3 { fail .UnknownVersion { version } }
+    // Version 1 has other names for the same things, one level further in.
+    let list = if version == 1 { c.field("object")?.field("pins")? } else { c.field("pins")? }
+    let out: Vec<ir.Package> = []
+    while list.next_elem()? is .Some(pin) {
+        let location = pin.str_or(if version == 1 { "repositoryURL" } else { "location" }, "")?
+        let given = pin.str_or("identity", "")?
+        let state = pin.opt_field("state")?
+        out.push(ir.Package {
+            identity: if given.is_empty() { identity_of(location) } else { std.text.ascii_lower_str(given) },
+            location,
+            version: if state is .Some(s) { s.opt_str("version")? } else { .None },
+        })
+    }
+    out
+}
+
+/// The identity SwiftPM gives the package at `location`: the last part of the path, in lower
+/// case and without `.git`.
+pub fn identity_of(location: str) -> str {
+    let path = std.text.trim_matches(location, "/")
+    let name = std.path.file_name(path) ?? path.clone()
+    std.text.ascii_lower_str(std.text.strip_suffix(name, ".git") ?? name)
+}

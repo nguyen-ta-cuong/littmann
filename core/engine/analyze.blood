@@ -1,0 +1,287 @@
+/// One run: an artifact, a project folder, or both, with the files that explain
+/// them. [[open]] reads the directory and `Info.plist` alone, for whoever needs an answer at once.
+namespace engine
+
+/// What the command line can change about an analysis.
+@derive(Copy)
+pub struct Options {
+    /// Leave out duplicates whose files are smaller than this.
+    pub min_dup_bytes: u64 = 1024,
+    /// Estimate `download_bytes` for a folder by compressing its files.
+    pub estimate_deflate: bool = false,
+    /// Fail when an asset catalog cannot be read.
+    pub strict_assets: bool = false,
+    /// Scan `Pods/` with the project.
+    pub include_pods: bool = false,
+    /// Look for code of the project that nothing uses.
+    pub dead_code: bool = true,
+    /// Keep the symbols of the LinkMaps for [[Run.write_symbols]].
+    pub keep_symbols: bool = false,
+    pub limits: parsers.bundle.Limits = parsers.bundle.Limits {},
+}
+
+/// A file given beside the artifact and the project.
+pub struct Companion {
+    /// Its path as the user wrote it.
+    pub name: str,
+    pub data: Vec<u8>,
+}
+
+/// The artifact to analyze.
+pub struct ArtifactRef {
+    pub kind: ir.ArtifactKind,
+    /// Its file name.
+    pub name: str,
+}
+
+/// What to analyze. At least one of `artifact` and `project` is there.
+pub struct Request {
+    pub artifact: Option<ArtifactRef> = Option<ArtifactRef>.None,
+    /// The project folder as the user wrote it.
+    pub project: Option<str> = Option<str>.None,
+    /// The absolute path of that folder, or nothing when the host does not know it. No report has it.
+    pub home: str = "",
+    /// How many folders above it the root of its repository is, as far as the host knows. `.None` when it
+    /// is in none.
+    pub above: Option<u64> = Option<u64>.None,
+    /// A workspace that puts the project together with packages and projects from elsewhere, when it is not in
+    /// the project folder: its path as seen from there, or an absolute one.
+    pub workspace: Option<str> = Option<str>.None,
+    /// The folder `Platforms` of Xcode, or nothing without one. What the system can call by itself is in the SDKs there.
+    pub platforms: str = "",
+    /// Folders with the packages of others that Xcode or SwiftPM checked out for the app. Their code is read for names that it asks for.
+    pub packages: Vec<str> = Vec<str>.new(),
+    /// What people have decided about dead code. Without it, `.littmann-dead-code.json` in the project counts.
+    pub decisions: Option<Companion> = Option<Companion>.None,
+    pub linkmaps: Vec<Companion> = [],
+    /// What an earlier analysis of the very same build said about its modules. It stands in for
+    /// LinkMaps that are gone: a binary with one in `linkmaps` does not need it.
+    pub modules: Vec<ir.Module> = [],
+    pub resolved: Option<Companion> = Option<Companion>.None,
+    pub owners: Option<Companion> = Option<Companion>.None,
+}
+
+/// Why a run stopped.
+@derive(Eq, Show)
+pub enum Error {
+    /// The `.ipa` is damaged, or hides more than the reader's limits allow.
+    Archive { error: parsers.zip.Error },
+    /// It holds no app, more than one, or one past the limits.
+    Bundle { error: parsers.bundle.Error },
+    /// The file system refused a read.
+    Source { error: ir.SourceError },
+    /// An asset catalog could not be read, and the user asked for that to matter.
+    Assets { path: str, error: parsers.assetutil.Error },
+    /// A file the user named is not what it should be.
+    Companion { name: str, reason: str },
+}
+
+/// `e` in words, without the artifact's name.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Archive { error } => error.message(),
+        .Bundle { error } => error.message(),
+        .Source { error } => "cannot read ${error.path}: ${error.reason}",
+        .Assets { path, error } => "$path: ${error.message()}",
+        .Companion { name, reason } => "$name: $reason",
+    }
+}
+
+/// `e` in words that name the artifact, which is called `name`.
+pub fn Error.about(e: Error, name: str) -> str { if e is .Archive | .Bundle { "$name: ${e.message()}" } else { e.message() } }
+
+/// The most bytes a finding's summary or remediation, or a warning, may take.
+priv const MAX_TEXT: u64 = 160
+
+/// `text` cut to `max` bytes at a character boundary, with `...` where it was cut.
+priv fn cut(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = text.floor_char_boundary(max - 3)
+    "${text[0..end]}..."
+}
+
+priv fn warning(code: str, message: str) -> ir.Warning { ir.Warning { code: code.clone(), message: cut(message, MAX_TEXT) } }
+
+/// `n` of something, with an `s` unless it is one.
+priv fn count_of(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+
+/// Everything a run read, for the rules to put together.
+priv struct Facts {
+    app: Option<App>,
+    project: Option<Project>,
+    /// The way back from the app to the project, when the run has both.
+    origins: Option<Origins> = Option<Origins>.None,
+    /// What is in the app's catalogs, one entry for each name.
+    assets: Vec<ir.Asset> = [],
+    links: Links,
+    owners: Option<parsers.owners.Owners>,
+    /// Those of the folders that were read along, by the folder.
+    owners_beside: Vec<(str, parsers.owners.Owners)> = [],
+    packages: Vec<ir.Package>,
+}
+
+/// The list of files and the names of the artifact, which is all that the scan of the project has to know of it.
+priv fn open_target(target: Option<ArtifactRef>, options: Options) -> Option<Opened> needs { ir.ArtifactSource } fails { Error } {
+    let .Some(t) = target else { return .None }
+    .Some(open(t.kind, t.name, options.limits)?)
+}
+
+priv fn read_target(target: Option<ArtifactRef>, opened: Result<Option<Opened>, Error>, options: Options) -> Option<App> needs { ir.ArtifactSource, parsers.assetutil.AssetCatalogTool, std.tasks.Tasks } fails { Error } {
+    let .Some(t) = target else { return .None }
+    match opened {
+        .Ok(.Some(o)) => .Some(read_app(t.kind, t.name, o, options)?),
+        .Ok(.None) => .None,
+        .Err(e) => fail e.clone(),
+    }
+}
+
+priv fn read_folder(request: Request, opened: Result<Option<Opened>, Error>, options: Options) -> Option<Project> needs { ir.ProjectSource, std.tasks.Tasks } fails { Error } {
+    let .Some(root) = request.project else { return .None }
+    let app: Option<parsers.apps.App> = if opened is .Ok(.Some(o)) { .Some(identity_of(o)) } else { .None }
+    .Some(read_project(root, request.home, request.above, request.workspace, app, request.packages, options)?)
+}
+
+/// What a run leaves behind.
+pub struct Run {
+    pub analysis: ir.Analysis,
+    priv links: Links,
+}
+
+/// Runs an analysis for its answer alone.
+pub fn analyze(request: Request, options: Options) -> ir.Analysis needs { ir.ArtifactSource, ir.ProjectSource, parsers.assetutil.AssetCatalogTool, std.tasks.Tasks } fails { Error } {
+    run(request, options)?.analysis
+}
+
+/// Runs an analysis. The artifact, the project and the LinkMaps are read at the same time, and
+/// what comes out does not depend on which finishes first.
+pub fn run(request: Request, options: Options) -> Run needs { ir.ArtifactSource, ir.ProjectSource, parsers.assetutil.AssetCatalogTool, std.tasks.Tasks } fails { Error } {
+    let (out, _) = work_out(request, options)?
+    out
+}
+
+/// The same, with the project that it was about.
+priv fn work_out(request: Request, options: Options) -> (Run, Option<Project>) needs { ir.ArtifactSource, ir.ProjectSource, parsers.assetutil.AssetCatalogTool, std.tasks.Tasks } fails { Error } {
+    let owners = given_owners(request.owners)?
+    let pins = given_pins(request.resolved)?
+    let facts = scope {
+        let maps = fork { read_linkmaps(request.linkmaps, options.keep_symbols)? }
+        let opened: Result<Option<Opened>, Error> = try open_target(request.artifact, options)
+        let app = fork { read_target(request.artifact, opened, options)? }
+        let project = fork { read_folder(request, opened, options)? }
+        let a = std.tasks.Task.join(move app)
+        let p = std.tasks.Task.join(move project)
+        let m = std.tasks.Task.join(move maps)
+        Facts { app: a?, project: p?, links: Links { maps: m? }, owners, packages: pins ?? [] }
+    }
+    facts.links.maps.append_move(remembered(request.modules))
+    let warnings: Vec<ir.Warning> = []
+    if facts.app is .Some(a) { warnings.append_cloned(a.warnings) }
+    connect_links(mut facts, mut warnings)
+    trace_origins(mut facts)
+    let project = std.mem.take(mut facts.project)
+    if move project is .Some(p) {
+        judge_whole(mut p, facts.links, facts.app.is_some())
+        facts.project = .Some(p)
+    }
+    let (dead, skipped): (Option<ir.DeadCodeScan>, Option<ir.Warning>) = (.None, .None)
+    let (lost, knows_system): (Vec<dead.Gone>, bool) = ([], false)
+    if options.dead_code && facts.project is .Some(p) {
+        let decided: Option<ir.Decisions> = match try decided_about(request, p) {
+            .Ok(d) => .Some(together(d, ir.Decisions {})),
+            // Without it, something that a team wants to keep would look certain, so nobody gets to see the list. All else in the report is as good as ever.
+            .Err(.Companion { name, .. }) if request.decisions.is_none() => {
+                skipped = .Some(warning(ir.W_COMPANION_SKIPPED, "$name is not a list of decisions, so nobody looked for code that nothing uses"))
+                .None
+            },
+            .Err(e) => fail e.clone(),
+        }
+        let (scan, found, _, _) = scan_for_dead(p, request.platforms, decided.clone() ?? ir.Decisions {}, request.packages)
+        lost = found.lost.clone()
+        knows_system = found.has_system
+        if decided.is_some() { dead = .Some(scan) }
+    }
+    let judged = std.mem.take(mut facts.project)
+    if move judged is .Some(p) {
+        // Code that is not here may use an image as well, and that scan is the one that notices.
+        heed_lost_code(mut p, lost)
+        // Without an SDK, nobody can tell a library from iOS itself. Then those count that the project gets from a server.
+        if !knows_system && request.packages.is_empty() { p.unseen = from_servers(p) }
+        facts.project = .Some(p)
+    }
+    let ownership = discover_owners(mut facts, mut warnings)
+    let resolved = discover_pins(mut facts, request.resolved.is_some(), mut warnings)
+    if facts.project is .Some(p) { project_warnings(p, mut warnings) }
+    let found = evaluate(facts, mut warnings)
+    let owned = attribute(mut facts, mut found)
+    let analysis = report(request, options, facts, move found, move owned, move warnings, ownership, resolved)
+    if move dead is .Some(scan) {
+        own_dead(mut scan, facts)
+        analysis.dead_code = .Some(scan)
+    }
+    if skipped is .Some(w) { analysis.warnings.push(w.clone()) }
+    let Facts { links, project: read, .. } = move facts
+    (Run { analysis, links }, read)
+}
+
+/// Puts the pieces of an analysis together.
+priv fn report(request: Request, options: Options, facts: Facts, move findings: Vec<ir.Finding>, move owners: Vec<ir.OwnerTotal>, move warnings: Vec<ir.Warning>, ownership: ir.Capability, resolved: ir.Capability) -> ir.Analysis {
+    let mode: ir.Mode = match (request.artifact.is_some(), request.project.is_some()) {
+        (true, true) => .Combined,
+        (true, false) => .Artifact,
+        _ => .Project,
+    }
+    let beside = if facts.project is .Some(p) { also_scanned(p.tree) } else { [] }
+    let others = if facts.project is .Some(p) { other_apps(p.build) } else { [] }
+    let project: Option<ir.Project> = match facts.project {
+        .Some(p) => .Some(ir.Project {
+            root_path: p.root.clone(),
+            scanned_source_files: p.scanned,
+            scanned_xcassets: p.catalogs,
+            dynamic_reference_warnings: dynamic_references(p),
+            suggested_root_path: if p.doubt is .Some(d) { d.folder.clone() } else { .None },
+            also_scanned: beside.clone(),
+            also_scanned_total: beside.len(),
+            other_apps: others.clone(),
+            other_apps_total: others.len(),
+        }),
+        .None => .None,
+    }
+    let project_scan: ir.Capability = match facts.project {
+        .Some(p) => if is_whole(p) { .Ok } else { .Partial },
+        .None => .NotProvided,
+    }
+    let out = ir.Analysis {
+        mode,
+        artifact: .None,
+        project,
+        capabilities: ir.Capabilities {
+            bundle_zip: .NotApplicable,
+            macho: .NotApplicable,
+            linkmap: links_capability(facts.links),
+            assets_car: .NotApplicable,
+            project_scan,
+            package_resolved: resolved,
+            ownership,
+        },
+        min_dup_bytes: options.min_dup_bytes,
+        files: [],
+        binaries: [],
+        duplicates: [],
+        modules: facts.links.modules.clone(),
+        assets: facts.assets.clone(),
+        packages: facts.packages.clone(),
+        owners,
+        findings,
+        warnings,
+    }
+    if facts.app is .Some(app) {
+        out.capabilities.bundle_zip = app.bundle_zip
+        out.capabilities.macho = app.macho
+        out.capabilities.assets_car = app.assets_car
+        out.artifact = .Some(app.artifact.clone())
+        out.files = app.files.clone()
+        out.binaries = app.binaries.clone()
+        out.duplicates = app.duplicates.clone()
+    }
+    out
+}

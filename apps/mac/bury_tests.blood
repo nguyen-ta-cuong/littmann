@@ -1,0 +1,101 @@
+/// Code on its way out of a project on a real disk, and back.
+namespace viewer.mac
+
+/// A project that lists its files by name: a class that nothing uses in a file of its own, and a method in a file that stays.
+priv fn old_project() -> Vec<(str, Vec<u8>)> {
+    let target = harness.XcodeTarget { name: "Sample", sources: ["App/a.swift", "App/Used.swift", "App/LegacyBanner.swift"] }
+    [
+        ("Sample.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes()), ("App/a.swift", std.bytes.of_str("import SwiftUI\n@main struct Sample: App {\n    var body: some Scene { Used().show() }\n}\n")),
+        ("App/Used.swift", std.bytes.of_str("import SwiftUI\nstruct Used {\n    func show() {}\r\n\n    private func forget() {}\n}\n")), ("App/LegacyBanner.swift", std.bytes.of_str("import SwiftUI\n\nstruct LegacyBanner {\n    let a = 1\n}\n")),
+    ]
+}
+
+priv fn write_old(folder: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in old_project() {
+        std.sys.Fs.make_dir_all(std.path.parent("$folder/${f.0}") ?? "/")?
+        std.sys.Fs.write("$folder/${f.0}", f.1)?
+    }
+}
+
+/// The files of that project which are not as they were.
+priv fn changed(folder: str) -> Vec<str> needs { std.sys.Fs } { [f.0.clone() for f in old_project() if (std.sys.Fs.read("$folder/${f.0}") ?? b"?") != f.1] }
+
+/// All that is dead in it, by name, with how sure that is.
+priv fn dead_in(job: host.macos.Job) -> Vec<(str, str, ir.Confidence)> needs { std.sys.Fs, std.tasks.Tasks } fails { host.macos.JobError } { [(d.name.clone(), d.id.clone(), d.confidence) for d in job.find_dead(job.request()?, ir.Decisions {})?.scan.all] }
+
+test "ticked code leaves its files and the project, and comes back to the byte" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (work, bin) = ("${dir.path()}/work", "${dir.path()}/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        write_old(work)?
+        let job = host.macos.Job { project: .Some(work.clone()) }
+        let all = dead_in(job)?
+        assert [d.0.clone() for d in all] == ["LegacyBanner", "Used.forget()"]
+        let wanted = [(d.1.clone(), d.2) for d in all]
+        provide { Basket(bin.clone(), "") } {
+            let b = bury(job, wanted)
+            assert b.stay.is_empty() && b.done.is_some()
+            assert changed(work) == ["Sample.xcodeproj/project.pbxproj", "App/Used.swift", "App/LegacyBanner.swift"] && !std.sys.Fs.exists("$work/App/LegacyBanner.swift")? && std.sys.Fs.list(bin)?.len() == 1
+            assert std.sys.Fs.read_text("$work/App/Used.swift")? == "import SwiftUI\nstruct Used {\n    func show() {}\r\n}\n" && !std.sys.Fs.read_text("$work/Sample.xcodeproj/project.pbxproj")?.contains("LegacyBanner")
+            assert dead_in(job)?.is_empty()
+            if b.done is .Some(done) { assert unbury(done) && changed(work).is_empty() && std.sys.Fs.list(bin)?.is_empty() }
+            // Of a list that is no longer true, what is still true goes.
+            std.sys.Fs.write("$work/App/a.swift", std.bytes.of_str("import SwiftUI\n@main struct Sample: App {\n    var body: some Scene { Used().show(); LegacyBanner() }\n}\n"))?
+            let later = bury(job, wanted)
+            assert later.stay == [(wanted[0].0.clone(), viewer.CodeStay.Changed)] && later.done is .Some(d) && d.ids == [wanted[1].0.clone()]
+        }
+    }
+}
+
+test "code goes as a whole or not at all, and what somebody did since stays" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (work, bin) = ("${dir.path()}/work", "${dir.path()}/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        write_old(work)?
+        let job = host.macos.Job { project: .Some(work.clone()) }
+        let wanted = [(d.1.clone(), d.2) for d in dead_in(job)?]
+        // A file that cannot go to the Trash keeps all the others as they are.
+        provide { Basket(bin.clone(), "LegacyBanner") } {
+            let b = bury(job, wanted)
+            assert b.done.is_none() && b.stay.len() == 2 && b.stay.view_of().all({ s => s.1 == .Refused }) && changed(work).is_empty()
+        }
+        provide { Basket(bin.clone(), "") } {
+            let .Some(done) = bury(job, wanted).done else { assert false }
+            let mine = std.bytes.of_str("import SwiftUI\nstruct Used { func show() { print(1) } }\n")
+            std.sys.Fs.write("$work/App/Used.swift", mine)?
+            assert !unbury(done) && std.sys.Fs.read("$work/App/Used.swift")? == mine && !std.sys.Fs.exists("$work/App/LegacyBanner.swift")?
+        }
+    }
+}
+
+test "in the app, one click takes the code out, and the next one brings it back" {
+    provide { Real, ui.WindowHost, ui.desktop.Host.Memory, Dates, Extras, NoUpdates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (home, work, bin) = ("${dir.path()}/home", "${dir.path()}/work", "${dir.path()}/bin")
+        for folder in [home.clone(), bin.clone()] { std.sys.Fs.make_dir_all(folder)? }
+        write_old(work)?
+        std.sys.Fs.write("${dir.path()}/Sample.ipa", harness.sample_ipa())?
+        provide { Basket(bin.clone(), "") } {
+            with_app(home) { mut d, mut r, todo, news =>
+                give(mut d, mut r, [(.Artifact, "${dir.path()}/Sample.ipa"), (.Project, work.clone())])
+                finish(mut d, mut r, todo, news)
+                tell(mut d, mut r, .ShowTab(.Code))
+                finish(mut d, mut r, todo, news)
+                // The lines of the first one are here.
+                assert d.state.code.listed.len() == 2 && d.state.code.lines.view_of().any({ l => l is .Text { text, inside: true, .. } && text == "struct LegacyBanner {" })
+                tell(mut d, mut r, .TickAll)
+                tell(mut d, mut r, .Bury)
+                finish(mut d, mut r, todo, news)
+                assert d.buried.len() == 1 && d.state.code.listed.is_empty() && !d.state.code.busy && changed(work).len() == 3 && d.state.note == "Removed 2 declarations, 4 lines" && d.asked == 0
+                tell(mut d, mut r, .Unbury)
+                finish(mut d, mut r, todo, news)
+                assert d.buried.is_empty() && d.state.code.listed.len() == 2 && changed(work).is_empty() && !d.sweeping && d.tidying.is_empty()
+            }
+        }
+    }
+}

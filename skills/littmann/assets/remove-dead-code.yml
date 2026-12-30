@@ -1,0 +1,177 @@
+# Once a week: takes out what is certain to be dead, and what .littmann-dead-code.json
+# says somebody has agreed on, has Xcode prove in a copy that the app needs none of it,
+# and opens a pull request. Change SCHEME and DEVICE.
+#
+# Two jobs, on two machines. A build runs scripts of the project and of its packages, and
+# one of them can leave something for the steps after it: a hook in the checkout, or
+# another git on the PATH. So the machine that builds has no token that can write.
+name: Remove dead code
+on:
+  schedule:
+    - cron: '17 4 * * 1' # Mondays, 04:17 UTC
+  workflow_dispatch:
+    inputs:
+      folder:
+        description: Only in this folder, such as App/Old/
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: remove-dead-code
+
+jobs:
+  prove:
+    name: Take it out and prove it
+    runs-on: macos-26
+    timeout-minutes: 180
+    permissions:
+      contents: read
+      pull-requests: read
+    # Without this, a build could write into the caches that other jobs of the repository
+    # take programs from. actionlint 1.7.12 does not know the word yet.
+    cache-mode: read
+    outputs:
+      applied: ${{ steps.prove.outputs.applied }}
+    env:
+      SCHEME: MyApp
+      DEVICE: platform=iOS Simulator,name=iPhone 17 # or empty, and no test runs
+      # When the app needs another Xcode than the one that is set:
+      # DEVELOPER_DIR: /Applications/Xcode_27.3.app/Contents/Developer
+      SKILL: /Applications/Littmann.app/Contents/Resources/skill
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install littmann
+        run: |
+          brew install --cask nguyen-ta-cuong/tap/littmann
+
+      - name: Look whether the last one is still open
+        id: last
+        env:
+          GH_TOKEN: ${{ github.token }} # never DEAD_CODE_TOKEN, which can write
+        run: |
+          # A fork can have a branch of that name as well.
+          open=$(gh pr list --head littmann/dead-code --state open \
+            --json isCrossRepository --jq 'map(select(.isCrossRepository | not)) | length')
+          echo "open=$open" >> "$GITHUB_OUTPUT"
+          if [ "$open" != 0 ]; then
+            echo "The last pull request is still open, so this run did nothing." \
+              >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Take it out, and prove it in a copy
+        id: prove
+        if: steps.last.outputs.open == '0'
+        env:
+          FOLDER: ${{ inputs.folder }}
+          LITTMANN_DIR: ${{ runner.temp }}/littmann
+        run: |
+          # What a step before this one has changed is no part of the pull request.
+          git add --update
+          code=0
+          "$SKILL/scripts/prove.py" \
+            --apply --take-agreed ${FOLDER:+--path-prefix "$FOLDER"} \
+            -- -scheme "$SCHEME" ${DEVICE:+-destination "$DEVICE"} \
+            > "$RUNNER_TEMP/report.json" || code=$?
+          jq -r '"Verdict: \(.verdict)", (.reasons[]? | "- \(.)")' \
+            "$RUNNER_TEMP/report.json" >> "$GITHUB_STEP_SUMMARY"
+          applied=$(jq '.applied // false' "$RUNNER_TEMP/report.json")
+          echo "applied=$applied" >> "$GITHUB_OUTPUT"
+          exit $code
+
+      - name: Write down what goes
+        if: steps.prove.outputs.applied == 'true'
+        run: |
+          mkdir "$RUNNER_TEMP/change"
+          git diff --binary > "$RUNNER_TEMP/change/dead.patch"
+          jq -r .title "$RUNNER_TEMP/report.json" > "$RUNNER_TEMP/change/title.txt"
+          cp "$(jq -r .summary "$RUNNER_TEMP/report.json")" "$RUNNER_TEMP/change/summary.md"
+
+      - name: Hand it to the next job
+        if: steps.prove.outputs.applied == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: change
+          path: ${{ runner.temp }}/change
+
+      - name: Keep the logs when it did not work out
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: proof
+          if-no-files-found: ignore
+          path: |
+            ${{ runner.temp }}/report.json
+            ${{ runner.temp }}/littmann/proof/*.log
+            ${{ runner.temp }}/littmann/proof/dead-*
+
+  open:
+    name: Open the pull request
+    needs: prove
+    if: needs.prove.outputs.applied == 'true'
+    runs-on: ubuntu-latest # never the machine that has built
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      BOT: 41898282+github-actions[bot]@users.noreply.github.com
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Get what goes
+        uses: actions/download-artifact@v8
+        with:
+          name: change
+          path: ${{ runner.temp }}/change
+
+      - name: Apply it, if it only takes code out
+        run: |
+          # A script of the build could have written this patch. Git puts nothing into .git
+          # or outside of the repository. But the checks of the pull request can run what it
+          # changes, with more rights than the build had, and a workflow or a Fastfile can do
+          # more without one of its lines. So only the kinds of files may change that
+          # prove.py takes lines out of. Where a header goes, it also puts in what that had
+          # imported or announced: each name in such a line is in one that goes.
+          git apply --index "$RUNNER_TEMP/change/dead.patch"
+          # Git would hide some changes without these options, and show some lines that stay
+          # as new ones.
+          git diff --cached --no-renames --ignore-submodules=none --text --minimal \
+            --unified=0 --output-indicator-new='>' > "$RUNNER_TEMP/raw"
+          export LC_ALL=C
+          tr -d '\0\r' < "$RUNNER_TEMP/raw" > "$RUNNER_TEMP/diff"
+          rows() { grep -E "^($1)" "$RUNNER_TEMP/diff"; }
+          names() { rows "$1" | grep -oE '["<][^">]+[">]|[[:alnum:]_.]+' | sort -u; }
+          if rows '>|new |diff --git ' | grep -vE \
+              -e '^diff --git "?a/[^.].*\.(swift|mm?|metal|c|cc|cpp|cxx|h|hh|hpp|hxx|inl|pch)"?$' \
+              -e '^diff --git "?a/[^.].*\.(xib|storyboard|(xc)?strings|pbxproj)"?$' \
+              -e '^>[[:space:]]*# *(import|include) *["<][[:alnum:]_./+ -]+[">]$' \
+              -e '^>[[:space:]]*@import [[:alnum:]_.]+;$' \
+              -e '^>[[:space:]]*(@(class|protocol) [[:alnum:]_<>, ]+; *)+$' ||
+            comm -13 <(names -) <(names '>') | grep -vx import ||
+            # GitHub runs no checks for a commit that says this.
+            grep -iE '\[(skip ci|ci skip|no ci|skip actions|actions skip)\]' \
+              "$RUNNER_TEMP/change/title.txt"
+          then
+            echo "::error::The patch does more than take code out. This run has it as an artifact"
+            exit 1
+          fi
+
+      - name: Open the pull request
+        env:
+          GH_TOKEN: ${{ secrets.DEAD_CODE_TOKEN || github.token }}
+        run: |
+          title=$(head -n 1 "$RUNNER_TEMP/change/title.txt")
+          git switch --quiet --force-create littmann/dead-code
+          git -c user.name='github-actions[bot]' -c user.email="$BOT" \
+            commit --quiet --message "$title"
+          git -c credential.helper= -c credential.helper='!gh auth git-credential' \
+            push --quiet --force origin littmann/dead-code
+          gh pr create --base "$GITHUB_REF_NAME" --head littmann/dead-code \
+            --title "$title" --body-file "$RUNNER_TEMP/change/summary.md"

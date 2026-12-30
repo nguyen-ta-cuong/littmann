@@ -1,0 +1,104 @@
+/// One problem under two ids. A finding about several places is named after all of
+/// them, so a copy more or less gives it another id. It is still the same problem: worse, or better,
+/// but neither new nor solved.
+namespace engine
+
+/// How a finding about several places is recognized when some of them came or went. A sign that is
+/// enough by itself counts for 2.
+priv fn signs_of(f: ir.Finding, contents: Map<str, str>) -> Vec<(str, u64)> {
+    match f.rule {
+        // Copies of one file in two of the same places, or the same content wherever it is.
+        .DuplicateBundleFiles => {
+            let out: Vec<(str, u64)> = [(p.clone(), 1u64) for p in duplicate_subject(f.bundle_paths)]
+            for hash in tidy([contents.get_cloned_str(p) ?? "" for p in f.bundle_paths]) { if !hash.is_empty() { out.push(("= $hash", 2)) } }
+            out
+        },
+        .DuplicateSourceResource => [(p.clone(), 1u64) for p in f.source_paths],
+        .DuplicateCarRenditions => [(name.clone(), 2u64) for name in named_assets(f.summary)],
+        _ if is_about_files(f.rule) => [(p.clone(), 2u64) for p in f.source_paths],
+        // The others are about one thing, and so is their id.
+        _ => [],
+    }
+}
+
+/// Each file that a finding of `rule` names is a problem of its own, whatever becomes of the others.
+priv fn is_about_files(rule: ir.Rule) -> bool { rule is .UnusedXcasset | .UnusedLooseResource | .OtherAppResource | .NonAppFileInBundlePhase }
+
+/// The name under which problems of `rule` are followed. A file that nobody needs, and later only another app, still
+/// takes the same room for nothing.
+priv fn family(rule: ir.Rule) -> str { ir.wire_name(if is_about_files(rule) { ir.Rule.UnusedXcasset } else { rule }) }
+
+/// How often what `f` is about is there without need, when that is what makes it worse.
+priv fn times_too_many(f: ir.Finding) -> u64 {
+    match f.rule {
+        .DuplicateBundleFiles => std.u64.saturating_sub(duplicate_subject(f.bundle_paths).len(), 1),
+        .DuplicateSourceResource => std.u64.saturating_sub(f.source_paths.len(), 1),
+        .DuplicateCarRenditions => std.u64.saturating_sub(std.num.max(f.bundle_paths.len(), named_assets(f.summary).len()), 1),
+        _ => f.source_paths.len(),
+    }
+}
+
+/// The content of every file of `a` that has a copy, by its path.
+priv fn contents_of(a: ir.Analysis) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for g in a.duplicates { for p in g.paths { out.insert(p.clone(), g.blake3_hex.clone()) } }
+    out
+}
+
+/// In a crafted snapshot every finding can have the same sign. In a real one few do.
+priv const MAX_HOLDERS: u64 = 64
+
+/// Which findings of `old`, in `b`, go on as which of `new`, in `h`: their positions in both lists.
+priv fn heirs(old: [ir.Finding], b: ir.Analysis, new: [ir.Finding], h: ir.Analysis) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if old.len() == 0 || new.len() == 0 { return out }
+    let known: Map<str, Vec<u64>> = Map.new()
+    let were = contents_of(b)
+    for i in 0..old.len() { for s in signs_of(old[i], were) { known.push_entry("${family(old[i].rule)} ${s.0}", i) } }
+    let are = contents_of(h)
+    for k in 0..new.len() {
+        let met: Map<u64, u64> = Map.new()
+        for s in signs_of(new[k], are) {
+            let holders = known.get_cloned_str("${family(new[k].rule)} ${s.0}") ?? []
+            for i in holders.view_of()[0..std.num.min(holders.len(), MAX_HOLDERS)] { met.insert(i, (met.lookup(i) ?? 0) + s.1) }
+        }
+        met.for_each { i, weight => if weight >= 2 { out.push((i, k)) } }
+    }
+    out
+}
+
+/// The findings that only one of two builds has, sorted by what became of them.
+priv struct Apart {
+    /// Problems that the base did not have, or that got worse, in the order of their rank.
+    new: Vec<ir.Finding>,
+    /// Those of them that the base had already, with fewer places.
+    worse: Vec<str>,
+    /// Problems of the base that nothing is left of.
+    resolved: Vec<ir.Finding>,
+}
+
+/// Sorts the findings of `h` and of `b`, of which `now` and `was` can be compared.
+priv fn findings_apart(was: [ir.Finding], b: ir.Analysis, now: [ir.Finding], h: ir.Analysis) -> Apart {
+    let (old, new) = (only_in(was, now), only_in(now, was))
+    let pairs = heirs(old, b, new, h)
+    let out = Apart { new: [], worse: [], resolved: [] }
+    // How often each problem was there too many times before, for those that go on, and every file that was one.
+    let before: Map<u64, u64> = Map.new()
+    let known: Set<str> = Set.new()
+    for f in old { if is_about_files(f.rule) { for p in f.source_paths { let _ = known.insert(p.clone()) } } }
+    let gone = [true for _ in old]
+    for (i, k) in pairs {
+        gone[i] = false
+        before.insert(k, std.u64.saturating_add(before.lookup(k) ?? 0, times_too_many(old[i])))
+    }
+    for k in 0..new.len() {
+        if before.lookup(k) is .Some(times) {
+            let is_worse = if is_about_files(new[k].rule) { new[k].source_paths.view_of().any({ p => !known.contains(p) }) } else { times_too_many(new[k]) > times }
+            if !is_worse { continue }
+            out.worse.push(new[k].id.clone())
+        }
+        out.new.push(new[k].clone())
+    }
+    for i in 0..old.len() { if gone[i] { out.resolved.push(old[i].clone()) } }
+    out
+}

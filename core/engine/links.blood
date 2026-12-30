@@ -1,0 +1,243 @@
+/// LinkMaps in terms of the app: which binary each one describes, and how
+/// much of it every module added.
+namespace engine
+
+/// What one object file added to a binary.
+priv struct ObjectShare {
+    /// Its number in the LinkMap.
+    index: u64,
+    module: str,
+    /// Its name without the folder and `.o`, which for a file of the project's own is the name of
+    /// the source file it was made from.
+    stem: str,
+    /// Xcode compiled it for a target of the project, instead of taking it from a library.
+    own: bool,
+    bytes: u64,
+    symbols: u64,
+    dead_bytes: u64,
+    runs_at_load: bool,
+    /// Whose it is, once ownership is known.
+    owner: Option<str> = Option<str>.None,
+}
+
+/// What a LinkMap says about the binary it describes.
+priv struct MapHead {
+    /// The file name of the LinkMap.
+    name: str,
+    /// The file name of the binary, as the linker was told to write it.
+    binary: str,
+    arch: str,
+    sections: Vec<(str, u64)>,
+}
+
+priv fn head_of(name: str, path: str, arch: str, sections: [parsers.linkmap.Section]) -> MapHead {
+    MapHead { name: std.path.file_name(name) ?? name.clone(), binary: std.path.file_name(path) ?? path.clone(), arch: arch.clone(), sections: [(s.name.clone(), s.bytes) for s in sections] }
+}
+
+/// The size of the section `name`, or `.None` when there is none. One name can be in two segments.
+priv fn section_bytes(m: MapHead, name: str) -> Option<u64> {
+    let total: Option<u64> = .None
+    for s in m.sections { if s.0 == name { total = .Some(std.u64.saturating_add(total ?? 0, s.1)) } }
+    total
+}
+
+/// One LinkMap, added up by object file.
+priv struct MapTotals {
+    head: MapHead,
+    /// The path of its binary, for one that only stands in for a LinkMap.
+    path: Option<str> = Option<str>.None,
+    objects: Vec<ObjectShare>,
+    /// Lines that could not be read.
+    skipped: u64,
+    /// Its symbols, when somebody wants to keep them.
+    symbols: Option<parsers.linkmap.LinkMap>,
+}
+
+/// Every LinkMap of a run.
+priv struct Links {
+    maps: Vec<MapTotals>,
+    /// Paths of the binaries the maps describe, by the position of the map.
+    binaries: Vec<Option<str>> = [],
+    modules: Vec<ir.Module> = [],
+}
+
+priv fn links_capability(l: Links) -> ir.Capability {
+    let any = false
+    for i in 0..l.maps.len() {
+        // Nobody needs what stands in for a LinkMap that is there.
+        if l.maps[i].path.is_some() && l.binaries[i].is_none() { continue }
+        if l.maps[i].skipped > 0 || l.binaries[i].is_none() { return .Partial }
+        any = true
+    }
+    if any { .Ok } else { .NotProvided }
+}
+
+/// The `modules` that an earlier analysis of the same build knew, as LinkMaps that say no more than
+/// that: one for each binary, with an object file for each module.
+priv fn remembered(modules: [ir.Module]) -> Vec<MapTotals> {
+    let out: Vec<MapTotals> = []
+    let known: Map<str, u64> = Map.new()
+    for m in modules {
+        let at = known.lookup_str(m.binary) ?? out.len()
+        if at == out.len() {
+            known.insert(m.binary.clone(), at)
+            out.push(MapTotals { head: head_of("", m.binary, "", []), path: .Some(m.binary.clone()), objects: [], skipped: 0, symbols: .None })
+        }
+        out[at].objects.push(ObjectShare { index: out[at].objects.len(), module: m.name.clone(), stem: "", own: false, bytes: m.install_bytes, symbols: m.symbols, dead_bytes: m.dead_stripped_bytes, runs_at_load: m.runs_at_load })
+    }
+    out
+}
+
+/// Reads the LinkMaps the user named, one after the other: each is read in parallel already. With
+/// `keep`, their symbols stay for [[Run.write_symbols]].
+priv fn read_linkmaps(companions: [Companion], keep: bool) -> Vec<MapTotals> needs { std.tasks.Tasks } fails { Error } {
+    let out: Vec<MapTotals> = []
+    for c in companions {
+        let m = try { parsers.linkmap.parse(c.data)? } catch { e => fail Error.Companion { name: c.name.clone(), reason: e.message() } }
+        let totals = m.totals(c.data)
+        let objects: Vec<ObjectShare> = []
+        for i in 0..totals.len() {
+            let t = totals[i]
+            if t.symbols == 0 && t.dead_bytes == 0 { continue }
+            let file = std.path.file_name(m.objects[i]) ?? m.objects[i].clone()
+            objects.push(ObjectShare {
+                index: i,
+                module: parsers.linkmap.module_of(m.objects[i]),
+                stem: std.text.strip_suffix(file, ".o") ?? "",
+                own: parsers.linkmap.is_own(m.objects[i]),
+                bytes: t.bytes,
+                symbols: t.symbols,
+                dead_bytes: t.dead_bytes,
+                runs_at_load: t.runs_at_load,
+            })
+        }
+        out.push(MapTotals {
+            head: head_of(c.name, m.path, m.arch, m.sections),
+            objects,
+            skipped: m.skipped,
+            symbols: if keep { .Some(m) } else { .None },
+        })
+    }
+    out
+}
+
+/// Why `m` does not describe the binary `b`, as a warning, or `.None` when it does.
+priv fn mismatch(m: MapHead, b: ir.Binary) -> Option<ir.Warning> {
+    let archs: Vec<str> = []
+    for s in b.slices {
+        archs.push(s.arch.name())
+        if s.arch.name() != m.arch { continue }
+        let .Some(image) = s.image else { return .None }
+        // Stripping and signing leave these sections alone, so in one build their sizes agree.
+        for section in image.sections {
+            let there = section_bytes(m, section.name) ?? section.bytes
+            if there != section.bytes { return .Some(warning(ir.W_LINKMAP_UNMATCHED, "${m.name}: from another build of ${b.path}: ${section.name} is $there bytes there and ${section.bytes} in the app")) }
+        }
+        return .None
+    }
+    .Some(warning(ir.W_LINKMAP_ARCH_MISMATCH, "${m.name}: for ${m.arch}, and ${b.path} is ${std.text.join(archs, ", ")}"))
+}
+
+/// Whether `m` says that it is about the binary `b`, whichever build that is of.
+priv fn is_about(m: MapHead, b: ir.Binary) -> bool { (std.path.file_name(b.path) ?? "") == m.binary }
+
+/// Whether `b` has a slice for `arch`, and with `sized`, whether the size of its code is known.
+priv fn has_slice(b: ir.Binary, arch: str, sized: bool) -> bool {
+    for s in b.slices {
+        if s.arch.name() != arch { continue }
+        if !sized { return true }
+        if s.image is .Some(i) { for x in i.sections { if x.name == ir.CODE { return true } } }
+    }
+    false
+}
+
+/// What the beginning of a LinkMap tells about an app.
+@derive(Eq, Show)
+pub enum Fit {
+    /// It is of the very build of the app, and describes the slice for `arch` of its binary at `path`.
+    Of { path: str, arch: str },
+    /// It is about another build, or about something else.
+    No,
+    /// The beginning is too short to say.
+    More,
+}
+
+/// Which of `binaries` the LinkMap that begins with `start` describes. This is for LinkMaps that
+/// nobody chose, so it takes more than that nothing speaks against it: the same code size.
+pub fn fit(start: [u8], binaries: [ir.Binary]) -> Fit {
+    let .Ok(s) = try parsers.linkmap.start_of(start) else { return .No }
+    let m = head_of("", s.path, s.arch, s.sections)
+    // The path and the CPU are its first lines, and most LinkMaps are of something else.
+    let known = false
+    for b in binaries { known = known || (is_about(m, b) && (m.arch.is_empty() || has_slice(b, m.arch, false))) }
+    if !known { return .No }
+    if !s.whole { return .More }
+    if section_bytes(m, ir.CODE).is_none() { return .No }
+    for b in binaries { if is_about(m, b) && has_slice(b, m.arch, true) && mismatch(m, b).is_none() { return .Of { path: b.path.clone(), arch: m.arch.clone() } } }
+    .No
+}
+
+/// The path of the binary `m` describes. Without an app it is the name alone. `taken` has the slices
+/// that a LinkMap was found for already, since one that is given twice would count twice.
+priv fn described(m: MapHead, app: Option<App>, mut taken: Set<str>, mut warnings: Vec<ir.Warning>) -> Option<str> {
+    let paths: Vec<str> = []
+    let why: Option<ir.Warning> = .None
+    if app is .Some(a) {
+        for b in a.binaries {
+            if !is_about(m, b) { continue }
+            match mismatch(m, b) {
+                .None => paths.push(b.path.clone()),
+                .Some(w) => why = .Some(w.clone()),
+            }
+        }
+    } else {
+        paths.push(m.binary.clone())
+    }
+    // An app can have two copies of one framework, and each can have its LinkMap.
+    for path in paths { if taken.insert("$path\n${m.arch}") { return .Some(path.clone()) } }
+    if paths.len() > 0 { why = .Some(warning(ir.W_LINKMAP_UNMATCHED, "${m.name}: ${paths[0]} has a LinkMap already")) }
+    warnings.push(why ?? warning(ir.W_LINKMAP_UNMATCHED, "${m.name}: describes ${m.binary}, and the app has no such binary"))
+    .None
+}
+
+/// `path` when it is a binary of the app that no LinkMap describes. What stands in for one comes
+/// after all of them.
+priv fn stands_in(path: str, facts: Facts) -> Option<str> {
+    let .Some(a) = facts.app else { return .None }
+    if binary_at(a, path).is_none() || facts.links.binaries.contains(.Some(path.clone())) { .None } else { .Some(path.clone()) }
+}
+
+/// Matches the LinkMaps to the app's binaries and adds up their modules.
+priv fn connect_links(mut facts: Facts, mut warnings: Vec<ir.Warning>) {
+    let modules: Vec<ir.Module> = []
+    let taken: Set<str> = Set.new()
+    for m in facts.links.maps {
+        let binary = if m.path is .Some(path) { stands_in(path, facts) } else { described(m.head, facts.app, mut taken, mut warnings) }
+        facts.links.binaries.push(binary.clone())
+        let .Some(path) = binary else { continue }
+        if m.skipped > 0 { warnings.push(warning(ir.W_LINKMAP_MALFORMED, "${m.head.name}: ${count_of(m.skipped, "line")} could not be read")) }
+        let known: Map<str, u64> = Map.new()
+        for o in m.objects {
+            let at = known.lookup_str(o.module) ?? modules.len()
+            if at == modules.len() {
+                known.insert(o.module.clone(), at)
+                modules.push(ir.Module {
+                    name: o.module.clone(),
+                    binary: path.clone(),
+                    install_bytes: 0,
+                    symbols: 0,
+                    dead_stripped_bytes: 0,
+                    runs_at_load: false,
+                    package: .None,
+                    owner: .None,
+                })
+            }
+            modules[at].install_bytes = std.u64.saturating_add(modules[at].install_bytes, o.bytes)
+            modules[at].dead_stripped_bytes = std.u64.saturating_add(modules[at].dead_stripped_bytes, o.dead_bytes)
+            modules[at].symbols = std.u64.saturating_add(modules[at].symbols, o.symbols)
+            modules[at].runs_at_load = modules[at].runs_at_load || o.runs_at_load
+        }
+    }
+    modules.sort_by { a, b => b.install_bytes.cmp(a.install_bytes).then(a.name.cmp(b.name)).then(a.binary.cmp(b.binary)) }
+    facts.links.modules = modules
+}

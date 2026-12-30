@@ -1,0 +1,832 @@
+/// The window, and what it orders: the state decides, and this is where jobs start
+/// and stop, dialogs open, and text gets to the clipboard.
+namespace viewer.mac
+
+/// Something that changes a project: move what findings are about to the Trash, take code out of it, or take either back.
+priv enum Tidy {
+    Sweep { job: host.macos.Job, wanted: Vec<(str, ir.Confidence)> },
+    PutBack { root: str, wanted: Vec<str> },
+    Bury { job: host.macos.Job, wanted: Vec<(str, ir.Confidence)> },
+    Unbury,
+}
+
+/// The app while it runs.
+priv struct Desk {
+    state: viewer.State,
+    /// The user's folder, where the app remembers things.
+    home: str,
+    /// The jobs that have not answered yet, each with what stops it. Each of the two kinds has
+    /// numbers of its own.
+    running: Vec<(viewer.Who, u64, std.sync.Sink<()>)> = [],
+    /// What stops the archive that is being analyzed by itself, if there is one.
+    quiet: Vec<std.sync.Sink<()>> = [],
+    /// The snapshot that was kept of the app on screen.
+    app_kept: Option<str> = Option<str>.None,
+    /// The snapshot that was kept of the build that the app is compared with.
+    base_kept: Option<str> = Option<str>.None,
+    /// The app that is open, and whether its LinkMaps are added without a question. When that changes
+    /// for one app, the user has said so.
+    said: Option<(str, bool)> = Option<(str, bool)>.None,
+    /// Whether new archives are analyzed by themselves, and which sidebars the user wants to see, as it is
+    /// remembered.
+    watches: bool = true,
+    sides: viewer.Sides = viewer.Sides {},
+    /// What the menu knows about the sidebars, and whether the bar of the window moves it.
+    menu: Option<u64> = Option<u64>.None,
+    still: bool = false,
+    /// Whether all archives that were missed are known, and whether it is remembered that nothing is
+    /// left to do about any.
+    caught_up: bool = false,
+    settled: bool = false,
+    /// What the app remembers of what is open now: the files, and that snapshot.
+    noted: Option<(viewer.Inputs, Option<str>)> = Option<(viewer.Inputs, Option<str>)>.None,
+    /// How many questions to the workers have no answer yet, how many there were, and which were the
+    /// last ones for the start screen and for the builds of the app. Jobs do not count.
+    asked: u64 = 0,
+    turns: u64 = 0,
+    places_turn: u64 = 0,
+    builds_turn: u64 = 0,
+    /// The sizes of builds that are remembered, and whether the file with them is out of date.
+    known: Vec<Weight> = [],
+    unsaved: bool = false,
+    /// The builds in the history on screen without a size, those whose size is to be found out, and
+    /// whether a worker is at that. One of them does it at a time.
+    missing: Vec<Weight> = [],
+    queue: Vec<Weight> = [],
+    weighing: bool = false,
+    /// The notifications that the user has not come back for yet.
+    noticed: Vec<str> = [],
+    /// What went to the Trash since the app was started, and has not come back. And whether a worker is at that. Only one
+    /// changes a project at a time, so whatever else there is to do waits in `tidying`.
+    swept: Vec<Swept> = [],
+    sweeping: bool = false,
+    tidying: Vec<Tidy> = [],
+    /// The code that left the project on screen, the last of it last.
+    buried: Vec<Buried> = [],
+    /// Whether the app looks for newer versions of itself, as it is remembered, and when it does so the next time, in seconds
+    /// since 1970.
+    looks: Option<bool> = Option<bool>.None,
+    look_at: u64 = 0,
+    /// The newer version that the window offers, the one that is here and waits for the end of the app, and whether the app
+    /// ends because that one starts.
+    release: Option<Release> = Option<Release>.None,
+    fresh: Option<Fresh> = Option<Fresh>.None,
+    leaving: bool = false,
+    /// Whether the window takes files that are dropped on it, which it can once it is open.
+    takes_files: bool = false,
+    /// Tests keep the window off the screen.
+    visible: bool = true,
+}
+
+priv fn open_desk(home: str, visible: bool) -> Desk needs { Extras, std.sys.Fs } {
+    let look = wishes()
+    let state = viewer.State.new(look.dark)
+    state.calm = look.calm
+    let m = read_memory(home)
+    state.backlog.wanted = m.watches
+    state.recall_sides(m.sides)
+    state.can_look = true
+    state.looks = m.looks
+    Desk { state, home: home.clone(), visible, watches: m.watches, sides: m.sides, known: read_ledger(home), looks: m.looks, look_at: std.u64.saturating_add(m.looked, DAY) }
+}
+
+/// Stops every job. Nobody waits for them anymore.
+priv fn close_desk(move d: Desk) needs { std.sys.Fs, Updates } {
+    save_sizes(mut d)
+    // The highest of all turns, so nothing goes online after this.
+    Updates.stop(std.u64.MAX)
+    let Desk { running, quiet, .. } = move d
+    for x in move running {
+        let (_, _, stop) = move x
+        // The last one to let go closes the channel.
+        stop.release()
+    }
+    for stop in move quiet { stop.release() }
+}
+
+/// Tells the state something. Before the window is there, nothing has to be drawn for it.
+priv fn tell(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, move msg: viewer.Msg) needs { ui.WindowHost } {
+    if r.is_open(ui.app.MAIN) {
+        let _ = r.send(mut d.state, ui.app.MAIN, move msg) { mut s, move msg, mut cmds => viewer.update(mut s, move msg, mut cmds) }
+        r.invalidate(ui.app.MAIN)
+    } else {
+        let cmds = ui.Cmds.new<viewer.Msg>()
+        viewer.update(mut d.state, move msg, mut cmds)
+    }
+}
+
+/// Takes files that nobody said a kind of. A workspace or a project of Xcode stands for the sources that it
+/// leads to, and a worker finds those.
+priv fn hand_over(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, paths: [str]) needs { Dates, std.sys.Fs, ui.WindowHost } {
+    let files: Vec<(viewer.InputKind, str)> = []
+    let opened: Vec<str> = []
+    for path in paths {
+        let folder = host.macos.is_folder(path)
+        if folder && host.macos.is_opened_by_xcode(path) {
+            opened.push(path.clone())
+            continue
+        }
+        let start: Vec<u8> = if folder { [] } else { host.macos.start_of(path, 64) }
+        match viewer.InputKind.of(path, start, folder) {
+            .Some(kind) => files.push((kind, path.clone())),
+            .None => tell(mut d, mut r, .Refuse { name: path.clone() }),
+        }
+    }
+    if files.len() > 0 { give(mut d, mut r, move files) }
+    for path in opened { ask(mut d, todo, .Follow { path: path.clone(), artifact: d.state.inputs.artifact.clone() }) }
+}
+
+/// Gives the state files that belong to the app on screen, or wait for one, and the build at `base`
+/// to compare it with.
+priv fn add(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, move files: Vec<(viewer.InputKind, str)>, base: Option<str>) needs { Dates, std.sys.Fs, ui.WindowHost } {
+    if files.len() > 0 { tell(mut d, mut r, .Give { files }) }
+    if base is .Some(path) { tell(mut d, mut r, .Compare { base: path.clone(), linkmaps: linkmaps_of(read_memory(d.home).visits, path), when: when_kept(d.home, path) }) }
+}
+
+/// Gives the state `files`. A new app comes with everything that belongs to it and nothing else:
+/// what is given now, or was there before it, or was beside it the last time. Of two apps the later
+/// one is opened, and compared with the other.
+priv fn give(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, move files: Vec<(viewer.InputKind, str)>) needs { Dates, std.sys.Fs, ui.WindowHost } {
+    let given = [f.1.clone() for f in files if f.0 == .Artifact]
+    let builds = if given.len() > 1 { host.macos.latest_first(given) } else { given }
+    let base: Option<str> = .None
+    for f in files { if f.0 == .Base { base = .Some(f.1.clone()) } }
+    let others = [f.clone() for f in files if !(f.0 is .Artifact | .Base)]
+    if builds.is_empty() { return add(mut d, mut r, move others, base) }
+    if builds.len() > 1 && base.is_none() { base = .Some(builds[1].clone()) }
+    let artifact = builds[0].clone()
+    let inputs = d.state.inputs.clone()
+    if inputs.artifact is .Some(old) {
+        // What explained the app before goes with it, unless this is another build of the same.
+        if !is_build_of(host.macos.app_name(artifact), host.macos.app_name(old)) { inputs = viewer.Inputs {} }
+    }
+    let m = read_memory(d.home)
+    let known = companions(d.home, m, artifact)
+    // Two apps can have names that are alike, so this is about the id.
+    inputs.finds_maps = known.finds_maps
+    inputs.give(.Artifact, artifact)
+    for f in others { inputs.give(f.0, f.1) }
+    for kind in [viewer.InputKind.Project, .LinkMap, .Owners, .Resolved] {
+        if inputs.names(kind).is_empty() { for name in known.names(kind) { inputs.give(kind, name) } }
+    }
+    if inputs.workspace.is_none() && inputs.project == known.project { inputs.workspace = known.workspace }
+    if base is .Some(path) && path != artifact {
+        inputs.give(.Base, path)
+        inputs.base_linkmaps = linkmaps_of(m.visits, path)
+        inputs.base_when = when_kept(d.home, path)
+    } else if inputs.base.is_none() {
+        inputs.base = known.base
+        inputs.base_linkmaps = known.base_linkmaps
+        inputs.base_when = known.base_when
+    }
+    tell(mut d, mut r, .Open { place: viewer.Place { inputs, title: "" } })
+    if base.is_some() { tell(mut d, mut r, .ShowTab(.Changes)) }
+    if builds.len() > 2 { tell(mut d, mut r, .Say { note: "Comparing the two latest builds" }) }
+}
+
+/// Which of `paths`, that somebody chose as a `kind`, are projects: a folder that is no app. Whoever has no build yet can look at the sources alone.
+priv fn projects_among(kind: viewer.InputKind, paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    [p.clone() for p in paths if kind == .Artifact && ir.ArtifactKind.of_path(p).is_none() && host.macos.is_folder(p)]
+}
+
+/// Asks the user for files. No answer means they changed their mind.
+priv fn pick(kind: viewer.InputKind) -> Option<Vec<str>> needs { ui.desktop.Host } fails { ui.desktop.Error } {
+    let what = match kind {
+        .Artifact => ui.desktop.OpenFileOptions { title: .Some("Choose an .ipa, .xcarchive or .app, or the folder of a project"), prompt: .Some("Analyze"), can_choose_directories: true },
+        .Project => ui.desktop.OpenFileOptions { title: .Some("Choose the folder with the app's sources"), can_choose_files: false, can_choose_directories: true },
+        .Workspace => ui.desktop.OpenFileOptions { title: .Some("Choose the workspace that you open in Xcode") },
+        .LinkMap => ui.desktop.OpenFileOptions { title: .Some("Choose the LinkMaps of the same build"), allows_multiple: true },
+        .Owners => ui.desktop.OpenFileOptions { title: .Some("Choose a CODEOWNERS or owners.json file") },
+        .Resolved => ui.desktop.OpenFileOptions { title: .Some("Choose the project's Package.resolved") },
+        .Base => ui.desktop.OpenFileOptions { title: .Some("Choose another build, or a snapshot of one"), prompt: .Some("Compare"), can_choose_directories: true },
+        .BaseMap => ui.desktop.OpenFileOptions { title: .Some("Choose the LinkMaps of the other build"), allows_multiple: true },
+    }
+    ui.desktop.open_files(what)?
+}
+
+priv fn send(todo: std.sync.Channel<Errand>, move errand: Errand) {
+    match todo.send(move errand) {
+        .Ok(_) => {},
+        .Err(.Full { item } | .Closed { item }) => discard(move item),
+    }
+}
+
+/// Asks the workers for something that is no job.
+priv fn ask(mut d: Desk, todo: std.sync.Channel<Errand>, move errand: Errand) {
+    d.asked += 1
+    send(todo, move errand)
+}
+
+/// Looks for what the start screen can offer.
+priv fn look_around(mut d: Desk, todo: std.sync.Channel<Errand>) {
+    d.turns += 1
+    d.places_turn = d.turns
+    ask(mut d, todo, .LookAround { turn: d.turns, known: d.known.clone() })
+}
+
+/// Has the sizes of `archives` found out, and of all that wait for it, unless a worker is at that. Then
+/// they have their turn after it.
+priv fn weigh(mut d: Desk, todo: std.sync.Channel<Errand>, archives: [Weight]) {
+    let queue: Vec<Weight> = []
+    for w in d.queue { if place_in_ledger(d.known, w).is_none() { queue.push(w.clone()) } }
+    for w in archives { if place_in_ledger(d.known, w).is_none() && place_in_ledger(queue, w).is_none() { queue.push(w.clone()) } }
+    d.queue = queue
+    if d.weighing || d.queue.is_empty() { return }
+    d.weighing = true
+    ask(mut d, todo, .Weigh { archives: std.mem.take(mut d.queue) })
+}
+
+priv fn save_sizes(mut d: Desk) needs { std.sys.Fs } {
+    if !d.unsaved { return }
+    d.unsaved = false
+    let _ = write_ledger(d.home, d.known)
+}
+
+/// Remembers how large a build is that was analyzed. It may be the last time that it is there.
+priv fn keep_size(mut d: Desk, w: Option<Weight>) needs { std.sys.Fs } {
+    if w is .Some(x) && is_release(x.path) && learn(mut d.known, [x.clone()]) {
+        d.unsaved = true
+        save_sizes(mut d)
+    }
+}
+
+/// Has the job `job` done.
+priv fn start_job(mut d: Desk, todo: std.sync.Channel<Errand>, who: viewer.Who, job: u64) {
+    let stop = std.sync.Channel.new<()>(1)
+    d.running.push((who, job, stop.sink()))
+    if who == .Base { d.base_kept = .None }
+    let own: view viewer.Inputs = d.state.inputs
+    let work = if who == .App { job_of(own) } else { job_of(own.for_base()) }
+    // The modules of the other build are of use as soon as the app has some.
+    let modules = own.finds_maps || (who == .Base && own.linkmaps.len() > 0)
+    send(todo, .Analyze(Ticket { who, job, work, reach: Reach { home: d.home.clone(), maps: own.finds_maps, modules }, stop }))
+}
+
+priv fn stop_job(mut d: Desk, who: viewer.Who, job: u64) { for x in d.running { if x.0 == who && x.1 == job { x.2.close() } } }
+
+/// Where the file at `path`, as seen from the folder `project`, is. One that was read along lies beside that,
+/// and when the folder is only a link, its name does not say beside what.
+priv fn source_at(project: str, path: str) -> str needs { std.sys.Fs } {
+    let there = std.path.join(project, path)
+    let short = std.path.normalize(there)
+    if std.sys.Fs.exists(short) ?? false { short } else { there }
+}
+
+/// Does what the state ordered.
+priv fn perform(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>) needs { Dates, Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
+    let orders: Vec<viewer.Order> = std.mem.take(mut d.state.orders)
+    for order in orders {
+        match order {
+            .Job(.Start { job }) => {
+                start_job(mut d, todo, .App, job)
+                // What is there already needs no offer, and neither do LinkMaps that the job adds by itself.
+                if d.state.inputs.artifact.clone() is .Some(artifact) { ask(mut d, todo, .Explain { artifact, project: d.state.inputs.project.clone(), workspace: d.state.inputs.workspace.is_some(), maps: !d.state.inputs.finds_maps }) }
+            },
+            .Job(.Stop { job }) => stop_job(mut d, .App, job),
+            .Base(.Start { job }) => start_job(mut d, todo, .Base, job),
+            .Base(.Stop { job }) => stop_job(mut d, .Base, job),
+            .Pick(kind) => {
+                match try pick(kind) {
+                    .Ok(.Some(paths)) => {
+                        let folders = projects_among(kind, paths)
+                        if folders.len() > 0 { hand_over(mut d, mut r, todo, folders) }
+                        if folders.len() < paths.len() { give(mut d, mut r, [(kind, p.clone()) for p in paths if !folders.contains(p)]) }
+                    },
+                    .Ok(.None) => {},
+                    .Err(_) => tell(mut d, mut r, .Say { note: "The dialog did not open" }),
+                }
+            },
+            .Reveal { path, root } => {
+                let at = match root {
+                    .Project => {
+                        let there = source_at(d.state.inputs.project ?? "", path)
+                        whereabouts(d.swept, host.macos.real_path(there)) ?? there
+                    },
+                    .App => host.macos.place_in(d.state.inputs.artifact ?? "", path),
+                    .Base => host.macos.place_in(d.state.inputs.base ?? "", path),
+                    .Shelf => shelf(d.home),
+                }
+                if (try ui.desktop.reveal_file(at)) is .Err(_) { tell(mut d, mut r, .Say { note: "There is nothing at $at" }) }
+            },
+            .Copy { text } => {
+                let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
+            },
+            .Sweep { findings } => {
+                d.tidying.push(.Sweep { job: job_of(d.state.inputs), wanted: findings.clone() })
+                tidy_up(mut d, todo)
+            },
+            .PutBack { findings } => {
+                d.tidying.push(.PutBack { root: host.macos.real_path(d.state.inputs.project ?? ""), wanted: findings.clone() })
+                tidy_up(mut d, todo)
+            },
+            .ReadCode { paths } => ask(mut d, todo, .ReadCode { root: d.state.inputs.project.clone() ?? "", paths: paths.clone() }),
+            .Bury { wanted } => {
+                d.tidying.push(.Bury { job: job_of(d.state.inputs), wanted: wanted.clone() })
+                tidy_up(mut d, todo)
+            },
+            .Unbury => {
+                d.tidying.push(.Unbury)
+                tidy_up(mut d, todo)
+            },
+            .Open { path, base } => {
+                let files: Vec<(viewer.InputKind, str)> = [(.Artifact, path.clone())]
+                if base is .Some(other) { files.push((.Base, other.clone())) }
+                give(mut d, mut r, files)
+            },
+            .Measure => {
+                let missing = std.mem.take(mut d.missing)
+                weigh(mut d, todo, missing)
+            },
+            .Keep { path } => {
+                let stop = std.sync.Channel.new<()>(1)
+                d.quiet.push(stop.sink())
+                send(todo, .Keep { path: path.clone(), known: d.known.clone(), stop })
+            },
+            .StopKeeping => for stop in d.quiet { stop.close() },
+            .Notify(n) => {
+                let name = notice_name(n)
+                // Without the user's permission there is none. The word in the window waits for them in
+                // any case.
+                let sent = try ui.desktop.notify(ui.desktop.Notification { title: n.title.clone(), body: n.text.clone(), identifier: .Some(name.clone()) })
+                if sent is .Ok(_) { d.noticed.push(name) }
+            },
+            .Enlarge => Extras.enlarge(),
+            .LookForNewer { turn } => ask(mut d, todo, .LookForNewer { turn }),
+            .GetNewer { turn } => if d.release.clone() is .Some(release) { ask(mut d, todo, .GetNewer { turn, release }) },
+            .StopGetting { turn } => Updates.stop(turn),
+            .StartNewer => if d.fresh.clone() is .Some(fresh) {
+                // From here on it is the worker's, and nobody else puts it in place.
+                d.fresh = .None
+                ask(mut d, todo, .StartNewer { fresh, with: d.state.inputs.artifact.clone() ?? d.state.inputs.project.clone() ?? "" })
+            },
+            .Visit { url } => if (try ui.desktop.open_url(url)).is_err() { tell(mut d, mut r, .Say { note: "Your browser did not open $url" }) },
+        }
+    }
+}
+
+/// Has the next thing done that changes a project, unless a worker does that already. Two of them would take turns in
+/// writing to one file, and each would undo the other.
+priv fn tidy_up(mut d: Desk, todo: std.sync.Channel<Errand>) {
+    if d.sweeping { return }
+    let .Some(next) = (try d.tidying.remove(0)).ok() else { return }
+    let errand: Errand = match next {
+        .Sweep { job, wanted } => .Sweep { job, wanted },
+        .PutBack { root, wanted } => .PutBack { all: d.swept.clone(), root, wanted },
+        .Bury { job, wanted } => .Bury { job, wanted },
+        .Unbury => if d.buried.is_empty() { return } else { .Unbury { last: d.buried[d.buried.len() - 1].clone() } },
+    }
+    d.sweeping = true
+    ask(mut d, todo, move errand)
+}
+
+/// What a notification is known by. macOS gives it back after a click, even to an app that was started
+/// again since then, so it says all that there is to know: the archive, and in a second line the one
+/// before it.
+priv fn notice_name(n: viewer.Notice) -> str { if n.earlier is .Some(earlier) { "${n.path}\n$earlier" } else { n.path.clone() } }
+
+/// Opens what the notification called `name` is about, beside the archive before it. Either can be gone
+/// by now.
+priv fn open_noticed(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, name: str) needs { Dates, std.sys.Fs, ui.WindowHost } {
+    let paths = name.split("\n")
+    let there = if_there(.Some(paths[0].clone()))
+    if there.is_none() { return tell(mut d, mut r, .Say { note: "${std.path.file_name(paths[0]) ?? ""} is not there anymore" }) }
+    let files: Vec<(viewer.InputKind, str)> = [(.Artifact, paths[0].clone())]
+    if if_there(paths.get_cloned(1)) is .Some(earlier) { files.push((.Base, earlier)) }
+    give(mut d, mut r, files)
+}
+
+/// Does what the user wants from notifications: a click opens what one is about. In an app that macOS
+/// does not know as one, like a test, there are none.
+priv fn answer_clicks(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>) needs { Dates, std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    while (try ui.desktop.poll_notification_click()) is .Ok(.Some(name)) { open_noticed(mut d, mut r, name) }
+}
+
+priv fn job_of(i: viewer.Inputs) -> host.macos.Job {
+    host.macos.Job { artifact: i.artifact.clone(), project: i.project.clone(), workspace: i.workspace.clone(), linkmaps: i.linkmaps.clone(), resolved: i.resolved.clone(), owners: i.owners.clone() }
+}
+
+/// What the app on screen calls itself: the name of its executable, or of its file.
+priv fn name_on_screen(d: Desk) -> str {
+    if d.state.report() is .Some(r) { for f in r.analysis.files { if f.category == .MainExecutable { return f.path.clone() } } }
+    let path = d.state.inputs.artifact ?? d.state.inputs.project ?? ""
+    std.path.file_name(path) ?? path.clone()
+}
+
+/// The app on screen as a build among others.
+priv fn shown_weight(d: Desk) -> Option<Weight> needs { std.sys.Fs } { if d.state.report() is .Some(r) && r.analysis.artifact is .Some(a) && d.state.inputs.artifact is .Some(path) { .Some(weight_of(path, a)) } else { .None } }
+
+priv fn base_weight(d: Desk) -> Option<Weight> needs { std.sys.Fs } { if d.state.base() is .Some(b) && b.analysis.artifact is .Some(a) && d.state.inputs.base is .Some(path) { .Some(weight_of(path, a)) } else { .None } }
+
+/// Passes on how a job ended. An app that is on screen now is worth looking for others like it.
+priv fn end_job(mut d: Desk, who: viewer.Who, job: u64, move end: viewer.End<viewer.Report, str>, kept: Option<str>, todo: std.sync.Channel<Errand>) needs { std.sys.Fs } {
+    let (had, had_base) = (d.state.report().is_some(), d.state.base().is_some())
+    if who == .App { d.state.answer(job, move end) } else { d.state.answer_base(job, move end) }
+    if !had_base && d.state.base().is_some() {
+        d.base_kept = kept.clone()
+        let w = base_weight(d)
+        keep_size(mut d, w)
+    }
+    if d.running.find_index({ x => x.0 == who && x.1 == job }) is .Some(i) {
+        match try d.running.swap_remove(i) {
+            .Ok((_, _, stop)) => stop.release(),
+            .Err(_) => {},
+        }
+    }
+    if had || d.state.report().is_none() { return }
+    d.noted = .None
+    d.app_kept = kept.clone()
+    let w = shown_weight(d)
+    keep_size(mut d, w)
+    find_builds(mut d, todo)
+}
+
+/// Looks for other builds of the app on screen, and for its history.
+priv fn find_builds(mut d: Desk, todo: std.sync.Channel<Errand>) needs { std.sys.Fs } {
+    let .Some(shown) = shown_weight(d) else { return }
+    d.turns += 1
+    d.builds_turn = d.turns
+    ask(mut d, todo, .FindBuilds { turn: d.turns, shown, name: name_on_screen(d), own: d.app_kept.clone(), known: d.known.clone() })
+}
+
+/// How often the app looks for a newer version of itself, and how long it waits without an answer, in seconds.
+priv const DAY: u64 = 86_400
+priv const HOUR: u64 = 3_600
+
+/// Looks for a newer version of the app when the user has said yes to that and it is time. Without that yes, only the
+/// user's own click goes online.
+priv fn keep_looking(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>) needs { Dates, ui.WindowHost } {
+    if d.looks != .Some(true) { return }
+    let now = Dates.now()
+    // Somebody may have set the clock back, for years even.
+    if now < d.look_at && d.look_at - now <= DAY { return }
+    d.look_at = now + HOUR
+    tell(mut d, mut r, .LookForNewer { aloud: false })
+}
+
+/// Takes in what the website said.
+priv fn have_answer(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, answer: viewer.Answer, release: Option<Release>, recalled: bool) needs { Dates, std.sys.Fs, ui.WindowHost } {
+    if !recalled && answer != .Nothing {
+        let now = Dates.now()
+        d.look_at = now + DAY
+        // Whoever only asked once is not reminded with the next start.
+        let newer = if answer is .Newer(_) && d.looks == .Some(true) { release.clone() } else { Option<Release>.None }
+        let _ = write_memory(d.home, Memory { looked: now, newer, ..read_memory(d.home) })
+    }
+    // With nothing to remind of, an old answer is no answer.
+    if recalled && !(answer is .Newer(_)) { return }
+    tell(mut d, mut r, .Looked(answer.clone()))
+    // The window may stay with one that it has already.
+    if d.state.newer is .Some(n) && release is .Some(x) && x.version == n.version && n.progress is .Offered { d.release = release.clone() }
+}
+
+/// Tells the window how much of the newer version is here. The last percent is for looking at it.
+priv fn keep_count(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>) needs { ui.WindowHost, Updates } {
+    if d.state.newer is .Some(n) && n.progress is .Coming { percent } && d.release is .Some(x) {
+        let now = std.num.min(Updates.loaded() * 100 / x.bytes, 99)
+        if now > percent { tell(mut d, mut r, .Arriving { turn: d.state.online, percent: now }) }
+    }
+}
+
+/// Remembers what the user says about the LinkMaps of an app, about new archives and about newer versions
+/// as soon as they say it, for whatever comes next.
+priv fn keep_word(mut d: Desk, todo: std.sync.Channel<Errand>) needs { std.sys.Fs } {
+    if d.state.looks != d.looks {
+        d.looks = d.state.looks
+        let m = read_memory(d.home)
+        // Whoever turns it off does not want to hear of the one that was found either.
+        let _ = write_memory(d.home, Memory { looks: d.looks, newer: if d.looks == .Some(true) { m.newer.clone() } else { Option<Release>.None }, ..m })
+    }
+    if d.state.backlog.wanted != d.watches {
+        d.watches = d.state.backlog.wanted
+        // Whoever turns it on means what comes from now on.
+        d.settled = false
+        let _ = write_memory(d.home, Memory { watches: d.watches, ..read_memory(d.home) })
+    }
+    let .Some(artifact) = d.state.inputs.artifact.clone() else { return }
+    let yes = d.state.inputs.finds_maps
+    let before = d.said.clone()
+    if before == .Some((artifact.clone(), yes)) { return }
+    d.said = .Some((artifact.clone(), yes))
+    if before is .Some(b) && b.0 == artifact && agree(d.home, artifact, yes) { look_around(mut d, todo) }
+}
+
+/// An archive that is younger than this, in seconds, may not have been noticed yet.
+priv const FRESH: u64 = 60
+
+/// Remembers that nothing is left to do about archives, as soon as that is so. The next start of the
+/// app catches up from there, also when this one ends in the middle of something.
+priv fn settle(mut d: Desk) needs { Dates, std.sys.Fs } {
+    if d.settled || !d.caught_up || !d.state.backlog.is_at_rest() { return }
+    d.settled = true
+    let _ = write_memory(d.home, Memory { caught_up: std.u64.saturating_sub(Dates.now(), FRESH), ..read_memory(d.home) })
+}
+
+/// Remembers what is open: when it comes on screen, and whenever something is added to it or taken
+/// away. A build that could not be compared with is no use the next time.
+priv fn keep_up(mut d: Desk, todo: std.sync.Channel<Errand>) needs { Dates, std.sys.Fs } {
+    if d.state.report().is_none() { return }
+    let now = d.state.inputs.clone()
+    if d.state.jobs.base.phase is .Failed { .. } { now.take(.Base, "") }
+    // Without a base its snapshot is of no use either.
+    let whole = (now.clone(), if now.base.is_some() { d.base_kept.clone() } else { Option<str>.None })
+    if d.noted == .Some(whole.clone()) { return }
+    let _ = remember(d.home, name_on_screen(d), whole.0, whole.1, Dates.now())
+    d.noted = .Some(whole)
+    look_around(mut d, todo)
+}
+
+/// Keeps what macOS has around the window and what is in it of one mind: the buttons over the bar, the
+/// menu for the sidebars, and which of the two moves when somebody presses something in the bar.
+priv fn frame_up(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>) needs { Extras, std.sys.Fs, ui.WindowHost } {
+    let .Some(window) = r.window(ui.app.MAIN) else { return }
+    let end = Extras.buttons_end().to_f32()
+    if end != d.state.buttons_w {
+        d.state.buttons_w = end
+        r.invalidate(ui.app.MAIN)
+    }
+    if d.state.over.is_some() != d.still {
+        d.still = !d.still
+        Extras.hold_still(if d.still { 1 } else { 0 })
+    }
+    loop {
+        let side = Extras.next_side()
+        if side == 0 { break }
+        tell(mut d, mut r, viewer.flip(if side == 1 { .Left } else { .Right }, window.w))
+    }
+    Extras.complete_menu()
+    if Extras.next_look() != 0 { tell(mut d, mut r, .LookForNewer { aloud: true }) }
+    let (left, right, beside) = d.state.open_sides(window.w)
+    let bits: u64 = (if left { 1 } else { 0 }) + (if right { 2 } else { 0 }) + (if d.state.report().is_some() { 4 } else { 0 }) + (if beside { 8 } else { 0 })
+    if d.menu != .Some(bits) {
+        d.menu = .Some(bits)
+        Extras.tell_sides(bits)
+    }
+    if d.state.sides != d.sides {
+        d.sides = d.state.sides
+        let _ = write_memory(d.home, Memory { sides: d.sides, ..read_memory(d.home) })
+    }
+}
+
+/// Takes in what happened outside of the window: news, dropped files, a change of appearance.
+priv fn listen(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) needs { Dates, Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
+    keep_word(mut d, todo)
+    keep_looking(mut d, mut r)
+    keep_count(mut d, mut r)
+    loop {
+        let came = news.try_recv()
+        if move came is .Ok(what) {
+            match move what {
+                .Ended { who, job, end, kept } => end_job(mut d, who, job, move end, kept, todo),
+                .Places { turn, archives, opened, unknown } => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    if turn == d.places_turn {
+                        tell(mut d, mut r, .Offer { archives, opened })
+                        weigh(mut d, todo, unknown)
+                    }
+                },
+                .Weighed { sizes, done } => {
+                    if learn(mut d.known, sizes) { d.unsaved = true }
+                    tell(mut d, mut r, .Measured { sizes: [(w.path.clone(), w.bytes) for w in sizes] })
+                    if done {
+                        d.asked = std.u64.saturating_sub(d.asked, 1)
+                        d.weighing = false
+                        save_sizes(mut d)
+                        weigh(mut d, todo, [])
+                        // Now both lists can say them, and which ones came meanwhile.
+                        look_around(mut d, todo)
+                        find_builds(mut d, todo)
+                    }
+                },
+                .Found { artifact, given, inputs } => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    // What is better than another folder says nothing about this one.
+                    if given != d.state.inputs.project || d.state.inputs.workspace.is_some() {
+                        inputs.project = .None
+                        inputs.workspace = .None
+                    }
+                    tell(mut d, mut r, .Suggest { artifact, found: inputs })
+                },
+                .Led { path, artifact, sources } => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    if artifact == d.state.inputs.artifact {
+                        let files: Vec<(viewer.InputKind, str)> = [(.Project, sources.folder.clone())]
+                        if sources.workspace is .Some(w) { files.push((.Workspace, w.clone())) }
+                        give(mut d, mut r, files)
+                    } else {
+                        // With another app on screen, it may lead somewhere else.
+                        ask(mut d, todo, .Follow { path, artifact: d.state.inputs.artifact.clone() })
+                    }
+                },
+                .Builds { turn, artifact, builds, history, unknown } => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    if turn == d.builds_turn {
+                        d.missing = unknown
+                        tell(mut d, mut r, .OfferBuilds { artifact: artifact.clone(), builds })
+                        tell(mut d, mut r, .OfferHistory { artifact, history })
+                    }
+                },
+                .Swept(all) => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    let projects: Vec<str> = []
+                    for s in all.done { for w in s.rewrites { if !projects.contains(project_name(w.path)) { projects.push(project_name(w.path)) } } }
+                    tell(mut d, mut r, .Swept { gone: [s.finding.clone() for s in all.done], stay: all.stay.clone(), projects })
+                    d.swept.append_cloned(all.done)
+                    d.sweeping = false
+                    tidy_up(mut d, todo)
+                },
+                .IsBack(all) => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    tell(mut d, mut r, .IsBack { back: all.back.clone(), stay: all.stay.clone() })
+                    d.swept = all.rest.clone()
+                    d.sweeping = false
+                    tidy_up(mut d, todo)
+                },
+                .HaveCode { texts } => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    for (path, text) in texts { tell(mut d, mut r, .HaveCode { path: path.clone(), text: text.clone() }) }
+                },
+                .Buried(all) => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    let gone: Vec<str> = []
+                    let lines: u64 = 0
+                    if all.done is .Some(b) {
+                        gone = b.ids.clone()
+                        lines = b.lines
+                        d.buried.push(b.clone())
+                    }
+                    tell(mut d, mut r, .Buried { gone, lines, stay: all.stay.clone(), previews: all.previews.clone() })
+                    d.sweeping = false
+                    tidy_up(mut d, todo)
+                },
+                .Unburied { back } => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    if back && d.buried.len() > 0 { d.buried.truncate(d.buried.len() - 1) }
+                    tell(mut d, mut r, .Unburied { back })
+                    d.sweeping = false
+                    tidy_up(mut d, todo)
+                },
+                .Looked { answer, release, recalled } => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    have_answer(mut d, mut r, answer, release, recalled)
+                },
+                .GotNewer { turn, got } => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    match got {
+                        // Somebody who stopped it does not want it with the next start either.
+                        .Ok(fresh) => if d.state.awaits(turn) {
+                            d.fresh = .Some(fresh.clone())
+                            tell(mut d, mut r, .GotNewer { turn })
+                        } else { std.sys.Fs.remove_tree(fresh.room) ?? () },
+                        .Err(why) => tell(mut d, mut r, .GotNewer { turn, why: .Some(why.clone()) }),
+                    }
+                },
+                .Replaced { why } => {
+                    d.asked = std.u64.saturating_sub(d.asked, 1)
+                    if why.is_none() { d.leaving = true } else { tell(mut d, mut r, .GotNewer { turn: d.state.online, why }) }
+                },
+                .CaughtUp => d.caught_up = true,
+                .Arrived { archive } => {
+                    d.settled = false
+                    tell(mut d, mut r, .Arrive { archive })
+                    // It belongs in the lists.
+                    look_around(mut d, todo)
+                    find_builds(mut d, todo)
+                },
+                .Kept { end, growth } => {
+                    let done = std.mem.take(mut d.quiet)
+                    for stop in move done { stop.release() }
+                    if learn(mut d.known, growth.found) {
+                        d.unsaved = true
+                        save_sizes(mut d)
+                    }
+                    tell(mut d, mut r, .Kept { end, bytes: growth.bytes, before: growth.before, earlier: growth.earlier.clone() })
+                },
+            }
+            r.invalidate(ui.app.MAIN)
+        } else { break }
+    }
+    let files = dropped_files()
+    if files.len() > 0 { hand_over(mut d, mut r, todo, files) }
+    frame_up(mut d, mut r)
+    keep_up(mut d, todo)
+    settle(mut d)
+    let here = Extras.is_in_front() != 0
+    if here == d.state.absent { come_or_go(mut d, mut r, here) }
+    answer_clicks(mut d, mut r)
+    let held = Extras.is_held() != 0
+    if held != d.state.held { tell(mut d, mut r, .Hold { over: held }) }
+    let look = wishes()
+    if look.dark != d.state.dark || look.calm != d.state.calm {
+        d.state.dark = look.dark
+        d.state.calm = look.calm
+        r.invalidate(ui.app.MAIN)
+    }
+}
+
+/// The user is back at the window, or gone. What the notifications said is in the window as well, so
+/// they are not needed after that.
+priv fn come_or_go(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, here: bool) needs { ui.WindowHost, ui.desktop.Host } {
+    tell(mut d, mut r, .Attend { here })
+    if !here { return }
+    // One that is still there says nothing wrong.
+    for name in std.mem.take(mut d.noticed) { ui.desktop.dismiss_notification(name) ?? () }
+}
+
+/// How long the window sleeps when nothing happens, and how long while it waits for an answer.
+priv const IDLE_MS: u64 = 1_000
+priv const BUSY_MS: u64 = 20
+
+/// One turn of the window. Answers whether it is still open.
+priv fn turn(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) -> bool needs { Dates, Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
+    perform(mut d, mut r, todo)
+    r.set_idle_wait_ms(if d.state.jobs.is_busy() || d.asked > 0 { BUSY_MS } else { IDLE_MS })
+    let visible = d.visible
+    let title = if d.state.report() is .Some(x) && x.analysis.artifact is .Some(a) { a.name.clone() } else { viewer.APP }
+    let open = r.next(
+        mut d.state,
+        { s, mut sh => sh.window_with(ui.app.MAIN, title, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size.new(1_240.0, 780.0), min: .Some(ui.app.Size.new(760.0, 480.0)), toolbar: .Unified {}, visible },
+            theme: if s.dark { .Dark } else { .Light },
+            motion: if s.calm { .Reduced } else { .Full },
+        }) },
+        { _id, s, mut v => viewer.draw(s, mut v) },
+        { mut s, move msg, mut cmds => viewer.update(mut s, move msg, mut cmds) },
+    )
+    if !open { return false }
+    if !d.takes_files { d.takes_files = Extras.accept_files() > 0 }
+    listen(mut d, mut r, todo, news)
+    !d.leaving
+}
+
+/// Shows the window until it is closed. `given` are files to start with. Answers how the process
+/// ends.
+priv fn run_window(given: [str], home: str, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) -> u8 needs { Dates, Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
+    Extras.accept_documents()
+    let d = open_desk(home, true)
+    let r = ui.app.Runner.open<ui.app.Main, viewer.Msg>()
+    defer r.close()
+    look_around(mut d, todo)
+    recall_newer(mut d, todo)
+    // Before the window opens, so that macOS hands over the click that started the app.
+    answer_clicks(mut d, mut r)
+    hand_over(mut d, mut r, todo, given)
+    while turn(mut d, mut r, todo, news) {}
+    let fresh = d.fresh.clone()
+    close_desk(move d)
+    leave(fresh)
+    if r.open_error_count() > 0 { 2 } else { 0 }
+}
+
+/// Whoever quits while a newer version waits has that one the next time.
+priv fn leave(fresh: Option<Fresh>) needs { std.sys.Fs, Updates } { if fresh is .Some(f) { let _ = take_over(f, Updates.home()) } }
+
+/// Finds out about the newer version that the website had the last time, without asking it again.
+priv fn recall_newer(mut d: Desk, todo: std.sync.Channel<Errand>) needs { std.sys.Fs } { if d.looks == .Some(true) && read_memory(d.home).newer is .Some(release) { ask(mut d, todo, .Recall { release: release.clone() }) } }
+
+/// The whole app: the window on this thread, and its workers beside it. Answers how the process
+/// ends.
+pub fn show(given: [str], home: str, scratch: str) -> u8 needs { Dates, Extras, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Trash, ui.WindowHost, ui.desktop.Host, Updates } {
+    let todo = std.sync.Channel.unbounded<Errand>()
+    let news = std.sync.Channel.unbounded<News>()
+    // Closes with the window.
+    let done = std.sync.Channel.new<()>(1)
+    // This has to be known before the window writes anything down.
+    let since = away_since(read_memory(home), Dates.now())
+    let code: u8 = 0
+    scope {
+        // One for each of two builds, and as many again, so that new ones do not have to wait until
+        // the jobs before them have cleaned up, one for archives that nobody waits for, one that finds out
+        // sizes, and one for a newer version of the app, which can take minutes to arrive.
+        let one = fork { work(todo, news, home, scratch) }
+        let two = fork { work(todo, news, home, scratch) }
+        let three = fork { work(todo, news, home, scratch) }
+        let four = fork { work(todo, news, home, scratch) }
+        let five = fork { work(todo, news, home, scratch) }
+        let six = fork { work(todo, news, home, scratch) }
+        let seven = fork { work(todo, news, home, scratch) }
+        let watcher = fork { watch(home, since, WATCH_NS, done, news) }
+        code = run_window(given, home, todo, news)
+        todo.close()
+        done.close()
+        one.join_ok()
+        two.join_ok()
+        three.join_ok()
+        four.join_ok()
+        five.join_ok()
+        six.join_ok()
+        seven.join_ok()
+        watcher.join_ok()
+    }
+    done.release()
+    todo.close_drain() { move errand => discard(move errand) }
+    end_news(move news)
+    code
+}
+
+/// Takes the last words of the workers, which came after the window was closed.
+priv fn end_news(move news: std.sync.Channel<News>) needs { std.sys.Fs } {
+    news.close_drain() { move said =>
+        // A version that is here a moment too late has a folder of its own.
+        if move said is .GotNewer { got: .Ok(fresh), .. } { std.sys.Fs.remove_tree(fresh.room) ?? () }
+    }
+}

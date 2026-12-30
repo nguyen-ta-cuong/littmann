@@ -1,0 +1,103 @@
+/// Artifacts on disk. Descriptors are linear `std.os.Fd` values, so a path that forgets to close
+/// one does not compile.
+namespace host.macos
+
+priv fn refused(path: str, e: std.sys.IoError) -> ir.SourceError {
+    ir.SourceError { path: path.clone(), reason: e.kind.message() }
+}
+
+/// Fails when whoever started this work no longer wants it. Every read asks, so a cancelled job
+/// ends at its next one.
+priv fn go_on(path: str) -> () fails { ir.SourceError } {
+    if std.tasks.scope_cancelled() { fail ir.SourceError { path: path.clone(), reason: "the analysis was cancelled" } }
+}
+
+priv fn open_file(path: str) -> std.os.Fd needs { std.sys.Fs } fails { ir.SourceError } {
+    go_on(path)?
+    // A link can lead to a pipe, or to a device that waits for somebody, and git stores such a link like any other.
+    let stat = try { std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))? } catch { e => fail refused(path, e) }
+    if stat.kind != .File { fail ir.SourceError { path: path.clone(), reason: "not a file" } }
+    try { std.sys.Fs.open(path, .Read)? } catch { e => fail refused(path, e) }
+}
+
+priv fn read_open(fd: std.os.Fd, path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { ir.SourceError } {
+    go_on(path)?
+    try { std.sys.Fs.read_at(fd, at, len, mut into)? } catch { e => fail refused(path, e) }
+}
+
+/// The first bytes of the file at `path`, `most` of them at most, or none when it cannot be read.
+pub fn start_of(path: str, most: u64) -> Vec<u8> needs { std.sys.Fs } {
+    let into = std.bytes.Bytes.new()
+    try {
+        let fd = open_file(path)?
+        defer std.sys.close_quiet(move fd)
+        let _ = read_open(fd, path, 0, most, mut into)?
+    } catch { ir.SourceError { .. } => return [] }
+    into.into_vec()
+}
+
+/// An artifact that is one file. It is opened once and stays open until the block that provides
+/// this layer ends, so a file replaced on disk meanwhile cannot mix into the analysis.
+pub layer DiskFile(path: str): ir.ArtifactSource needs { std.sys.Fs } fails { ir.SourceError } {
+    let fd: std.os.Fd = open_file(path)?
+    defer std.sys.close_quiet(move fd)
+
+    fn list(_dir: str) -> Vec<ir.SourceItem> fails { ir.SourceError } {
+        fail ir.SourceError { path: path.clone(), reason: "not a folder" }
+    }
+    fn size(_path: str) -> u64 fails { ir.SourceError } {
+        try { std.sys.Fs.size(fd)? } catch { e => fail refused(path, e) }
+    }
+    fn read_at(_path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { ir.SourceError } {
+        read_open(fd, path, at, len, mut into)?
+    }
+}
+
+priv fn inside(root: str, path: str) -> str {
+    if path.is_empty() { root.clone() } else { std.path.join(root, path) }
+}
+
+priv fn item_kind(kind: std.sys.FileKind) -> ir.ItemKind {
+    match kind {
+        .File => .File,
+        .Dir => .Folder,
+        .Symlink => .Link,
+        .Other => .Other,
+    }
+}
+
+/// The items of `folder`, each with its own size. A link answers for itself, not its target.
+priv fn list_folder(folder: str) -> Vec<ir.SourceItem> needs { std.sys.Fs } fails { ir.SourceError } {
+    go_on(folder)?
+    let entries = try { std.sys.Fs.list(folder)? } catch { e => fail refused(folder, e) }
+    let out: Vec<ir.SourceItem> = Vec.with_capacity(entries.len())
+    for e in entries {
+        let kind = item_kind(e.kind)
+        let path = std.path.join(folder, e.name)
+        let bytes: u64 = if kind == .File || kind == .Link {
+            try { std.sys.Fs.lstat(path)?.len } catch { e => fail refused(path, e) }
+        } else {
+            0
+        }
+        out.push(ir.SourceItem { name: e.name.clone(), kind, bytes })
+    }
+    out
+}
+
+priv fn read_path(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { ir.SourceError } {
+    let fd: std.os.Fd = open_file(path)?
+    defer std.sys.close_quiet(move fd)
+    read_open(fd, path, at, len, mut into)?
+}
+
+/// An artifact that is a folder: an unpacked `.app` or an `.xcarchive`.
+pub layer DiskFolder(root: str): ir.ArtifactSource needs { std.sys.Fs } {
+    fn list(dir: str) -> Vec<ir.SourceItem> fails { ir.SourceError } { list_folder(inside(root, dir))? }
+    fn size(path: str) -> u64 fails { ir.SourceError } {
+        let full = inside(root, path)
+        try { std.sys.Fs.lstat(full)?.len } catch { e => fail refused(full, e) }
+    }
+    fn read_at(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { ir.SourceError } {
+        read_path(inside(root, path), at, len, mut into)?
+    }
+}

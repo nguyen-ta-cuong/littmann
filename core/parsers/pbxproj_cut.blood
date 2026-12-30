@@ -1,0 +1,194 @@
+/// Taking objects out of a `project.pbxproj`, as Xcode does when somebody deletes a file there. Whole lines
+/// go, and nothing else in the file changes, not even the order or the spaces that a merge would trip over. What comes out
+/// is read again and compared with what was there, and whatever this does not expect leaves the file as it is.
+namespace parsers.pbxproj
+
+/// An entry of a list that goes, such as the path of a file in an exception of a synchronized folder.
+@derive(Eq, Show)
+pub struct Entry {
+    /// The id of the object with the list, and the name of the list in it.
+    pub object: str,
+    pub key: str,
+    pub text: str,
+}
+
+/// What was taken out of a project file: objects by their ids, and entries of lists. The same can be taken out of that file in
+/// another state.
+@derive(Eq, Show)
+pub struct Cut {
+    pub objects: Vec<str> = [],
+    pub entries: Vec<Entry> = [],
+}
+
+/// `gone` and all that is only there for it: the place of a file in a target, and the group that stands for the
+/// translations of one file once the last of them goes.
+priv fn with_company(d: Doc, gone: [str]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for id in gone { let _ = out.insert(id.clone()) }
+    let all = d.objects()
+    loop {
+        let before = out.len()
+        for i in 0..all.len() / 2 {
+            let node = all[2 * i + 1]
+            let goes = match d.string(node, "isa") {
+                "PBXBuildFile" => out.contains(d.string(node, "fileRef")),
+                "PBXVariantGroup" => {
+                    let kids = d.items(node, "children")
+                    kids.len() > 0 && kids.all({ k => out.contains(d.text(k)) })
+                },
+                _ => false,
+            }
+            if goes { let _ = out.insert(d.text(all[2 * i]).to_owned()) }
+        }
+        if out.len() == before { return out }
+    }
+}
+
+/// What to do with a line of the file.
+@derive(Eq, Copy)
+priv enum Fate {
+    Stays,
+    Goes,
+    /// It begins an object that goes, whose last line has as much room before it.
+    Begins(u64),
+    /// It has something to do with what goes, in a way that nobody expects.
+    Odd,
+}
+
+/// What `line` is to the objects `gone`. Xcode and the tools that write such files put each entry of a list on a line of
+/// its own, and each object on one line or on several of its own.
+priv fn fate_of(line: str, gone: Set<str>) -> Fate {
+    let b: [u8] = line
+    let at: u64 = 0
+    while at < b.len() && b[at] is ' ' | '\t' { at += 1 }
+    let room = at
+    let quoted: bool = at < b.len() && b[at] == '"'
+    if quoted { at += 1 }
+    let from = at
+    while at < b.len() && if quoted { b[at] != '"' } else { is_plain(b[at]) } { at += 1 }
+    if at == from || !gone.contains(line[from..at]) { return .Stays }
+    if quoted { at += 1 }
+    let rest = line[std.num.min(at, line.len())..].trim()
+    if rest.starts_with("/*") { rest = rest[std.num.min((rest.find("*/") ?? rest.len()) + 2, rest.len())..].trim() }
+    if rest.is_empty() || rest == "," { return .Goes }
+    if !rest.starts_with("=") { return .Odd }
+    let value = rest[1..].trim()
+    if value == "{" { .Begins(room) } else if value.starts_with("{") && value.ends_with("};") { .Goes } else { .Odd }
+}
+
+/// The text of the entry of a list that is on `line`, or `.None` when that is something else.
+priv fn entry_on(line: str) -> Option<str> {
+    let text = line.trim()
+    if text.ends_with(",") { text = text[0..text.len() - 1].trim() }
+    if !text.starts_with("\"") { return if text.is_empty() || !std.bytes.of_str(text).view_of().all({ c => is_plain(c) }) { .None } else { .Some(text) } }
+    if text.len() < 2 || !text.ends_with("\"") { return .None }
+    // Whatever else has a backslash is found by nobody, and then the file stays as it is.
+    .Some(text[1..text.len() - 1].clone().replace("\\\"", "\"").replace("\\\\", "\\"))
+}
+
+/// The id at the beginning of an object that has several lines: `AB /* x */ = {`.
+priv fn opened_on(line: str) -> Option<str> {
+    let text = line.trim()
+    if !text.ends_with("= {") { return .None }
+    let end = text.find(" ") ?? text.len()
+    .Some(text[0..end].clone().replace("\"", ""))
+}
+
+/// Whether `line` ends an object that began with `room` spaces before it.
+priv fn is_end(line: str, room: u64) -> bool { line.trim() == "};" && line.len() - line.trim_start().len() == room }
+
+/// The lines of `src` without those of `gone` and `entries`, or `.None` when one of them is odd.
+priv fn cut_lines(src: str, gone: Set<str>, entries: [Entry]) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(src.len())
+    let inside: Option<u64> = .None
+    // The objects that this line is in, by what they are called there, and the list that is open.
+    let objects: Vec<str> = []
+    let list = ""
+    let at: u64 = 0
+    while at < src.len() {
+        let end = std.num.min((src.find_from("\n", at) ?? src.len()) + 1, src.len())
+        let line = src[at..end]
+        at = end
+        if inside is .Some(room) {
+            if is_end(line, room) { inside = .None }
+            continue
+        }
+        if entries.len() > 0 {
+            let text = line.trim()
+            if opened_on(line) is .Some(id) {
+                objects.push(id)
+            } else if text == "};" {
+                let _ = objects.pop() ?? ""
+            } else if text.ends_with("= (") {
+                list = text[0..text.len() - 3].trim()
+            } else if text == ");" {
+                list = ""
+            } else if !list.is_empty() && objects.len() > 0 && entry_on(line) is .Some(said) {
+                let object = objects[objects.len() - 1].clone()
+                if entries.any({ e => e.object == object && e.key == list && e.text == said }) { continue }
+            }
+        }
+        match fate_of(line, gone) {
+            .Stays => out.push_str(line),
+            .Goes => {},
+            .Begins(room) => {
+                inside = .Some(room)
+                // Its end goes with it.
+                let _ = objects.pop() ?? ""
+            },
+            .Odd => return .None,
+        }
+    }
+    if inside.is_some() { return .None }
+    (try out.to_str()).ok()
+}
+
+/// Whether `now` is `was` without the objects `gone`, without what lists said about them and without `entries`, and nothing
+/// in it means one of those objects.
+priv fn is_rest(was: Doc, now: Doc, gone: Set<str>, entries: [Entry]) -> bool {
+    // What goes from a list, by the list.
+    let less: Map<u64, Vec<str>> = Map.new()
+    for e in entries { if was.object(e.object) is .Some(node) && was.field(node, e.key) is .Some(list) { less.push_entry(list, e.text.clone()) } else { return false } }
+    // Pairs of values still to be compared. How deep a file goes is not for the call stack to bear.
+    let left: Vec<(u64, u64)> = [(was.root, now.root)]
+    while (try left.pop()).ok() is .Some(pair) {
+        let (a, b) = pair
+        if was.nodes[a].kind != now.nodes[b].kind { return false }
+        match was.nodes[a].kind {
+            .Text => if was.text(a) != now.text(b) || gone.contains(was.text(a)) { return false },
+            .List => {
+                let said = less.get_cloned(a) ?? []
+                let kept = [x for x in was.values(a) if !gone.contains(was.text(x)) && !said.contains(was.text(x))]
+                let there = now.values(b)
+                if kept.len() != there.len() { return false }
+                for i in 0..kept.len() { left.push((kept[i], there[i])) }
+            },
+            .Dict => {
+                let (all, there) = (was.entries(a), now.entries(b))
+                let next: u64 = 0
+                for i in 0..all.len() / 2 {
+                    if a == was.all && gone.contains(was.text(all[2 * i])) { continue }
+                    if 2 * next >= there.len() || was.text(all[2 * i]) != now.text(there[2 * next]) { return false }
+                    left.push((all[2 * i + 1], there[2 * next + 1]))
+                    next += 1
+                }
+                if 2 * next != there.len() { return false }
+            },
+        }
+    }
+    true
+}
+
+/// The project file `data` without the objects `gone`, without all that is only there for them, without what the rest says
+/// about any of these, and without `entries`. `.None` when `data` is not a whole project file, does not have one of them,
+/// or says more about them than is known here to go.
+pub fn without(data: [u8], gone: [str], entries: [Entry]) -> Option<str> {
+    let src = (try std.text.from_utf8_slice(data)).ok() ?? (return .None)
+    let was = (try parse(data)).ok() ?? (return .None)
+    if gone.is_empty() && entries.is_empty() || was.skipped > 0 || gone.any({ id => was.object(id).is_none() }) { return .None }
+    let all = with_company(was, gone)
+    let left = cut_lines(src, all, entries) ?? (return .None)
+    let now = (try parse(left)).ok() ?? (return .None)
+    if now.skipped > 0 || !is_rest(was, now, all, entries) { return .None }
+    .Some(left)
+}

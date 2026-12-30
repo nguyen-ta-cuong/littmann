@@ -1,0 +1,136 @@
+# Changelog
+
+What changed for the people who use Littmann. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Before 1.0, a new minor version may change what the program prints, and says so here. [`docs/formats.md`](docs/formats.md) says what `schema_version` promises.
+
+The [short version](https://littmann.dev/docs/news/) of this list is what the app shows before an update.
+
+## [Unreleased]
+
+### Added
+
+- The sources are public, under the [Apache License 2.0](LICENSE). The app, the website and the skill have that license in them.
+
+## [0.2.1] - 2026-12-30
+
+### Security
+
+- **The job for GitHub that takes dead code out has two parts now, on two machines.** Before, a script that ran in the build, even one of a package, could leave a hook or a changed `PATH` behind and get hold of the token that can write to the repository. Now the machine that builds can only read, the repository as well as its caches. The other one runs nothing of the project, and opens no pull request with a patch that changes more than code and the Xcode project or puts in something new. If you copied `remove-dead-code.yml` before, [copy it again](https://littmann.dev/docs/ci/#remove).
+- `prove.py` and `measure.sh` keep their copies and builds where only you can read them, also when `TMPDIR` is not set. Before, that was `/tmp`.
+
+### Added
+
+- `summary --packages PATH` searches checked out packages for the names of images and files, as `dead-code` does. `measure.sh` gives it those that its build has fetched.
+
+### Changed
+
+- **An image or a file is `medium` at most while the code of a library that the app uses is not here,** since that could ask for it by its name, as many SDKs do with their settings. The new warning `W_PROJECT_LIBRARIES_MISSING` names them. The app finds the packages that Xcode has checked out by itself, and **Copy agent query** says where they are. A library that only tests, tools or another app of the repository need does not count.
+- So is one with a name of 15 letters or fewer, when a framework without its sources asks for images or files. Swift writes such short names into its instructions, where no search finds them.
+- Libraries that a package gets from a server without their code are searched too, where Xcode keeps them: in `SourcePackages/artifacts`. When the server did not answer and nothing is there, they are missing. In `Pods`, `Carthage/Checkouts` and packages, so are JSON, property lists, screens and pages, and not only code.
+- Names that are put together outside of Swift and Objective-C make what fits them doubtful as well: `splash_$(BRAND)` in a property list or a setting, `logo_$BRAND.png` in a script, `` `flag_${code}` `` in JavaScript, `"flag_$code"` in Kotlin. A variable there makes all images `medium`, as in `<Image source={{uri: name}} />` of React Native.
+- Scripts in the app (`.sh`, `.py`, `.rb`) are `medium` when code opens files by a variable, since an app can run its own.
+- In Markdown, a word with a name after an `@` stands in code, such as the owner `@design`. As plain text in a comment, GitHub sends a message to whoever has that name, and `@unowned`, `@main` and `@1x` are accounts there.
+- `ENABLE_BITCODE = YES` has low severity, because Xcode 14 and later ignore it.
+- `try_job.py` runs all jobs of a workflow, each in a clone of its own, with their outputs, artifacts and `permissions`. It also knows the `env` of a whole workflow, and the `working-directory` of a step.
+
+### Fixed
+
+- A run no longer lists the whole folder for temporary files. With 0.2.0, that could take longer than the analysis.
+- **Images in a folder of a catalog that code asks for by a name in parts, as in `Image("Flags/\(code)")`, are `low`.** They were `high`, and could go to the Trash with one click. With an extension, as in `UIImage(named: "Icons/home.png")`, the image is in use.
+- Files that code lists by an ending in capitals are in use: `paths(forResourcesOfType: "JPG", inDirectory: nil)`.
+- More lookups count as lookups by a variable, so that no image is certain beside them:
+  - only the extension or the scale of the name is written down: `"\(name).png"`
+  - one of two answers is unknown: `on ? "sun_on" : "\(name)"`
+  - the name is changed after it was built, `"Flag_\(code)".lowercased()`, or something comes behind a format, `String(format: "%@_icon", kind) + size`
+  - it is made a text of, `.init(name)`, or is the key of a translation, `NSLocalizedString(name, comment: "")`
+  - `self.init(name)` in an extension of `Image`, and a property list that takes the name from a setting which nothing in the project says
+- A choice between two symbols, `Image(on ? .sun : .moon)`, is no lookup by a variable anymore.
+- Names of images are found in more places: in Markdown, also on pages that the app shows and with `%20` for a space, in binary property lists, in intents, in extensions of `ImageResource`, in texts that C joins (`kBrand @"Logo"`), as the raw value of a struct, through the lists of SwiftGen (`Asset.allImages`), through another name for `Image`, and in more calls of MapKit, SceneKit, Lottie and SwiftUI.
+- Symbols of names with accents, other alphabets or emoji are those that Xcode makes: `naïve` is `.naïve` in Swift and `ACImageNameNave` in Objective-C.
+- `summary` takes the SDK of the Xcode that `DEVELOPER_DIR` names, as `dead-code` does. The command in `dead_code.drilldown_cmd` repeats its `--workspace` and `--packages`.
+- An answer about code in `.littmann-dead-code.json` no longer makes an image certain that a missing source may use, and neither does a mistake in that file.
+- Littmann notices when a local package in a folder with an `@` in its name is not there.
+- A page or a script that the app ships asks for the files beside it: `img.src = name`, `<img src="{{name}}">`, `url(${name})`.
+- When somebody starts the job that takes dead code out on a branch other than the default one, its pull request goes into that branch. Before, it went into the default one and brought along everything else from there.
+- A pull request from a fork whose branch is called `littmann/dead-code` does not keep that job from its work anymore.
+- Of several places that could build a name, a finding names the one that says most about it, and not the first.
+- Stickers, icons for Apple Vision Pro, passes and compiled models are taken as a whole. Before, their parts could look unused.
+- A file with thousands of brackets that never end no longer takes minutes.
+
+## [0.2.0] - 2026-12-30
+
+### Added
+
+- **Dead code.** `littmann dead-code PROJECT` lists the Swift and Objective-C code that nothing uses, with how certain each entry is and what speaks against it. It needs no build and no index.
+- `--patch` writes a patch for `git apply` that takes out what is certain, `--only` and `--also` pick others, and `--verify` says afterwards whether everything is gone, also from a built app with `--artifact`.
+- `--about NAME` says whether something is used, and by whom. `--doubts` lists the places that ask for names while the app runs, and `--settle` and `--keep` answer for one run.
+- `.littmann-dead-code.json` keeps such answers in the project, and what a team wants to keep. `// littmann:keep` above a declaration keeps that one.
+- `--baseline` with `--fail-on-new` lets a CI job fail when a pull request adds code that nothing uses. `--format github` shows that at the lines.
+- The app has a tab **Code** with every line of an entry before it goes, **Remove code**, and **Undo**. It also opens the folder of a project without a build.
+- The skill for agents proves a removal in a copy of the project: it builds the app before and after, asks the compiler's index, and runs the tests. Two jobs for GitHub Actions are ready to copy.
+- `littmann agent-guide COMMAND` prints only what one command needs.
+- The app and the website have the licenses of the work of others that is in them.
+
+### Changed
+
+- **Images and files are certain less often, and rightly so.** They are `high` only when every name that the code asks for can be read and when no source, pod or submodule is missing. The machine code of frameworks, pods, and the rest of the repository are searched for their names as well. So are `build`, `Carthage/Checkouts`, and sources that a target takes although git ignores them. What else git ignores stays out.
+- `summary` with `--project`, snapshots and `query` cover dead code.
+- What makes a project look incomplete comes first among the warnings, and `diff` says everything that it did not compare, whatever `--top-n` is.
+
+### Fixed
+
+- `--save-snapshot` only replaces a snapshot. It also took any JSON that began with the version of a schema.
+- `--include-pods` reads the pods of a repository whose `.gitignore` names them.
+- Copies of asset catalogs that an interrupted run has left are removed by the first run that comes an hour or more later.
+- **Move to Trash** leaves the last resource of a package target, whose code would not build without one.
+
+## [0.1.4] - 2026-12-27
+
+### Added
+
+- **Move to Trash** for unused images and files, which also takes them out of the Xcode project, and **Undo** for each of them.
+- The app looks for new versions of itself, once a day after a yes or from its menu, and installs them. It takes only what has the signature of the same maker and is notarized by Apple.
+
+### Changed
+
+- The command and the skill for agents are inside the app, so one update brings all three.
+
+### Fixed
+
+- Names with accents, frames of an animation, `@2x` names, raw values of enum cases, scenes and web pages no longer make a used file look unused.
+
+## [0.1.3] - 2026-12-26
+
+### Added
+
+- Red blood cells on the map show how much of each part could go.
+- `other_app_resource`: what only another app of the project uses is one finding for that app, and no longer one for each file.
+- `source_paths_install_bytes`: a finding about several files says what each one takes, and lists the largest first.
+
+### Changed
+
+- Each small image counts with its share of the sheets that Xcode packs images into. `sheet_bytes` and `sheet_pixels` say how much of its size that is.
+- Versions before this one cannot read snapshots with `other_app_resource`.
+
+## [0.1.2] - 2026-12-26
+
+### Changed
+
+- Of several apps in one project, only the one that is opened counts. `project.other_apps` names the others.
+
+## [0.1.1] - 2026-12-26
+
+### Added
+
+- `--workspace`, for a workspace that lies outside of the project folder. In the app, a workspace above several repositories leads to the repository of the app.
+
+## 0.1.0 - 2026-12-26
+
+The first version: the map of an app, the rules about size, the comparison of two builds, and the command for the terminal, for agents and for CI.
+
+[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.2.1...main
+[0.2.1]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.1
+[0.2.0]: https://littmann.dev/docs/news/#v0-2-0
+[0.1.4]: https://littmann.dev/docs/news/#v0-1-4
+[0.1.3]: https://littmann.dev/docs/news/#v0-1-3
+[0.1.2]: https://littmann.dev/docs/news/#v0-1-2
+[0.1.1]: https://littmann.dev/docs/news/#v0-1-1

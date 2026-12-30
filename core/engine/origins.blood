@@ -1,0 +1,152 @@
+/// Where the parts of an app come from in its project. Building flattens folders
+/// and compiles catalogs, so the way back goes by name, within the target that a part of the app
+/// was built from.
+namespace engine
+
+/// The way back from an app to its project.
+priv struct Origins {
+    /// Indexes of the files that targets which ship copy, by file name.
+    files: Map<str, Vec<u64>>,
+    /// Paths of the sets in catalogs with the catalog of each, by the name code uses.
+    sets: Map<str, Vec<(str, str)>>,
+    /// Targets by the file name of what they build.
+    targets: Map<str, u64>,
+    /// The app itself, such as `Sample.app`.
+    app: str,
+}
+
+priv fn find_origins(p: Project, app: str) -> Origins {
+    let out = Origins { files: Map.new(), sets: Map.new(), targets: Map.new(), app: "$app.app" }
+    let last: Option<u64> = .None
+    for m in p.build.copied {
+        if last == .Some(m.file) || !file_ships(p.build, m.file) { continue }
+        last = .Some(m.file)
+        out.files.push_entry(std.path.file_name(p.tree.files[m.file]) ?? "", m.file)
+    }
+    // Nothing in the app is from a catalog that only other apps have.
+    let holders = holders_of_catalogs(p.build)
+    let foreign: Set<str> = Set.new()
+    for i in 0..holders.len() { if whose_is(p.build, holders.values_view()[i]) == .Others { let _ = foreign.insert(holders.keys_view()[i].clone()) } }
+    for s in p.sets { if !foreign.contains(s.catalog) { out.sets.push_entry(s.name.clone(), (s.path.clone(), s.catalog.clone())) } }
+    for path in p.tree.files {
+        let .Some(catalog) = parsers.build.catalog_of(path) else { continue }
+        // Each of these has a list of what is in it.
+        if !path.ends_with("/Contents.json") || foreign.contains(catalog.to_owned()) { continue }
+        let folder = std.path.parent(path) ?? ""
+        for kind in [".appiconset", ".colorset", ".symbolset"] {
+            if folder.ends_with(kind) { out.sets.push_entry(std.text.strip_suffix(base_name(folder), kind) ?? "", (folder.clone(), catalog.to_owned())) }
+        }
+    }
+    // Two apps may both have a `Widget.appex`.
+    for shipped in [true, false] {
+        for i in 0..p.build.targets.len() {
+            let t = p.build.targets[i]
+            if t.ships == shipped && !t.bundle.is_empty() && !out.targets.contains(t.bundle) { out.targets.insert(t.bundle.clone(), i) }
+        }
+    }
+    out
+}
+
+/// The target that the innermost bundle around `path` was built from.
+priv fn Origins.target_of(o: Origins, path: str) -> Option<u64> {
+    let folder = std.path.parent(path) ?? ""
+    while !folder.is_empty() {
+        let name = std.path.file_name(folder) ?? ""
+        if o.targets.lookup_str(name) is .Some(t) { return .Some(t) }
+        // A framework or an extension the project does not build belongs to nobody here.
+        for kind in [".appex", ".framework", ".bundle", ".app"] {
+            if name.ends_with(kind) { return .None }
+        }
+        folder = std.path.parent(folder) ?? ""
+    }
+    o.targets.lookup_str(o.app)
+}
+
+/// The files in the project that the file at `path` in the app was copied from.
+priv fn origin_files(o: Origins, p: Project, path: str) -> Vec<str> {
+    let name = std.path.file_name(path) ?? path.clone()
+    let .Some(all) = o.files.lookup_str(name) else { return [] }
+    let language = std.path.file_name(std.path.parent(path) ?? "") ?? ""
+    let target = o.target_of(path)
+    let out: Vec<str> = []
+    let near: Vec<str> = []
+    for f in all {
+        let source = p.tree.files[f]
+        if language.ends_with(".lproj") && !source.contains("$language/") { continue }
+        out.push(source.clone())
+        for m in parsers.build.targets_of(p.build.copied, f) {
+            if target == .Some(m.target) { near.push(source.clone()) }
+        }
+    }
+    if near.len() > 0 { near } else { out }
+}
+
+/// The sets that the asset `name` in the compiled catalog at `catalog` comes from.
+priv fn origin_sets(o: Origins, p: Project, name: str, catalog: str) -> Vec<str> {
+    let .Some(all) = o.sets.lookup_str(name) else { return [] }
+    let target = o.target_of(catalog)
+    let out: Vec<str> = []
+    let near: Vec<str> = []
+    for set in all {
+        out.push(set.0.clone())
+        for c in p.build.catalogs {
+            if target == .Some(c.target) && c.catalog == set.1 { near.push(set.0.clone()) }
+        }
+    }
+    if near.len() > 0 { near } else { out }
+}
+
+/// The file that defines the target the binary at `path` was built from.
+priv fn origin_project(o: Origins, p: Project, path: str) -> Vec<str> {
+    if o.target_of(path) is .Some(t) { [p.build.targets[t].defined_in.clone()] } else { [] }
+}
+
+/// Finds the way back from the app to the project, and what the app's catalogs hold.
+priv fn trace_origins(mut facts: Facts) {
+    let .Some(app) = facts.app else { return }
+    if facts.project is .Some(p) { facts.origins = .Some(find_origins(p, app.name)) }
+    facts.assets = assets_of(app.renditions, facts.project, facts.origins)
+}
+
+/// The sets in the project that an asset of a compiled catalog comes from.
+priv fn asset_sources(project: Option<Project>, origins: Option<Origins>, name: str, catalog: str) -> Vec<str> {
+    let .Some(p) = project else { return [] }
+    let .Some(o) = origins else { return [] }
+    origin_sets(o, p, name, catalog)
+}
+
+/// The renditions of each name in each catalog taken together, largest first.
+priv fn assets_of(renditions: [ir.Rendition], project: Option<Project>, origins: Option<Origins>) -> Vec<ir.Asset> {
+    let out: Vec<ir.Asset> = []
+    // The largest rendition of each so far.
+    let largest: Vec<u64> = []
+    let known: Map<str, u64> = Map.new()
+    for r in renditions {
+        let key = "${r.catalog}\n${r.name}"
+        let at = known.lookup_str(key) ?? out.len()
+        if at == out.len() {
+            known.insert(key, at)
+            largest.push(0)
+            out.push(ir.Asset {
+                name: r.name.clone(),
+                catalog: r.catalog.clone(),
+                asset_type: r.asset_type.clone(),
+                install_bytes: 0,
+                renditions: 0,
+                compression: "",
+                source_paths: asset_sources(project, origins, r.name, r.catalog),
+                owner: .None,
+            })
+        }
+        out[at].renditions += 1
+        out[at].install_bytes = std.u64.saturating_add(out[at].install_bytes, r.bytes)
+        out[at].sheet_bytes = std.u64.saturating_add(out[at].sheet_bytes, r.sheet_bytes)
+        out[at].sheet_pixels = std.u64.saturating_add(out[at].sheet_pixels, r.sheet_pixels)
+        if out[at].renditions == 1 || r.bytes > largest[at] {
+            largest[at] = r.bytes
+            out[at].compression = if r.compression.is_empty() { r.encoding.clone() } else { r.compression.clone() }
+        }
+    }
+    out.sort_by { a, b => b.install_bytes.cmp(a.install_bytes).then(a.name.cmp(b.name)).then(a.catalog.cmp(b.catalog)) }
+    out
+}

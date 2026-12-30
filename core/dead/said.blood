@@ -1,0 +1,517 @@
+/// What somebody means who gives a name: who asks about something, keeps it, agrees that it may go, or answers a doubt with it.
+/// There is one way to understand a name for all of these, in every form that people and agents write: as the list has it, `Shop.title(for:)` or
+/// `-[LGShop titleFor:]`; without what it is in, or without its labels; with the module in front, as a crash or a storyboard says it; as the other language
+/// has it, `LGShop.title(for:)`; and of a file its path, or the end of that, which stands for all that is in a source. What stands in front counts: where nobody
+/// is, `Nobody.title` is nothing.
+namespace dead
+
+/// A name in its parts.
+priv struct NameParts {
+    /// All of it.
+    whole: str,
+    /// What stands in front of the last word, from the outside in: `App` and `Shop` of `App.Shop.title(for:)`.
+    around: Vec<str> = [],
+    /// `title`, or `titleFor:`.
+    name: str,
+    /// What is in the brackets behind that, `for:`, and nothing without brackets.
+    labels: Option<str> = Option<str>.None,
+    /// The `+` or `-` in front of a method of Objective-C, or 0.
+    side: u8 = 0,
+}
+
+/// What is in the brackets behind a name as the list has it, `for:_:`, also when somebody has copied it from the code: `for shop: Shop, _ at: Int`.
+priv fn plain_labels(text: str) -> str {
+    if text.is_empty() || text.ends_with(":") { return text.clone() }
+    let out = ""
+    let (from, deep): (u64, u64) = (0, 0)
+    for i in 0..text.len() + 1 {
+        let b: u8 = if i < text.len() { text.byte(i) } else { ',' }
+        if b is '(' | '[' | '{' | '<' { deep += 1 } else if b is ')' | ']' | '}' || b == '>' && !(i > 0 && text.byte(i - 1) == '-') { deep = std.u64.saturating_sub(deep, 1) }
+        if b != ',' || deep > 0 && i < text.len() { continue }
+        let one = text[from..i].clone()
+        let words = std.text.split_whitespace(one[0..one.find(":") ?? (return text.clone())])
+        out.push("${words.get_cloned(0) ?? "_"}:")
+        from = i + 1
+    }
+    out
+}
+
+priv fn in_parts(text: str) -> NameParts {
+    let whole = std.text.strip_prefix(text.trim(), "./") ?? text.trim()
+    whole = whole.replace("`", "")
+    let open = whole.find("[") ?? whole.len()
+    if whole.ends_with("]") && open < whole.len() && whole[0..open].trim() is "" | "+" | "-" {
+        let words = std.text.split_whitespace(whole[open + 1..whole.len() - 1])
+        // A crash names the category as well: `-[LGShop(Offers) titleFor:]`.
+        if words.len() == 2 {
+            let side: u8 = if open == 0 { 0 } else { whole.byte(0) }
+            return NameParts { whole, around: words[0][0..words[0].find("(") ?? words[0].len()].clone().split("."), name: words[1].clone(), side }
+        }
+    }
+    let end = whole.find("(") ?? whole.len()
+    let front = whole[0..end].clone()
+    let labels: Option<str> = if end < whole.len() && whole.ends_with(")") { .Some(plain_labels(whole[end + 1..whole.len() - 1].clone())) } else { .None }
+    if (try front.rfind(".")).ok() is .Some(dot) { return NameParts { whole, around: front[0..dot].clone().split("."), name: front[dot + 1..].clone(), labels } }
+    NameParts { whole, name: front, labels }
+}
+
+/// What stands in front of the first colon of `selector`.
+priv fn first_piece(selector: str) -> str { selector[0..selector.find(":") ?? selector.len()].clone() }
+
+/// Whether `asked` is `name`, or a selector without its colons and all that is behind the first one.
+priv fn is_same(name: str, asked: str) -> bool { name == asked || !asked.contains(":") && name.contains(":") && first_piece(name) == asked }
+
+/// The labels of `p` as the list has them: `for:_:`.
+priv fn labels_of(p: parsers.outline.Part) -> str { std.text.join([if l.is_empty() { "_:" } else { "$l:" } for l in p.labels], "") }
+
+/// The names that the node `n` has besides that in its declaration: `RDNews` of `@objc(RDNews) final class NewsModule`, which is what a
+/// server says, or a list.
+priv fn also_called(c: Code, n: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in c.nodes[n].spots { for a in c.sources[s.source].outline.parts[s.part].also { if a != c.nodes[n].short && a != c.nodes[n].name { out.push(a.clone()) } } }
+    tidy(out)
+}
+
+/// The types around something that is in the type `t`, from the inside out, each with all of its names.
+priv fn types_around(c: Code, t: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let at = t
+    while at != NOWHERE_ELSE {
+        // One of iOS can be in another one that is nobody here: `UIControl.State`.
+        let names: Vec<str> = [if c.nodes[at].outer == NOWHERE_ELSE { c.nodes[at].name.clone() } else { c.nodes[at].short.clone() }]
+        names.append_move(also_called(c, at))
+        out.push(names)
+        at = c.nodes[at].outer
+    }
+    out
+}
+
+/// The same for something in the part `k` of the outline `o`.
+priv fn parts_around(o: parsers.outline.Outline, k: u64) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
+    let at = k
+    while at != parsers.outline.TOP {
+        let names: Vec<str> = [o.parts[at].name.clone()]
+        names.append_cloned(o.parts[at].also)
+        out.push(names)
+        at = o.parts[at].outer
+    }
+    out
+}
+
+/// Whether `words` can stand in front of something in the `files` that has the types `around` it: their names, as far out as somebody says them, and
+/// then the module.
+priv fn leads_in(c: Code, files: [u64], around: [Vec<str>], words: [str]) -> bool {
+    if words.is_empty() { return true }
+    if around.is_empty() { return words.len() == 1 && is_in_module(c, files, words[0]) }
+    for name in around[0] {
+        let mine = name.split(".")
+        let k = std.num.min(mine.len(), words.len())
+        if std.slice.eq(mine.view_of()[mine.len() - k..], words[words.len() - k..]) && leads_in(c, files, around[1..], words[0..words.len() - k]) { return true }
+    }
+    false
+}
+
+/// Whether the module of `files` can be called `word`, or the target that makes it. When no target says that it has one of them, any module can be meant.
+priv fn is_in_module(c: Code, files: [u64], word: str) -> bool {
+    if !c.modules.contains(word) { return false }
+    let makers: Vec<u64> = []
+    for f in files { makers.append_copy(c.makers_of[f]) }
+    makers.is_empty() || !is_made_here(c, word) || makers.view_of().any({ t => is_module_of_target(c, t, word) })
+}
+
+/// Whether the word `label` ends in `piece` where a word of that ends: `in` of `inRect`.
+priv fn is_front(piece: str, label: str) -> bool { piece.starts_with(label) && (piece.len() == label.len() || !std.text.is_ascii_lower(piece.byte(label.len()))) }
+
+/// Whether `s`, which has labels, is what Swift calls the method `i` of Objective-C with this `selector`: `draw(with:in:)` for `drawWithColor:inRect:`, since Swift leaves out what
+/// the types say already. For `is_made`, the name in front is that of the class, or `init`: `LGShop(title:)` is `shopWithTitle:`.
+priv fn is_form_of(c: Code, o: parsers.outline.Outline, i: u64, selector: str, s: NameParts, is_made: bool) -> bool {
+    let p = o.parts[i]
+    let labels = (s.labels ?? "").split(":")
+    let pieces = selector.split(":")
+    if labels.len() != pieces.len() || !labels[labels.len() - 1].is_empty() { return false }
+    if labels.len() == 1 { return !is_made && selector == s.name }
+    for k in 1..labels.len() - 1 { if !(if labels[k] == "_" { pieces[k].is_empty() } else { is_front(pieces[k], labels[k]) }) { return false } }
+    let first = if labels[0] == "_" { "" } else { capital(labels[0]) }
+    if is_made { return pieces[0].contains("With$first") }
+    let rest = std.text.strip_prefix(pieces[0], s.name) ?? (return false)
+    if !first.is_empty() { return is_front(rest, first) || is_front(rest, "With$first") }
+    if rest.is_empty() { return true }
+    // `add(_:)` is `addShop:(LGShop *)`. What begins with `in` or `to` would be a label.
+    if is_end(split_words(rest)[0].low) || p.outer == parsers.outline.TOP { return false }
+    let owner = o.parts[p.outer]
+    let names = swift_names(selector, said_types(c, p.types), family_of(c, owner.name, owner.supers))
+    names.contains(s.name) || names.contains(ANY_NAME)
+}
+
+/// What the last part of a selector says that gets a block for the answer.
+priv const ANSWERED: [str; 4] = ["completion", "reply", "handler", "block"]
+
+/// Whether Swift calls the method `i` of Objective-C like `s` although the selector says more than that. One that takes nothing loses the words that its class has as well, at the end or in the
+/// middle: `LGManager.shared()` is `+[LGManager sharedManager]`, also for somebody who leaves out the brackets. One that waits for its answer gives it back, and loses its last part: `load()` is
+/// `loadWithCompletion:`. A word alone means nothing like that.
+priv fn is_shortened(c: Code, o: parsers.outline.Outline, i: u64, s: NameParts) -> bool {
+    let p = o.parts[i]
+    if p.kind != .Method || p.outer == parsers.outline.TOP || s.side != 0 || s.name.is_empty() || s.labels.is_none() && s.around.is_empty() { return false }
+    let owner = o.parts[p.outer]
+    let labels = (s.labels ?? "").split(":")
+    let pieces = p.name.split(":")
+    if pieces.len() == 1 {
+        if labels.len() != 1 || !labels[0].is_empty() { return false }
+        let Ok(rest) = try std.text.strip_prefix(p.name, s.name) else { return !p.name.starts_with("get") && swift_names(p.name, [], family_of(c, owner.name, owner.supers)).contains(s.name) }
+        return !rest.is_empty() && std.text.is_ascii_upper(rest.byte(0)) && (owner.name.ends_with(rest) || owner.also.view_of().any({ a => a.ends_with(rest) }))
+    }
+    if s.labels.is_none() || labels.len() + 1 != pieces.len() { return false }
+    if pieces.len() == 2 { return labels[0].is_empty() && p.types.contains("block") && swift_names(p.name, said_types(c, p.types), family_of(c, owner.name, owner.supers)).contains(s.name) }
+    let last = std.text.ascii_lower_str(pieces[pieces.len() - 2])
+    ANSWERED[..].any({ w => last.ends_with(w) }) && is_form_of(c, o, i, "${std.text.join(pieces.view_of()[0..pieces.len() - 2].to_vec(), ":")}:", s, false)
+}
+
+/// Whether something right in the part `k` of the outline `o` has the name `s` itself.
+priv fn has_own(c: Code, o: parsers.outline.Outline, k: u64, s: NameParts) -> bool {
+    for i in 0..o.parts.len() { if o.parts[i].outer == k && is_called_by(c, o, i, s) { return true } }
+    false
+}
+
+/// What Swift calls the property `i` of a class or a protocol of Objective-C, as far as somebody knows its type, and nothing for anything else.
+priv fn called_in_swift(c: Code, o: parsers.outline.Outline, i: u64) -> Vec<str> {
+    let p = o.parts[i]
+    if p.kind != .Other || p.types.is_empty() || p.outer == parsers.outline.TOP { return [] }
+    property_names(p.name, [t.clone() for t in said_types(c, p.types) if t != "?"], o.parts[p.outer].name)
+}
+
+/// Whether the last word of `s`, with its labels, can be the part `i` of the outline `o`.
+priv fn is_called_by(c: Code, o: parsers.outline.Outline, i: u64, s: NameParts) -> bool {
+    let p = o.parts[i]
+    if s.side != 0 && p.traits.shared != (s.side == '+') { return false }
+    for a in p.also {
+        let other = in_parts(a.replace("getter:", "").replace("setter:", ""))
+        if is_same(other.name, s.name) && (s.labels.is_none() || s.labels == other.labels) { return true }
+    }
+    if p.kind == .Method && s.labels.is_some() { return is_form_of(c, o, i, p.name, s, false) }
+    let fits: bool = match s.labels {
+        .None => true,
+        // What a function of C takes has no labels in Swift, and of an initializer nobody has noted them here.
+        .Some(l) => match p.kind { .Function => l == labels_of(p), .CFunction | .Prototype => l.replace("_:", "").is_empty(), .Other => p.name is "init" | "subscript", _ => false },
+    }
+    if !fits { return false }
+    if is_same(p.name, s.name) || p.declares.contains(s.name) || p.ivars.view_of().any({ v => v.name == s.name || v.name == "_${s.name}" }) || s.labels.is_none() && called_in_swift(c, o, i).contains(s.name) { return true }
+    p.kind is .Function | .Property && s.labels.is_none() && selectors_in(p).view_of().any({ x => is_same(x, s.name) })
+}
+
+/// Whether `s` is the part `i` of the outline `o`, which is that of `file`, by what is in the file alone.
+priv fn is_part_meant(c: Code, file: u64, o: parsers.outline.Outline, i: u64, s: NameParts) -> bool {
+    let p = o.parts[i]
+    if p.name.is_empty() && p.declares.is_empty() && p.ivars.is_empty() { return false }
+    // `Shop(title:)` is an initializer of `Shop`.
+    if p.name == "init" && s.labels.is_some() && s.name != "init" {
+        let path = s.around.clone()
+        path.push(s.name.clone())
+        return leads_in(c, [file], parts_around(o, p.outer), path)
+    }
+    if is_called_by(c, o, i, s) { return leads_in(c, [file], parts_around(o, p.outer), s.around) }
+    p.kind == .Method && !s.around.is_empty() && leads_in(c, [file], parts_around(o, p.outer), s.around) && is_shortened(c, o, i, s) && !has_own(c, o, p.outer, s)
+}
+
+/// The declarations in a file that counts as one thing, or whose declarations nobody lists, that `s` can be.
+priv fn parts_meant(c: Code, file: u64, o: parsers.outline.Outline, s: NameParts) -> Vec<u64> { [i for i in 0..o.parts.len() if !(o.parts[i].kind is .Other | .Extension | .Category) && is_part_meant(c, file, o, i, s)] }
+
+/// How well a name fits.
+@derive(Eq, Copy)
+priv enum Fit {
+    No,
+    /// Only Swift calls it so, which leaves out some of its name.
+    Loosely,
+    /// It is a part of the name, or another form of it.
+    Partly,
+    /// The list has it like that, or the code gives it that name as well.
+    Fully,
+}
+
+/// The best ones come first.
+priv fn Fit.rank(f: Fit) -> u64 { match f { .Fully => 0, .Partly => 1, .Loosely => 2, .No => 3 } }
+
+/// Whether `asked` is the path of the file with the index `f`: from the root of the repository, from the project, or only the end of it.
+priv fn fit_of_path(c: Code, f: u64, asked: str) -> Fit {
+    let path = placed(c.front, c.files[f])
+    if path == asked || c.files[f] == asked { return .Fully }
+    if path.ends_with("/$asked") || asked.starts_with("/") && asked.ends_with("/$path") { .Partly } else { .No }
+}
+
+/// The same for the node `n`, which is a file. It is also called by its name without the ending: `OldView` is `OldView.xib`.
+priv fn fit_of_file(c: Code, n: Node, asked: str) -> Fit {
+    let out: Fit = if n.short == asked { .Partly } else { .No }
+    for f in n.files {
+        let fit = fit_of_path(c, f, asked)
+        if fit == .Fully { return fit }
+        // In a source that nobody compiles, something can have the name, and is meant then.
+        let has_one: bool = c.source_of[f] != NOWHERE_ELSE && c.sources[c.source_of[f]].outline.parts.view_of().any({ p => p.name == asked })
+        if fit == .Partly || parsers.paths.stem(c.files[f]) == asked && !has_one { out = .Partly }
+    }
+    out
+}
+
+/// What the source at the path `asked` declares outside of all types, and in extensions of types from elsewhere. Nothing when that is the path of no source.
+priv fn nodes_in(c: Code, asked: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if code_language(asked).is_none() { return out }
+    for s in c.sources {
+        if c.roles[s.file] == .Orphan || fit_of_path(c, s.file, asked) == .No { continue }
+        for i in 0..s.outline.parts.len() {
+            let up = s.outline.parts[i].outer
+            let is_first: bool = if up == parsers.outline.TOP { !(s.outline.parts[i].kind is .Extension | .Category) } else { s.outline.parts[up].outer == parsers.outline.TOP && s.outline.parts[up].kind is .Extension | .Category }
+            if is_first && s.nodes[i] != NOWHERE_ELSE { out.push(s.nodes[i]) }
+        }
+    }
+    out
+}
+
+/// Whether `s` can be the node `at`. `words` is what [[by_last_word]] found.
+priv fn fit_of(c: Code, words: Map<str, Vec<u64>>, at: u64, s: NameParts) -> Fit {
+    let n = c.nodes[at]
+    if n.sort == .Preview { return .No }
+    if n.sort is .Nib | .File { return fit_of_file(c, n, s.whole) }
+    if n.name == s.whole || also_called(c, at).contains(s.whole) { return .Fully }
+    let files = files_of_node(c, at)
+    if n.sort is .Type | .Protocol | .Alias | .Outside {
+        let path = s.around.clone()
+        path.push(s.name.clone())
+        return if s.labels.is_none() && s.side == 0 && leads_in(c, files, types_around(c, at), path) { .Partly } else { .No }
+    }
+    let around = types_around(c, n.outer)
+    let is_there: bool = leads_in(c, files, around, s.around) || is_handed_down(c, words, n.outer, s.around)
+    for x in n.spots {
+        let o = c.sources[x.source].outline
+        if is_there && is_called_by(c, o, x.part, s) { return .Partly }
+        if o.parts[x.part].kind != .Method || s.labels.is_none() { continue }
+        let path = s.around.clone()
+        if s.name != "init" { path.push(s.name.clone()) }
+        if !path.is_empty() && leads_in(c, files, around, path) && is_form_of(c, o, x.part, o.parts[x.part].name, s, true) { return .Partly }
+    }
+    // Where something in that type has the name itself, Swift means that one.
+    if !is_there || n.outer == NOWHERE_ELSE || !n.spots.view_of().any({ x => is_shortened(c, c.sources[x.source].outline, x.part, s) }) { return .No }
+    if c.nodes[n.outer].spots.view_of().any({ x => has_own(c, c.sources[x.source].outline, x.part, s) }) { .No } else { .Loosely }
+}
+
+/// Whether the words `around` name a type that has what is in `outer` from there, since it inherits from that or conforms to it.
+priv fn is_handed_down(c: Code, words: Map<str, Vec<u64>>, outer: u64, around: [str]) -> bool {
+    if outer == NOWHERE_ELSE || around.is_empty() { return false }
+    let left = [t for t in words.get_cloned(around[around.len() - 1]) ?? [] if c.nodes[t].sort is .Type | .Protocol && leads_in(c, files_of_node(c, t), types_around(c, t), around)]
+    let seen: Set<u64> = Set.new()
+    while (try left.pop()).ok() is .Some(t) {
+        if t == outer { return true }
+        if seen.len() < FAR && seen.insert(t) { left.append_move(above(c, t)) }
+    }
+    false
+}
+
+/// The words by which the node `n` is found: the last one of each name that it has, a selector by what is in front of its first colon, and by what Swift says in place of that.
+priv fn last_words(c: Code, n: u64) -> Vec<str> {
+    let node = c.nodes[n]
+    let out: Vec<str> = [node.short.clone()]
+    for f in node.files { out.append_move([parsers.paths.base_name(c.files[f]), parsers.paths.stem(c.files[f])]) }
+    if node.files.len() > 0 { return tidy(out) }
+    let names = also_called(c, n)
+    names.push(node.name.clone())
+    if node.sort == .Member { names.append_move(selectors_of(c, n)) }
+    if node.sort is .Carried | .Free { for p in parts_of(c, n) { names.append_cloned(p.declares) } }
+    for x in names { out.push(first_piece(in_parts(x).name)) }
+    out.push(first_piece(node.short))
+    if node.sort == .Member && node.name.ends_with("]") && node.asks.len() > 0 { for a in node.asks[0] { if a.places & IN_SWIFT != 0 { out.push(c.words.text(a.word)) } } }
+    tidy(out)
+}
+
+/// All nodes by those words.
+priv fn by_last_word(c: Code) -> Map<str, Vec<u64>> {
+    let out: Map<str, Vec<u64>> = Map.new()
+    for n in 0..c.nodes.len() { for w in last_words(c, n) { out.push_entry(w.clone(), n) } }
+    out
+}
+
+/// The nodes that `s` can be, each with how well that fits. `words` is what [[by_last_word]] found.
+priv fn nodes_meant(c: Code, words: Map<str, Vec<u64>>, s: NameParts) -> Vec<(u64, Fit)> {
+    let all: Vec<u64> = []
+    for w in tidy([first_piece(s.name), s.whole.clone(), parsers.paths.base_name(s.whole)]) { all.append_move(words.get_cloned(w) ?? []) }
+    if s.labels.is_some() {
+        // What Swift calls a method of Objective-C is only the beginning of its name, and an object is made by the name of its class.
+        let owners = words.get_cloned(s.name) ?? []
+        for n in 0..c.nodes.len() { if c.nodes[n].sort == .Member && c.nodes[n].name.ends_with("]") && (s.name == "init" || c.nodes[n].short.starts_with(s.name) || owners.contains(c.nodes[n].outer)) { all.push(n) } }
+    }
+    let inside: Set<u64> = Set.new()
+    for n in nodes_in(c, s.whole) {
+        all.push(n)
+        let _ = inside.insert(n)
+    }
+    all.sort()
+    all.dedup()
+    let out: Vec<(u64, Fit)> = []
+    for n in all {
+        let fit = fit_of(c, words, n, s)
+        if fit != .No || inside.contains(n) { out.push((n, if fit == .No { .Partly } else { fit })) }
+    }
+    out
+}
+
+/// For each of `asked`, what is declared by that name and is no node of its own: what an object stores, a case, an initializer, what a protocol asks for, and
+/// whatever is in a file that counts as one thing.
+priv fn parts_without(c: Code, asked: [NameParts]) -> Vec<Vec<Spot>> {
+    let out: Vec<Vec<Spot>> = [[] for _ in asked]
+    let by_word: Map<str, Vec<u64>> = Map.new()
+    for k in 0..asked.len() { for w in tidy([first_piece(asked[k].name), if asked[k].labels.is_some() { "init" } else { asked[k].name.clone() }]) { by_word.push_entry(w.clone(), k) } }
+    if asked.is_empty() { return out }
+    for s in 0..c.sources.len() {
+        let o = c.sources[s].outline
+        for i in 0..o.parts.len() {
+            let words: Vec<str> = o.parts[i].declares.clone()
+            words.push(first_piece(o.parts[i].name))
+            for v in o.parts[i].ivars { words.append_move([v.name.clone(), std.text.strip_prefix(v.name, "_") ?? ""]) }
+            for a in o.parts[i].also { words.push(first_piece(in_parts(a).name)) }
+            words.append_move(called_in_swift(c, o, i))
+            // What a protocol of Objective-C asks for has a name in Swift too.
+            let up = o.parts[i].outer
+            if o.parts[i].kind == .Method && up != parsers.outline.TOP && o.parts[up].kind == .ObjcProtocol { words.append_move(swift_names(o.parts[i].name, said_types(c, o.parts[i].types), family_of(c, o.parts[up].name, o.parts[up].supers))) }
+            for w in tidy(words) {
+                for k in by_word.get_cloned(w) ?? [] {
+                    let (spot, n) = (Spot { source: s, part: i }, c.sources[s].nodes[i])
+                    // Two of its words can lead to the same part.
+                    if out[k].len() > 0 && out[k][out[k].len() - 1] == spot || n != NOWHERE_ELSE && c.nodes[n].spots.contains(spot) || !is_part_meant(c, c.sources[s].file, o, i, asked[k]) { continue }
+                    out[k].push(spot)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Those of `names` that nothing in the project has, nor the code of others that is here.
+priv fn names_of_nothing(c: Code, words: Map<str, Vec<u64>>, names: [str]) -> Vec<str> {
+    let asked = [in_parts(x) for x in names]
+    let others = parts_without(c, asked)
+    [names[k].clone() for k in 0..names.len() if nodes_meant(c, words, asked[k]).is_empty() && others[k].is_empty() && !c.their_names.contains(asked[k].whole) && !c.closed.view_of().any({ x => is_in_closed(c, x.0, x.1, asked[k]) })]
+}
+
+/// Whether the outline `o` of `file` has anything that `s` can be.
+priv fn is_in_closed(c: Code, file: u64, o: parsers.outline.Outline, s: NameParts) -> bool {
+    for i in 0..o.parts.len() { if is_part_meant(c, file, o, i, s) { return true } }
+    false
+}
+
+/// The same for a name with `*` in it, for any letters.
+priv fn is_known_pattern(c: Code, pattern: str) -> bool {
+    for n in 0..c.nodes.len() {
+        let node = c.nodes[n]
+        if parsers.refs.can_be(pattern, node.short) || parsers.refs.can_be(pattern, plain_name(node.name)) || also_called(c, n).view_of().any({ x => parsers.refs.can_be(pattern, x) }) { return true }
+    }
+    false
+}
+
+/// What a name comes to that somebody has given for an entry of the list. Only what is meant for sure may go.
+@derive(Eq, Show)
+pub enum Meaning {
+    /// One entry, by its id.
+    Entry { id: str },
+    /// So many things have the name. The first of them are in `names`, each as somebody has to say it.
+    Several { total: u64, names: Vec<str> },
+    /// It goes with the entry that it is in, and is none itself.
+    Within { name: str },
+    /// Somebody wants to keep it.
+    Kept,
+    /// Something uses it.
+    Used,
+    /// Nothing has it.
+    Nothing,
+}
+
+/// How many of several things with one name anybody hears of.
+priv const MOST_TOLD_APART: u64 = 3
+
+/// What each of `names` comes to.
+pub fn Found.meant(f: Found, names: [str]) -> Vec<Meaning> {
+    let out: Vec<Meaning> = []
+    if names.is_empty() { return out }
+    let c = f.code
+    let words = by_last_word(c)
+    let asked = [in_parts(x) for x in names]
+    let others = parts_without(c, asked)
+    let row_of: Map<u64, u64> = Map.new()
+    for i in 0..f.nodes.len() { row_of.insert(f.nodes[i], i) }
+    for k in 0..names.len() {
+        if f.all.view_of().any({ d => d.id == asked[k].whole }) {
+            out.push(.Entry { id: asked[k].whole.clone() })
+            continue
+        }
+        let fits = nodes_meant(c, words, asked[k])
+        // Whoever says a name in full means that one, and what has the name itself before what only Swift calls so, unless that is in no list and something else is.
+        let (all, best): (Vec<u64>, Vec<u64>) = ([], [])
+        for most in 0..Fit.No.rank() {
+            all = [x.0 for x in fits if x.1.rank() <= most]
+            if all.view_of().any({ n => row_of.contains(n) }) { break }
+            if best.is_empty() { best = all.clone() }
+        }
+        if !all.view_of().any({ n => row_of.contains(n) }) { all = best }
+        if all.len() > 1 { out.push(.Several { total: all.len(), names: f.told_apart(all.clone(), row_of) }) } else if all.len() == 1 { out.push(f.meaning_of(all[0], row_of)) } else if others[k].len() > 0 {
+            let n = c.sources[others[k][0].source].nodes[others[k][0].part]
+            out.push(if n == NOWHERE_ELSE || f.alive[n] { .Used } else { .Within { name: c.nodes[whole_of(c, f.alive, n)].name.clone() } })
+        } else { out.push(if c.closed.view_of().any({ x => is_in_closed(c, x.0, x.1, asked[k]) }) { .Used } else { .Nothing }) }
+    }
+    out
+}
+
+/// The same for the node `n` alone.
+priv fn Found.meaning_of(f: Found, n: u64, row_of: Map<u64, u64>) -> Meaning {
+    let why = f.code.nodes[n].why
+    if f.alive[n] { return if why == KEPT_BY_NAME || why == KEPT_BY_COMMENT { .Kept } else { .Used } }
+    if row_of.get_cloned(n) is .Some(i) { return .Entry { id: f.all[i].id.clone() } }
+    .Within { name: f.code.nodes[whole_of(f.code, f.alive, n)].name.clone() }
+}
+
+/// Whether the project itself declares something that each of `names` can mean, and not only what lies around it.
+pub fn Found.declares(f: Found, names: [str]) -> Vec<bool> {
+    let c = f.code
+    let words = by_last_word(c)
+    let asked = [in_parts(x) for x in names]
+    let others = parts_without(c, asked)
+    let is_here: Vec<bool> = [!parsers.tree.is_outside(x) for x in c.files]
+    let out: Vec<bool> = []
+    for k in 0..names.len() {
+        let files: Vec<u64> = [c.sources[x.source].file for x in others[k]]
+        for (n, _) in nodes_meant(c, words, asked[k]) { files.append_move(files_of_node(c, n)) }
+        for (file, o) in c.closed { if is_here[file] && is_in_closed(c, file, o, asked[k]) { files.push(file) } }
+        out.push(files.view_of().any({ x => is_here[x] }))
+    }
+    out
+}
+
+/// The ids of the entries that one of `names` is about: the entry itself, or its id, one of several that are called so, something in it, or what it is in.
+pub fn Found.ids_about(f: Found, names: [str]) -> Set<str> {
+    let c = f.code
+    let words = by_last_word(c)
+    let asked = [in_parts(x) for x in names]
+    // What is named, and the entries that something of it goes with.
+    let (said, with): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    for s in asked { for (n, _) in nodes_meant(c, words, s) { let _ = said.insert(n) } }
+    for all in parts_without(c, asked) { for x in all { if c.sources[x.source].nodes[x.part] != NOWHERE_ELSE { let _ = said.insert(c.sources[x.source].nodes[x.part]) } } }
+    for n in said.items_view() { if !f.alive[n] { let _ = with.insert(whole_of(c, f.alive, n)) } }
+    let out: Set<str> = Set.new()
+    for i in 0..f.nodes.len() {
+        let at = f.nodes[i]
+        while at != NOWHERE_ELSE && !said.contains(at) { at = c.nodes[at].outer }
+        if at != NOWHERE_ELSE || with.contains(f.nodes[i]) || names.any({ x => x == f.all[i].id }) { let _ = out.insert(f.all[i].id.clone()) }
+    }
+    out
+}
+
+/// The nodes `all` as somebody has to say them to mean only one: by their names in full, and by the file and the id where several have the same one. Those in the
+/// list come first.
+priv fn Found.told_apart(f: Found, move all: Vec<u64>, row_of: Map<u64, u64>) -> Vec<str> {
+    let c = f.code
+    let out: Vec<str> = []
+    all.sort_by { a, b => row_of.contains(b).cmp(row_of.contains(a)).then(c.nodes[a].name.cmp(c.nodes[b].name)).then(a.cmp(b)) }
+    for n in all.view_of()[0..std.num.min(MOST_TOLD_APART, all.len())] {
+        let name = c.nodes[n].name
+        let is_twice: bool = all.view_of().any({ m => m != n && c.nodes[m].name == name })
+        let place = if is_twice { " in ${std.text.join([c.files[i].clone() for i in files_of_node(c, n)], ", ")}" } else { "" }
+        out.push("$name$place${if row_of.get_cloned(n) is .Some(i) { " (${f.all[i].id})" } else if f.alive[n] { ", which is in use" } else { "" }}")
+    }
+    out
+}

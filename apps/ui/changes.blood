@@ -1,0 +1,307 @@
+/// What changed between two builds of an app: the parts that came, went, or have
+/// another size. They make a tree of their own, so the map shows them the way it shows an app.
+namespace viewer
+
+/// How a part of the app came to differ.
+@derive(Eq, Show, Copy)
+pub enum Change { New, Grew, Shrank, Removed }
+
+pub const CHANGES: [Change; 4] = [Change.New, Change.Grew, Change.Shrank, Change.Removed]
+
+pub fn Change.label(c: Change) -> str { match c { .New => "New", .Grew => "Grew", .Shrank => "Shrank", .Removed => "Removed" } }
+
+/// What a part of the app takes in both builds. `.None` is where it does not exist.
+@derive(Eq, Show, Copy)
+pub struct Sizes {
+    pub was: Option<u64> = Option<u64>.None,
+    pub now: Option<u64> = Option<u64>.None,
+}
+
+pub fn Sizes.net(s: Sizes) -> i64 { ir.signed_delta(s.was ?? 0, s.now ?? 0) }
+
+pub fn Sizes.change(s: Sizes) -> Change { if s.was.is_none() { .New } else if s.now.is_none() { .Removed } else if s.net() > 0 { .Grew } else { .Shrank } }
+
+/// An app beside another build of it.
+pub struct Comparison {
+    /// What changed. A node has the bytes that came and the bytes that went, added up, and that is
+    /// its area on the map.
+    pub tree: Tree,
+    /// What each node takes in both builds.
+    pub sizes: Vec<Sizes>,
+    /// Where each node is in the tree of the app, or [[NOBODY]] when it was removed.
+    pub twins: Vec<u32>,
+    /// The parts that changed, without the folders and files around them, the largest change first.
+    /// Their changes add up to that of the app.
+    pub rows: Vec<u32>,
+    /// How much each category grew, or shrank, the largest change first.
+    pub categories: Vec<(ir.Category, i64)>,
+    /// The same for the owners, by their position in the tree. It is empty when the two builds
+    /// cannot be compared by them.
+    pub owners: Vec<(u32, i64)>,
+    pub install_delta: i64,
+    /// `.None` when only one of them was compressed, or in another way.
+    pub download_delta: Option<i64>,
+    /// The findings of the app that the other build did not have, by position, and those of them
+    /// that it had in fewer places.
+    pub new: Vec<u64>,
+    pub worse: Vec<u64>,
+    /// The findings of the other build that nothing is left of.
+    pub fixed: Vec<u64>,
+    /// What could not be compared, and why.
+    pub notes: Vec<str>,
+}
+
+/// How a part came to its size: `new`, `removed`, or `was 1.2 MB`.
+pub fn step_text(s: Sizes) -> str { match s.change() { .New => "new", .Removed => "removed", _ => "was ${engine.size_text(s.was ?? 0)}" } }
+
+/// What the load commands of the binary at `path` say it is made of: code, data, and link data.
+priv fn made_of(a: ir.Analysis, path: str) -> Option<(u64, u64, u64)> {
+    let i = a.binaries.find_index({ b => b.path == path }) ?? (return .None)
+    let (code, data, link) = (0u64, 0u64, 0u64)
+    for slice in a.binaries[i].slices {
+        let .Some(m) = slice.image else { return .None }
+        code = std.u64.saturating_add(code, m.text_bytes)
+        link = std.u64.saturating_add(link, m.linkedit_bytes)
+        data = std.u64.saturating_add(data, std.u64.saturating_sub(m.file_bytes, std.u64.saturating_add(m.text_bytes, m.linkedit_bytes)))
+    }
+    .Some((code, data, link))
+}
+
+/// What grew or shrank in the binary at `path`, which needs no LinkMap: `Code +1.1 MB, link data +84 KB`.
+/// It is empty for anything else, and when only one build has it.
+pub fn inside_text(base: ir.Analysis, app: ir.Analysis, path: str) -> str {
+    let .Some(was) = made_of(base, path) else { return "" }
+    let .Some(now) = made_of(app, path) else { return "" }
+    let parts = ["$name ${signed_text(ir.signed_delta(a, b))}" for (name, a, b) in [("code", was.0, now.0), ("data", was.1, now.1), ("link data", was.2, now.2)] if a != b]
+    if parts.is_empty() { return "" }
+    let text = std.text.join(parts, ", ")
+    "${std.text.ascii_upper_str(text[0..1].clone())}${text[1..].clone()}"
+}
+
+/// A part of a file that differs.
+@derive(Copy)
+priv struct Moved {
+    /// Where it is in the tree of the other build, and in that of the app.
+    places: (u32, u32),
+    sizes: Sizes,
+}
+
+/// A tree of differences while it grows.
+priv struct Merging {
+    g: Growing,
+    /// What is known about each node. Of a folder it is found out at the end.
+    moved: Vec<Moved>,
+    /// Only one of the builds has shares of the sheets of small pictures (see `engine.lists_sheets`).
+    unlike: bool,
+}
+
+priv fn Merging.add(mut m: Merging, move n: Node, move moved: Moved) -> u32 {
+    let at = m.g.nodes.len().to_u32()
+    m.g.nodes.push(n)
+    m.moved.push(moved)
+    at
+}
+
+priv fn bytes_at(t: Tree, node: u32) -> Option<u64> { if node == NOBODY { .None } else { .Some(t.nodes[node.to_u64()].install_bytes) } }
+
+priv fn sizes_at(b: Tree, h: Tree, places: (u32, u32)) -> Sizes { Sizes { was: bytes_at(b, places.0), now: bytes_at(h, places.1) } }
+
+/// What is known to be inside of the file at `node`.
+priv fn parts_of(t: Tree, node: u32) -> Vec<u32> { if node == NOBODY { [] } else { t.children(node, .Install).to_vec() } }
+
+/// What the rest of a catalog is called where it has the sheets of small pictures in it.
+priv const INDEX_AND_SHEETS: str = "Index and small images"
+
+/// The parts of a file that differ, by name. A file that both builds have and only one was looked
+/// into has none: what is not known is not new. A small picture that stayed as it is counts without its share of the
+/// sheets, which a single new picture changes for all of them. What that comes to is with the rest of the catalog.
+priv fn Merging.parts_apart(m: Merging, b: Report, h: Report, file: (u32, u32)) -> Vec<Moved> {
+    let (before, after) = (parts_of(b.tree, file.0), parts_of(h.tree, file.1))
+    if file.0 != NOBODY && file.1 != NOBODY && (before.is_empty() || after.is_empty()) { return [] }
+    let known: Map<str, u64> = Map.new()
+    for i in 0..before.len() { known.insert(b.tree.nodes[before[i].to_u64()].name.clone(), i) }
+    let met = [false for _ in before]
+    let pairs: Vec<(u32, u32)> = []
+    for x in after {
+        let i = known.lookup_str(h.tree.nodes[x.to_u64()].name) ?? before.len()
+        if i < before.len() && !met[i] {
+            met[i] = true
+            pairs.push((before[i], x))
+        } else {
+            pairs.push((NOBODY, x))
+        }
+    }
+    for i in 0..before.len() { if !met[i] { pairs.push((before[i], NOBODY)) } }
+    let out: Vec<Moved> = []
+    let (was, now): (u64, u64) = (0, 0)
+    let rest: Option<u64> = .None
+    for places in pairs {
+        let sizes = sizes_at(b.tree, h.tree, places)
+        let is_both: bool = places.0 != NOBODY && places.1 != NOBODY
+        let (kind, name) = if places.1 != NOBODY { (h.tree.nodes[places.1.to_u64()].kind, h.tree.nodes[places.1.to_u64()].name.clone()) } else { (b.tree.nodes[places.0.to_u64()].kind, b.tree.nodes[places.0.to_u64()].name.clone()) }
+        if m.unlike && !is_both && kind == .Asset && name.starts_with(engine.SHEETS) {
+            was = std.u64.saturating_add(was, sizes.was ?? 0)
+            now = std.u64.saturating_add(now, sizes.now ?? 0)
+            continue
+        }
+        if is_both {
+            let x = b.tree.nodes[places.0.to_u64()]
+            let y = h.tree.nodes[places.1.to_u64()]
+            if x.kind == .Asset && y.kind == .Asset && engine.besides_sheets(b.analysis.assets[x.item.to_u64()], h.analysis.assets[y.item.to_u64()], m.unlike) is .Some(own) {
+                let (before, after) = (std.num.min(own.0, x.install_bytes), std.num.min(own.1, y.install_bytes))
+                was = std.u64.saturating_add(was, x.install_bytes - before)
+                now = std.u64.saturating_add(now, y.install_bytes - after)
+                sizes = Sizes { was: .Some(before), now: .Some(after) }
+            }
+        }
+        if kind == .Rest { rest = .Some(out.len()) }
+        out.push(Moved { places, sizes })
+    }
+    if was > 0 || now > 0 {
+        let at = rest ?? out.len()
+        if at == out.len() { out.push(Moved { places: (NOBODY, NOBODY), sizes: Sizes { was: .Some(0), now: .Some(0) } }) }
+        let s = out[at].sizes
+        out[at].sizes = Sizes { was: .Some(std.u64.saturating_add(s.was ?? 0, was)), now: .Some(std.u64.saturating_add(s.now ?? 0, now)) }
+    }
+    [x for x in out if x.sizes.net() != 0]
+}
+
+/// The owner of a node of `t`, by the position in the list of both builds.
+priv fn Merging.owner(m: Merging, t: Tree, node: Node) -> u32 { if node.owner == NOBODY { NOBODY } else { m.g.owners.lookup_str(t.owners[node.owner.to_u64()]) ?? NOBODY } }
+
+/// Adds the file at `file` when it or something in it has another size.
+priv fn Merging.compare(mut m: Merging, b: Report, h: Report, file: (u32, u32)) {
+    let parts = m.parts_apart(b, h, file)
+    if parts.is_empty() && sizes_at(b.tree, h.tree, file).net() == 0 { return }
+    let n = if file.1 != NOBODY { h.tree.nodes[file.1.to_u64()].clone() } else { b.tree.nodes[file.0.to_u64()].clone() }
+    let parent = folder_at(mut m.g, folder_of(n.path))
+    while m.moved.len() < m.g.nodes.len() { m.moved.push(Moved { places: (NOBODY, NOBODY), sizes: Sizes {} }) }
+    let owner = if file.1 != NOBODY { m.owner(h.tree, n) } else { m.owner(b.tree, n) }
+    let moved = ir.signed_size(sizes_at(b.tree, h.tree, file).net())
+    if parts.len() > 0 {
+        moved = 0
+        for p in parts { moved = std.u64.saturating_add(moved, ir.signed_size(p.sizes.net())) }
+    }
+    let whole = Node { owner, install_bytes: moved, download_bytes: 0, parent, first: 0, count: 0, ..n }
+    let at = m.add(whole.clone(), Moved { places: file, sizes: sizes_at(b.tree, h.tree, file) })
+    m.g.known.insert(whole.path.clone(), at)
+    for p in parts {
+        let (before, after) = p.places
+        let (part, whose) = if after != NOBODY {
+            (h.tree.nodes[after.to_u64()].clone(), m.owner(h.tree, h.tree.nodes[after.to_u64()]))
+        } else if before != NOBODY {
+            (b.tree.nodes[before.to_u64()].clone(), m.owner(b.tree, b.tree.nodes[before.to_u64()]))
+        } else {
+            (Node { name: INDEX, kind: .Rest, ..whole.clone() }, owner)
+        }
+        // With the sheets of small pictures in it, the rest is more than its nodes say.
+        if part.kind == .Rest && part.name == INDEX && p.sizes != sizes_at(b.tree, h.tree, p.places) { part.name = INDEX_AND_SHEETS.clone() }
+        let _ = m.add(Node { owner: whose, install_bytes: ir.signed_size(p.sizes.net()), download_bytes: 0, parent: at, first: 0, count: 0, ..part }, p)
+    }
+}
+
+/// What the engine says about two builds, and how the window says it. The engine calls them BASE and
+/// HEAD, as its command line does.
+priv const PLAIN: [(str, str); 9] = [
+    ("in BASE, and measured in the other", "in the other build, and measured in this one"), ("in HEAD, and measured in the other", "in this build, and measured in the other one"),
+    (" BASE ", " the other build "), (" BASE, ", " the other build, "), (" HEAD ", " this build "), (" HEAD, ", " this build, "),
+    ("download_bytes", "download sizes"), ("only one side looked into", "only one build shows what is in"), ("between the sides", "between the builds"),
+]
+
+priv fn plainly(message: str) -> str {
+    let text = "$message "
+    for (from, to) in PLAIN { text = text.replace(from, to) }
+    capital(text.trim_end())
+}
+
+/// `text` with a capital letter at its beginning.
+priv fn capital(text: str) -> str {
+    let first = text[0..text.floor_char_boundary(1)].clone()
+    "${std.text.ascii_upper_str(first)}${text[first.len()..]}"
+}
+
+/// A warning of an analysis as a sentence. One that begins with the name of a file keeps that as it is.
+priv fn as_note(message: str) -> str {
+    let word = message[0..message.find(" ") ?? message.len()]
+    // The window has no options. It takes the packages that Xcode has checked out for the project.
+    let text = message.replace("Give its folder with --packages", "Let Xcode fetch it").replace("Give their folder with --packages", "Let Xcode fetch them")
+    if std.bytes.of_str(word).view_of().all({ b => b >= 'a' && b <= 'z' }) { capital(text) } else { text }
+}
+
+/// The positions of the findings of `a` with these `ids`.
+priv fn places_of(a: ir.Analysis, ids: [str]) -> Vec<u64> {
+    let wanted: Set<str> = Set.new()
+    for id in ids { let _ = wanted.insert(id.clone()) }
+    [i for i in 0..a.findings.len() if wanted.contains(a.findings[i].id)]
+}
+
+priv fn added(a: i64, b: i64) -> i64 { std.i64.saturating_add(a, b) }
+
+/// `app` beside `base`, another build of it. The engine says what can be compared, so the window
+/// never claims more than `littmann diff`.
+pub fn Comparison.of(base: Report, app: Report) -> Comparison {
+    let apart = engine.differences(base.analysis, app.analysis)
+    let owners = app.tree.owners.clone()
+    let m = Merging { g: Growing { nodes: [Node { count: 0, install_bytes: 0, download_bytes: 0, ..app.tree.nodes[0].clone() }] }, moved: [Moved { places: (0, 0), sizes: Sizes {} }], unlike: engine.lists_sheets(base.analysis) != engine.lists_sheets(app.analysis) }
+    for name in base.tree.owners { if !owners.contains(name) { owners.push(name.clone()) } }
+    for i in 0..owners.len() { m.g.owners.insert(owners[i].clone(), i.to_u32()) }
+    for i in 0..app.tree.nodes.len() {
+        let n = app.tree.nodes[i]
+        if n.kind == .File { m.compare(base, app, (file_at(base.tree, n.path), i.to_u32())) }
+    }
+    for i in 0..base.tree.nodes.len() {
+        let n = base.tree.nodes[i]
+        if n.kind == .File && file_at(app.tree, n.path) == NOBODY { m.compare(base, app, (i.to_u32(), NOBODY)) }
+    }
+    let Merging { g, moved, .. } = move m
+    let tree = finish(move g, move owners, false)
+    let sizes: Vec<Sizes> = []
+    let twins: Vec<u32> = []
+    for i in 0..tree.nodes.len() {
+        let n = tree.nodes[i]
+        // A folder has everything in it, changed or not.
+        let at = if n.kind == .Folder { (folder_in(base.tree, n.path), folder_in(app.tree, n.path)) } else { moved[i].places }
+        sizes.push(if n.kind == .Folder { sizes_at(base.tree, app.tree, at) } else { moved[i].sizes })
+        twins.push(at.1)
+    }
+    let rows = [i.to_u32() for i in 1..tree.nodes.len() if tree.nodes[i].count == 0]
+    rows.sort_by { x, y =>
+        let (i, k) = (x.to_u64(), y.to_u64())
+        tree.nodes[k].install_bytes.cmp(tree.nodes[i].install_bytes).then(tree.nodes[i].path.cmp(tree.nodes[k].path)).then(tree.nodes[i].name.cmp(tree.nodes[k].name)).then(x.cmp(y))
+    }
+    let categories: Vec<(ir.Category, i64)> = []
+    for c in ir.CATEGORIES {
+        let sum: i64 = 0
+        for x in rows { if tree.nodes[x.to_u64()].category == c { sum = added(sum, sizes[x.to_u64()].net()) } }
+        if sum != 0 { categories.push((c, sum)) }
+    }
+    categories.sort_by { x, y => ir.signed_size(y.1).cmp(ir.signed_size(x.1)) }
+    let shares: Vec<(u32, i64)> = []
+    for r in apart.owners { if tree.owners.view_of().find_index({ o => o == r.name }) is .Some(i) { shares.push((i.to_u32(), r.install_delta)) } }
+    // One sum for the headline and for the map.
+    let whole = sizes[0].net()
+    let notes = [plainly(w.message) for w in apart.warnings]
+    // Another version has other rules, and what those find is not new in the app.
+    let alike = base.made_by == app.made_by
+    if !alike { notes.push("Findings not compared: the other build was analyzed by version ${base.made_by}, whose rules may differ") }
+    Comparison {
+        tree, sizes, twins, rows, categories, notes,
+        owners: shares,
+        install_delta: whole,
+        download_delta: apart.download_delta,
+        new: if alike { places_of(app.analysis, apart.new) } else { [] },
+        worse: if alike { places_of(app.analysis, apart.worse) } else { [] },
+        fixed: if alike { places_of(base.analysis, apart.resolved) } else { [] },
+    }
+}
+
+/// The file at `path`, or [[NOBODY]].
+priv fn file_at(t: Tree, path: str) -> u32 {
+    let at = t.at(path)
+    if at != NOBODY && t.nodes[at.to_u64()].kind == .File { at } else { NOBODY }
+}
+
+priv fn folder_in(t: Tree, path: str) -> u32 {
+    let at = t.at(path)
+    if at != NOBODY && t.nodes[at.to_u64()].kind == .Folder { at } else { NOBODY }
+}

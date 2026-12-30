@@ -1,0 +1,1140 @@
+/// Names that the code says and nobody declares: neither the project, nor the SDK, nor a library that is there. Such a
+/// project does not build, so a source of it is missing, one that a tool writes or that git ignores, and that can use anything. Where
+/// Xcode takes everything in a folder, nothing else says so.
+namespace dead
+
+/// What one source of Swift says about names with a capital.
+priv struct Heads {
+    /// Those that it takes from somewhere, each with where it does that first.
+    taken: Vec<(str, u64)> = [],
+    /// Those that it only takes in an `#if`.
+    sometimes: Vec<str> = [],
+    /// These with their places: they only count when git leaves out a source of that name.
+    maybe: Vec<(str, u64)> = [],
+    /// Those that it gives to something, types that stand for others among them: `T` of `struct Row<T>`.
+    given: Vec<str> = [],
+    /// Those among them that stand for another type wherever the one around them is meant: `T`, and `Item` of `associatedtype Item`.
+    params: Vec<str> = [],
+    /// The same with a mark of the type or the protocol that leaves it open: `T` of `struct Row<T>` with that of `Row`.
+    left_open: Vec<(str, u64)> = [],
+    /// Those that only a module of the project is called, each with a place where no dot is behind it: a type has to be meant there.
+    alone: Vec<(str, u64)> = [],
+    /// Those that only a type in here has in it, each with a place outside of that one: `Row` in an `OrdersView` beside `struct SettingsView { struct Row {} }`.
+    outside: Vec<(str, u64)> = [],
+    /// Those that stand as a type somewhere without `<...>` behind them: `[Group]`.
+    plainly: Vec<str> = [],
+    /// The types that it declares in functions, and by the mark of a name those that are called that.
+    inner: Vec<Inner> = [],
+    inner_named: Map<u64, Vec<u64>> = Map.new(),
+}
+
+/// A type that is declared in a function, in a getter or in what a macro is given. The outline has no part for it, so no node says what it is.
+priv struct Inner {
+    name: str,
+    /// `enum`, `class` and so on.
+    kind: str,
+    /// What stands behind its colon, and nothing when that is longer than anybody writes it.
+    supers: Option<Vec<str>>,
+    /// Where its body begins and ends.
+    from: u64,
+    to: u64,
+}
+
+/// Words behind which a name with a `:` behind it is a type, and not what somebody calls an argument: `case let failure as ServerFailure:`.
+priv const BEFORE_TYPES: [str; 5] = ["as", "is", "extension", "in", "where"]
+
+/// Where the line ends that the token at `from` is on.
+priv fn end_of_line(src: [u8], from: u64) -> u64 { src.find_byte(from, src.len(), '\n') }
+
+/// The names that a closure has for what it is given, when the bracket in front of `l` opens one: `{ Sum, Next in`, `{ (Sum: Int, _) -> Int in`. With `capitals`,
+/// only those with one.
+priv fn names_of_closure(src: [u8], from: parsers.lexer.Lexer, capitals: bool) -> Vec<str> {
+    let (out, l): (Vec<str>, parsers.lexer.Lexer) = ([], from)
+    let t = l.next()
+    // `{ @Sendable (total, rest) in`, and `{ @MainActor total in`
+    while t.mark == '@' {
+        if l.next().kind != .Word { return [] }
+        t = l.next()
+    }
+    // `{ [weak self, total = cart.total!] amount in`: what a closure keeps for itself has a name of its own in front of a `=`.
+    if t.mark == '[' {
+        let (deep, is_value, last): (u64, bool, parsers.lexer.Token) = (1, false, parsers.lexer.Token { kind: .End, from: 0, to: 0 })
+        for _ in 0..MOST_KEPT {
+            t = l.next()
+            if t.kind == .End { return [] }
+            if deep == 1 && t.mark is ',' | ']' | '=' && last.kind == .Word && !is_value && (!capitals || std.text.is_ascii_upper(src[last.from])) { out.push(std.text.from_utf8_lossy(src[last.from..last.to])) }
+            if deep == 1 && t.mark is ',' | '=' { is_value = t.mark == '=' }
+            if t.mark is '[' | '(' | '{' { deep += 1 } else if t.mark is ']' | ')' | '}' { deep -= 1 }
+            last = t
+            if deep == 0 { break }
+        }
+        if deep > 0 { return [] }
+        t = l.next()
+    }
+    if t.mark == '(' {
+        // `(total: [String: Int], _ rest: Int)`: a name comes first in the bracket and behind each comma, and everything else belongs to its type.
+        let (round, angles, before): (u64, u64, u8) = (1, 0, ',')
+        while round > 0 {
+            t = l.next()
+            if t.kind == .Word {
+                if before == ',' && round == 1 && angles == 0 && (!capitals || std.text.is_ascii_upper(src[t.from])) { out.push(std.text.from_utf8_lossy(src[t.from..t.to])) }
+                if !is_word(src, t, ["_"]) { before = 0 }
+                continue
+            }
+            if t.mark == '`' { continue }
+            if !is_between_names(t.mark) { return [] }
+            if t.mark is '(' | '[' { round += 1 } else if t.mark is ')' | ']' { round -= 1 } else if t.mark == '<' { angles += 1 } else if t.mark == '>' && before != '-' { angles = std.u64.saturating_sub(angles, 1) }
+            before = t.mark
+        }
+        t = l.next()
+    } else if !is_word(src, t, ["in"]) {
+        // `total, rest`
+        loop {
+            while t.mark == '`' { t = l.next() }
+            if t.kind != .Word { return [] }
+            if !capitals || std.text.is_ascii_upper(src[t.from]) { out.push(std.text.from_utf8_lossy(src[t.from..t.to])) }
+            t = l.next()
+            while t.mark == '`' { t = l.next() }
+            if t.mark != ',' { break }
+            t = l.next()
+        }
+    }
+    // `async throws -> (Int, Int) in`. Where anything else comes, these are no names, but the first words of a body: `{ show(total, rest) ; for x in all {`.
+    let ahead = l
+    if !is_word(src, t, ["in", "async", "throws"]) && !(t.mark == '-' && ahead.next().mark == '>') { return [] }
+    loop {
+        if is_word(src, t, ["in"]) { return out }
+        if t.kind != .Word && !is_between_names(t.mark) { return [] }
+        t = l.next()
+    }
+}
+
+/// Whether the sign `c` can stand in the head of a closure, between its names and types.
+priv fn is_between_names(c: u8) -> bool { c is ',' | '(' | ')' | '[' | ']' | ':' | '.' | '?' | '!' | '<' | '>' | '-' | '&' | '@' | '~' }
+
+/// So many words and signs are read of what a closure keeps for itself.
+priv const MOST_KEPT: u64 = 200
+
+/// How deep texts in texts are looked into.
+priv const DEEP_TEXTS: u64 = 4
+
+/// Words behind which a name is given.
+priv const GIVERS: [str; 16] = ["func", "class", "struct", "enum", "actor", "protocol", "typealias", "associatedtype", "case", "let", "var", "macro", "precedencegroup", "for", "inout", "each"]
+
+/// The names that the regular expression `src` gives to its parts: `order` of `/(?<order>\d+)/`.
+priv fn captured_in(src: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(src, at, src.len(), "(?<")
+        if at >= src.len() { return out }
+        at += 3
+        let end = parsers.lexer.word_end(src, at)
+        if end > at && end < src.len() && src[end] == '>' { out.push(std.text.from_utf8_lossy(src[at..end])) }
+    }
+}
+
+/// Words behind a label for a loop: `Rows: for row in all`.
+priv const LABELED: [str; 6] = ["for", "while", "repeat", "do", "if", "switch"]
+
+/// The names with a capital in the Swift code `src`. What stands behind a dot or a `#` belongs to something else, and what is in an `#if` that no app can
+/// have which anybody builds can be there for another system.
+priv fn heads_in(src: [u8]) -> Heads { heads_down(src, DEEP_TEXTS, [parsers.conditions.Setup {}], Set.new()) }
+
+/// Whether the name in front of `next` ends there, as one does in `(Letter, Amount)`, and as none does in `Theme.dark`.
+priv fn ends_name(src: [u8], next: parsers.lexer.Token) -> bool { next.mark is ',' | ')' | ':' || next.mark == '=' && next.to < src.len() && src[next.to] != '=' }
+
+/// Whether `word` can be the name of a type: `Order`, and `_Order` of a tool that leaves `Order` to somebody else.
+priv fn is_type_like(word: [u8]) -> bool { word.len() > 0 && (std.text.is_ascii_upper(word[0]) || word.len() > 2 && word[0] == '_' && std.text.is_ascii_upper(word[1])) }
+
+/// The same, down to `deep` texts in a text, `"Token \(Secrets.token)"` is code in there, and for builds with each of the settings `with`. `modules` are the names that
+/// only a module of the project is called.
+priv fn heads_down(src: [u8], deep_texts: u64, with: [parsers.conditions.Setup], modules: Set<str>) -> Heads {
+    let out = Heads {}
+    let seen: Set<str> = Set.new()
+    let l = parsers.lexer.lexer(src, 0, .Swift)
+    let none = parsers.lexer.Token { kind: .End, from: 0, to: 0 }
+    let (before, earlier, first) = (none, none, none)
+    let open: Vec<Vec<parsers.conditions.Open>> = []
+    // What nobody here can work out, some build has.
+    let is_sure: bool = true
+    // Where the line of an `#if` ends, whose words are no names of types.
+    let past: u64 = 0
+    // Between `let`, `var` or `for` and the value, all names are given: `for (Letter, Amount) in all`.
+    let in_pattern: bool = false
+    // Whether a declaration has just said its name, behind which its types can stand, how deep it is in these, and where that name ends when signs are one: `func ==<Other>(`.
+    let (declares, angles, named): (bool, u64, u64) = (false, 0, 0)
+    // How deep it is in brackets, and how deep the `case` is whose list goes on: `case Left, Right(Int)` gives a name behind each comma.
+    let (round, cases): (u64, Option<u64>) = (0, .None)
+    let on_import: bool = false
+    // How deep it is in braces, the bodies of types that are open, each with how deep it is, its number, the marks of what the type is called and its place among those in functions, and
+    // the marks and the place of the type that comes next.
+    let (deep, bodies, number, coming): (u64, Vec<(u64, u64, Vec<u64>, u64)>, u64, Vec<u64>) = (0, [], 0, [])
+    let coming_inner: u64 = NOWHERE_ELSE
+    // By the mark of its name, the type around each type that stands in another one, and where each name is said, once for each of these bodies, with all types around that.
+    let nested: Map<u64, Vec<Vec<u64>>> = Map.new()
+    let (places, placed): (Vec<(str, u64, Vec<u64>)>, Set<u64>) = ([], Set.new())
+    let t = next_name(src, mut l)
+    while t.kind != .End {
+        // `/Order\d+/` and `#/(?<Total>\d+)/#`
+        if t.kind == .Text { out.given.append_move(captured_in(src[t.from..std.num.max(t.from, t.to)])) }
+        if t.mark == '/' && parsers.lexer.maybe_regex(src, t.from) is .Some(end) {
+            out.given.append_move(captured_in(src[t.from..end]))
+            l = parsers.lexer.lexer(src, end, .Swift)
+            first = earlier
+            earlier = before
+            before = t
+            t = next_name(src, mut l)
+            continue
+        }
+        // `@_spi(Preview)`, `@objc(LGBanner)`, `@attached(peer, names: suffixed(Mock))`: such a name is of no type. But what wraps a property, builds a view or
+        // is an actor for all is one, and somebody has to declare it, or a macro.
+        if t.mark == '@' {
+            if t.fresh { on_import = false }
+            let name = l.next()
+            let ahead = l
+            if name.kind == .Word && name.from == t.to && std.text.is_ascii_upper(src[name.from]) && ahead.next().mark != '.' && is_sure {
+                let word = std.text.from_utf8_lossy(src[name.from..name.to])
+                if word.len() > 2 && !is_harmless_sign(word) && seen.insert(word.clone()) { out.taken.push((word, name.from)) }
+            }
+            ahead = l
+            let behind = ahead.next()
+            // `(@ViewBuilder Content: () -> Row)` gives a name to what it is handed.
+            if before.mark is '(' | ',' && behind.kind == .Word {
+                t = l.next()
+                continue
+            }
+            if behind.mark == '(' && (src[name.from..name.to].starts_with(b"_") || SAY_NO_TYPES[..].any({ a => src[name.from..name.to].eq(a) })) {
+                let deep: u64 = 0
+                loop {
+                    let x = l.next()
+                    if x.kind == .End { break }
+                    if x.mark == '(' { deep += 1 } else if x.mark == ')' { deep -= 1 }
+                    if deep == 0 { break }
+                }
+            }
+            first = earlier
+            earlier = before
+            before = t
+            t = next_name(src, mut l)
+            continue
+        }
+        let next = next_name(src, mut l)
+        let word: [u8] = if t.kind == .Word { src[t.from..t.to] } else { src[0..0] }
+        if t.fresh { on_import = false }
+        // `if #available(iOS 9.0, OSX 10.11, *)` says the names of systems.
+        if before.mark == '#' && before.to == t.from && next.mark == '(' && (word.eq(b"available") || word.eq(b"unavailable")) {
+            past_brackets(mut l)
+            before = none
+            earlier = none
+            first = none
+            t = next_name(src, mut l)
+            continue
+        }
+        if before.mark == '#' && before.to == t.from && t.from >= past && ["if", "elseif", "else", "endif"][..].any({ w => word.eq(std.bytes.of_str(w)) }) {
+            past = parsers.outline.end_of_condition(src, t.from, .Swift)
+            parsers.conditions.follow_all(std.text.from_utf8_lossy(src[t.from..past]), mut open, with)
+            is_sure = !parsers.conditions.is_out_of_all(open)
+        }
+        if t.kind == .Text && t.computed && is_sure && deep_texts > 0 {
+            for p in parsers.lexer.pieces(src, t) {
+                if !p.computed { continue }
+                let inner = heads_down(src[p.from..p.to], deep_texts - 1, with, modules)
+                for (name, at) in inner.alone { out.alone.push((name.clone(), p.from + at)) }
+                for (name, at) in inner.taken { if seen.insert(name.clone()) { out.taken.push((name.clone(), p.from + at)) } }
+                out.given.append_move(inner.given.clone())
+                out.params.append_move(inner.params.clone())
+            }
+        }
+        if word.eq(b"let") || word.eq(b"var") || word.eq(b"for") { in_pattern = true } else if t.mark is '=' | ':' | '{' | ';' || word.eq(b"in") { in_pattern = false }
+        if t.mark == '{' && (next.mark is '(' | '[' | '@' | '`' || next.kind == .Word) {
+            // What comes next was read already.
+            let at = parsers.lexer.lexer(src, t.to, .Swift)
+            out.given.append_move(names_of_closure(src, at, true))
+        }
+        if word.eq(b"import") { on_import = true }
+        // `struct SettingsView: View {`, `` struct `Type` {`` and `extension Kit.Banner {`, and neither `class func make() {` nor `class override func make() {`
+        let giver = if before.mark == '`' && before.to == t.from { earlier } else { before }
+        if t.kind == .Word && is_word(src, giver, OF_TYPES[..]) && !is_word(src, t, ["func", "var", "let", "subscript", "init"]) && (next.kind != .Word || is_word(src, next, ["where"])) {
+            if bodies.len() > 0 && !is_word(src, giver, ["extension"]) { nested.push_entry(mark_of(word), bodies[bodies.len() - 1].2.clone()) }
+            if !is_word(src, giver, ["typealias"]) {
+                coming = [mark_of(word)]
+                // It is in a function when a brace is open that is no body of a type, and so is all that is in such a one.
+                let (around, is_inner): (u64, bool) = if bodies.len() > 0 { (bodies[bodies.len() - 1].0, bodies[bodies.len() - 1].3 != NOWHERE_ELSE) } else { (0, false) }
+                coming_inner = if is_inner || deep > around { out.inner.len() } else { NOWHERE_ELSE }
+                if coming_inner != NOWHERE_ELSE {
+                    out.inner_named.push_entry(mark_of(word), coming_inner)
+                    out.inner.push(Inner { name: std.text.from_utf8_lossy(word), kind: std.text.from_utf8_lossy(src[giver.from..giver.to]), supers: kinds_behind(src, t.to), from: src.len(), to: src.len() })
+                }
+            }
+        } else if t.kind == .Word && before.mark == '.' && earlier.kind == .Word && coming.len() > 0 && coming[coming.len() - 1] == mark_of(src[earlier.from..earlier.to]) { coming.push(mark_of(word)) }
+        if t.mark == '{' {
+            deep += 1
+            if coming.len() > 0 {
+                number += 1
+                bodies.push((deep, number, coming, coming_inner))
+                if coming_inner != NOWHERE_ELSE { out.inner[coming_inner].from = t.from }
+                coming = []
+            }
+        } else if t.mark == '}' {
+            if bodies.len() > 0 && bodies[bodies.len() - 1].0 == deep {
+                let i = bodies[bodies.len() - 1].3
+                if i != NOWHERE_ELSE { out.inner[i].to = t.from }
+                bodies.truncate(bodies.len() - 1)
+            }
+            deep = std.u64.saturating_sub(deep, 1)
+        } else if t.mark is '(' | '[' { round += 1 } else if t.mark is ')' | ']' { round = std.u64.saturating_sub(round, 1) }
+        // It ends with its line, unless a comma says that it goes on, and one of a `switch` only asks for something.
+        if cases is .Some(d) && (round < d || round == d && (t.mark is ';' | '}' || begins_line(before, t) && !is_word(src, giver, ["case"]))) { cases = .None }
+        let is_case: bool = cases == .Some(round) && t.kind == .Word && giver.mark == ','
+        if word.eq(b"case") && !(before.mark == ',' || is_word(src, before, ["if", "guard", "while", "for"])) && round < MOST_OPEN && !is_of_switch(l) { cases = .Some(round) }
+        // `func show<T: View, U>(`
+        if t.mark == '{' { angles = 0 }
+        // `func fetch <Reply>(`, `` func `if`<Row>(``, `init?<Text>(`, and `func >>> <A, B>(` whose name is no word.
+        if t.mark == '<' && t.from >= named && (angles > 0 || declares) { angles += 1 } else if t.mark == '>' && angles > 0 && before.mark != '-' { angles -= 1 } else if angles == 1 && t.kind == .Word && !is_word(src, t, OF_PARAMS[..]) && (before.mark is '<' | ',' || is_word(src, before, OF_PARAMS[..])) {
+            out.given.push(std.text.from_utf8_lossy(word))
+            out.params.push(std.text.from_utf8_lossy(word))
+            // `Row` of `struct Table<Row>` is only that in a table.
+            if coming.len() > 0 {
+                nested.push_entry(mark_of(word), coming.clone())
+                out.left_open.push((std.text.from_utf8_lossy(word), coming[coming.len() - 1]))
+            }
+        }
+        if angles == 0 && t.from >= named && t.mark is '(' | '{' | ':' | '=' { declares = false }
+        if before.kind == .Word && src[before.from..before.to].eq(b"associatedtype") && t.kind == .Word {
+            out.params.push(std.text.from_utf8_lossy(word))
+            if bodies.len() > 0 { let around = bodies[bodies.len() - 1].2.clone() ; out.left_open.push((std.text.from_utf8_lossy(word), around[around.len() - 1])) }
+        }
+        if word.eq(b"func") && next.kind == .Mark {
+            declares = true
+            named = end_of_operator(src, next.from)
+        }
+        // `case Theme.dark:` asks for something, and gives nothing.
+        let is_given: bool = t.kind == .Word && is_word(src, giver, GIVERS[..]) && !is_word(src, giver, ["inout"]) && !(next.mark == '.' && next.from == t.to && is_word(src, giver, ["case"]))
+        if is_given && !is_word(src, giver, ["let", "var", "for", "case", "each"]) || (word.eq(b"init") || word.eq(b"subscript")) && before.mark != '.' { declares = true }
+        // And a case only in its own enum.
+        if (is_case || is_given && is_word(src, giver, ["case"])) && bodies.len() > 0 { nested.push_entry(mark_of(word), bodies[bodies.len() - 1].2.clone()) }
+        // `set(New) { ... }`
+        if before.mark == '(' && t.kind == .Word && earlier.kind == .Word && ["set", "willSet", "didSet"][..].any({ g => src[earlier.from..earlier.to].eq(g) }) { out.given.push(std.text.from_utf8_lossy(word)) }
+        // A letter alone counts where somebody asks it for something, `K.apiKey`, or calls it, `L("home.title")`.
+        if t.kind == .Word && (word.len() > 1 || next.mark is '.' | '(' || is_given || is_case) && is_type_like(word) && !on_import && t.from >= past {
+            let name = std.text.from_utf8_lossy(word)
+            // `func place(Row a: Int)` calls its argument so for others, and `grid[Row: 3]` says it.
+            let ahead = l
+            let is_label: bool = before.mark is '(' | ',' | ')' && next.kind == .Word && ahead.next().mark == ':' || next.mark == ':' && before.mark == '[' && takes_out(src, first, earlier, before)
+            // `init(XMin: Double)`, and `_ XMin: Double`
+            let is_argument: bool = is_label || next.mark == ':' && (before.mark is '(' | ',' | ')' || before.kind == .Word && !BEFORE_TYPES[..].any({ w => src[before.from..before.to].eq(w) }) || labels_loop(src, l))
+            // `let Alpha = 1, Beta = 2`, and `{ [weak Owner = self] in`
+            let is_next: bool = (before.mark is ',' | '[' || before.kind == .Word && (src[before.from..before.to].eq(b"weak") || src[before.from..before.to].eq(b"unowned"))) && next.mark == '=' && next.to < src.len() && src[next.to] != '='
+            // `if let first, Theme.isDark` has a pattern that ends in front of the comma.
+            if is_given || is_case || is_argument || is_next || in_pattern && before.mark is '(' | ',' && ends_name(src, next) { out.given.push(name) } else if !is_sure {
+                if !(before.mark is '.' | '@' | '#' | '`' | '\\') { out.maybe.push((name.clone(), t.from)) }
+                out.sometimes.push(name)
+            } else if !(before.mark is '.' | '@' | '#' | '`' | '\\') && !(next.kind == .Word && src[next.from..next.to].eq(b"in")) {
+                if modules.len() > 0 && next.mark != '.' && modules.contains(name) && !out.alone.view_of().any({ x => x.0 == name }) { out.alone.push((name.clone(), t.from)) }
+                if seen.insert(name.clone()) { out.taken.push((name.clone(), t.from)) }
+                // `let all: [Group]`, `func pick(_ tab: Tab)` and `-> Section {` stand without `<...>`, which a type wants there that leaves another one open. With a value behind it, that one says it.
+                let answers: bool = before.mark == '>' && earlier.mark == '-' && earlier.to == before.from
+                // Also with a sign in between: `var last: Just? = Just(1)`.
+                let has_value: bool = next.mark == '=' || next.mark is '?' | '!' && {
+                    let behind = l
+                    behind.next().mark == '='
+                }
+                if (answers && !(next.mark is '<' | '.') || before.mark == '[' && next.mark == ']' || before.mark == ':' && !has_value && !(next.mark is '<' | '.' | '(' | '{' | '"')) && !out.plainly.contains(name) { out.plainly.push(name.clone()) }
+                if placed.insert(mark_of(word) ^ mark_of_number(if bodies.len() > 0 { bodies[bodies.len() - 1].1 } else { 0 })) {
+                    let around = coming.clone()
+                    for b in bodies { around.append_copy(b.2) }
+                    places.push((name, t.from, around))
+                }
+            }
+        }
+        first = earlier
+        earlier = before
+        before = t
+        t = next
+    }
+    if nested.len() == 0 { return out }
+    let times: Map<str, u64> = Map.new()
+    for g in out.given { times.insert(g.clone(), (times.lookup_str(g) ?? 0) + 1) }
+    let known: Set<str> = Set.new()
+    // What a type in a function inherits from can be another one in there, and what is in that is there for both.
+    let (kin, paired): (Map<u64, Vec<u64>>, Set<str>) = (Map.new(), Set.new())
+    for x in out.inner { for y in x.supers ?? [] { if paired.insert("${x.name}: ${last_name(y)}") { kin.push_entry(mark_of(std.bytes.of_str(x.name)), mark_of(std.bytes.of_str(last_name(y)))) } } }
+    // How often something is called that, and all types around one of these.
+    let homes: Map<u64, (u64, Set<u64>)> = Map.new()
+    for (name, all) in nested.entries() {
+        let marks: Set<u64> = Set.new()
+        for x in all { for m in x { let _ = marks.insert(m) } }
+        homes.insert(name, (all.len(), marks))
+    }
+    for (name, at, said) in places {
+        if homes.get_view(mark_of(std.bytes.of_str(name))) is .Some(home) {
+            // Something else in here can be called that as well: `struct Table<Row>`.
+            if (times.lookup_str(name) ?? 0) != home.0 || known.contains(name) || with_kin(said, kin).view_of().any({ m => home.1.contains(m) }) { continue }
+            let _ = known.insert(name.clone())
+            out.outside.push((name.clone(), at))
+        }
+    }
+    out
+}
+
+/// The types with the marks `around`, and all that these inherit from by `kin`. Nobody lets one inherit from hundreds, so there is an end.
+priv fn with_kin(around: [u64], kin: Map<u64, Vec<u64>>) -> Vec<u64> {
+    let (out, k): (Vec<u64>, u64) = (around.to_vec(), 0)
+    while k < out.len() {
+        if kin.get_view(out[k]) is .Some(more) {
+            for m in more.view_of() {
+                if out.len() >= MOST_KEPT { return out }
+                if !out.contains(m) { out.push(m) }
+            }
+        }
+        k += 1
+    }
+    out
+}
+
+/// Words behind which the name of a type stands.
+priv const OF_TYPES: [str; 7] = ["struct", "class", "enum", "actor", "protocol", "extension", "typealias"]
+
+/// Words in front of what a declaration leaves open: `func show<each Row>(`, `struct Grid<let Count: Int>`.
+priv const OF_PARAMS: [str; 2] = ["each", "let"]
+
+/// Where the name of an operator ends that begins at `at`. A `<` at its end opens the types that it leaves open when a word is behind it, `func ==<Other>(`, and so does the second one of
+/// `func <<Other>(`.
+priv fn end_of_operator(src: [u8], at: u64) -> u64 {
+    let end = end_of_signs(src, at)
+    let behind = parsers.lexer.lexer(src, end, .Swift)
+    if end > at + 1 && src[end - 1] == '<' && behind.next().kind == .Word { end - 1 } else { end }
+}
+
+/// What stands behind the colon of the type whose name ends at `at`: `UIView` and `Shop.Row` of `class Card<Item: Named>: UIView, Shop.Row where Item: Sendable {`. Nothing when that is longer than
+/// anybody writes it.
+priv fn kinds_behind(src: [u8], at: u64) -> Option<Vec<str>> {
+    let (out, l, name): (Vec<str>, parsers.lexer.Lexer, str) = ([], parsers.lexer.lexer(src, at, .Swift), "")
+    let (deep, has_colon, before): (u64, bool, u8) = (0, false, 0)
+    for _ in 0..MOST_HANDED {
+        let t = l.next()
+        if t.kind == .End || t.mark is '{' | '}' | ';' || deep == 0 && is_word(src, t, ["where"]) {
+            if !name.is_empty() { out.push(name) }
+            return .Some(out)
+        }
+        if t.mark == '<' { deep += 1 } else if t.mark == '>' && before != '-' { deep = std.u64.saturating_sub(deep, 1) } else if deep == 0 && t.mark == ':' { has_colon = true } else if deep == 0 && has_colon {
+            // Of `@unchecked Sendable`, only the last word is a name, and all of `Shop.Row` is one.
+            if t.kind == .Word { name = if before == '.' { "$name.${std.text.from_utf8_lossy(src[t.from..t.to])}" } else { std.text.from_utf8_lossy(src[t.from..t.to]) } }
+            if t.mark is ',' | '&' && !name.is_empty() { out.push(std.mem.take(mut name)) }
+        }
+        before = t.mark
+    }
+    .None
+}
+
+/// A mark for the body with the number `n`.
+@overflow(wrap)
+priv fn mark_of_number(n: u64) -> u64 { (n + 1) * 11_400_714_819_323_198_485 }
+
+/// Moves `l` past the bracket that closes the one which was read last.
+priv fn past_brackets(mut l: parsers.lexer.Lexer) {
+    let deep: u64 = 1
+    while deep > 0 {
+        let t = l.next()
+        if t.kind == .End { return }
+        if t.mark == '(' { deep += 1 } else if t.mark == ')' { deep -= 1 }
+    }
+}
+
+/// Whether a loop comes next, or something else that can have a label.
+priv fn labels_loop(src: [u8], from: parsers.lexer.Lexer) -> bool {
+    let l = from
+    let t = l.next()
+    t.kind == .Word && LABELED[..].any({ w => src[t.from..t.to].eq(std.bytes.of_str(w)) })
+}
+
+/// All names that something in the project declares, in any language, or in the code of others, and those of modules.
+priv fn given_names(c: Code, move declared: Set<str>) -> Set<str> {
+    let out = declared
+    for m in c.modules.items_view() { let _ = out.insert(m.clone()) }
+    for all in c.imports { for x in all { let _ = out.insert(module_of(x) ?? parsers.paths.stem(x.what)) } }
+    out
+}
+
+/// Where the file with the index `file`, which says `h`, means a type by `name`, although only a module of the project is called that: no dot is behind it, or it is
+/// asked for something that nobody has outside of all types, `SyncDatabase.shared`, not even this file for itself.
+priv fn type_like_module(c: Code, h: Heads, name: str, file: u64, tops: Set<str>) -> Option<u64> {
+    for (x, at) in h.alone { if x == name { return .Some(at) } }
+    for (x, front, at) in c.uses[file].dotted { if front == name && !x.is_empty() && std.text.is_ascii_lower(x.byte(0)) && !tops.contains(x) && !is_kept_at_top(c, file, x) { return .Some(at) } }
+    .None
+}
+
+/// Whether the file with the index `file` has something called `name` outside of all types that it keeps to itself, `private func write()`: it can say `Kit.write()` in the module `Kit`.
+priv fn is_kept_at_top(c: Code, file: u64, name: str) -> bool {
+    let s = c.source_of[file]
+    s == NOWHERE_ELSE || c.sources[s].outline.parts.view_of().any({ x => x.outer == parsers.outline.TOP && x.traits.hidden && (last_name(x.name) == name || x.declares.contains(name)) })
+}
+
+/// The same without those of modules.
+priv fn declared_names(c: Code, heads: [Heads]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for h in heads { for g in h.given { let _ = out.insert(g.clone()) } }
+    for s in c.sources { note_given(s.outline, s.language != .Swift, mut out) }
+    for (f, o) in c.closed { note_given(o, !c.files[f].ends_with(".swift"), mut out) }
+    for n in c.their_names.items_view() { let _ = out.insert(n.clone()) }
+    for n in c.written.items_view() { let _ = out.insert(n.clone()) }
+    for n in c.macros.items_view() { let _ = out.insert(n.clone()) }
+    out
+}
+
+/// Adds every name with a capital that `o` declares, or announces, to `into`. What is in C has another name for Swift now and then: `CGColorRef` is
+/// `CGColor`, an enum of errors loses its `Code`, and a protocol that has the name of a class is `CIFilterProtocol`.
+priv fn note_given(o: parsers.outline.Outline, in_c: bool, mut into: Set<str>) {
+    for f in o.forwards { for x in f.names { let _ = into.insert(x.clone()) } }
+    note_declared(o, in_c, mut into)
+}
+
+/// The same without what it only announces.
+priv fn note_declared(o: parsers.outline.Outline, in_c: bool, mut into: Set<str>) { note_parts(o, in_c, false, mut into) }
+
+/// The same, and with `at_top` only what everybody can mean who has the module: nothing in a type, and nothing private.
+priv fn note_parts(o: parsers.outline.Outline, in_c: bool, at_top: bool, mut into: Set<str>) {
+    let all: Vec<str> = []
+    for p in o.parts {
+        // An `NS_ENUM` between `@interface` and `@end` is there for everybody, and a method or a property there is not.
+        if at_top && (p.outer != parsers.outline.TOP && (!in_c || p.kind == .Method || p.kind == .Other && !p.name.is_empty()) || !in_c && p.traits.hidden) { continue }
+        // Whoever adds something to a type says that there is one, and does not declare it.
+        if !p.name.is_empty() && !(p.kind is .Extension | .Category) { all.push(last_name(p.name)) }
+        if in_c && p.kind == .ObjcProtocol { all.push("${p.name}Protocol") }
+        all.append_cloned(p.declares)
+        // `@StateObject var VM` has a `_VM` for what is stored.
+        if !in_c && p.kind is .Property | .Variable | .Other && p.attributes.len() > 0 {
+            let mine = p.declares.clone()
+            mine.push(p.name.clone())
+            for y in mine { if !y.is_empty() && std.text.is_ascii_upper(y.byte(0)) { all.push("_$y") } }
+        }
+        // `NS_SWIFT_NAME(LGMap.Style)` puts it into a type.
+        for x in p.also { if !at_top || !x[0..x.find("(") ?? x.len()].contains(".") { all.append_move(words_in(x)) } }
+    }
+    all.append_cloned(o.defines)
+    // `NS_ENUM(NSInteger) { kLGTagTitle = 1000 };` has no name, and `LG_KEY(kLGServer);` can make a constant.
+    if in_c { for m in o.macros { if m.part == parsers.outline.TOP {
+        all.append_cloned(m.says)
+        all.append_cloned(m.given)
+    } } }
+    for x in all {
+        if in_c { for end in ["Ref", "Code"] { if (try std.text.strip_suffix(x, end)).ok() is .Some(front) && !front.is_empty() { let _ = into.insert(front.clone()) } } }
+        let _ = into.insert(x.clone())
+    }
+}
+
+/// What Xcode makes classes of while it builds, by the ending: definitions of intents, the model of a database, models of Core ML, and scenes.
+priv const MADE_OF: [str; 4] = [".intentdefinition", ".xcdatamodel/contents", ".mlmodel", ".reality"]
+
+/// The same, where it is a folder: `LGClassifier.mlpackage/Data/com.apple.CoreML/model.mlmodel`.
+priv const MADE_OF_FOLDERS: [str; 2] = [".mlpackage", ".rcproject"]
+
+/// The name of the class that Xcode makes of a file or a folder called `stem`: `LG_Classifier_2` of `LG Classifier-2`.
+priv fn as_class(stem: str) -> str {
+    let out: Vec<u8> = []
+    for b in std.bytes.of_str(stem) {
+        // Nothing in Swift begins with a digit.
+        if out.is_empty() && std.text.is_ascii_digit(b) { out.push('_') }
+        out.push(if in_name(b) { b } else { '_' })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The words of the files that Xcode makes classes of, and the names of these files.
+priv fn makings(c: Code) -> Vec<str> needs { ir.ProjectSource } {
+    let out: Vec<str> = []
+    for f in c.files {
+        for part in f.split("/") { if MADE_OF_FOLDERS[..].any({ m => part.ends_with(m) }) { out.append_move([parsers.paths.stem(part), as_class(parsers.paths.stem(part))]) } }
+        // `.embedInCode("logo.png")` is a value of a type that SwiftPM writes.
+        if parsers.paths.base_name(f) == "Package.swift" && has_text(text_at(f), "embedInCode") { out.push("PackageResources") }
+        if !MADE_OF[..].any({ m => f.ends_with(m) }) { continue }
+        out.append_move([parsers.paths.stem(f), as_class(parsers.paths.stem(f))])
+        if !(f.ends_with(".intentdefinition") || f.ends_with("/contents")) { continue }
+        let text = text_at(f)
+        // `<entity name="Order" representedClassName="Order" codeGenerationType="class">`. Without that last word, somebody has written the class by hand, and it has to be here.
+        if f.ends_with("/contents") {
+            for e in entities_in(text) { if e.is_written { out.push(e.class_name.clone()) } }
+            continue
+        }
+        // `<key>INIntentClassPrefix</key><string>LG</string>` stands in front of all names in there.
+        let said = std.text.from_utf8_lossy(text)
+        let front = if (try said.find("INIntentClassPrefix")).ok() is .Some(at) { said[at..].clone().split("<string>").get_cloned(1) ?? "" } else { "" }
+        front = front[0..front.find("<") ?? 0].trim().clone()
+        let i: u64 = 0
+        while i < text.len() {
+            let end = parsers.lexer.word_end(text, i)
+            if end - i > 3 && std.text.is_ascii_upper(text[i]) {
+                let word = std.text.from_utf8_lossy(text.view_of()[i..end])
+                if !front.is_empty() { out.push("$front$word") }
+                out.push(word)
+            }
+            i = std.num.max(end, i + 1)
+        }
+    }
+    tidy(out)
+}
+
+/// An entity in the model of a database, as far as Xcode writes code for it.
+priv struct Entity {
+    class_name: str,
+    /// Xcode writes the class, and what is in it, or only the latter: `codeGenerationType="category"`.
+    is_written: bool = false,
+    is_filled: bool = false,
+    /// Where it stands in the file, with all in it.
+    from: u64,
+    to: u64,
+}
+
+/// The classes that Xcode writes for entities in the models of the project, each with the targets that have such a model.
+priv fn written_entities(c: Code) -> Map<str, Vec<u64>> needs { ir.ProjectSource } {
+    let out: Map<str, Vec<u64>> = Map.new()
+    for i in 0..c.files.len() {
+        if !c.files[i].ends_with(".xcdatamodel/contents") { continue }
+        for e in entities_in(text_at(c.files[i])) { if e.is_written {
+            let k = out.ensure(e.class_name.clone(), [])
+            out.with_value_mut(k) { mut all => all.append_cloned(c.makers_of[i]) }
+        } }
+    }
+    out
+}
+
+/// Whether `name` is one of these `entities` for the source with the index `file`: its target has the model, or it imports the module of one that has it. `Task` in the widget beside such an app is that of Swift.
+priv fn is_entity(c: Code, entities: Map<str, Vec<u64>>, name: str, file: u64) -> bool {
+    let .Some(owners) = entities.get_view_str(name) else { return false }
+    owners.is_empty() || c.makers_of[file].is_empty() || c.makers_of[file].view_of().any({ t => owners.contains(t) }) || c.imports[file].view_of().any({ x => module_of(x) is .Some(m) && owners.any({ t => c.target_modules[t] == m }) })
+}
+
+/// The entities in the file `src` of a model.
+priv fn entities_in(src: [u8]) -> Vec<Entity> {
+    let out: Vec<Entity> = []
+    let at = std.bytes.find(src, 0, src.len(), "<entity ")
+    while at < src.len() {
+        let next = std.bytes.find(src, at + 8, src.len(), "<entity ")
+        let head = std.text.from_utf8_lossy(src[at..src.find_byte(at, next, '>')])
+        let kind = value_in(head, "codeGenerationType")
+        let name = value_in(head, "representedClassName")
+        // `.Order` is one in the module of the app.
+        out.push(Entity { class_name: last_name(if name.is_empty() { value_in(head, "name") } else { name }), is_written: kind == "class", is_filled: kind is "class" | "category", from: at, to: next })
+        at = next
+    }
+    out
+}
+
+/// What Xcode writes into types while it builds. Whoever is in one of these can say it like anything else that this has, and a protocol can ask for it.
+priv struct OfXcode {
+    /// By the class of each entity in the model of a database, what it has: `price`, `addToItems` and `fetchRequest`.
+    by_class: Map<str, Set<str>> = Map.new(),
+    /// Those of these classes that are nowhere else. What they have from Core Data as well, nobody here can say.
+    whole: Set<str> = Set.new(),
+    /// What it makes of catalogs, by [[names_of_things]], and the types that get that.
+    things: Set<str> = Set.new(),
+    homes: Vec<str> = [],
+}
+
+priv fn made_by_xcode(c: Code) -> OfXcode needs { ir.ProjectSource } {
+    let out = OfXcode { things: names_of_things(c), homes: ["ColorResource", "ImageResource", "LocalizedStringResource"] }
+    if adds_symbols(c) { for t in WITH_SYMBOLS { out.homes.push(t.clone()) } }
+    for f in c.files {
+        if !f.contains(".xcdatamodel/") { continue }
+        let text = text_at(f)
+        for e in entities_in(text) {
+            if !e.is_filled { continue }
+            if e.is_written { let _ = out.whole.insert(e.class_name.clone()) }
+            let i = out.by_class.ensure(e.class_name.clone(), Set.new())
+            out.by_class.with_value_mut(i) { mut all =>
+                let _ = all.insert("fetchRequest")
+                for said in std.text.from_utf8_lossy(text.view_of()[e.from..e.to]).split(" name=\"") {
+                    let name = said[0..said.find("\"") ?? 0].clone()
+                    let _ = all.insert(name.clone())
+                    for front in OF_MODELS { let _ = all.insert("$front${capital(name)}") }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Whether Xcode writes something called `name` into one of the types in `w`, or into one that such a type is in: `inkSoft` in an `extension ColorResource.Theme`.
+priv fn is_from_xcode(c: Code, x: OfXcode, w: Within, name: str) -> bool {
+    // No type is from Core Data.
+    let is_small: bool = !std.text.is_ascii_upper(name.byte(0))
+    let is_thing: bool = x.things.contains(plainly(name))
+    w.nodes.view_of().any({ n => x.by_class.get_view(c.nodes[n].short) is .Some(all) && all.contains(name) || c.nodes[n].sort == .Outside && (is_small && x.whole.contains(c.nodes[n].short) || is_thing && c.nodes[n].name.split(".").any({ t => x.homes.contains(t) })) })
+        || w.kinds.items_view().any({ k => is_small && x.whole.contains(k) || is_thing && x.homes.contains(k) })
+}
+
+/// Takes out of `all`, names each with a place, what Xcode writes into a type around that. `known` is what it writes, for the next one who asks.
+priv fn drop_made(c: Code, has: Names, mut known: Option<OfXcode>, mut all: Vec<(str, u64, u64)>) needs { ir.ProjectSource } {
+    if all.is_empty() { return }
+    if known.is_none() { known = .Some(made_by_xcode(c)) }
+    let .Some(x) = known else { return }
+    let outside = nodes_outside(c)
+    all.retain { y => !is_from_xcode(c, x, surroundings(c, has, y.1, y.2, outside), last_name(y.0)) }
+}
+
+/// The value of the attribute `name` in the tag `head`.
+priv fn value_in(head: str, name: str) -> str {
+    let sign = " $name=\""
+    let at = head.find(sign) ?? (return "")
+    let rest = head[at + sign.len()..].clone()
+    rest[0..rest.find("\"") ?? rest.len()].clone()
+}
+
+/// Whether one of the names `known`, which the SDK has, is something from which `name` comes: see [[note_given]].
+priv fn comes_from(name: str, known: Set<str>) -> bool { forms_in_c(name).view_of().any({ w => known.contains(w) }) }
+
+/// What iOS can call in C what is `name` in Swift: a `CGColor` is a `CGColorRef`, and a `CKError` a `CKErrorCode`. But a `RegionCode` is no `Region`.
+priv fn forms_in_c(name: str) -> Vec<str> {
+    let out: Vec<str> = [name.clone(), "${name}Ref"]
+    if name.contains("Error") { out.push("${name}Code") }
+    out
+}
+
+/// What Xcode puts behind the name of a definition of an intent, or of a model of Core ML.
+priv const MADE_ENDINGS: [str; 9] = ["Intent", "IntentHandling", "Response", "ResponseCode", "ResolutionResult", "UnsupportedReason", "Input", "Output", "Handling"]
+
+/// Whether Xcode makes the type `name` of one of `makings`: `OrderSoupIntentResponse` of `OrderSoup`. A `HistoryView` has nothing to do with a `History` in
+/// the model of a database.
+priv fn is_made_of(name: str, makings: [str]) -> bool { makings.any({ m => name == m || name.starts_with(m) && MADE_ENDINGS[..].any({ e => name.ends_with(e) }) }) }
+
+/// The names that everybody can mean who sees the module that declares them, in the project and in the code of others.
+priv fn names_at_top(c: Code) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for s in c.sources { note_parts(s.outline, s.language != .Swift, true, mut out) }
+    for (f, o) in c.closed { note_parts(o, !c.files[f].ends_with(".swift"), true, mut out) }
+    for all in [c.their_tops.items_view(), c.written.items_view(), c.macros.items_view()] { for n in all { let _ = out.insert(n.clone()) } }
+    out
+}
+
+/// Whether iOS has something that the code at `at`, in the file with the index `file`, can mean by `name`: a type outside of all others, or whatever a header of
+/// C declares. What is in a type is only there for code about that one, or about one of its kind: `Keys` in an `extension Dictionary`, and nowhere else.
+///
+/// What is in a module that the file does not have, by `mine`, it cannot mean either: `Product` of StoreKit.
+priv fn is_said_there(c: Code, has: Names, name: str, file: u64, at: u64, mine: Set<str>) -> bool {
+    // `Code` is in every type for the errors of a framework.
+    if name is "Any" | "Self" | "CodingKeys" | "Code" || has.modules.contains(name) && (mine.contains(name) || C_MODULES[..].any({ m => m == name })) { return true }
+    let homes = homes_there(has, name)
+    // `[Group]` is no array of the `Group<Content>` of SwiftUI, but in an extension of that. And `Label` in a `struct RowButton<Label: View>` is another one, in all of its extensions, as is a type of that name in one
+    // of the project, `let result: Result?` beside an `enum Result`.
+    if has.generic.get_cloned(name) is .Some(open) && file < c.heads.len() && c.heads[file].plainly.contains(name) && !c.inner_types.contains(name) && !is_extended_in(c, name, file) && !c.heads.view_of().any({ h => h.params.contains(name) }) { homes.retain { m => !open.contains(m) } }
+    if is_in_reach(homes, mine) { return true }
+    // C has more ways to declare something than are read here: only a macro says `DispatchSourceRead` and `dispatch_queue_serial_executor_t`. And `AdditionPrecedence` is no type.
+    if name.starts_with("OS_") || has.words.contains(name) && (name.ends_with("Precedence") || name.starts_with("Dispatch") || name.ends_with("_t")) { return true }
+    is_in_scope(c, has, name, file, at)
+}
+
+/// Where the extensions in the file with the index `file` begin and end, and of what they are.
+priv fn extensions_in(c: Code, file: u64) -> Vec<(u64, u64, str)> {
+    let s = c.source_of[file]
+    if s == NOWHERE_ELSE { return [] }
+    [(x.from, x.to, last_name(x.name)) for x in c.sources[s].outline.parts if x.kind == .Extension]
+}
+
+/// Whether `name` at `at` stands for something of C in one of the `extensions` around it that has it as a member: `JPEG` for `LGFormatJPEG` in one of `LGFormat`, and `LGCartDidFill` for
+/// `LGCartDidFillNotification` in one of `Notification.Name`.
+priv fn is_short_for(extensions: [(u64, u64, str)], has: Names, given: Set<str>, name: str, at: u64) -> bool {
+    extensions.any { x =>
+        if x.0 > at || x.1 <= at { return false }
+        let whole = if x.2 == "Name" { "${name}Notification" } else { "${x.2}$name" }
+        given.contains(whole) || has.words.contains(whole)
+    }
+}
+
+/// Whether the file with the index `file` has an extension of something called `name`.
+priv fn is_extended_in(c: Code, name: str, file: u64) -> bool {
+    let s = c.source_of[file]
+    s == NOWHERE_ELSE || c.sources[s].outline.parts.view_of().any({ x => x.kind == .Extension && last_name(x.name) == name })
+}
+
+/// The modules of iOS that declare something which is `name` in Swift, outside of all types.
+priv fn homes_there(has: Names, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in forms_in_c(name) {
+        out.append_move(has.declared_homes.get_cloned(w) ?? [])
+        out.append_move(has.homes.get_cloned(w) ?? [])
+    }
+    out
+}
+
+/// Whether a type around that place, or one that it is a kind of, has a `name` of its own in iOS.
+priv fn is_in_scope(c: Code, has: Names, name: str, file: u64, at: u64) -> bool { if has.nested.get_view_str(name) is .Some(around) { is_inside_one(c, has, around.view_of(), file, at) } else { false } }
+
+/// The same for a library: a type in one of its types, or what one of these leaves open, `Item` of `class Store<Item>`.
+priv fn is_in_scope_there(c: Code, has: Names, name: str, file: u64, at: u64) -> bool { if c.their_inner.get_view_str(name) is .Some(around) { is_inside_one(c, has, around.view_of(), file, at) } else { false } }
+
+/// The same for the project: `Keys` in a type means the one in that, or in one above it, and `Config` can be what `struct Client<Config>` or a protocol leaves open.
+priv fn is_in_scope_here(c: Code, name: str, file: u64, at: u64) -> bool {
+    let s = c.source_of[file]
+    if s == NOWHERE_ELSE { return true }
+    let left: Vec<u64> = []
+    let n = type_around(c, file, at)
+    while n != NOWHERE_ELSE {
+        left.push(n)
+        n = c.nodes[n].outer
+    }
+    // A type in a function can be of a kind of iOS, to which the project adds something.
+    let inner = kinds_in_function(c, Names {}, file, at)
+    if inner.is_open && (c.nested.get_cloned(name) ?? []).view_of().any({ m => c.nodes[c.nodes[m].outer].sort == .Outside }) { return true }
+    left.append_move(inner.nodes)
+    for x in c.sources[s].outline.parts {
+        if x.from > at { break }
+        // `extension Shown where Self: Kit`
+        if x.kind == .Extension && x.to > at { for b in x.bounds { left.append_move(named(c, b)) } }
+    }
+    if left.is_empty() { return false }
+    if !nested_from(c, left, name).is_empty() { return true }
+    let seen: Set<u64> = Set.new()
+    while (try left.pop()).ok() is .Some(t) {
+        if !seen.insert(t) || seen.len() > FAR { continue }
+        let mark = mark_of(std.bytes.of_str(c.nodes[t].short))
+        for x in c.nodes[t].spots { if c.heads[c.sources[x.source].file].left_open.view_of().any({ y => y.1 == mark && y.0 == name }) { return true } }
+        left.append_move(above(c, t))
+    }
+    false
+}
+
+/// Whether the file with the index `file` means a module by `name`, one that it imports or its own: that has all that the file asks it for, outside of all types. A
+/// module can have a type that is called like it, `Secrets.token`.
+priv fn is_module_there(c: Code, name: str, file: u64) -> bool {
+    if !c.imports[file].view_of().any({ x => module_of(x) is .Some(m) && m == name }) && !(file < c.makers_of.len() && c.makers_of[file].view_of().any({ t => is_module_of_target(c, t, name) })) { return false }
+    let said = [x.0.clone() for x in c.uses[file].dotted if x.1 == name]
+    if said.is_empty() { return false }
+    // Of a library, nobody here knows which of its modules has what.
+    let tops: Set<str> = if c.modules.contains(name) { Set.new() } else { c.their_tops.clone() }
+    for s in c.sources { if s.language == .Swift && s.file < c.makers_of.len() && c.makers_of[s.file].view_of().any({ t => is_module_of_target(c, t, name) }) { note_parts(s.outline, false, true, mut tops) } }
+    said.view_of().all({ x => tops.contains(x) || is_kept_at_top(c, file, x) })
+}
+
+/// Whether that place is in a type, or in one of a kind, that is one of `around`.
+priv fn is_inside_one(c: Code, has: Names, around: [str], file: u64, at: u64) -> bool {
+    // Whose declarations are no nodes, nobody asks for its types.
+    let s = c.source_of[file]
+    if s == NOWHERE_ELSE { return true }
+    let n = type_around(c, file, at)
+    while n != NOWHERE_ELSE {
+        if around.any({ a => a == c.nodes[n].short }) { return true }
+        let kinds = all_kinds(c, n, has)
+        if around.any({ a => kinds.contains(a) }) { return true }
+        n = c.nodes[n].outer
+    }
+    let inner = kinds_in_function(c, has, file, at)
+    if inner.is_open { return true }
+    for m in inner.nodes {
+        let kinds = all_kinds(c, m, has)
+        if around.any({ a => a == c.nodes[m].short || kinds.contains(a) }) { return true }
+    }
+    if !inner.names.is_empty() {
+        let kinds = climbed(c, inner.names.clone(), has)
+        if around.any({ a => kinds.contains(a) }) { return true }
+    }
+    for x in c.sources[s].outline.parts {
+        if x.from > at { break }
+        if x.kind != .Extension || x.to <= at { continue }
+        // `extension Dictionary.Keys` knows the `Key` of the dictionary.
+        if x.name.split(".").any({ w => around.any({ a => a == w }) }) { return true }
+        // `extension Loadable where Self: UIView`
+        if x.bounds.is_empty() { continue }
+        let kinds = climbed(c, [last_name(b) for b in x.bounds], has)
+        if around.any({ a => kinds.contains(a) }) { return true }
+    }
+    false
+}
+
+/// The names of all that the type `n` is a kind of, in iOS and in libraries. A macro of Apple makes it one of what that is called like: `@Generable struct Trip` has a
+/// `PartiallyGenerated`.
+priv fn all_kinds(c: Code, n: u64, has: Names) -> Set<str> {
+    let left = [k.name.clone() for k in if c.nodes[n].sort == .Protocol { asked_through(c, n) } else { outside_of(c, n) }]
+    left.append_move(implied_kinds(c, n))
+    for x in parts_of(c, n) { for a in x.attributes { if is_known_in(OF_APPLE[..], a) { left.append_move([a.clone(), "Persistent$a"]) } } }
+    climbed(c, left, has)
+}
+
+/// The names `left` and all above them. Swift has the classes of Foundation without their `NS`, and now and then a macro stands for a superclass:
+/// `AVRoutePickerView : AVKitPlatformViewClass`.
+priv fn climbed(c: Code, move left: Vec<str>, has: Names) -> Set<str> {
+    let out: Set<str> = Set.new()
+    // The protocol `NSObject` is `NSObjectProtocol` in Swift.
+    left.append_move(["NSObject", "NSObjectProtocol"])
+    while (try left.pop()).ok() is .Some(name) {
+        if !out.insert(name.clone()) { continue }
+        if name == "Codable" { left.append_move(["Decodable", "Encodable"]) }
+        left.append_move(has.above.get_cloned(name) ?? [])
+        if has.above.contains("NS$name") { left.push("NS$name") }
+        left.append_move(c.their_types.get_cloned(name) ?? [])
+        if (try std.text.strip_prefix(name, "NS")).ok() is .Some(rest) && rest.len() > 2 && !(rest is "Object" | "ObjectProtocol") { left.push(rest.clone()) }
+        if name.starts_with("DispatchSource") { left.push("DispatchSourceProtocol") }
+        if name == "View" || has.above.contains(name) { continue }
+        if name.ends_with("ViewController") { left.push("UIViewController") } else if ["View", "ViewClass", "ViewBase"][..].any({ e => name.ends_with(e) }) { left.push("UIView") }
+    }
+    out
+}
+
+/// Attributes with words in brackets behind them that are no types: `@objc(LGBanner)`, `@c(LGCount)`, `@diagnose(DeprecatedDeclaration, as: ignored)`.
+priv const SAY_NO_TYPES: [str; 8] = ["objc", "available", "attached", "freestanding", "c", "diagnose", "abi", "backDeployed"]
+
+/// What people call a type that has nothing but the constants of an app, and what a framework of Apple can have as well, for something else.
+priv const OF_CONSTANTS: [str; 16] = ["API", "Environment", "Env", "Configuration", "Config", "Settings", "Constants", "Keys", "Credentials", "Secrets", "Server", "Auth", "Endpoint", "Endpoints", "Version", "Build"]
+
+/// The types of that kind of which the code asks something that the one in iOS does not have: `Environment.apiKey`, where nobody here declares an `Environment`.
+priv fn undeclared_by_members(c: Code, p: Input, given: Set<str>, tops: Set<str>, has: Names, sight: Sight, mut b: Builds) -> Vec<(str, u64, u64)> needs { ir.ProjectSource } {
+    let out: Vec<(str, u64, u64)> = []
+    if brings_strangers(c) { return out }
+    // `Settings` can be a class that Xcode makes for an entity.
+    let entities = written_entities(c)
+    for i in 0..c.uses.len() {
+        if !c.files[i].ends_with(".swift") || !(c.roles[i] is .Open | .Closed) || i >= p.tree.files.len() || c.makers_of[i].is_empty() || c.foreign[i] || is_of_build(c.imports[i]) || c.imports[i].view_of().any({ x => x.what is "XCTest" | "Testing" }) { continue }
+        let sees: bool = c.is_dumb || sees_mute(c, i)
+        let mine: Option<Set<str>> = .None
+        for (name, front, at) in c.uses[i].dotted {
+            let is_kept: bool = p.kept.contains(front)
+            // What a library in machine code adds to a type of iOS, nobody can read here.
+            if sees && !is_kept { continue }
+            if front.is_empty() || !is_kept && !OF_CONSTANTS[..].any({ x => x == front }) || is_entity(c, entities, front, i) { continue }
+            let lost: Option<Lost> = .None
+            if c.unseen.contains(front) {
+                if mine.is_none() { mine = .Some(modules_for(c, sight, i, has.brings)) }
+                if mine is .Some(m) { lost = missed_at(c, sight, mut b, c.heads[i], front, i, at, m, false) }
+            }
+            if (if is_kept { lost.is_none() && (tops.contains(front) || c.heads[i].given.contains(front)) || is_in_scope_here(c, front, i, at) || is_module_there(c, front, i) || has.above.contains("NS$front") && has.members.contains(name) } else { given.contains(front) || c.unseen.contains(front) && lost.is_none() }) || SAID_OF_ALL[..].any({ w => w == name }) || has.pairs.contains("$front.$name") || out.view_of().any({ x => x.0 == front }) || is_made_by_macro(c, front, i, at, is_kept) { continue }
+            let place = if lost is .Some(l) { l.at } else { at }
+            // What is in a type is another one than that outside of all others, and nobody knows here what it has.
+            if is_in_scope(c, has, front, i, place) || is_in_scope_there(c, has, front, i, place) || !is_kept && c.mute.len() > 0 && is_in_mute(c, has, front, i, place) { continue }
+            out.push((front.clone(), i, place))
+        }
+    }
+    out
+}
+
+/// Whether `name` begins like one of C, with two capitals: `NSURLErrorTimedOut`, `CC_SHA256`. Nobody calls what they keep to themselves like that, but for an
+/// `APIKey`.
+priv fn is_like_c(name: str) -> bool { name.len() > 1 && std.text.is_ascii_upper(name.byte(0)) && std.text.is_ascii_upper(name.byte(1)) && !name.starts_with("API") }
+
+/// The last word of a name for what somebody keeps to themselves, in a source that git ignores.
+priv const KEPT: [str; 6] = ["secret", "secrets", "keys", "credentials", "tokens", "constants"]
+
+/// Whether `name` is most likely of the project, although the file that says it takes something of a library that is not here: `AppSecrets`. Nobody can say more.
+priv fn is_kept_back(name: str) -> bool {
+    let words = split_words(name)
+    words.len() > 0 && !is_like_c(name) && KEPT[..].any({ k => k == words[words.len() - 1].low })
+}
+
+/// Whether the file with the index `i` can say what is in one of the modules that are only here in machine code: it imports one, or something that hands one on.
+priv fn sees_mute(c: Code, i: u64) -> bool {
+    if c.mute.len() == 0 { return false }
+    c.mute_for_all || c.imports[i].view_of().any({ x => module_of(x) is .Some(m) && (c.mute.contains(m) || c.mute_handed.contains(m)) }) || i < c.makers_of.len() && c.makers_of[i].view_of().any({ t => is_among(c, t, c.mute_handed) })
+}
+
+/// Whether the code at that place can mean by `name` what such a module has in a type, whoever imports it: the place is in one of its types, or in one of a kind that
+/// only such a module knows, and the name stands somewhere in the module, or iOS has it in a type that this kind can be a kind of. A type of iOS can have it from there
+/// as well, when the module says that it puts it into a type of somebody else: `extension UIView { public enum PinEdge {} }`.
+priv fn is_in_mute(c: Code, has: Names, name: str, file: u64, at: u64) -> bool {
+    let (is_word, is_lent, is_nested): (bool, bool, bool) = (c.mute_words.contains(name), c.mute_lent.contains(name), has.nested.contains(name))
+    if !is_word && !is_nested { return false }
+    let s = c.source_of[file]
+    if s == NOWHERE_ELSE { return true }
+    let n = type_around(c, file, at)
+    while n != NOWHERE_ELSE {
+        let kinds = all_kinds(c, n, has)
+        if c.nodes[n].sort == .Outside && (is_lent || c.mute_says.contains(c.nodes[n].short)) || kinds.items_view().any({ k => c.mute_says.contains(k) || is_lent && k != "NSObject" && has.classes.contains(k) }) { return true }
+        n = c.nodes[n].outer
+    }
+    let inner = kinds_in_function(c, has, file, at)
+    if inner.is_open || inner.names.view_of().any({ k => c.mute_says.contains(k) || is_lent && has.classes.contains(k) }) { return true }
+    c.sources[s].outline.parts.view_of().any({ x => x.kind == .Extension && x.from <= at && x.to > at && (x.name.split(".").any({ w => c.mute_says.contains(w) }) || x.bounds.view_of().any({ b => c.mute_says.contains(last_name(b)) })) })
+}
+
+/// Finds out who hands one of these modules on: `@_exported import Kit` in a module of the project or of others, and a header of Objective-C, which all of Swift sees.
+priv fn follow_the_mute(mut c: Code) {
+    if c.mute.len() == 0 { return }
+    c.mute_for_all = c.their_handing.items_view().any({ m => c.mute.contains(m) })
+    for i in 0..c.files.len() { if !c.files[i].ends_with(".swift") { for x in c.imports[i] { if module_of(x) is .Some(m) && c.mute.contains(m) && parsers.paths.has_ending(c.files[i], [".h", ".pch"]) { c.mute_for_all = true } } } }
+    loop {
+        let before = c.mute_handed.len()
+        for i in 0..c.files.len() {
+            if i >= c.makers_of.len() || !c.imports[i].view_of().any({ x => x.handed_on && module_of(x) is .Some(m) && (c.mute.contains(m) || c.mute_handed.contains(m)) }) { continue }
+            for t in c.makers_of[i].clone() { for name in names_of_target(c, t) { let _ = c.mute_handed.insert(name.clone()) } }
+        }
+        if c.mute_handed.len() == before { return }
+    }
+}
+
+/// Finds out which names of the code stand in the modules that are only here in machine code.
+priv fn hear_the_mute(mut c: Code) needs { ir.ProjectSource } {
+    if c.mute_at.is_empty() { return }
+    let asked: Set<str> = Set.new()
+    for h in c.heads {
+        for (name, _) in h.taken { let _ = asked.insert(name.clone()) }
+        for (name, _) in h.maybe { let _ = asked.insert(name.clone()) }
+    }
+    // `class Gauge: Kit.Meter`, and `extension Kit.Meter`
+    for s in c.sources { for x in s.outline.parts { for all in [x.supers.view_of(), x.bounds.view_of()] { for y in all { let _ = asked.insert(last_name(y)) } } ; if x.kind == .Extension { for w in x.name.split(".") { let _ = asked.insert(w.clone()) } } } }
+    for path in tidy(c.mute_at.clone()) {
+        let .Some(said) = says_in_module(path, asked) else {
+            // Swift cannot build with it either.
+            c.is_dumb = true
+            c.unsearched.push((path.clone(), "It is no module that Swift has compiled"))
+            continue
+        }
+        for name in said.tops { let _ = c.mute_says.insert(name.clone()) }
+        for name in said.words { let _ = c.mute_words.insert(name.clone()) }
+        for name in said.lent { let _ = c.mute_lent.insert(name.clone()) }
+    }
+}
+
+/// Whether all that the file with the index `file` is compiled for are tools of a package, which run on the Mac: see [[tools_of]].
+priv fn is_of_tool(c: Code, p: Input, file: u64) -> bool {
+    let all = [m.target for m in parsers.build.targets_of(p.build.compiled, file)]
+    all.len() > 0 && all.view_of().all({ t => c.tools.contains(t) })
+}
+
+/// The targets that are tools of a package that names no system: they run on the Mac. So does a library that only such tools are built on, and that the package offers to nobody.
+priv fn tools_of(p: Input) -> Set<u64> {
+    let (above, offered): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    for x in p.build.products { for t in x.targets { let _ = offered.insert(t) } }
+    for t in p.build.targets { if t.product != .Test { for d in t.depends_on { let _ = above.insert(d) } } }
+    // Whatever is something else, and all that this is built on.
+    let left: Vec<u64> = []
+    for i in 0..p.build.targets.len() {
+        let t = p.build.targets[i]
+        if t.product == .Test && t.defined_in.ends_with("Package.swift") { continue }
+        if !t.defined_in.ends_with("Package.swift") || !(t.product is .Other | .Library) || t.product == .Library && (offered.contains(i) || !above.contains(i)) { left.push(i) }
+    }
+    let others: Set<u64> = Set.new()
+    while (try left.pop()).ok() is .Some(i) {
+        if !others.insert(i) { continue }
+        for d in p.build.targets[i].depends_on { if p.build.targets[d].product != .Other { left.push(d) } }
+    }
+    let out: Set<u64> = Set.new()
+    for i in 0..p.build.targets.len() { if p.build.targets[i].product != .Test && !others.contains(i) { let _ = out.insert(i) } }
+    out
+}
+
+/// Which names nobody declares, each with the file that says it and where. Those of `p.kept` are called like a source that git ignores and that is not here: of
+/// these, only what stands outside of all types counts as declared, by `tops`, and what the place itself can mean. Behind that, those of them that iOS has where their file
+/// does not see it.
+priv fn undeclared(c: Code, p: Input, heads: [Heads], given: Set<str>, tops: Set<str>, has: Names, makings: [str], sight: Sight, mut b: Builds, theirs: Theirs) -> (Vec<(str, u64, u64)>, Set<str>) needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out: Vec<(str, u64, u64)> = []
+    // Those of them that iOS has in a module which their file does not import.
+    let far: Set<str> = Set.new()
+    // A header of a library that is not here, or a module that hands on such a library, can declare any of them.
+    let is_vague: bool = brings_strangers(c)
+    // How many files of each home say it. What is true for one of them need not be true for the next one, which imports something else.
+    let homes = homes_of_files(c)
+    let seen: Map<u64, Map<str, u64>> = Map.new()
+    for i in 0..c.files.len() {
+        if heads[i].taken.is_empty() && heads[i].maybe.is_empty() && heads[i].outside.is_empty() || !says_names_of_app(c, p, i) { continue }
+        let mine = modules_for(c, sight, i, has.brings)
+        // What a library in machine code declares can be read out of that. Of one that nobody can read, anything can be, for whoever imports it.
+        let sees: bool = sees_mute(c, i)
+        let is_open: bool = is_vague || c.foreign[i] || c.is_dumb && sees
+        let extensions = extensions_in(c, i)
+        let all = [(x.0.clone(), x.1, false) for x in heads[i].taken]
+        for x in heads[i].maybe { if p.kept.contains(x.0) { all.push((x.0.clone(), x.1, false)) } }
+        for x in heads[i].outside { all.push((x.0.clone(), x.1, true)) }
+        // What a macro writes stands nowhere: `HomeRoute` of `@Screen struct Home`.
+        for (name, first, is_outside) in all {
+            let said_by: u64 = if seen.get_view(homes[i]) is .Some(all_here) { all_here.lookup_str(name) ?? 0 } else { 0 }
+            if said_by >= MOST_SAYERS { continue }
+            // A library can have a `Config` for itself, and git leaves out one of the project: nobody here can tell these apart.
+            let is_kept: bool = p.kept.contains(name)
+            let at = first
+            if !is_kept && c.only_modules.contains(name) {
+                if is_open && !is_kept_back(name) || sees && c.mute_says.contains(name) { continue }
+                at = type_like_module(c, heads[i], name, i, tops) ?? continue
+            } else {
+                if !is_kept && (given.contains(name) || is_open && !is_kept_back(name) || sees && c.mute_says.contains(name)) { continue }
+                let lost: Option<Lost> = if c.unseen.contains(name) { missed_at(c, sight, mut b, heads[i], name, i, at, mine, is_outside) } else { .None }
+                if if is_kept { lost.is_none() && (tops.contains(name) || heads[i].given.contains(name)) || is_in_scope_here(c, name, i, at) || is_module_there(c, name, i) } else { c.unseen.contains(name) && lost.is_none() } { continue }
+                if lost is .Some(l) { at = l.at }
+            }
+            if is_said_there(c, has, name, i, at, mine) || is_in_scope_there(c, has, name, i, at) || is_short_for(extensions, has, given, name, at) { continue }
+            if !is_kept && c.mute.len() > 0 && is_in_mute(c, has, name, i, at) { continue }
+            if is_made_of(name, makings) || c.pasted.view_of().any({ x => parsers.refs.can_be(x.0, name) }) || is_made_by_macro(c, name, i, at, is_kept) { continue }
+            let k = seen.ensure(homes[i], Map.new())
+            seen.with_value_mut(k) { mut all_here => all_here.insert(name.clone(), said_by + 1) }
+            if homes_there(has, name).len() > 0 { let _ = far.insert(name.clone()) }
+            out.push((name.clone(), i, at))
+        }
+    }
+    // A library can bring along the module of iOS that has it.
+    if far.len() > 0 {
+        let brought = brought_by_libraries(theirs, has.brings)
+        out.retain { x => !(far.contains(x.0) && is_in_reach(homes_there(has, x.0), brought) && c.imports[x.1].view_of().any({ y => module_of(y) is .Some(m) && !has.modules.contains(m) && !is_made_here(c, m) })) }
+    }
+    (out, far)
+}
+
+/// Whether the file at `path` is a library that somebody has compiled, or a part of one.
+priv fn is_machine_code(path: str) -> bool { parsers.paths.has_ending(path, [".a", ".dylib", ".tbd", ".o", ".framework", ".xcframework"]) || path.contains(".framework/") || path.contains(".xcframework/") }
+
+/// So many files that say one name are looked at.
+priv const MOST_SAYERS: u64 = 24
+
+/// By file, a number for its home, the targets that have it: the same one for all files of the same targets.
+priv fn homes_of_files(c: Code) -> Vec<u64> {
+    let (out, numbers): (Vec<u64>, Map<str, u64>) = ([], Map.new())
+    for all in c.makers_of {
+        let home = "$all"
+        let n = numbers.lookup_str(home) ?? numbers.len()
+        if n == numbers.len() { numbers.insert(home, n) }
+        out.push(n)
+    }
+    out
+}
+
+/// The first of `all` for each name in each home. What is missing in an app and in its widget is missing twice, and holds back both.
+priv fn first_of_each(c: Code, all: [(str, u64, u64)]) -> Vec<(str, u64, u64)> {
+    let homes = homes_of_files(c)
+    let seen: Set<str> = Set.new()
+    [x.clone() for x in all if seen.insert("${homes[x.1]} ${x.0}")]
+}
+
+/// Whether a source of C can take in the file at `path`, so that whatever it says is declared there.
+priv fn is_taken_in(c: Code, path: str) -> bool { is_part(c, path) || parsers.paths.has_ending(path, [".h", ".hpp", ".hh", ".hxx", ".inl", ".ipp", ".tpp", ".tcc", ".pch"]) }
+
+/// How many of them are named one by one.
+priv const MOST_STRANGERS: u64 = 12
+
+/// Makes a question of each name that nobody declares.
+priv fn ask_for_strangers(mut c: Code, p: Input, all: [(str, u64, u64)]) needs { ir.ProjectSource } { ask_for(mut c, p, all, "") }
+
+/// The same with `what` for what is not here, when that is no declaration. One name can stand in there several times, for several targets, and holds back all of these.
+priv fn ask_for(mut c: Code, p: Input, all: [(str, u64, u64)], what: str) needs { ir.ProjectSource } {
+    let (names, places): (Vec<str>, Map<str, Vec<(u64, u64)>>) = ([], Map.new())
+    let homes = homes_of_files(c)
+    for (name, file, at) in all {
+        if !places.contains(name) { names.push(name.clone()) }
+        places.push_entry(name.clone(), (file, at))
+    }
+    c.undeclared.append_cloned(names)
+    for k in 0..names.len() {
+        let name = names[k].clone()
+        let mine = [(name.clone(), x) for x in places.get_cloned(name) ?? continue]
+        let (file, at) = mine[0].1
+        let more: u64 = if k + 1 == MOST_STRANGERS { names.len() - MOST_STRANGERS } else { 0 }
+        if more > 0 { for other in names.view_of()[k + 1..] { for x in places.get_cloned(other) ?? [] { mine.push((other.clone(), x)) } } }
+        let targets: Vec<u64> = []
+        for (said, x) in mine {
+            // Of those that share a source, only some can lack the name.
+            let lost: Option<Lost> = if c.lost.len() > 0 { c.lost.get_cloned("${homes[x.0]} $said") } else { .None }
+            for m in parsers.build.targets_of(p.build.compiled, x.0) { if !targets.contains(m.target) && !(lost is .Some(l) && !l.targets.contains(m.target)) { targets.push(m.target) } }
+            // What is missing can be in a module of the project that the file imports, and use whatever is in there.
+            for y in c.imports[x.0] { if module_of(y) is .Some(m) { for t in 0..c.target_modules.len() { if is_module_of_target(c, t, m) && !targets.contains(t) { targets.push(t) } } } }
+        }
+        c.questions.push(Question { kind: .MissingSource, path: name.clone(), is_said: true, targets: targets.clone(), modules: imported_by(c, p, targets), text: "${place_of_line(c, file, at)} uses $name${if more > 0 { " and $more more" } else { "" }}, and ${if !what.is_empty() { what } else { who_lacks(c, p, homes, name, file) }}" })
+        if more > 0 { break }
+    }
+}
+
+/// The line of the place `at` in the file with the index `file`: `App/Row.swift:3`.
+priv fn place_of_line(c: Code, file: u64, at: u64) -> str needs { ir.ProjectSource } { "${c.files[file]}:${parsers.outline.line_of(text_at(c.files[file]), at)}" }
+
+/// What there is to say about `name`, which the file with the index `file` says and nobody declares for it. When something here is called like that, whoever reads this will find it.
+priv fn who_lacks(c: Code, p: Input, homes: [u64], name: str, file: u64) -> str needs { ir.ProjectSource } {
+    if !c.unseen.contains(name) && !c.lost.contains_str("${homes[file]} $name") { return "nothing here declares that" }
+    let l = c.lost.get_cloned("${homes[file]} $name") ?? (return "nothing that it can see declares that")
+    let who = std.text.join(tidy([p.build.targets[t].name.clone() for t in l.targets]), ", ")
+    if l.by is .Some(d) { return "${if l.is_never { "no" } else { "not every" }} build of $who has what declares that in ${place_of_line(c, d.0, d.1)}" }
+    if parsers.build.targets_of(p.build.compiled, file).len() == l.targets.len() { "nothing that it can see declares that" } else { "nothing that $who can see declares that" }
+}

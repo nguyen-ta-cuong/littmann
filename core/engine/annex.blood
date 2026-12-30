@@ -1,0 +1,108 @@
+/// What an app needs from outside of the repository that its project is in. A package that
+/// several apps share has a repository of its own, and beside it lie others that have nothing to do with this
+/// app. So no folder around both is worth a scan, and what the project refers to is read along with it.
+namespace engine
+
+/// How often what was read along, or looked at, may lead to something new.
+priv const MAX_ROUNDS: u64 = 32
+
+/// How many folders above the project folder the one is that holds both it and the place at `path`.
+priv fn steps_to(path: str) -> u64 {
+    let out: u64 = 0
+    for part in path.split("/") { if part == ".." { out += 1 } }
+    out
+}
+
+/// Whether the place at `path` is read along with the project, the root of whose repository is `above` folders
+/// up. In the same repository, a scan of all of it says more: it has everybody who uses what is there. And a
+/// folder with the project in it has whatever lies beside that.
+priv fn is_apart(path: str, above: Option<u64>) -> bool {
+    if !parsers.tree.is_outside(path) || parsers.tree.is_around(path) { return false }
+    path.starts_with("/") || (match above { .Some(n) => steps_to(path) > n, .None => true })
+}
+
+/// The places that are apart from the project in `tree` and may have something that it needs, each with the
+/// path of the package or project, but for those that are not there.
+priv fn leads_apart(b: parsers.build.Build, tree: parsers.tree.Tree, above: Option<u64>) -> Vec<(str, parsers.gaps.Lead)> needs { ir.ProjectSource } {
+    let parts = parsers.gaps.find(b, tree)
+    parts.append_move(parsers.gaps.stand_ins(b, tree))
+    let out: Vec<(str, parsers.gaps.Lead)> = []
+    for p in parts {
+        for l in p.leads {
+            // Without knowing where the project is, nobody can say that this is not the same place.
+            if !is_apart(l.place, above) || (l.place.starts_with("/") && tree.home.is_empty()) { continue }
+            if l.sign.is_empty() || (try ir.ProjectSource.size(l.sign)).is_ok() { out.push((p.name.clone(), l.clone())) }
+        }
+    }
+    out
+}
+
+/// Reads along what the project in `tree` needs from places that are apart from it, and what those need in
+/// turn. `first` is what the project itself builds, and the answer is what all of it does. Of several places
+/// that it could be, only the one that makes what is missing is read, or when none says so, those that may.
+priv fn read_along(mut tree: parsers.tree.Tree, move first: parsers.build.Build, above: Option<u64>, app: Option<parsers.apps.App>, options: parsers.tree.Options) -> parsers.build.Build needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out = first
+    let tried: Set<str> = Set.new()
+    for _ in 0..MAX_ROUNDS {
+        let leads = [l.clone() for l in leads_apart(out, tree, above) if !tried.contains(l.1.place)]
+        let known = tree.peeks.len()
+        for (path, l) in leads {
+            if l.fit == .Unknown && !tree.peeks.view_of().any({ p => p.path == path }) { tree.peeks.push(parsers.gaps.peek(path, l, tree)) }
+        }
+        // With that, some are ruled out.
+        if tree.peeks.len() > known { continue }
+        let sure = leads.view_of().any({ l => l.1.fit == .Sure })
+        let places = [l.1.place.clone() for l in leads if !sure || l.1.fit == .Sure]
+        if places.is_empty() { return out }
+        for p in places { let _ = tried.insert(p.clone()) }
+        places.sort()
+        if tree.annex(places, options) { out = read_build(tree, app) }
+    }
+    out
+}
+
+/// The path that the paths `a` and `b` both begin with: the path itself when they are the same, and otherwise
+/// the closest folder that has both.
+priv fn common(a: str, b: str) -> str {
+    let (x, y) = (a.split("/"), b.split("/"))
+    let same: u64 = 0
+    while same < x.len() && same < y.len() && x[same] == y[same] { same += 1 }
+    std.text.join(x.view_of()[0..same].to_vec(), "/")
+}
+
+/// What was read along, in as few paths as it takes: the folders of packages and projects, and of the files
+/// and folders that targets take from elsewhere the closest folder that has those which lie together.
+priv fn also_scanned(t: parsers.tree.Tree) -> Vec<str> {
+    let all: Vec<str> = []
+    let alone: Vec<str> = []
+    for a in t.annexes { if is_unit(t, a) { all.push(a.clone()) } else { alone.push(a.clone()) } }
+    for f in t.files.view_of()[t.own()..] { if !t.annexes.view_of().any({ a => parsers.tree.is_in(f, a) }) { alone.push(f.clone()) } }
+    let together: Map<str, str> = Map.new()
+    for path in alone {
+        let piece = parsers.gaps.piece_of(path, false)
+        together.insert(piece.clone(), if together.lookup_str(piece) is .Some(known) { common(known, path) } else { path.clone() })
+    }
+    for path in together.values_view() { all.push(path.clone()) }
+    let out: Vec<str> = []
+    for path in move tidy(all) { if !out.view_of().any({ o => parsers.tree.is_in(path, o) }) { out.push(path) } }
+    out
+}
+
+/// Whether the annex `folder` is a package, a project or a pod, and not one of the folders of something.
+priv fn is_unit(t: parsers.tree.Tree, folder: str) -> bool {
+    let (from, to) = t.below(folder)
+    t.files.view_of()[from..to].any { f =>
+        let name = f[folder.len() + 1..]
+        let depth = std.path.parent(name) ?? ""
+        name == "Package.swift" || (name.ends_with(".podspec") && depth.is_empty()) || (name.ends_with(".xcodeproj/project.pbxproj") && !depth.contains("/"))
+    }
+}
+
+/// What people call the place outside of the project that the file or folder at `path` is in: `Kit` for a
+/// package in `../Kit`.
+priv fn name_of_place(t: parsers.tree.Tree, path: str) -> str {
+    let place = parsers.gaps.piece_of(path, false)
+    for a in t.annexes { if parsers.tree.is_in(path, a) && is_unit(t, a) { place = a.clone() } }
+    let name = std.path.file_name(place) ?? place
+    std.text.strip_suffix(name, ".xcodeproj") ?? name
+}

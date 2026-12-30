@@ -1,0 +1,159 @@
+/// Times whole frames: what the user does, the change it makes, drawing, layout, and the GPU.
+/// The app is a worst case: as many files as can get a cell of their own, all of one
+/// size, and a LinkMap of 250,000 symbols. In the build before it, every file was smaller.
+namespace bench.ui
+
+/// 60 frames in a second leave this much for each.
+priv const FRAME_NS: u64 = 16_600_000
+
+priv const FILES: u64 = 5_600
+priv const SYMBOLS: u64 = 250_000
+
+/// An app of `FILES` files of `bytes` bytes, and one executable of `SYMBOLS` symbols. Each file is there `copies` times.
+priv fn huge(bytes: u64, copies: u64) -> Sample {
+    let symbols: Vec<(str, u64, u64, str)> = Vec.with_capacity(SYMBOLS)
+    let modules: u64 = 200
+    for i in 0..modules { module_symbols(mut symbols, "Feature$i", i + 1, 100_000, SYMBOLS / modules) }
+    let text = modules * 100_000
+    let z = harness.Zip.new(harness.ZipStyle {})
+    let root = "Payload/Huge.app"
+    z.file("$root/Info.plist", harness.bplist([("CFBundleIdentifier", "com.example.huge"), ("CFBundleExecutable", "Huge")]), .Stored)
+    z.file("$root/Huge", harness.Macho { sections: [("__text", text)], text_bytes: text + 1_000_000 }.bytes(), .Stored)
+    for i in 0..FILES { z.file("$root/Data/Group ${i % 40}/record-$i.json", harness.filler(bytes, i / copies), .Stored) }
+    let owners = ["{\"module\":\"Feature$i\",\"owner\":\"@team-${i % 25}\"}" for i in 0..modules]
+    Sample {
+        ipa: harness.Zip.finish(move z),
+        linkmap: harness.LinkMap { path: "/b/Huge.app/Huge", objects: ["/b/Huge.build/Release-iphoneos/Feature$i.build/Objects-normal/arm64/Main.o" for i in 0..modules], symbols }.bytes(),
+        owners: std.bytes.of_str("{\"rules\":[${std.text.join(owners, ",")}]}"),
+        project: [],
+    }
+}
+
+priv fn hundredths(ns: u64) -> str {
+    let n = ns / 10_000
+    "${n / 100}.${n / 10 % 10}${n % 10} ms"
+}
+
+/// Frames of one kind.
+priv struct Frames {
+    /// How long each took that was drawn.
+    times: Vec<u64> = [],
+    /// Turns without anything new to draw.
+    idle: u64 = 0,
+}
+
+/// Does `what`, and times it together with the frame that shows it.
+priv fn Frames.take(mut f: Frames, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, mut s: viewer.State, on: Stage, what: Act) needs { ui.WindowHost } {
+    let drawn: u64 = 0
+    let from = std.perf.now_ns()
+    act(mut r, what)
+    let _ = turn(mut r, mut s, on, mut drawn)
+    let took = std.perf.now_ns() - from
+    if drawn > 0 { f.times.push(took) } else { f.idle += 1 }
+}
+
+/// Prints the times, and answers whether 99 of 100 frames were in time.
+priv fn Frames.in_time(mut f: Frames, what: str) -> bool needs { std.sys.Stdio } {
+    f.times.sort_unstable()
+    let n = f.times.len()
+    assert n >= 100
+    let slow = f.times[n * 99 / 100]
+    std.sys.Stdio.eprintln("$what: ${hundredths(f.times[n / 2])} in the middle, ${hundredths(slow)} at 99%, ${hundredths(f.times[n - 1])} at worst, of $n frames (and ${f.idle} turns without one)")
+    slow < FRAME_NS
+}
+
+/// Times the pointer over the map that is on screen, and the way into its first folder and back. Answers
+/// how many of the two were too slow.
+priv fn time_map(what: str, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, mut s: viewer.State, on: Stage) -> u64 needs { std.sys.Stdio, ui.WindowHost } {
+    let slow: u64 = 0
+    let hover = Frames {}
+    let seen: Set<u32> = Set.new()
+    for i in 0..600 {
+        hover.take(mut r, mut s, on, .Point { x: 290.0 + (i * 37 % 740).to_f32(), y: 116.0 + (i * 53 % 760).to_f32() })
+        if s.hovered is .Some(h) { let _ = seen.insert(h.node) }
+    }
+    let cells = if s.tree() is .Some(t) { viewer.lay_out(t, 0, ui.Rect { x: 0.0, y: 0.0, w: 767.0, h: 801.0 }, .Install).len() } else { 0 }
+    std.sys.Stdio.eprintln("$cells cells on the map of $what, ${seen.len()} of them pointed at")
+    if !hover.in_time("moving the pointer") { slow += 1 }
+    let zoom = Frames {}
+    for round in 0..16 {
+        // Into the first folder by its name, and out again by the name of the app.
+        let before = s.zooms
+        zoom.take(mut r, mut s, on, if round % 2 == 0 { .Click { x: 330.0, y: 110.0 } } else { .Click { x: 300.0, y: 72.0 } })
+        for _ in 0..60 { zoom.take(mut r, mut s, on, .Wait) }
+        settle(mut r, mut s, on, 200)
+        assert s.zooms == before + 1
+    }
+    if !zoom.in_time("zooming") { slow += 1 }
+    let slide = Frames {}
+    for round in 0..16 {
+        // Each sidebar goes and comes back.
+        let edge: viewer.Edge = if round % 4 < 2 { .Left } else { .Right }
+        let was = s.open_sides(on.w)
+        slide.take(mut r, mut s, on, .Click { x: if edge == .Left { 106.0 } else { on.w - 26.0 }, y: 26.0 })
+        for _ in 0..60 { slide.take(mut r, mut s, on, .Wait) }
+        settle(mut r, mut s, on, 200)
+        assert s.open_sides(on.w) == (if edge == .Left { (!was.0, was.1, true) } else { (was.0, !was.1, true) })
+    }
+    if !slide.in_time("moving a sidebar") { slow += 1 }
+    slow
+}
+
+/// Times the map of an app of which nearly everything is there too many times, so that it is full of red cells.
+priv fn frames_in_red() -> u64 needs { std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } fails { host.macos.JobError, parsers.symbols.Error } {
+    let s = showing(report_on(huge(14_000, 5), "Red")?, true)
+    if s.report() is .Some(r) { assert r.spare_share(0) > 0.6 }
+    let on = Stage { w: 1_440.0, h: 900.0, calm: false }
+    let r = ui.app.Runner.open_headless<ui.app.Main, viewer.Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    settle(mut r, mut s, on, 600)
+    time_map("an app that is nearly all red", mut r, mut s, on)
+}
+
+/// How many kinds of frames were too slow. With `red`, it is only about the map of an app full of red cells.
+priv fn frames(red: bool) -> u64 needs { std.sys.Stdio, std.tasks.Tasks, ui.WindowHost } fails { host.macos.JobError, parsers.symbols.Error } {
+    let slow = frames_in_red()?
+    if red { return slow }
+    let s = showing(report_on(huge(14_000, 1), "Huge")?, true)
+    let on = Stage { w: 1_440.0, h: 900.0, calm: false }
+    let r = ui.app.Runner.open_headless<ui.app.Main, viewer.Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(0)
+    settle(mut r, mut s, on, 600)
+    slow += time_map("the app", mut r, mut s, on)
+
+    told(mut s, .Compare { base: "/work/build/Before.ipa", linkmaps: [] })
+    s.answer_base(1, .Done { report: report_on(huge(11_000, 1), "Huge")? })
+    r.invalidate(ui.app.MAIN)
+    settle(mut r, mut s, on, 600)
+    slow += time_map("changes", mut r, mut s, on)
+    act(mut r, .Point { x: 1_300.0, y: 500.0 })
+    settle(mut r, mut s, on, 100)
+    let list = Frames {}
+    for i in 0..400 { list.take(mut r, mut s, on, .Wheel { by: 40.0 + (i % 60).to_f32() }) }
+    if !list.in_time("scrolling ${s.rows(.Changes)} changes") { slow += 1 }
+
+    // Every build of a year or so.
+    let artifact = s.inputs.artifact.clone() ?? ""
+    told(mut s, .OfferHistory { artifact, history: [past("8.${i / 9}.0", "$i", "Oct 1 at 03:00", 700 + i + i * 13 % 17) for i in 0u64..200] })
+    told(mut s, .ShowTab(.History))
+    r.invalidate(ui.app.MAIN)
+    settle(mut r, mut s, on, 200)
+    let builds = Frames {}
+    for i in 0..600 { builds.take(mut r, mut s, on, .Point { x: 345.0 + (i * 37 % 700).to_f32(), y: 116.0 + (i * 53 % 760).to_f32() }) }
+    if !builds.in_time("moving over the history of ${s.rows(.Builds)} builds") { slow += 1 }
+
+    told(mut s, .ShowTab(.Symbols))
+    r.invalidate(ui.app.MAIN)
+    act(mut r, .Point { x: 900.0, y: 500.0 })
+    settle(mut r, mut s, on, 200)
+    let steps = Frames {}
+    for i in 0..600 { steps.take(mut r, mut s, on, .Wheel { by: 40.0 + (i % 60).to_f32() }) }
+    if !steps.in_time("scrolling ${s.rows(.Symbols)} symbols by a few rows") { slow += 1 }
+    let leaps = Frames {}
+    for _ in 0..600 { leaps.take(mut r, mut s, on, .Wheel { by: 3_000.0 }) }
+    if !leaps.in_time("scrolling them by whole screens") { slow += 1 }
+    std.sys.Stdio.eprintln("scrolled to row ${(s.offset(.Symbols) / viewer.List.Symbols.row().to_f64()).to_u64()}")
+    slow
+}

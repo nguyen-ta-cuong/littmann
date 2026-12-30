@@ -1,0 +1,494 @@
+/// `diff`: what changed between two builds, and whether it stays within the budgets.
+/// A dimension is compared only when both sides looked into it. Otherwise it is
+/// left out with a warning, and never shown as if everything in it had come or gone.
+namespace engine
+
+/// One side of a diff.
+pub struct Side {
+    /// Its path as the user wrote it.
+    pub source: str,
+    pub analysis: ir.Analysis,
+}
+
+/// What the head is held to.
+pub struct Budgets {
+    /// `install_bytes` may grow by this much. A negative number asks for a cut.
+    pub install_delta: Option<i64> = Option<i64>.None,
+    pub download_delta: Option<i64> = Option<i64>.None,
+    pub total_install: Option<u64> = Option<u64>.None,
+    /// New duplicates may waste less than this.
+    pub new_duplicate_bytes: Option<u64> = Option<u64>.None,
+    /// No finding of this confidence or a higher one may be new.
+    pub new_findings: Option<ir.Confidence> = Option<ir.Confidence>.None,
+}
+
+/// A budget on a number that a side does not have. It cannot be called kept or broken.
+@derive(Eq, Show)
+pub struct Unmeasured {
+    pub reason: str,
+}
+
+/// Something with a size, matched between the sides by its name and its place.
+priv struct Part {
+    name: str,
+    /// The file of the app it is inside of.
+    place: Option<str> = Option<str>.None,
+    bytes: u64,
+}
+
+/// What `head` changed since `base`, with `page.rows` rows in each list.
+pub fn compare(base: Side, head: Side, budgets: Budgets, page: Page, tool_version: str) -> ir.DiffReport fails { Unmeasured } {
+    let (out, apart) = measure((base.source.clone(), head.source.clone()), base.analysis, head.analysis, page, tool_version)
+    hold(budgets, mut out)?
+    if budgets.new_findings is .Some(level) { hold_findings(level, apart.new, unlike(base.analysis, head.analysis), mut out)? }
+    out
+}
+
+/// What a window that shows both builds cannot see for itself.
+pub struct Differences {
+    /// `.None` when the two were not compressed alike.
+    pub download_delta: Option<i64>,
+    /// What each owner has more or less. It is empty when the two cannot be compared by that.
+    pub owners: Vec<ir.DeltaRow>,
+    /// The ids of the findings of the head that are new, or got worse, and of those that got worse.
+    pub new: Vec<str>,
+    pub worse: Vec<str>,
+    /// The ids of the findings of the base that are solved.
+    pub resolved: Vec<str>,
+    /// What cannot be compared, and why.
+    pub warnings: Vec<ir.Warning>,
+}
+
+/// What `head` changed since `base`, without the files, modules and assets.
+pub fn differences(base: ir.Analysis, head: ir.Analysis) -> Differences {
+    let (out, apart) = measure(("", ""), base, head, Page { rows: std.u64.MAX, paths: 0, parts: false }, "")
+    Differences {
+        download_delta: out.download_delta,
+        owners: if out.owners is .Some(changes) { changes.rows.clone() } else { [] },
+        new: [f.id.clone() for f in apart.new],
+        worse: apart.worse.clone(),
+        resolved: [f.id.clone() for f in apart.resolved],
+        warnings: out.warnings,
+    }
+}
+
+/// What `h` changed since `b`, and every finding that only one of them has. Their artifacts are at
+/// `sources`.
+priv fn measure(sources: (str, str), b: ir.Analysis, h: ir.Analysis, page: Page, tool_version: str) -> (ir.DiffReport, Apart) {
+    let warnings: Vec<ir.Warning> = []
+    let out = ir.DiffReport {
+        schema_version: ir.SCHEMA_VERSION,
+        tool_version: tool_version.clone(),
+        base: side_of(sources.0, b),
+        head: side_of(sources.1, h),
+        install_delta: .None,
+        download_delta: .None,
+        budgets: [],
+        budget_violations: [],
+        categories: .None,
+        files: .None,
+        modules: .None,
+        assets: .None,
+        owners: .None,
+        new_duplicates: [],
+        new_duplicates_total: 0,
+        new_duplicate_bytes: 0,
+        resolved_duplicates: [],
+        resolved_duplicates_total: 0,
+        resolved_duplicate_bytes: 0,
+        new_findings: [],
+        new_findings_total: 0,
+        resolved_findings: [],
+        resolved_findings_total: 0,
+        warnings: [],
+    }
+    let apps = b.artifact.is_some() && h.artifact.is_some()
+    if apps {
+        out.install_delta = .Some(ir.signed_delta(out.base.install_bytes ?? 0, out.head.install_bytes ?? 0))
+        out.download_delta = compare_packed(b, h, mut warnings)
+        if page.parts {
+            out.categories = .Some(changes(category_parts(b), category_parts(h), page.rows))
+            out.files = .Some(changes(file_parts(b), file_parts(h), page.rows))
+            compare_duplicates(b, h, page, mut out)
+        }
+    } else if b.artifact.is_some() != h.artifact.is_some() {
+        warnings.push(left_out("sizes, files and duplicates", "${lacks(b.artifact.is_some())} is a project alone"))
+    }
+    let inside = compare_modules(b, h, page, mut out, mut warnings)
+    let read = compare_assets(b, h, page, mut out, mut warnings)
+    compare_owners(b, h, inside && (read is .Some(blind) && blind.len() == 0), page.rows, mut out, mut warnings)
+    let apart = compare_findings(b, h, read, page, mut out, mut warnings)
+    // There are only as many as there are things to compare, and nobody may miss that one of them was not.
+    out.warnings = warnings
+    (out, apart)
+}
+
+priv fn side_of(source: str, analysis: ir.Analysis) -> ir.DiffSide {
+    let artifact = bounded_artifact(analysis.artifact)
+    match artifact {
+        .Some(a) => ir.DiffSide {
+            source: source.clone(),
+            bundle_id: a.bundle_id.clone(),
+            version: a.version.clone(),
+            build: a.build.clone(),
+            install_bytes: .Some(a.install_bytes),
+            download_bytes: a.download_bytes,
+        },
+        .None => ir.DiffSide { source: source.clone(), bundle_id: .None, version: .None, build: .None, install_bytes: .None, download_bytes: .None },
+    }
+}
+
+priv fn left_out(what: str, why: str) -> ir.Warning { warning(ir.W_DIFF_CAPABILITY_MISMATCH, "$what not compared: $why") }
+
+/// The side that lacks something, when exactly one of them does and `base` says whether it is
+/// there on that side.
+priv fn lacks(base: bool) -> str { if base { "HEAD" } else { "BASE" } }
+
+/// The change of `download_bytes`, when both sides measured it the same way.
+priv fn compare_packed(b: ir.Analysis, h: ir.Analysis, mut warnings: Vec<ir.Warning>) -> Option<i64> {
+    let .Some(x) = b.artifact else { return .None }
+    let .Some(y) = h.artifact else { return .None }
+    if x.download_bytes is .Some(was) {
+        if y.download_bytes is .Some(now) {
+            if x.download_bytes_estimated == y.download_bytes_estimated { return .Some(ir.signed_delta(was, now)) }
+            warnings.push(left_out("download_bytes", "it is an estimate in ${if x.download_bytes_estimated { "BASE" } else { "HEAD" }}, and measured in the other"))
+            return .None
+        }
+    }
+    if x.download_bytes.is_some() != y.download_bytes.is_some() { warnings.push(left_out("download_bytes", "${lacks(x.download_bytes.is_some())} was not compressed")) }
+    .None
+}
+
+priv fn category_parts(a: ir.Analysis) -> Vec<Part> {
+    [Part { name: ir.wire_name(c.category), bytes: c.install_bytes } for c in breakdown(a)]
+}
+
+priv fn file_parts(a: ir.Analysis) -> Vec<Part> { [Part { name: f.path.clone(), bytes: f.install_bytes } for f in a.files] }
+
+/// A thing on both sides, or on one.
+priv struct Pair {
+    name: str,
+    place: Option<str>,
+    base: Option<u64> = Option<u64>.None,
+    head: Option<u64> = Option<u64>.None,
+}
+
+priv fn Pair.distance(p: Pair) -> u64 {
+    let was = p.base ?? 0
+    let now = p.head ?? 0
+    if now > was { now - was } else { was - now }
+}
+
+/// What differs in size between `base` and `head`, or is in one of them only: the largest
+/// differences first, and `rows` of them at most.
+priv fn changes(base: [Part], head: [Part], rows: u64) -> ir.Changes {
+    let pairs: Vec<Pair> = []
+    let known: Map<str, u64> = Map.new()
+    for p in base {
+        known.insert("${p.place ?? ""}\n${p.name}", pairs.len())
+        pairs.push(Pair { name: p.name.clone(), place: p.place.clone(), base: .Some(p.bytes) })
+    }
+    for p in head {
+        match known.lookup_str("${p.place ?? ""}\n${p.name}") {
+            .Some(at) => pairs[at].head = .Some(p.bytes),
+            .None => pairs.push(Pair { name: p.name.clone(), place: p.place.clone(), head: .Some(p.bytes) }),
+        }
+    }
+    let differing = [i for i in 0..pairs.len() if pairs[i].base != pairs[i].head]
+    let changed = differing.len()
+    let shown = pick(move differing, 0, rows) { x, y =>
+        pairs[y].distance().cmp(pairs[x].distance()).then(pairs[x].name.cmp(pairs[y].name)).then((pairs[x].place ?? "").cmp(pairs[y].place ?? ""))
+    }
+    ir.Changes { changed, rows: [row_of(pairs[i]) for i in shown] }
+}
+
+priv fn row_of(p: Pair) -> ir.DeltaRow {
+    ir.DeltaRow {
+        name: p.name.clone(),
+        bundle_path: p.place.clone(),
+        change: if p.base.is_none() { .Added } else if p.head.is_none() { .Removed } else { .Changed },
+        base_install_bytes: p.base ?? 0,
+        head_install_bytes: p.head ?? 0,
+        install_delta: ir.signed_delta(p.base ?? 0, p.head ?? 0),
+    }
+}
+
+/// The files that parts are inside of, each once.
+priv fn places(parts: [Part]) -> Vec<str> { tidy([p.place.clone() ?? "" for p in parts]) }
+
+/// Files of both apps that only one side knows the inside of, such as a framework with a LinkMap
+/// on one side.
+priv fn one_sided(base: [Part], head: [Part], b: ir.Analysis, h: ir.Analysis) -> Vec<str> {
+    let was = places(base)
+    let now = places(head)
+    let out = [p.clone() for p in was if !now.contains(p) && h.files.view_of().any({ f => f.path == p })]
+    for p in now { if !was.contains(p) && b.files.view_of().any({ f => f.path == p }) { out.push(p.clone()) } }
+    out
+}
+
+priv fn is_inside(p: Part, files: [str]) -> bool {
+    if p.place is .Some(place) { files.any { f => f == place } } else { false }
+}
+
+/// Compares what is inside of the files both sides looked into, and says which it left out.
+priv fn compare_insides(what: str, base: [Part], head: [Part], blind: [str], page: Page, mut warnings: Vec<ir.Warning>) -> Option<ir.Changes> {
+    if blind.len() > 0 { warnings.push(left_out("$what of ${count_of(blind.len(), "file")}", "only one side looked into ${std.text.join(blind.to_vec(), ", ")}")) }
+    if !page.parts { return .None }
+    .Some(changes([p.clone() for p in base if !is_inside(p, blind)], [p.clone() for p in head if !is_inside(p, blind)], page.rows))
+}
+
+/// Compares the modules. Answers whether both sides divide the same binaries, or neither does.
+priv fn compare_modules(b: ir.Analysis, h: ir.Analysis, page: Page, mut out: ir.DiffReport, mut warnings: Vec<ir.Warning>) -> bool {
+    let base = [Part { name: m.name.clone(), place: .Some(m.binary.clone()), bytes: m.install_bytes } for m in b.modules]
+    let head = [Part { name: m.name.clone(), place: .Some(m.binary.clone()), bytes: m.install_bytes } for m in h.modules]
+    if base.len() == 0 && head.len() == 0 { return true }
+    if base.len() == 0 || head.len() == 0 {
+        warnings.push(left_out("modules", "${lacks(base.len() > 0)} has no LinkMap that matches it"))
+        return false
+    }
+    let blind = one_sided(base, head, b, h)
+    out.modules = compare_insides("modules", base, head, blind, page, mut warnings)
+    blind.len() == 0
+}
+
+/// Whether the catalogs of `a` were read. An app without any has nothing to read.
+priv fn has_assets(a: ir.Analysis) -> bool { a.artifact.is_some() && a.capabilities.assets_car is .Ok | .Partial | .NotApplicable }
+
+/// Compares the assets. Answers the catalogs that only one side read, or `.None` when the two
+/// cannot be compared at all.
+priv fn compare_assets(b: ir.Analysis, h: ir.Analysis, page: Page, mut out: ir.DiffReport, mut warnings: Vec<ir.Warning>) -> Option<Vec<str>> {
+    if b.artifact.is_none() || h.artifact.is_none() { return .None }
+    if !has_assets(b) || !has_assets(h) {
+        let who = if has_assets(b) == has_assets(h) { "either side" } else { lacks(has_assets(b)) }
+        warnings.push(left_out("assets", "the asset catalogs of $who could not be read"))
+        return .None
+    }
+    let (base, head) = asset_parts(b, h)
+    let blind = one_sided(base, head, b, h)
+    out.assets = compare_insides("assets", base, head, blind, page, mut warnings)
+    .Some(blind)
+}
+
+/// Compares what each owner has. LinkMaps, catalogs and sources all move bytes between owners, so
+/// both sides need the same of them: `alike` says so for the first two.
+priv fn compare_owners(b: ir.Analysis, h: ir.Analysis, alike: bool, rows: u64, mut out: ir.DiffReport, mut warnings: Vec<ir.Warning>) {
+    let was = b.capabilities.ownership != .NotProvided
+    let now = h.capabilities.ownership != .NotProvided
+    if (!was && !now) || b.artifact.is_none() || h.artifact.is_none() { return }
+    if was != now {
+        warnings.push(left_out("owners", "${lacks(was)} has no ownership data"))
+        return
+    }
+    if !alike || b.mode != h.mode {
+        warnings.push(left_out("owners", "they depend on the LinkMaps, the asset catalogs and the project, and these differ between the sides or could not be read"))
+        return
+    }
+    out.owners = .Some(changes([Part { name: o.owner.clone(), bytes: o.install_bytes } for o in b.owners], owner_parts(b, h), rows))
+}
+
+/// What copies of a file `a` has that `other` does not, largest waste first, out of the groups of
+/// files of at least `least` bytes.
+priv fn copies_beyond(a: ir.Analysis, other: ir.Analysis, least: u64) -> Vec<ir.DuplicateChange> {
+    let groups = [g.clone() for g in other.duplicates if g.unit_install_bytes >= least]
+    let by_path: Map<str, u64> = Map.new()
+    let by_content: Map<str, u64> = Map.new()
+    for i in 0..groups.len() {
+        by_content.insert(groups[i].blake3_hex.clone(), i)
+        for path in groups[i].paths { by_path.insert(path.clone(), i) }
+    }
+    let out: Vec<ir.DuplicateChange> = []
+    for g in a.duplicates {
+        if g.unit_install_bytes < least || g.paths.len() < 2 { continue }
+        // The files keep their places while the content changes, or the content while they move.
+        let met: Map<u64, u64> = Map.new()
+        for path in g.paths {
+            if by_path.lookup_str(path) is .Some(i) { let _ = met.put(i, (met.lookup(i) ?? 0) + 1) }
+        }
+        let in_place: u64 = 0
+        for n in met.values_view() { in_place += n - 1 }
+        let moved = if by_content.lookup_str(g.blake3_hex) is .Some(i) { std.u64.saturating_sub(groups[i].paths.len(), 1) } else { 0 }
+        let copies = std.u64.saturating_sub(g.paths.len() - 1, std.num.max(in_place, moved))
+        if copies == 0 { continue }
+        out.push(ir.DuplicateChange {
+            paths: g.paths.clone(),
+            paths_total: g.paths.len(),
+            copies,
+            unit_install_bytes: g.unit_install_bytes,
+            waste_install_bytes: std.u64.saturating_mul(copies, g.unit_install_bytes),
+        })
+    }
+    out.sort_by { x, y => y.waste_install_bytes.cmp(x.waste_install_bytes).then(std.slice.cmp(x.paths, y.paths)) }
+    out
+}
+
+priv fn total_waste(all: [ir.DuplicateChange]) -> u64 {
+    let total: u64 = 0
+    for d in all { total = std.u64.saturating_add(total, d.waste_install_bytes) }
+    total
+}
+
+/// The first `page` of `all`.
+priv fn shown_duplicates(all: [ir.DuplicateChange], page: Page) -> Vec<ir.DuplicateChange> {
+    [ir.DuplicateChange { paths: first(d.paths, page.paths), ..d.clone() } for d in all[0..std.num.min(page.rows, all.len())]]
+}
+
+priv fn compare_duplicates(b: ir.Analysis, h: ir.Analysis, page: Page, mut out: ir.DiffReport) {
+    // A side that looked only at larger files says nothing about smaller ones.
+    let least = std.num.max(b.min_dup_bytes, h.min_dup_bytes)
+    let new = copies_beyond(h, b, least)
+    let resolved = copies_beyond(b, h, least)
+    out.new_duplicates = shown_duplicates(new, page)
+    out.new_duplicates_total = new.len()
+    out.new_duplicate_bytes = total_waste(new)
+    out.resolved_duplicates = shown_duplicates(resolved, page)
+    out.resolved_duplicates_total = resolved.len()
+    out.resolved_duplicate_bytes = total_waste(resolved)
+}
+
+/// What the findings of a rule are drawn from.
+@derive(Eq, Copy)
+priv enum Evidence { App, Catalogs, Sources }
+
+priv fn evidence_of(rule: ir.Rule) -> Evidence {
+    match rule {
+        .DuplicateBundleFiles | .StraySimulatorSlice | .ExcessiveLinkeditRatio | .SwiftReflectionBloat => .App,
+        .UncompressedCarRenditions | .DuplicateCarRenditions => .Catalogs,
+        _ => .Sources,
+    }
+}
+
+/// Findings of duplicates that are all too small for the other side to have looked at.
+priv fn below_notice(a: ir.Analysis, least: u64) -> Vec<str> {
+    let noticed = [ir.finding_id(.DuplicateBundleFiles, duplicate_subject(g.paths)) for g in a.duplicates if g.unit_install_bytes >= least]
+    let small = [ir.finding_id(.DuplicateBundleFiles, duplicate_subject(g.paths)) for g in a.duplicates if g.unit_install_bytes < least]
+    [id.clone() for id in small if !noticed.contains(id)]
+}
+
+/// The folders that the scan of `a` read along with the project, and that of `b` did not.
+priv fn beside_only(a: ir.Analysis, b: ir.Analysis) -> Vec<str> {
+    let .Some(x) = a.project else { return [] }
+    let .Some(y) = b.project else { return [] }
+    // Of a folder from which targets take files, a scan names no more than has all of them.
+    [p.clone() for p in x.also_scanned if !y.also_scanned.view_of().any({ o => parsers.tree.is_in(p, o) || parsers.tree.is_in(o, p) })]
+}
+
+/// Notes that findings in `folders` are left out, because the scan of `side` did not see them.
+priv fn miss(folders: [str], side: str, mut warnings: Vec<ir.Warning>) {
+    if folders.len() == 0 { return }
+    let more = if folders.len() > 1 { " and ${count_of(folders.len() - 1, "more folder")}" } else { "" }
+    warnings.push(left_out("findings in ${folders[0]}$more", "the scan of $side did not read ${if more.is_empty() { "it" } else { "them" }}"))
+}
+
+/// The side whose findings about sources are for every app of the project, when those of the other are for the
+/// opened one alone. A snapshot from before that revision is such a side.
+priv fn broader(b: ir.Analysis, h: ir.Analysis) -> Option<str> {
+    let .Some(x) = b.project else { return .None }
+    let .Some(y) = h.project else { return .None }
+    let narrow = x.other_apps_total > 0
+    if narrow == (y.other_apps_total > 0) { .None } else { .Some(lacks(narrow)) }
+}
+
+/// Compares the findings by id, and by their places where a rule has several, for the rules whose
+/// evidence both sides have. `read` is what [[compare_assets]] answered.
+priv fn compare_findings(b: ir.Analysis, h: ir.Analysis, read: Option<Vec<str>>, page: Page, mut out: ir.DiffReport, mut warnings: Vec<ir.Warning>) -> Apart {
+    let apps = b.artifact.is_some() && h.artifact.is_some()
+    // An app beside the sources overrules some of what they say, and sources add to what a
+    // catalog says. So both count only when the two runs had the same inputs.
+    let same = b.mode == h.mode
+    if b.project.is_some() != h.project.is_some() {
+        warnings.push(left_out("findings about sources and assets", "${lacks(b.project.is_some())} has no project"))
+    } else if !same {
+        warnings.push(left_out("findings about sources", "${lacks(b.artifact.is_some())} is a project alone"))
+    }
+    let alike = !same || broader(b, h).is_none()
+    if !alike { warnings.push(left_out("findings about sources", "${broader(b, h) ?? ""} has those of all apps in the project")) }
+    let least = std.num.max(b.min_dup_bytes, h.min_dup_bytes)
+    let small = below_notice(b, least)
+    small.append_move(below_notice(h, least))
+    let unseen = beside_only(b, h)
+    miss(unseen, "HEAD", mut warnings)
+    let new = beside_only(h, b)
+    miss(new, "BASE", mut warnings)
+    unseen.append_move(new)
+    let was = [f.clone() for f in b.findings if counts(f, apps, same, alike, read, small) && is_seen(f, unseen)]
+    let now = [f.clone() for f in h.findings if counts(f, apps, same, alike, read, small) && is_seen(f, unseen)]
+    let apart = findings_apart(was, b, now, h)
+    out.new_findings_total = apart.new.len()
+    out.resolved_findings_total = apart.resolved.len()
+    if page.parts {
+        out.new_findings = [finding_row(f, page.paths, .None) for f in apart.new.view_of()[0..std.num.min(page.rows, apart.new.len())]]
+        out.resolved_findings = [finding_row(f, page.paths, .None) for f in apart.resolved.view_of()[0..std.num.min(page.rows, apart.resolved.len())]]
+    }
+    apart
+}
+
+/// Whether both sides could have made the finding `f` when only one of them read the folders `unseen`. What
+/// the app shows itself, both know, and one of them also where it is from.
+priv fn is_seen(f: ir.Finding, unseen: [str]) -> bool { evidence_of(f.rule) != .Sources || !f.source_paths.view_of().any({ s => unseen.any({ u => parsers.tree.is_in(s, u) }) }) }
+
+/// What one side had to find problems in and the other did not, if there is such a thing.
+priv fn unlike(b: ir.Analysis, h: ir.Analysis) -> Option<str> {
+    if b.artifact.is_some() != h.artifact.is_some() { return .Some("${lacks(b.artifact.is_some())} is a project alone") }
+    if b.project.is_some() != h.project.is_some() { return .Some("${lacks(b.project.is_some())} has no project") }
+    if b.artifact.is_some() && has_assets(b) != has_assets(h) { return .Some("the asset catalogs of ${lacks(has_assets(b))} could not be read") }
+    if broader(b, h) is .Some(side) { .Some("$side has the findings of all apps in the project") } else { .None }
+}
+
+/// Checks that none of `new` is of the confidence `level` or a higher one.
+priv fn hold_findings(level: ir.Confidence, new: [ir.Finding], unlike: Option<str>, mut d: ir.DiffReport) -> () fails { Unmeasured } {
+    if unlike is .Some(why) { fail Unmeasured { reason: "--fail-on-new-findings needs two sides that looked into the same things: $why" } }
+    let actual: u64 = 0
+    for f in new {
+        let counts = match level { .High => f.confidence == .High, .Medium => f.confidence != .Low, .Low => true }
+        if counts { actual += 1 }
+    }
+    let what = match level { .High => " of high confidence", .Medium => " of medium or high confidence", .Low => "" }
+    check(mut d, "--fail-on-new-findings", 0, ir.signed_delta(0, actual), actual == 0, "${count_of(actual, "new finding")}$what, and the build allows none")
+}
+
+/// Whether both sides could have made the finding `f`. `same` says that they had the same inputs, and `alike` that
+/// both scans were about the same of the apps in the project.
+priv fn counts(f: ir.Finding, apps: bool, same: bool, alike: bool, read: Option<Vec<str>>, small: [str]) -> bool {
+    match evidence_of(f.rule) {
+        .App => apps && !small.any({ id => id == f.id }),
+        .Catalogs => if read is .Some(blind) { same && !f.bundle_paths.view_of().any({ p => blind.contains(p) }) } else { false },
+        .Sources => same && alike,
+    }
+}
+
+/// The findings of `a` whose ids `b` does not have, in the order of their rank.
+priv fn only_in(a: [ir.Finding], b: [ir.Finding]) -> Vec<ir.Finding> {
+    let ids: Set<str> = Set.new()
+    for f in b { let _ = ids.insert(f.id.clone()) }
+    [f.clone() for f in a if !ids.contains(f.id)]
+}
+
+/// Checks `d` against the budgets, and notes each of them and those it breaks.
+priv fn hold(budgets: Budgets, mut d: ir.DiffReport) -> () fails { Unmeasured } {
+    if budgets.install_delta is .Some(limit) {
+        let actual = d.install_delta ?? (fail unmeasured("--budget-install-delta", "an app on both sides"))
+        check(mut d, "--budget-install-delta", limit, actual, actual <= limit, "install_bytes changed by $actual, and the budget is $limit at most")
+    }
+    if budgets.download_delta is .Some(limit) {
+        let actual = d.download_delta ?? (fail unmeasured("--budget-download-delta", "download_bytes on both sides, measured the same way: from an .ipa, or with --estimate-deflate"))
+        check(mut d, "--budget-download-delta", limit, actual, actual <= limit, "download_bytes changed by $actual, and the budget is $limit at most")
+    }
+    if budgets.total_install is .Some(limit) {
+        let actual = d.head.install_bytes ?? (fail unmeasured("--budget-total-install", "an app in HEAD"))
+        check(mut d, "--budget-total-install", ir.signed_delta(0, limit), ir.signed_delta(0, actual), actual <= limit, "install_bytes is $actual, and the budget is $limit at most")
+    }
+    if budgets.new_duplicate_bytes is .Some(limit) {
+        if d.install_delta.is_none() { fail unmeasured("--fail-on-new-duplicate-bytes", "an app on both sides") }
+        let actual = d.new_duplicate_bytes
+        // With a limit of 0, any new duplicate is one too many, and none is not.
+        let kept = d.new_duplicates_total == 0 || actual < limit
+        check(mut d, "--fail-on-new-duplicate-bytes", ir.signed_delta(0, limit), ir.signed_delta(0, actual), kept, "new duplicates waste $actual bytes, and the build fails from $limit on")
+    }
+}
+
+priv fn check(mut d: ir.DiffReport, budget: str, limit: i64, actual: i64, kept: bool, message: str) {
+    d.budgets.push(ir.Budget { budget: budget.clone(), limit, actual, kept })
+    if !kept { d.budget_violations.push(ir.BudgetViolation { budget: budget.clone(), limit, actual, message: message.clone() }) }
+}
+
+priv fn unmeasured(flag: str, needs_what: str) -> Unmeasured { Unmeasured { reason: "$flag needs $needs_what" } }

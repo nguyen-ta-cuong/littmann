@@ -1,0 +1,235 @@
+/// What a name in a lookup stands for: a constant, or something that nobody knows here. No variable is followed. What one holds
+/// is said by the whole program: a setter, a subclass, another branch of an `#if`, whoever has a reference to it. A guess from a part
+/// of it would take something in use for dead, and in 45 public projects it would make one more entry in two hundred certain.
+namespace parsers.lookups
+
+priv const NONE: u64 = std.u64.MAX
+
+/// How far a statement is read to see what a name does in it, in tokens. In one that goes on behind that, nobody knows.
+priv const MAX_STATEMENT: u64 = 200
+
+/// What is read of a file only once, however much it looks up.
+pub struct Known {
+    priv o: parsers.outline.Outline = parsers.outline.Outline {},
+    /// The parts that are no types and lie in no other one like that, in the order in which they begin.
+    priv outermost: Vec<u64> = [],
+    /// Where a function declares a type of its own.
+    priv local_types: Vec<u64> = [],
+    /// Names that look like those of constants, `LGCellName` and `kCellName`, and are something else in this file as well: a variable, an
+    /// argument, what a loop goes through. Behind that the names that Xcode gives the arguments of an initializer, when they get another value.
+    priv changed: Set<str> = Set.new(),
+    priv is_read: bool = false,
+}
+
+/// For a file that has no declarations to read.
+pub fn Known.none() -> Known { Known {} }
+
+/// Reads the file `src`.
+pub fn know(src: [u8], language: parsers.lexer.Language) -> Known {
+    let o = parsers.outline.read(src, language)
+    let outermost: Vec<u64> = []
+    let ends: u64 = 0
+    for i in 0..o.parts.len() {
+        if is_type_kind(o.parts[i].kind) || o.parts[i].to <= o.parts[i].from || o.parts[i].from < ends { continue }
+        outermost.push(i)
+        ends = o.parts[i].to
+    }
+    // `void fill(NSString *&name)`: whatever is given to one of these can be another one behind that.
+    let has_references: bool = language == .C && o.parts.view_of().any({ p => {
+        let head = if p.body > 0 { p.body } else { p.to }
+        p.kind is .Method | .CFunction | .Prototype && std.bytes.find(src, p.from, head, "&") < head
+    } })
+    let t = tokens_of(src, language)
+    let changed: Set<str> = Set.new()
+    let local_types: Vec<u64> = []
+    for i in 0..t.all.len() {
+        if t.all[i].kind != .Word { continue }
+        let word = src[t.all[i].from..t.all[i].to]
+        if language == .Swift && (word.eq(b"class") || word.eq(b"struct") || word.eq(b"enum") || word.eq(b"actor")) && t.kind_at(i + 1) == .Word && t.mark_before(i) != '.' { local_types.push(t.all[i].from) }
+        let is_one: bool = if word.eq(b"nibNameOrNil") || word.eq(b"nibBundleOrNil") { gets_value(src, t, i) } else if !is_constant(word) { false } else if language == .Swift { is_changed_in_swift(src, t, i) } else { is_changed_in_c(src, t, i, has_references) }
+        if is_one { let _ = changed.insert(std.text.from_utf8_lossy(word)) }
+    }
+    Known { o, outermost, local_types, changed, is_read: true }
+}
+
+/// The tokens of a file.
+priv struct Tokens {
+    all: Vec<parsers.lexer.Token> = [],
+    /// By token, what opens the bracket that it is in, and of one that closes a bracket, what opens that. [[NONE]] for nothing.
+    within: Vec<u64> = [],
+    opens: Vec<u64> = [],
+}
+
+priv fn tokens_of(src: [u8], language: parsers.lexer.Language) -> Tokens {
+    let out = Tokens {}
+    let l = parsers.lexer.lexer(src, 0, language)
+    let open: Vec<u64> = []
+    loop {
+        let t = l.next()
+        if t.kind == .End { return out }
+        let from = NONE
+        if is_close(t.mark) && open.len() > 0 {
+            from = open[open.len() - 1]
+            open.truncate(open.len() - 1)
+        }
+        out.within.push(if open.is_empty() { NONE } else { open[open.len() - 1] })
+        out.opens.push(from)
+        if is_open(t.mark) { open.push(out.all.len()) }
+        out.all.push(t)
+    }
+}
+
+priv fn Tokens.mark_at(t: Tokens, i: u64) -> u8 { if i < t.all.len() { t.all[i].mark } else { 0 } }
+priv fn Tokens.mark_before(t: Tokens, i: u64) -> u8 { if i > 0 { t.all[i - 1].mark } else { 0 } }
+priv fn Tokens.kind_at(t: Tokens, i: u64) -> parsers.lexer.Kind { if i < t.all.len() { t.all[i].kind } else { .End } }
+priv fn Tokens.says(t: Tokens, src: [u8], i: u64, word: str) -> bool { i < t.all.len() && is_word(src, t.all[i], word) }
+
+/// Whether the token `i` stands right in a block, and in no other bracket.
+priv fn Tokens.is_in_block(t: Tokens, i: u64) -> bool { t.within[i] == NONE || t.all[t.within[i]].mark == '{' }
+
+/// Whether a statement begins with the token `i`.
+priv fn Tokens.begins(t: Tokens, i: u64) -> bool { t.all[i].fresh && t.is_in_block(i) && t.mark_before(i) != ',' }
+
+/// Whether the token behind `i` gives it a value: `name = other`, and not `name == other`.
+priv fn Tokens.is_set(t: Tokens, i: u64) -> bool { t.mark_at(i + 1) == '=' && t.mark_at(i + 2) != '=' }
+
+/// Whether the name in the token `i` gets a value there, or somebody who can give it one.
+priv fn gets_value(src: [u8], t: Tokens, i: u64) -> bool { t.is_set(i) || t.mark_before(i) == '&' || t.says(src, i + 1, "in") || i > 0 && (t.says(src, i - 1, "let") || t.says(src, i - 1, "var")) }
+
+/// Whether the constant that is the token `i` stands for one text, right behind it: `let name = "Row"`, `const kName = @"Row"`.
+priv fn is_fixed_there(src: [u8], t: Tokens, i: u64, language: parsers.lexer.Language) -> bool {
+    let k = i + 1
+    if language == .Swift && t.mark_at(k) == ':' {
+        if !t.says(src, k + 1, "String") { return false }
+        k += 2
+    }
+    if !t.is_set(k - 1) { return false }
+    k += 1
+    if language == .C && t.mark_at(k) == '@' { k += 1 }
+    if t.kind_at(k) != .Text { return false }
+    let text = t.all[k]
+    // `"LG\u0053hop"`: nobody finds the name in that.
+    if text.computed || text.block || std.bytes.find(src, text.from, text.to, "\\") < text.to { return false }
+    // Nothing is added to it.
+    if k + 1 >= t.all.len() { return true }
+    let next = t.all[k + 1]
+    next.mark is ',' | ';' | '}' || language == .Swift && next.fresh && (next.mark is '@' | '#' || next.kind == .Word && !(t.says(src, k + 1, "as") || t.says(src, k + 1, "is")))
+}
+
+/// Words of Swift behind which something gets a name.
+priv const NAMING: [str; 23] = ["let", "var", "case", "for", "catch", "func", "init", "subscript", "set", "willSet", "didSet", "class", "struct", "enum", "actor", "protocol", "extension", "typealias", "associatedtype", "macro", "import", "inout", "operator"]
+
+/// Whether the name in the token `i` of Swift is more there than a constant that somebody reads: it is declared as anything but a fixed text, or
+/// gets a value. When that is hard to tell, it is.
+priv fn is_changed_in_swift(src: [u8], t: Tokens, i: u64) -> bool {
+    // `Row.Name` is one of something else.
+    if t.mark_before(i) == '.' { return false }
+    if i > 0 && t.says(src, i - 1, "let") { return !is_fixed_there(src, t, i, .Swift) }
+    if gets_value(src, t, i) { return true }
+    // An argument, a label or a type. `a ? Name : b` has none of these.
+    if t.mark_at(i + 1) == ':' && t.mark_before(i) != '?' { return true }
+    // `{ i, Name in`, `{ (i, Name) -> Bool in`
+    for k in i + 1..std.num.min(i + MAX_STATEMENT, t.all.len()) {
+        if t.all[k].mark is '{' | '}' | ';' || t.begins(k) { break }
+        if t.says(src, k, "in") { return true }
+    }
+    // What stands in front of it, up to where the statement begins.
+    let k = i
+    while !t.begins(k) {
+        if k == 0 { return false }
+        if i - k >= MAX_STATEMENT { return true }
+        k -= 1
+        if t.all[k].mark is '{' | '}' | ';' | '=' || t.says(src, k, "in") || t.says(src, k, "return") { return false }
+        if t.mark_before(k) != '.' && NAMING[..].any({ w => t.says(src, k, w) }) { return true }
+    }
+    false
+}
+
+/// Words of C in front of a name that is only read.
+priv const READING_IN_C: [str; 14] = ["return", "case", "else", "in", "do", "define", "undef", "ifdef", "ifndef", "defined", "if", "elif", "sizeof", "throw"]
+
+/// The same for C. `has_references` says that something in the file changes what it is given.
+priv fn is_changed_in_c(src: [u8], t: Tokens, i: u64, has_references: bool) -> bool {
+    let before = t.mark_before(i)
+    // `row.Name` and `row->Name` are ones of something else.
+    if before == '.' || before == '>' && i > 1 && t.all[i - 2].mark == '-' { return false }
+    // `extern NSString *const kName;`, and the same with a text behind it. In brackets, it is an argument.
+    if i > 0 && t.says(src, i - 1, "const") { return !(t.is_in_block(i) && (t.mark_at(i + 1) is ';' | ',' || is_fixed_there(src, t, i, .C))) }
+    if gets_value(src, t, i) || before is '*' | '^' | '>' || t.mark_at(i + 1) == '[' { return true }
+    // `id Name`
+    if i > 0 && t.all[i - 1].kind == .Word && !READING_IN_C[..].any({ w => t.says(src, i - 1, w) }) { return true }
+    // `- (void)show:(NSString *)Name`. A cast in an argument looks the same.
+    if before == ')' {
+        let k = t.opens[i - 1]
+        if k == NONE || k == 0 || t.all[k - 1].mark is ':' | '+' | '-' | ')' { return true }
+    }
+    // `id first, Name;`
+    if before == ',' && t.is_in_block(i) { return true }
+    has_references && before is '(' | ',' | ':'
+}
+
+priv fn is_type_kind(k: parsers.outline.Kind) -> bool { k is .Class | .Struct | .Enum | .Actor | .Protocol | .Alias | .Extension | .Interface | .Implementation | .Category | .ObjcProtocol }
+
+/// What the file `src` with the outline `o` says about those of `names` that it declares: whether each is a fixed text, wherever it is
+/// declared. One that is only announced says nothing.
+pub fn fixed_names(src: [u8], o: parsers.outline.Outline, language: parsers.lexer.Language, names: Set<str>) -> Vec<(str, bool)> {
+    let out: Map<str, bool> = Map.new()
+    for p in o.parts {
+        if is_type_kind(p.kind) { continue }
+        // `let first = "a", Name = other`: only the first one is a part.
+        if language == .Swift && !(p.kind is .Function | .Method) && std.bytes.find(src, p.from, p.to, ",") < p.to {
+            for name in names.items_view() {
+                if std.bytes.find(src, p.from, p.to, name) >= p.to { continue }
+                let t = tokens_of(src[p.from..p.to], language)
+                for i in 1..t.all.len() { if t.says(src[p.from..p.to], i, name) && t.mark_before(i) == ',' && t.within[i] == NONE && t.mark_at(i + 1) is '=' | ':' | ',' { out.insert(name.clone(), false) } }
+            }
+        }
+        let mine = [d.clone() for d in p.declares if names.contains(d)]
+        if names.contains(p.name) && !mine.contains(p.name) { mine.push(p.name.clone()) }
+        if mine.is_empty() { continue }
+        let code = src[p.from..p.to]
+        let t = tokens_of(code, language)
+        for name in mine {
+            let (is_text, is_told): (bool, bool) = (false, false)
+            for i in 1..std.num.max(t.all.len(), 1) {
+                if !t.says(code, i, name) { continue }
+                is_told = language == .C && t.says(code, i - 1, "const") && t.mark_at(i + 1) is ';' | ',' | 0
+                is_text = t.says(code, i - 1, if language == .Swift { "let" } else { "const" }) && is_fixed_there(code, t, i, language)
+                break
+            }
+            if !is_told { out.insert(name.clone(), is_text && (out.get_cloned(name) ?? true)) }
+        }
+    }
+    out.entries()
+}
+
+/// The parts around the place `at` that are no types, from the inside to the outside: functions, and properties with code.
+priv fn functions_around(known: Known, at: u64, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let parts = known.o.parts.view_of()
+    // The outermost one, and whatever is in that.
+    let k = known.outermost.view_of().partition_point { i => parts[i].from <= at }
+    if k == 0 { return out }
+    let first = known.outermost[k - 1]
+    let i = if k < known.outermost.len() { known.outermost[k] } else { parts.len() }
+    while i > first {
+        i -= 1
+        if parts[i].from <= at && to <= parts[i].to && !is_type_kind(parts[i].kind) { out.push(i) }
+    }
+    out
+}
+
+/// Whether a function around the place `at` declares a type of its own in front of it. Then nobody here knows what `self` is.
+priv fn is_near_local_type(known: Known, at: u64) -> bool {
+    let all = functions_around(known, at, at + 1)
+    if all.is_empty() { return false }
+    let from = known.o.parts[all[all.len() - 1]].from
+    let k = known.local_types.view_of().partition_point { p => p < from }
+    k < known.local_types.len() && known.local_types[k] < at
+}
+
+/// Whether the code at `at` is in a method of a type itself, where `self` is that type.
+priv fn is_in_shared(known: Known, at: u64) -> bool {
+    for i in functions_around(known, at, at + 1) { if known.o.parts[i].kind is .Function | .Method | .Property { return known.o.parts[i].traits.shared && !is_near_local_type(known, at) } }
+    false
+}

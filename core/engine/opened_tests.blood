@@ -1,0 +1,525 @@
+/// One app of a project that has several: what is said about it, and what is none of its business.
+namespace engine
+
+/// The app `name` with the id `com.acme.<name>`, whose code is in the folder `name`, beside what `more` says.
+priv fn an_app(name: str) -> harness.XcodeTarget { harness.XcodeTarget { name: name.clone(), folders: [(name.clone(), [])], settings: [("PRODUCT_BUNDLE_IDENTIFIER", "com.acme.$name")] } }
+
+/// The project of `targets` with `files`, beside an app called `file` with the id `id` that has the bundles `inside`.
+priv fn opened_with(move targets: Vec<harness.XcodeTarget>, move files: Vec<(str, Vec<u8>)>, file: str, id: str, inside: [str]) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    begin_each(targets, mut files)
+    files.push(("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets }.bytes()))
+    let app: Vec<(str, Vec<u8>)> = [("Info.plist", harness.xml_plist([("CFBundleIdentifier", id.clone())])), ("other.dat", b"1")]
+    for b in inside { app.push((if b.ends_with(".framework") { "$b/x" } else { b.clone() }, b"2")) }
+    let bytes = harness.ipa(file, app, harness.ZipStyle {})
+    provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+        analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "x.ipa" }), project: .Some("/work/all"), above: .Some(0) }, Options {})?
+    }
+}
+
+/// Gives each app among `targets` that has a folder of its own a source in which it begins. Without that, a part of it would be missing.
+priv fn begin_each(targets: [harness.XcodeTarget], mut files: Vec<(str, Vec<u8>)>) {
+    for t in targets { if t.kind == "application" { for f in t.folders { if f.0 == t.name && !files.view_of().any({ x => x.0 == "${f.0}/main.swift" }) { files.push(("${f.0}/main.swift", text("run()"))) } } } }
+}
+
+priv fn others_of(a: ir.Analysis) -> str { if a.project is .Some(p) { std.text.join(p.other_apps, " ") } else { "" } }
+
+/// What the warnings say about the project.
+priv fn noted(a: ir.Analysis) -> str { std.text.join([w.message.clone() for w in a.warnings if w.code.starts_with("W_PROJECT")], "; ") }
+
+/// What the findings about unused resources, and about those for other apps, say: which files, how sure that is,
+/// and what to do about it.
+priv fn advised(a: ir.Analysis) -> Vec<str> {
+    let out = ["${ir.wire_name(f.confidence)} ${std.text.join(tidy([base_name(s) for s in f.source_paths]), "+")}: ${f.remediation}" for f in a.findings if f.rule is .UnusedXcasset | .UnusedLooseResource | .OtherAppResource]
+    out.sort()
+    out
+}
+
+/// Two apps, and a framework that both embed. Each has a picture that only the other one's code names.
+priv fn harbor_and_ferry() -> (Vec<harness.XcodeTarget>, Vec<(str, Vec<u8>)>) {
+    let targets: Vec<harness.XcodeTarget> = [
+        harness.XcodeTarget { embeds: ["Kit"], ..an_app("Harbor") },
+        harness.XcodeTarget { embeds: ["Kit"], ..an_app("Ferry") },
+        harness.XcodeTarget { name: "Kit", kind: "framework", folders: [("Kit", [])] },
+    ]
+    let files: Vec<(str, Vec<u8>)> = [
+        ("Harbor/h.swift", text("Image(\"both\"); Image(\"of_ferry\"); Image(\"kit_harbor\")")), ("Ferry/f.swift", text("Image(\"both\"); Image(\"of_harbor\"); Image(\"kit_ferry\")")),
+        ("Kit/k.swift", text("Image(\"kit_own\")")),
+    ]
+    for (catalog, name) in [("Harbor/A.xcassets", "of_harbor"), ("Harbor/A.xcassets", "both"), ("Ferry/A.xcassets", "of_ferry"), ("Ferry/A.xcassets", "both"), ("Kit/K.xcassets", "kit_harbor"), ("Kit/K.xcassets", "kit_ferry"), ("Kit/K.xcassets", "kit_own"), ("Kit/K.xcassets", "kit_nobody")] {
+        files.append_move(harness.imageset(catalog, name, ["2x"], 1_000 + files.len(), files.len()))
+    }
+    (targets, files)
+}
+
+test "of several apps, only the opened one counts" {
+    provide { std.tasks.PoolTasks } {
+        let (targets, files) = harbor_and_ferry()
+        let a = opened_with(targets.clone(), files.clone(), "Harbor.app", "com.acme.Harbor", [])?
+        assert others_of(a) == "Ferry"
+        assert noted(a) == ""
+        // Its own picture is certain to go, though the code of the other app has the same name for something else. In
+        // what both have, one is for the other app, and that is no reason to delete it.
+        assert advised(a) == [
+            "high kit_nobody.imageset: Delete kit_nobody.imageset", "high of_harbor.imageset: Delete of_harbor.imageset",
+            "medium kit_ferry.imageset: Do not delete it: Ferry needs it. Move it to a catalog that is not part of this app",
+        ]
+        let shared = a.findings.filter({ f => f.rule == .OtherAppResource })[0].clone()
+        assert shared.summary.ends_with(" bytes) is in the app, and only Ferry refers to it")
+        let b = opened_with(targets.clone(), files.clone(), "Ferry.app", "com.acme.Ferry", [])?
+        assert others_of(b) == "Harbor" && [x.split(":")[0].clone() for x in advised(b)] == ["high kit_nobody.imageset", "high of_ferry.imageset", "medium kit_harbor.imageset"]
+        // Without an app, all of them count, as in every project alone.
+        files.push(("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets }.bytes()))
+        let all = provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } { analyze(Request { project: .Some("/work/all"), above: .Some(0) }, Options {})? }
+        assert others_of(all) == "" && advised(all) == ["high kit_nobody.imageset: Delete kit_nobody.imageset"]
+    }
+}
+
+/// The files of [[harbor_and_ferry]] with `more`, opened as Harbor.
+priv fn harbor_with(move more: Vec<(str, Vec<u8>)>) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    let (targets, files) = harbor_and_ferry()
+    files.append_move(more)
+    opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?
+}
+
+test "a project with several apps of which none is the opened one counts all of them, and says so" {
+    provide { std.tasks.PoolTasks } {
+        let (targets, files) = harbor_and_ferry()
+        let a = opened_with(targets, files, "Tram.app", "com.acme.Tram", [])?
+        assert noted(a) == "none of the 2 apps in the project is Tram (com.acme.Tram), so the findings are about all of them" && others_of(a) == ""
+        assert advised(a) == ["high kit_nobody.imageset: Delete kit_nobody.imageset"]
+        // One app needs no such words, whatever it is called.
+        let only = opened_with([an_app("Harbor")], harness.imageset("Harbor/A.xcassets", "old", ["2x"], 1_000, 1), "Tram.app", "com.acme.Tram", [])?
+        assert noted(only) == "" && advised(only) == ["high old.imageset: Delete old.imageset"]
+    }
+}
+
+test "what another app lacks makes only that uncertain which both have" {
+    provide { std.tasks.PoolTasks } {
+        let (own, shared) = ("of_harbor.imageset: Delete of_harbor.imageset", "kit_nobody.imageset: Delete kit_nobody.imageset")
+        let (theirs, careful) = ("medium kit_ferry.imageset: Do not delete it: Ferry needs it.", "only if the code that was not scanned does not name it")
+        let expected: Vec<Vec<str>> = [
+            ["high $shared", "high $own", "$theirs Move it to a catalog that is not part of this app"],
+            ["high $own", "$theirs Move it to a catalog that is not part of this app", "medium $shared $careful"],
+            ["$theirs Before you move it out of this app, check the code here that may ask for it", "medium $shared $careful", "medium $own $careful"],
+        ]
+        // A source, a folder and a package that are not here: of nobody, of the other app, and of both.
+        for lost in ["source", "folder", "package"] {
+            for who in 0..expected.len() {
+                let (targets, files) = harbor_and_ferry()
+                for t in mut targets {
+                    if t.name == "Kit" || who == 0 || (who == 1 && t.name == "Harbor") { continue }
+                    match lost { "source" => t.sources.push("More/gone.swift"), "folder" => t.folders.push(("More", [])), _ => t.packages.push(("Gone", "../Gone")) }
+                }
+                let a = opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?
+                assert "$lost $who ${noted(a).is_empty()}" == "$lost $who ${who < 2}"
+                assert "$lost $who ${std.text.join(advised(a), "; ")}" == "$lost $who ${std.text.join(expected[who], "; ")}"
+            }
+        }
+    }
+}
+
+test "code that the opened app may run keeps what it names" {
+    provide { std.tasks.PoolTasks } {
+        let own = "high of_harbor.imageset"
+        // In the shared framework, in a file that nobody lists, and in a test.
+        for at in ["Kit/more.swift", "Scripts/names.swift", "Harbor/more.swift"] {
+            let a = harbor_with([(at.clone(), text("Image(\"of_harbor\"); Image(\"kit_ferry\")"))])?
+            assert [x.split(":")[0].clone() for x in advised(a)] == ["high kit_nobody.imageset"]
+        }
+        // The same in the code of the other app says nothing about the first one, and is why the other one stays.
+        let b = harbor_with([("Ferry/more.swift", text("Image(\"of_harbor\"); Image(\"kit_nobody\")"))])?
+        assert [x.split(":")[0].clone() for x in advised(b)] == [own, "medium kit_ferry.imageset+kit_nobody.imageset"]
+        // The other app has its own picture of that name, and what it does not have it cannot mean.
+        let (targets, files) = harbor_and_ferry()
+        let harbor = harness.XcodeTarget { folders: [("Harbor", []), ("Both", [])], ..an_app("Harbor") }
+        let tram = harness.XcodeTarget { folders: [("Tram", []), ("Both", [])], ..an_app("Tram") }
+        files.append_move(harness.imageset("Both/B.xcassets", "shared", ["2x"], 700, 70))
+        files.push(("Ferry/more.swift", text("Image(\"shared\")")))
+        let c = opened_with([harbor.clone(), targets[1].clone(), targets[2].clone(), tram.clone()], files.clone(), "Harbor.app", "com.acme.Harbor", [])?
+        assert advised(c) == ["high of_harbor.imageset: Delete of_harbor.imageset", "high shared.imageset: Delete shared.imageset"] && others_of(c) == "Ferry Tram"
+        files.push(("Tram/t.swift", text("Image(\"shared\")")))
+        let d = opened_with([harbor, targets[1].clone(), targets[2].clone(), tram], files, "Harbor.app", "com.acme.Harbor", [])?
+        assert advised(d)[1] == "medium shared.imageset: Do not delete it: Tram needs it. Move it to a catalog that is not part of this app"
+    }
+}
+
+/// The names of what is unused, each with how sure that is: `high of_harbor, high a.json`.
+priv fn unused_names(a: ir.Analysis) -> str { std.text.join([x.split(":")[0].replace(".imageset", "") for x in advised(a)], ", ") }
+
+test "what another app has counts for that one alone, whatever kind of file it is" {
+    provide { std.tasks.PoolTasks } {
+        let (swift, json) = (text("Image(\"of_harbor\"); Image(\"kit_nobody\")"), text("[\"of_harbor\", \"kit_nobody\"]"))
+        for (path, data) in [("Ferry/names.json", json.clone()), ("Ferry/A.xcassets/list.dataset/list.json", json.clone()), (".made/names.swift", swift.clone())] {
+            let (targets, files) = harbor_and_ferry()
+            targets[1].sources.push(".made/names.swift")
+            files.push((path.clone(), data.clone()))
+            let theirs = opened_with(targets.clone(), files.clone(), "Harbor.app", "com.acme.Harbor", [])?
+            assert noted(theirs) == ""
+            assert "$path: ${unused_names(theirs)}" == "$path: high of_harbor, medium kit_ferry+kit_nobody"
+            assert advised(theirs)[1].ends_with(": Do not delete them: Ferry needs them. Move them to a catalog that is not part of this app")
+            // With the same file in the opened app too, it counts here.
+            targets[0].sources.push(".made/names.swift")
+            targets[0].resources.append_move(["Ferry/names.json", "Ferry/A.xcassets"])
+            assert !unused_names(opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?).contains("of_harbor")
+        }
+        // Of a file that a tool has as well, nobody knows what it is for.
+        let (targets, files) = harbor_and_ferry()
+        targets.push(harness.XcodeTarget { name: "tool", kind: "tool", sources: ["Ferry/f.swift"] })
+        assert unused_names(opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?) == "high kit_nobody"
+    }
+}
+
+test "tests count as they do in a project with one app" {
+    provide { std.tasks.PoolTasks } {
+        let (targets, files) = harbor_and_ferry()
+        // The tests of the other app have its code in them, and that makes it nobody else's.
+        targets.push(harness.XcodeTarget { name: "FerryTests", kind: "bundle.unit-test", sources: ["Ferry/f.swift", "Checks/c.swift"] })
+        files.push(("Checks/c.swift", text("Image(\"kit_nobody\")")))
+        let a = opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?
+        assert [x.split(":")[0].clone() for x in advised(a)] == ["high of_harbor.imageset", "medium kit_ferry.imageset"]
+    }
+}
+
+test "what the project does not say about its parts, the code and the app do" {
+    provide { std.tasks.PoolTasks } {
+        // Only the other app links the framework, as far as the project says, and it names a picture of the opened one.
+        let (targets, files) = harbor_and_ferry()
+        targets.push(harness.XcodeTarget { name: "Wheel", kind: "framework", folders: [("Wheel", [])] })
+        targets[1].embeds.push("Wheel")
+        files.push(("Wheel/w.swift", text("Image(\"of_harbor\")")))
+        let own = ["high kit_nobody.imageset", "high of_harbor.imageset", "medium kit_ferry.imageset"]
+        assert [x.split(":")[0].clone() for x in advised(opened_with(targets.clone(), files.clone(), "Harbor.app", "com.acme.Harbor", [])?)] == own
+        let inside = opened_with(targets.clone(), files.clone(), "Harbor.app", "com.acme.Harbor", ["Frameworks/Wheel.framework"])?
+        assert [x.split(":")[0].clone() for x in advised(inside)] == [own[0].clone(), own[2].clone()]
+        // An import says it as well, and one in the other app does not.
+        files.push(("Ferry/i.swift", text("import Wheel")))
+        assert advised(opened_with(targets.clone(), files.clone(), "Harbor.app", "com.acme.Harbor", [])?).len() == 3
+        files.push(("Kit/i.swift", text("import Wheel")))
+        assert [x.split(":")[0].clone() for x in advised(opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?)] == [own[0].clone(), own[2].clone()]
+    }
+}
+
+test "who needs something is said in a sentence, for one app or several" {
+    provide { std.tasks.PoolTasks } {
+        let long = "A driver app for everybody in the big city"
+        for (names, summary, remedy) in [
+            ("Tram", "Ferry and Tram refer to it", "Ferry and Tram need it."), ("Tram|Bus", "Bus and 2 more apps refer to it", "Bus and 2 more apps need it."), (long, "$long and 1 more app refer to it", "$long and 1 more app need it."),
+        ] {
+            let (targets, files) = harbor_and_ferry()
+            for name in names.split("|") {
+                targets.push(harness.XcodeTarget { embeds: ["Kit"], ..an_app(name) })
+                files.push(("$name/x.swift", text("Image(\"kit_ferry\")")))
+            }
+            // An app that only tests run in is none that anybody has to know of. What an app runs on is said when
+            // that is no phone, and not in its name.
+            targets.push(an_app("HarborTestHost"))
+            for (name, on) in [("Everywhere", "iphoneos macosx appletvos"), ("Desk", "macosx"), ("Couch-tvOS", "appletvos"), ("Couch", "appletvos"), ("Glasses", "xros")] { targets.push(harness.XcodeTarget { name: name.clone(), settings: [("SUPPORTED_PLATFORMS", on.clone())] }) }
+            let a = opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?
+            assert others_of(a) == "Ferry ${names.replace("|", " ")} Everywhere Desk (Mac) Couch-tvOS Couch (TV) Glasses (Vision)"
+            let f = a.findings.filter({ f => f.source_paths[0].contains("kit_ferry") })[0].clone()
+            assert "${f.summary} | ${f.remediation}" == "'kit_ferry' (1013 bytes) is in the app, and only $summary | Do not delete it: $remedy Move it to a catalog that is not part of this app"
+        }
+    }
+}
+
+/// Three apps with a framework in common, whose catalog has pictures for them, and the opened one with that catalog.
+priv fn three_apps(pictures: [(str, str)], in_the_app: [str], move more: Vec<(str, Vec<u8>)>, owners: str) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    let targets: Vec<harness.XcodeTarget> = [harness.XcodeTarget { embeds: ["Kit"], ..an_app(name) } for name in ["Harbor", "Ferry", "Tram"]]
+    targets.push(harness.XcodeTarget { name: "Kit", kind: "framework", folders: [("Kit", [])] })
+    let files: Vec<(str, Vec<u8>)> = [("Kit/k.swift", text("import UIKit"))]
+    begin_each(targets, mut files)
+    files.push(("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets }.bytes()))
+    for (name, users) in pictures {
+        let folder = if name.starts_with("b") { "Kit/B.xcassets" } else { "Kit/A.xcassets" }
+        files.append_move(harness.imageset(folder, name, ["2x"], 500 + files.len(), files.len()))
+        for user in users.split(" ") { if !user.is_empty() { files.push(("$user/$name.swift", text("Image(\"$name\")"))) } }
+    }
+    let app: Vec<(str, Vec<u8>)> = [("Info.plist", harness.xml_plist([("CFBundleIdentifier", "com.acme.Harbor")])), ("Frameworks/Kit.framework/Assets.car", b"x")]
+    for (path, data) in more {
+        if path.starts_with("app/") { app.push((path[4..].clone(), data.clone())) } else { files.push((path.clone(), data.clone())) }
+    }
+    // Each has a size of its own, or two of them would look like one picture.
+    let images = [harness.CarImage { name: in_the_app[i].clone(), bytes: 100_000 + i * 1_000 } for i in 0..in_the_app.len()]
+    let catalogs: Vec<(str, Vec<u8>)> = [("Frameworks/Kit.framework/Assets.car", harness.car_info(images))]
+    let bytes = harness.ipa("Harbor.app", app, harness.ZipStyle {})
+    provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Memory(move files), Printed(move catalogs) } {
+        analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "x.ipa" }), project: .Some("/work/all"), above: .Some(0), owners: if owners.is_empty() { .None } else { .Some(Companion { name: "owners.json", data: text(owners) }) } }, Options {})?
+    }
+}
+
+/// What is said about files for other apps, with the size.
+priv fn for_others(a: ir.Analysis) -> str { std.text.join(["${f.reclaimable_install_bytes} ${ir.wire_name(f.severity)} ${ir.wire_name(f.reclaimable_basis)}: ${f.summary}" for f in a.findings if f.rule == .OtherAppResource], "; ") }
+
+test "what other apps need is one finding for each of them, and one for what several need" {
+    provide { std.tasks.PoolTasks } {
+        let pictures = [("a1", "Ferry"), ("a22", "Ferry"), ("late", "Ferry"), ("t1", "Tram"), ("both1", "Ferry Tram"), ("both2", "Tram Ferry"), ("used", "Harbor Ferry"), ("free", "")]
+        let a = three_apps(pictures, ["a1", "a22", "t1", "both1", "both2", "used", "free"], [("Kit/f.json", harness.filler(700, 3)), ("Ferry/j.swift", text("load(\"f\")")), ("app/Frameworks/Kit.framework/f.json", harness.filler(700, 3))], "")?
+        // The app does not have the one that came later, and what it uses itself or nobody uses is another matter.
+        assert for_others(a) == std.text.join([
+            "207000 high artifact: 2 images (202 KB) are in the app, and only Ferry and Tram refer to them", "201700 medium artifact: 2 images and 1 file (196 KB) are in the app, and only Ferry refers to them",
+            "102000 medium artifact: 't1' (99 KB) is in the app, and only Tram refers to it",
+        ], "; ")
+        assert unused_names(a) == "high free, medium a1+a22+f.json, medium both1+both2, medium t1"
+        let ferry = a.findings.filter({ f => f.rule == .OtherAppResource && f.source_paths.len() == 3 })[0].clone()
+        assert ferry.bundle_paths == ["Frameworks/Kit.framework/Assets.car", "Frameworks/Kit.framework/f.json"] && ferry.confidence == .Medium
+        // The largest is first, whatever its name is.
+        assert ferry.source_paths == ["Kit/A.xcassets/a22.imageset", "Kit/A.xcassets/a1.imageset", "Kit/f.json"] && ferry.source_paths_install_bytes == [101_000, 100_000, 700]
+        // A finding is named after its files, whatever the size of them.
+        assert ferry.id == ir.finding_id(.OtherAppResource, ferry.source_paths) && a.findings.view_of().all({ f => f.rule != .UncompressedCarRenditions })
+    }
+}
+
+test "what another app needs is counted once and called what it is" {
+    provide { std.tasks.PoolTasks } {
+        let (list, notes, seed) = (harness.filler(900, 4), text("a: 1\n"), harness.filler(800, 5))
+        let data: Vec<(str, Vec<u8>)> = [("Kit/A.xcassets/list.dataset/list.json", list.clone()), ("Ferry/list.swift", text("NSDataAsset(name: \"list\")"))]
+        let set = harness.imageset("Kit/B.xcassets", "a1", ["2x"], 640, 9)
+        let file: Vec<(str, Vec<u8>)> = [("Kit/notes.yml", notes.clone()), ("Ferry/notes.swift", text("read(\"notes.yml\")")), ("app/Frameworks/Kit.framework/notes.yml", notes.clone())]
+        let other: Vec<(str, Vec<u8>)> = [("Kit/seed.json", seed.clone()), ("Ferry/seed.swift", text("read(\"seed.json\")")), ("app/Frameworks/Kit.framework/seed.json", seed.clone())]
+        for (parts, in_the_app, said, place) in [
+            // Two sets of one name are one image in the app.
+            ("set", ["a1", "x"], "2 images (97 KB) are", "a catalog that is"),
+            ("data", ["list", "x"], "'list' (97 KB) is", "a catalog that is"),
+            ("data set", ["a1", "list"], "2 images and 1 data set (196 KB) are", "a catalog that is"),
+            ("file", ["x", "x"], "'notes.yml' (5 bytes) is", "a target that is"),
+            ("file other", ["x", "x"], "2 files (805 bytes) are", "a target that is"),
+            ("data set file other", ["a1", "list"], "2 images, 1 data set and 2 files (197 KB) are", "catalogs and targets that are"),
+        ] {
+            let more: Vec<(str, Vec<u8>)> = []
+            for part in parts.split(" ") { more.append_cloned(match part { "set" => set, "data" => data, "file" => file, _ => other }) }
+            let a = three_apps([("a1", "Ferry")], in_the_app, more, "")?
+            assert noted(a) == ""
+            let (it, them) = if said.ends_with(" is") { ("it", "it") } else { ("them", "them") }
+            assert for_others(a).split(": ")[1] == "$said in the app, and only Ferry refers to $them"
+            assert advised(a).view_of().any({ x => x.ends_with(": Do not delete $it: Ferry needs $it. Move $it to $place not part of this app") })
+        }
+    }
+}
+
+test "of what lies in two places and is in the app once, the first has all of it" {
+    provide { std.tasks.PoolTasks } {
+        let more: Vec<(str, Vec<u8>)> = [("Ferry/icon.swift", text("UIImage(named: \"icon\")"))]
+        for i in 0u64..2 {
+            for (name, bytes) in [("icon.png", 50u64), ("icon@2x.png", 90)] { more.push((["Kit/Old/$name", "Kit/New/$name"][i].clone(), harness.filler(bytes + i, bytes + i))) }
+        }
+        for (name, bytes) in [("icon.png", 300u64), ("icon@2x.png", 700)] { more.push(("app/Frameworks/Kit.framework/$name", harness.filler(bytes, bytes))) }
+        let a = three_apps([], ["x"], more, "")?
+        let f = a.findings.filter({ f => f.rule == .OtherAppResource })[0].clone()
+        assert std.text.join(["${f.source_paths[i]} ${f.source_paths_install_bytes[i]}" for i in 0..4], ", ") == "Kit/New/icon@2x.png 700, Kit/New/icon.png 300, Kit/Old/icon.png 0, Kit/Old/icon@2x.png 0" && f.reclaimable_install_bytes == 1_000
+    }
+}
+
+test "while nobody can look into the catalogs, files have to do for the sizes" {
+    provide { std.tasks.PoolTasks } {
+        let (targets, files) = harbor_and_ferry()
+        files.push(("Ferry/more.swift", text("Image(\"kit_nobody\")")))
+        let a = opened_with(targets, files, "Harbor.app", "com.acme.Harbor", ["Assets.car"])?
+        assert a.capabilities.assets_car == .Unavailable
+        assert for_others(a) == "2030 medium source: 2 images (1 KB) are in the app, and only Ferry refers to them"
+    }
+}
+
+test "each owner has the bytes of their own files, though it is one finding" {
+    provide { std.tasks.PoolTasks } {
+        let pictures = [("a1", "Ferry"), ("a22", "Ferry"), ("b1", "Ferry"), ("t1", "Tram")]
+        let rules = "{\"rules\":[{\"path\":\"Kit/A.xcassets\",\"owner\":\"@design\"},{\"path\":\"Kit/B.xcassets\",\"owner\":\"@brand\"},{\"bundle\":\"Frameworks/Kit.framework/**\",\"owner\":\"@kit\"}]}"
+        let a = three_apps(pictures, ["a1", "a22", "b1", "t1"], [("Kit/f.json", harness.filler(700, 3)), ("Ferry/j.swift", text("load(\"f\")")), ("app/Frameworks/Kit.framework/f.json", harness.filler(700, 3))], rules)?
+        // The one with the most of it is named.
+        assert std.text.join(["${f.owner ?? ""} ${f.reclaimable_install_bytes}" for f in a.findings if f.rule == .OtherAppResource], "; ") == "@design 303700; @design 103000"
+        let freed = ["${o.owner} ${o.reclaimable_install_bytes}" for o in a.owners if o.reclaimable_install_bytes > 0]
+        freed.sort()
+        assert std.text.join(freed, "; ") == "@brand 102000; @design 304000; @kit 700"
+    }
+}
+
+test "what may ask for a shared file here is to be checked before it goes to the other app" {
+    provide { std.tasks.PoolTasks } {
+        let careful = "medium kit_ferry.imageset: Do not delete it: Ferry needs it. Before you move it out of this app, check the code here that may ask for it"
+        // A lookup by variable in the opened app, and code of it that is missing.
+        let a = harbor_with([("Harbor/v.swift", text("Image(name)"))])?
+        assert advised(a)[0] == careful
+        let (targets, files) = harbor_and_ferry()
+        targets[0].packages.push(("Gone", "../Gone"))
+        let b = opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?
+        assert advised(b).contains(careful) && noted(b).contains("did not find ../Gone")
+        // Files of a kind that only the other app looks up by names it makes.
+        let c = harbor_with([("Ferry/v.swift", text("load(\"\\(x).mp4\")")), ("Harbor/pier.mp4", harness.filler(300, 8)), ("Kit/wave.mp4", harness.filler(400, 9))])?
+        assert advised(c).filter({ x => x.contains("mp4") }) == ["high pier.mp4: Delete pier.mp4", "medium wave.mp4: Check the lookups that take their name from a variable, then delete wave.mp4"]
+        // The small sizes of a picture that stays can go all the same.
+        let (more, old) = harbor_and_ferry()
+        old.append_move(harness.imageset("Kit/Old.xcassets", "sail", ["1x", "2x"], 5_000, 30))
+        old.push(("Ferry/s.swift", text("Image(\"sail\")")))
+        let d = opened_with(more, old, "Harbor.app", "com.acme.Harbor", [])?
+        assert unused_names(d).contains("medium kit_ferry+sail") && d.findings.view_of().any({ f => f.rule == .Redundant1xAsset && f.source_paths[0].contains("sail") })
+    }
+}
+
+test "a module of the opened app is not that of another app with the same name" {
+    provide { std.tasks.PoolTasks } {
+        let (targets, files) = harbor_and_ferry()
+        for (i, name) in [(0u64, "HarborCore"), (1, "FerryCore")] {
+            targets.push(harness.XcodeTarget { name: name.clone(), kind: "framework", folders: [(name.clone(), [])], settings: [("PRODUCT_MODULE_NAME", "Core")] })
+            targets[i].embeds.push(name.clone())
+        }
+        files.append_move([("Harbor/i.swift", text("import Core")), ("HarborCore/c.swift", text("import UIKit")), ("FerryCore/c.swift", text("Image(\"of_harbor\")"))])
+        assert unused_names(opened_with(targets.clone(), files.clone(), "Harbor.app", "com.acme.Harbor", [])?).contains("high of_harbor")
+        // Without one of its own, it can only be the other one.
+        targets[0].embeds = ["Kit"]
+        assert !unused_names(opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?).contains("of_harbor")
+    }
+}
+
+test "a static library of another project counts for every app that links its file" {
+    provide { std.tasks.PoolTasks } {
+        let wheel = harness.XcodeTarget { name: "Wheel", kind: "library.static", folders: [("Wheel", [])] }
+        let files: Vec<(str, Vec<u8>)> = harness.imageset("Harbor/A.xcassets", "spokes", ["2x"], 900, 9)
+        files.push(("ferry/F.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [harness.XcodeTarget { embeds: ["Wheel"], ..an_app("Ferry") }, wheel] }.bytes()))
+        files.push(("ferry/Wheel/w.m", text("[UIImage imageNamed:@\"spokes\"]")))
+        assert unused_names(opened_with([an_app("Harbor")], files.clone(), "Harbor.app", "com.acme.Harbor", [])?) == "high spokes"
+        assert unused_names(opened_with([harness.XcodeTarget { links: ["libWheel.a"], ..an_app("Harbor") }], files, "Harbor.app", "com.acme.Harbor", [])?) == ""
+    }
+}
+
+test "names that another app builds make only what both have less sure" {
+    provide { std.tasks.PoolTasks } {
+        // A lookup by variable in the other app can be of anything that it has.
+        let a = harbor_with([("Ferry/v.swift", text("Image(name)"))])?
+        assert advised(a)[0] == "high of_harbor.imageset: Delete of_harbor.imageset" && advised(a)[2] == "medium kit_nobody.imageset: Check the lookups by variable in the other apps that have it, then delete kit_nobody.imageset"
+        assert noted(a) == "" && a.project is .Some(p) && p.dynamic_reference_warnings == 0
+        // A name that it builds can be that of what both have, and not of what only the opened app has.
+        let b = harbor_with([("Ferry/b.swift", text("Image(\"kit_\\(x)\"); Image(\"of_\\(x)\")"))])?
+        assert advised(b) == [
+            "high of_harbor.imageset: Delete of_harbor.imageset", "low kit_nobody.imageset: Check whether the code that builds the name can ask for it, and delete kit_nobody.imageset if not",
+            "medium kit_ferry.imageset: Do not delete it: Ferry needs it. Move it to a catalog that is not part of this app",
+        ]
+        // In the opened app they say something about everything. What a name built here may mean is in use here, as
+        // far as anybody can tell, and nothing is said about moving it.
+        let c = harbor_with([("Harbor/v.swift", text("Image(name); Image(\"kit_\\(x)\")"))])?
+        assert advised(c) == [
+            "low kit_nobody.imageset: Check whether the code that builds the name can ask for it, and delete kit_nobody.imageset if not",
+            "medium of_harbor.imageset: Check the lookups that take their name from a variable, then delete of_harbor.imageset",
+        ]
+    }
+}
+
+test "files, scripts, copies and settings of another app are its own" {
+    provide { std.tasks.PoolTasks } {
+        let big = harness.filler(80_000, 5)
+        let (targets, files) = harbor_and_ferry()
+        for t in mut targets { t.settings.push(("SWIFT_OPTIMIZATION_LEVEL", "-O")) }
+        targets[0].settings.push(("ENABLE_BITCODE", "YES"))
+        for (at, data) in [("Harbor/intro.json", big.clone()), ("Ferry/intro.json", big.clone()), ("Ferry/notes.md", text("x")), ("Kit/loop.mp4", harness.filler(300, 6)), ("Kit/tune.json", harness.filler(400, 7)), ("Kit/read.txt", text("y"))] { files.push((at.clone(), data.clone())) }
+        files.push(("Ferry/l.swift", text("Bundle.main.urls(forResourcesWithExtension: \"mp4\", subdirectory: nil); load(\"intro\"); load(\"tune\"); load(\"read.txt\")")))
+        let a = opened_with(targets.clone(), files.clone(), "Harbor.app", "com.acme.Harbor", ["Frameworks/Kit.framework/loop.mp4", "tune.json"])?
+        assert advised(a) == [
+            "high intro.json: Delete intro.json", "high kit_nobody.imageset: Delete kit_nobody.imageset", "high of_harbor.imageset: Delete of_harbor.imageset",
+            "medium kit_ferry.imageset+loop.mp4+tune.json: Do not delete them: Ferry needs them. Move them to catalogs and targets that are not part of this app",
+        ]
+        // What an older build did not have yet takes no room in it.
+        let older = opened_with(targets, files, "Harbor.app", "com.acme.Harbor", ["tune.json"])?
+        assert unused_names(older).ends_with("medium kit_ferry+tune.json")
+        // One copy in each app is no copy too many, a note in the other one is not in this one, and a file that the
+        // other one reads is no mistake.
+        assert a.findings.view_of().all({ f => !(f.rule is .DuplicateSourceResource | .NonAppFileInBundlePhase) })
+        assert [f.summary.clone() for f in a.findings if f.rule == .SuboptimalReleaseBuildSetting] == ["ENABLE_BITCODE = YES asks for bitcode, which Xcode 14 and later no longer use (Harbor)", "SWIFT_OPTIMIZATION_LEVEL = -O optimizes for speed, and -Osize usually makes smaller code (Harbor, Kit)"]
+    }
+}
+
+test "a package that only another app imports is unused, unless it comes through what both have" {
+    provide { std.tasks.PoolTasks } {
+        for (users, who, expected) in [
+            // Both ask for it, and only the other app uses it.
+            ("Harbor Ferry", "Ferry/p.swift", "Harbor depends on the package product Lottie, and only other apps import it"),
+            ("Harbor Ferry", "Harbor/p.swift", ""), ("Harbor Ferry", "Kit/p.swift", ""), ("Harbor Ferry", "", "Harbor depends on the package product Lottie, and nothing imports it"),
+            // The other app gets it through the framework that both have.
+            ("Kit", "Ferry/p.swift", ""), ("Kit", "", "Kit depends on the package product Lottie, and nothing imports it"), ("Ferry", "", ""),
+        ] {
+            let (targets, files) = harbor_and_ferry()
+            for t in mut targets { if users.contains(t.name) { t.packages.push(("Lottie", "https://x.test/lottie-ios")) } }
+            if !who.is_empty() { files.push((who.clone(), text("import Lottie"))) }
+            let a = opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?
+            assert std.text.join([f.summary.clone() for f in a.findings if f.rule == .UnusedSpmDependency], "; ") == expected
+        }
+        // What the other app imports only comes with the package that this one asks for.
+        for (module, who) in [("Rope", "nothing imports"), ("Knot", "only other apps import")] {
+            let (targets, files) = harbor_and_ferry()
+            targets[0].packages.push(("Knot", "Knot"))
+            files.push(("Knot/Package.swift", text("let package = Package(name: \"Knot\", products: [.library(name: \"Knot\", targets: [\"Knot\"])], dependencies: [.package(url: \"https://x.test/rope\", from: \"1.0.0\")], targets: [.target(name: \"Knot\", dependencies: [.product(name: \"Rope\", package: \"rope\")])])")))
+            files.push(("Knot/Sources/Knot/k.swift", text("import Rope")))
+            files.push(("Ferry/p.swift", text("import $module")))
+            let a = opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?
+            assert [f.summary.clone() for f in a.findings if f.rule == .UnusedSpmDependency] == ["Harbor depends on the package product Knot, and $who it"]
+        }
+        // An import in the other app that nothing explains is no reason for doubt here.
+        let (targets, files) = harbor_and_ferry()
+        targets[0].packages.push(("Charts", "https://x.test/charts"))
+        files.push(("Ferry/p.swift", text("import Strange")))
+        let a = opened_with(targets, files, "Harbor.app", "com.acme.Harbor", [])?
+        assert [f.confidence for f in a.findings if f.rule == .UnusedSpmDependency] == [ir.Confidence.Medium]
+    }
+}
+
+/// A manifest of the package `name` with one library of that name.
+priv fn package_named(name: str) -> Vec<u8> { text("let package = Package(name: \"$name\", products: [.library(name: \"$name\", targets: [\"$name\"])], targets: [.target(name: \"$name\")])") }
+
+test "only what the opened app needs is looked for, and read along" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = []
+        for kit in ["HarborKit", "FerryKit"] {
+            files.append_move([("../$kit/Package.swift", package_named(kit)), ("../$kit/Sources/$kit/k.swift", text("import UIKit"))])
+            files.append_move(harness.imageset("../$kit/Sources/$kit/K.xcassets", "in_$kit", ["2x"], 500 + files.len(), files.len()))
+        }
+        files.push(("Harbor/h.swift", text("import HarborKit")))
+        let harbor = harness.XcodeTarget { packages: [("HarborKit", "../HarborKit")], ..an_app("Harbor") }
+        let ferry = harness.XcodeTarget { packages: [("FerryKit", "../FerryKit"), ("Gone", "../Gone")], ..an_app("Ferry") }
+        let a = opened_with([harbor.clone(), ferry.clone()], files.clone(), "Harbor.app", "com.acme.Harbor", [])?
+        // What the other app misses is no part that this one could have.
+        assert noted(a) == "" && a.project is .Some(p) && p.also_scanned == ["../HarborKit"]
+        assert advised(a) == ["medium in_HarborKit.imageset: Delete in_HarborKit.imageset only if no other app that uses HarborKit needs it"]
+        // A project beside this one can have a demo, and that is none of the apps here.
+        let demo = harness.XcodeProject { targets: [harness.XcodeTarget { name: "Mast", kind: "framework", folders: [("Mast", [])] }, harness.XcodeTarget { name: "MastDemo", folders: [("Demo", [])], embeds: ["Mast"] }] }
+        let beside = files.clone()
+        beside.append_move([("../Mast/Mast.xcodeproj/project.pbxproj", demo.bytes()), ("../Mast/Mast/m.swift", text("import UIKit")), ("../Mast/Demo/d.swift", text("Image(\"in_HarborKit\")"))])
+        let project = harness.XcodeProject { targets: [harness.XcodeTarget { links: ["Mast.framework"], ..harbor.clone() }], shown: [("wrapper.pb-project", "../Mast/Mast.xcodeproj")] }
+        beside.push(("A.xcodeproj/project.pbxproj", project.bytes()))
+        let bytes = harness.ipa("Harbor.app", [("Info.plist", harness.xml_plist([("CFBundleIdentifier", "com.acme.Harbor")]))], harness.ZipStyle {})
+        let m = provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Memory(move beside), parsers.assetutil.AssetCatalogTool.Absent } {
+            analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "x.ipa" }), project: .Some("/work/all"), above: .Some(0) }, Options {})?
+        }
+        assert others_of(m) == "" && m.project is .Some(x) && x.also_scanned == ["../HarborKit", "../Mast"] && unused_names(m) == "medium in_HarborKit"
+        let b = opened_with([harbor, ferry], files, "Ferry.app", "com.acme.Ferry", [])?
+        assert noted(b) == "the scan did not find ../Gone, a part of the app that may use what looks unused" && b.project is .Some(q) && q.also_scanned == ["../FerryKit"]
+    }
+}
+
+test "two projects in one folder, each with an app and an extension of the same name" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = []
+        for (name, n) in [("Harbor", 1u64), ("Ferry", 2)] {
+            let widget = harness.XcodeTarget { name: "Widget", kind: "app-extension", folders: [("Widget", [])] }
+            files.push(("$name/$name.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [harness.XcodeTarget { embeds: ["Widget"], settings: [("IPHONEOS_DEPLOYMENT_TARGET", if n == 1 { "16.0" } else { "$(OLDEST)" }), ("PRODUCT_BUNDLE_IDENTIFIER", "com.acme.$name")], ..an_app("App") }, widget] }.bytes()))
+            files.push(("$name/App/a.swift", text("Image(\"logo\")")))
+            files.push(("$name/Widget/w.swift", text("Image(\"badge\")")))
+            files.push(("$name/Widget/w.json", harness.filler(90_000, n)))
+            files.push(("$name/Widget/spare_$n.json", harness.filler(500, n + 20)))
+            files.append_move(harness.imageset("$name/App/A.xcassets", "logo", ["1x", "2x"], 600, n))
+            files.append_move(harness.imageset("$name/Widget/W.xcassets", "badge", ["1x", "2x"], 700, n + 10))
+        }
+        files.append_move(harness.imageset("Harbor/App/A.xcassets", "stray", ["2x"], 800, 40))
+        files.push(("Harbor/App/A.xcassets/Tint.colorset/Contents.json", text("{}")))
+        let app: Vec<(str, Vec<u8>)> = [("Info.plist", harness.xml_plist([("CFBundleIdentifier", "com.acme.Ferry")])), ("PlugIns/Widget.appex/w.json", harness.filler(90_000, 2)), ("w2.json", harness.filler(90_000, 2)), ("PlugIns/Widget.appex/Assets.car", b"x"), ("Assets.car", b"y"), ("PlugIns/Widget.appex/Widget", harness.Macho { local_symbols: 20_000 }.bytes())]
+        let catalogs: Vec<(str, Vec<u8>)> = [("Assets.car", harness.car_info([harness.CarImage { name: "logo", bytes: 600 }, harness.CarImage { name: "stray", bytes: 60 }, harness.CarImage { name: "Tint", bytes: 6 }])), ("PlugIns/Widget.appex/Assets.car", harness.car_info([harness.CarImage { name: "badge", bytes: 700 }]))]
+        let bytes = harness.ipa("App.app", app, harness.ZipStyle {})
+        let a = provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Memory(move files), Printed(move catalogs) } {
+            analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "x.ipa" }), project: .Some("/work/all"), above: .Some(0) }, Options {})?
+        }
+        // Both apps are called alike, and so are their extensions, files and pictures. The id tells them apart.
+        assert others_of(a) == "App"
+        assert [std.text.join(x.source_paths, "+") for x in a.assets] == ["Ferry/Widget/W.xcassets/badge.imageset", "Ferry/App/A.xcassets/logo.imageset", "", ""]
+        assert std.text.join(["${f.bundle_paths[0]} ${std.text.join(f.source_paths, "+")}" for f in a.findings if f.rule == .ExcessiveLinkeditRatio], "; ") == "PlugIns/Widget.appex/Widget Ferry/Ferry.xcodeproj/project.pbxproj"
+        assert [std.text.join(f.source_paths, "+") for f in a.findings if f.rule == .DuplicateBundleFiles] == ["Ferry/Widget/w.json"]
+        assert unused_names(a) == "high spare_2.json, high w.json"
+        // Of the oldest iOS that the other app runs on, nobody knows, and here that is a reason to say nothing.
+        assert a.findings.view_of().all({ f => f.rule != .Redundant1xAsset })
+    }
+}

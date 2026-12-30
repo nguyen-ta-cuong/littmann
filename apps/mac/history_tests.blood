@@ -1,0 +1,110 @@
+/// The history of an app, out of what is left of its builds: every build once, in the order they were
+/// made, whatever else there is of it.
+namespace viewer.mac
+
+priv fn archive_of(number: str, made: u64, bytes: Option<u64>) -> Weight { Weight { path: "/x/$number at $made.xcarchive", made, bytes, app: .Some("com.acme.a"), version: .Some("1.0"), number: .Some(number.clone()) } }
+
+priv fn ipa_of(number: str, made: u64, bytes: Option<u64>) -> Weight { Weight { path: "/d/$number at $made.ipa", ..archive_of(number, made, bytes) } }
+
+/// A snapshot of a build that was in a file called like `name`.
+priv fn kept_of(name: str, version: str, number: str, bytes: u64) -> Kept {
+    Kept { path: "/s/$number $bytes $name.json", label: engine.Label { tool_version: "0.1.0", name: name.clone(), bundle_id: .Some("com.acme.a"), version: .Some(version.clone()), build: .Some(number.clone()), install_bytes: bytes }, seen: std.time.Timestamp { ns: 5 } }
+}
+
+/// `7 at 30: 120` for each build, with `snapshot` or `size` when that is all that is left.
+priv fn told_past(all: [Past]) -> Vec<str> {
+    ["${p.build.number ?? ""} at ${p.build.made}: ${number_or(p.build.bytes)}${if p.there { "" } else if p.snapshot.is_some() { " snapshot" } else { " size" }}" for p in all]
+}
+
+test "every build is in the history once, in the order they were made" {
+    let (one, two, three) = (archive_of("1", 10, .Some(100)), archive_of("2", 20, .None), archive_of("3", 30, .Some(120)))
+    let there: Vec<Weight> = [three.clone(), one.clone(), two.clone()]
+    assert told_past(history_of(there, [], [], three.path)) == ["1 at 10: 100", "2 at 20: ?", "3 at 30: 120"]
+    // One is gone, and there is a snapshot of it. Of another one only the size is left.
+    assert told_past(history_of([three.clone(), one.clone()], [archive_of("2", 20, .Some(110)), archive_of("0", 5, .Some(90))], [kept_of("A.xcarchive", "1.0", "2", 110)], three.path)) == ["0 at 5: 90 size", "1 at 10: 100", "2 at 20: 110 snapshot", "3 at 30: 120"]
+    // Somebody moved an archive: it is there under another name. One that was built again with the same
+    // number is another build.
+    assert told_past(history_of([three.clone()], [archive_of("3", 28, .Some(120)), archive_of("3", 27, .Some(119))], [], three.path)) == ["3 at 27: 119 size", "3 at 30: 120"]
+    // Until its size is known, an archive may be the one that is remembered.
+    assert told_past(history_of([archive_of("3", 30, .None)], [archive_of("3", 27, .Some(119))], [kept_of("A.xcarchive", "1.0", "3", 119)], "")) == ["3 at 30: ?"]
+    assert history_of([], [], [], "") == []
+}
+
+test "an .ipa and the archive it was exported from are one build" {
+    let (two, three, exported) = (archive_of("2", 20, .Some(110)), archive_of("3", 30, .Some(120)), ipa_of("3", 31, .Some(118)))
+    let there: Vec<Weight> = [two.clone(), three.clone(), exported.clone()]
+    assert told_past(history_of(there, [], [], two.path)) == ["2 at 20: 110", "3 at 30: 120"]
+    // The file on screen is the one that is looked at, and it was built when its archive was.
+    let own = history_of(there, [], [], exported.path)
+    assert told_past(own) == ["2 at 20: 110", "3 at 30: 118"] && own[1].build.path == exported.path
+    // Nobody counts the builds here, so nobody knows which archive it is from.
+    assert told_past(history_of([archive_of("3", 25, .Some(111)), three.clone(), exported.clone()], [], [], exported.path)) == ["3 at 25: 111", "3 at 30: 120", "3 at 31: 118"]
+    // Copies of it in the Downloads, and one that is gone, say nothing more.
+    let copy = ipa_of("4", 41, .Some(130))
+    assert told_past(history_of([ipa_of("4", 40, .Some(130)), copy.clone(), ipa_of("4", 42, .Some(131))], [ipa_of("4", 39, .Some(130))], [], copy.path)) == ["4 at 41: 130", "4 at 42: 131"]
+    assert told_past(history_of([three.clone()], [exported.clone()], [kept_of("A.ipa", "1.0", "3", 118)], three.path)) == ["3 at 30: 120"]
+}
+
+test "a build that only a snapshot is left of has its place by its version" {
+    let there: Vec<Weight> = [archive_of("2", 20, .Some(110)), archive_of("9", 90, .Some(190))]
+    let kept: Vec<Kept> = [kept_of("A.xcarchive", "1.1", "1", 300), kept_of("A.xcarchive", "1.0", "10", 200), kept_of("A.ipa", "1.0", "1", 100), kept_of("A.xcarchive", "1.0", "5", 150), kept_of("A.xcarchive", "1.0", "9", 180), kept_of("A.xcarchive", "1.0", "2", 110)]
+    assert told_past(history_of(there, [], kept, "")) == ["1 at 0: 100 snapshot", "2 at 20: 110", "5 at 0: 150 snapshot", "9 at 0: 180 snapshot", "9 at 90: 190", "10 at 0: 200 snapshot", "1 at 0: 300 snapshot"]
+    // A debug build is no part of it.
+    assert told_past(history_of(there, [], [kept_of("A.app", "1.0", "5", 9_000), kept_of("notes", "1.0", "5", 1)], "")) == ["2 at 20: 110", "9 at 90: 190"]
+}
+
+test "whatever is left of its builds, a history has each of them once and in order" (seed: u64, mut t: std.Tape) {
+    let (there, gone, kept): (Vec<Weight>, Vec<Weight>, Vec<Kept>) = ([], [], [])
+    for i in 0u64..t.pick(14) {
+        let number = "${t.pick(5)}"
+        let bytes: Option<u64> = if t.pick(5) == 0 { .None } else { .Some(100 + t.pick(4)) }
+        // Times are often the same, and files never.
+        let w = if t.bool() { archive_of(number, 1 + t.pick(6), bytes) } else { ipa_of(number, 1 + t.pick(6), bytes) }
+        w.path = "$i${w.path}"
+        match t.pick(3) {
+            0 => gone.push(w),
+            1 => kept.push(kept_of(["A.xcarchive", "A.ipa", "A.app"][t.pick(3)], "1.0", number, bytes ?? 100)),
+            _ => there.push(w),
+        }
+    }
+    let shown = if there.is_empty() || t.pick(4) == 0 { "" } else { there[t.pick(there.len())].path.clone() }
+    let all = history_of(there, gone, kept, shown)
+    let source = source_in(there, shown)
+    for i in 0..there.len() {
+        let times: u64 = 0
+        for p in all { if p.there && p.build.path == there[i].path { times += 1 } }
+        // An archive is only missing for the `.ipa` on screen that was exported from it.
+        if is_archive(there[i].path) { assert times == (if source == .Some(i) { 0 } else { 1 }) } else { assert times <= 1 }
+        if there[i].path == shown { assert times == 1 }
+    }
+    // Whatever was there, gone or kept is said by some build.
+    for w in there { assert all.any({ p => is_same_number(p.build, w) }) }
+    for w in gone { if w.bytes.is_some() { assert all.any({ p => is_same_number(p.build, w) }) } }
+    for k in kept { if is_release(k.label.name) { assert all.any({ p => p.build.number == k.label.build }) } }
+    let last: u64 = 0
+    for p in all {
+        if p.build.made == 0 { continue }
+        assert p.build.made >= last
+        last = p.build.made
+    }
+    assert all.len() <= there.len() + gone.len() + kept.len()
+}
+
+test "sizes are remembered each once, the oldest go first, and a damaged file is like none" {
+    let known: Vec<Weight> = []
+    assert learn(mut known, [archive_of("1", 10, .None), archive_of("2", 20, .Some(5))]) && known.len() == 2
+    // The same again is no news, and a size that was missing is.
+    assert !learn(mut known, [archive_of("2", 20, .Some(5))]) && learn(mut known, [archive_of("1", 10, .Some(4))]) && known == [archive_of("1", 10, .Some(4)), archive_of("2", 20, .Some(5))]
+    // Another build at the same place.
+    let next = Weight { made: 30, bytes: .Some(6), ..known[0].clone() }
+    assert learn(mut known, [next.clone()]) && known.len() == 3 && place_in_ledger(known, next) == .Some(2)
+    assert learn(mut known, [archive_of("$i", 100 + i, .Some(i)) for i in 0..REMEMBERED])
+    assert known.len() == REMEMBERED && known[0].made == 99 + REMEMBERED && !known.any({ w => w.made < 100 })
+    provide { std.sys.MemFs } {
+        assert read_ledger("/home") == [] && write_ledger("/home", known) && read_ledger("/home") == known
+        for text in ["", "{", "[]", "{\"version\":2,\"builds\":[]}", "{\"version\":1,\"builds\":[{\"path\":7}]}", "{\"version\":1,\"builds\":[{\"path\":\"/a\",\"made\":-1}]}"] {
+            std.sys.write_text(ledger_file("/home"), text)?
+            assert read_ledger("/home") == []
+        }
+    }
+}

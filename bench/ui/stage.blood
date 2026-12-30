@@ -1,0 +1,119 @@
+/// A window that is on no screen: the runner of the Mac app with a Metal surface of its own. What
+/// the pointer and the keys do comes in as the events macOS would send.
+namespace bench.ui
+
+/// The buttons that macOS draws over every window: their colors, and how far each is from the left edge.
+/// They are measured on macOS 27, for a window with a bar of 52 points. Without them, a picture would not
+/// show what lies under them.
+priv const BUTTONS: [(u32, f32); 3] = [(0xff5f57, 19.0), (0xfebc2e, 42.0), (0x28c840, 65.0)]
+
+priv fn window_buttons(mut v: ui.View<viewer.Msg>) {
+    v.col("window-buttons", ui.Box { w: .Fill, h: .Fill, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        for (rgb, x) in BUTTONS { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x, y: 19.0, w: 14.0, h: 14.0 }, fill: ui.Color.from_rgb(rgb, 1.0), radius: 7.0 }) }
+    }
+}
+
+/// The size of the window in points, and whether things move at once instead of in steps.
+@derive(Copy)
+priv struct Stage {
+    w: f32 = 1_240.0,
+    h: f32 = 780.0,
+    calm: bool = true,
+}
+
+/// One turn of the window: what was posted is handled, and the screen is drawn again when it has
+/// to be, which adds to `drawn`. The GPU has finished the frame when this returns.
+priv fn turn(mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, mut s: viewer.State, on: Stage, mut drawn: u64) -> bool needs { ui.WindowHost } {
+    let theme: ui.tokens.Theme = if s.dark { .Dark } else { .Light }
+    s.calm = on.calm
+    r.next(
+        mut s,
+        { _s, mut sh => sh.window_with(ui.app.MAIN, viewer.APP, ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size.new(on.w, on.h) }, theme, motion: if on.calm { .Reduced } else { .Full } }) },
+        { _id, s, mut v =>
+            drawn += 1
+            v.stack("stage", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                viewer.draw(s, mut v)
+                window_buttons(mut v)
+            }
+        },
+        { mut s, move msg, mut cmds => viewer.update(mut s, move msg, mut cmds) },
+    )
+}
+
+/// Gives the window `ms` milliseconds of turns.
+priv fn settle(mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, mut s: viewer.State, on: Stage, ms: u64) needs { ui.WindowHost } {
+    let from = std.perf.now_ns()
+    let drawn: u64 = 0
+    while std.perf.now_ns() - from < ms * 1_000_000 { if !turn(mut r, mut s, on, mut drawn) { return } }
+}
+
+/// Something the user does. Places are in points from the corner of the window.
+@derive(Copy)
+priv enum Act {
+    Point { x: f32, y: f32 },
+    Click { x: f32, y: f32 },
+    /// The wheel, down by `by` points, with the pointer where it is.
+    Wheel { by: f32 },
+    /// A file from the Finder comes over the window.
+    Hold,
+    /// Nothing, while the screen is ready for the next frame of whatever moves.
+    Wait,
+}
+
+priv fn post(mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, kind: u32, a: f32, b: f32) needs { ui.WindowHost } {
+    let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.post_event(kind, 0, (a * 16.0).to_i32(), (b * 16.0).to_i32()) }
+}
+
+priv fn act(mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, what: Act) needs { ui.WindowHost } {
+    match what {
+        .Point { x, y } => post(mut r, ui.engine.EV_MOVE, x, y),
+        .Click { x, y } => {
+            post(mut r, ui.engine.EV_MOVE, x, y)
+            post(mut r, ui.engine.EV_DOWN, x, y)
+            post(mut r, ui.engine.EV_UP, x, y)
+        },
+        // The event says how far the content moves, which is the other way.
+        .Wheel { by } => post(mut r, ui.engine.EV_SCROLL, 0.0, -by),
+        // The host sees that, and the film tells the window.
+        .Hold | .Wait => {},
+    }
+    // The screen says when it can take the next frame. This one always can.
+    post(mut r, ui.engine.EV_TICK, 0.0, 0.0)
+}
+
+/// Opens a window on `s`, does `what` in it, and writes what is on screen from then on to `folder`, one
+/// picture after the other. Answers how many did not work.
+priv fn film(folder: str, name: str, mut s: viewer.State, on: Stage, what: Act, count: u64) -> u64 needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, viewer.Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(1)
+    settle(mut r, mut s, on, 400)
+    if what is .Hold {
+        told(mut s, .Hold { over: true })
+        r.invalidate(ui.app.MAIN)
+    }
+    act(mut r, what)
+    let failed: u64 = 0
+    for i in 0..count {
+        act(mut r, .Wait)
+        settle(mut r, mut s, on, 4)
+        let _ = r.with_window(ui.app.MAIN) { mut sh => if !sh.screenshot("$folder/$name-${i / 10}${i % 10}.png") { failed += 1 } }
+    }
+    failed
+}
+
+/// Opens a window on `s`, does `acts` in it, and writes what is then on screen to `path`.
+priv fn shot(path: str, mut s: viewer.State, on: Stage, acts: [Act]) -> bool needs { ui.WindowHost } {
+    let r = ui.app.Runner.open_headless<ui.app.Main, viewer.Msg>()
+    defer r.close()
+    r.set_idle_wait_ms(1)
+    // Colors settle within this time.
+    settle(mut r, mut s, on, 250)
+    for what in acts {
+        act(mut r, what)
+        settle(mut r, mut s, on, 200)
+    }
+    let written = false
+    let _ = r.with_window(ui.app.MAIN) { mut sh => written = sh.screenshot(path) }
+    written
+}

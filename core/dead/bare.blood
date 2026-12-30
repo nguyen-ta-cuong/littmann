@@ -1,0 +1,289 @@
+/// Functions and values that the code says without anything in front, and that nobody declares where it can mean them: `track("home")`, `if isBeta {`. What is only
+/// called the same is no declaration: a function of another app or of another type, a value in some function, an argument in a header of iOS, which has some `track`, `delay` and
+/// `log` somewhere. Such a name needs a declaration outside of all types that its source can see, or one in a type that the code is in, or above that.
+namespace dead
+
+/// One name that is said like that, and that its own source declares nowhere.
+priv struct Bare { name: str, file: u64, at: u64 }
+
+/// The names of that kind in the code of the apps, each once for each source. Whatever stands in the same source where something can be declared counts as that, but for what it only declares in an `#if`.
+priv fn bare_names(c: Code, p: Input) -> Vec<Bare> {
+    let out: Vec<Bare> = []
+    for i in 0..c.uses.len() {
+        if c.uses[i].called.is_empty() && c.uses[i].valued.is_empty() || !says_names_of_app(c, p, i) { continue }
+        let own: Set<u64> = Set.new()
+        for m in c.uses[i].plain { let _ = own.insert(m) }
+        if !c.conditions[i].is_empty() && c.source_of[i] != NOWHERE_ELSE { for x in c.sources[c.source_of[i]].outline.parts { if x.outer == parsers.outline.TOP && x.traits.conditional { for y in names_given_by(x) { let _ = own.remove(mark_of(std.bytes.of_str(y))) } } } }
+        for w in SAID_OF_ALL { let _ = own.insert(mark_of(std.bytes.of_str(w))) }
+        for all in [c.uses[i].called.view_of(), c.uses[i].valued.view_of()] { for (name, at) in all { if own.insert(mark_of(std.bytes.of_str(name))) && !c.written.contains(name) { out.push(Bare { name: name.clone(), file: i, at }) } } }
+    }
+    out
+}
+
+/// Those of `all` for which nothing outside of all types is there that is called that and that their source can see, by `s`, in one of its targets or in one of the builds of these. Each has the place
+/// that says it there.
+priv fn not_free_there(c: Code, s: Sight, mut b: Builds, all: [Bare]) -> Vec<Bare> needs { ir.ProjectSource } {
+    let out: Vec<Bare> = []
+    let (file, mine): (u64, Set<str>) = (NOWHERE_ELSE, Set.new())
+    for x in all {
+        if lacking(s, x.name, x.file).is_empty() || is_made_here(c, x.name) { continue }
+        // Only what a module offers has to do with those that a source has.
+        if x.file != file && (s.offering.contains_str(x.name) || s.sometimes.contains_str(x.name)) {
+            file = x.file
+            mine = modules_for(c, s, file, Map.new())
+        }
+        let l = lost_at(c, s, mut b, x.name, x.file, x.at, mine, true) ?? continue
+        note_lost(mut b, x.file, x.name, l)
+        out.push(Bare { at: l.at, ..x.clone() })
+    }
+    out
+}
+
+/// Which of the names that are looked for the types of the project have in them.
+priv struct Members {
+    /// Marks of these names by the node of the type, by any name that Swift can have for something.
+    by_type: Map<u64, Set<u64>> = Map.new(),
+    /// Those in sources whose types are no nodes, or that nobody here understands.
+    anywhere: Set<u64> = Set.new(),
+}
+
+/// Which of `names` those have. What a protocol only asks for counts `with_asked`.
+priv fn members_of_types(c: Code, names: Set<str>, with_asked: bool) -> Members needs { ir.ProjectSource } {
+    let out = Members {}
+    if names.len() == 0 { return out }
+    let fronts = by_front(names)
+    for s in c.sources {
+        if !s.outline.odd.is_empty() { for w in words_among(text_at(c.files[s.file]), s.language, names) { let _ = out.anywhere.insert(mark_of(std.bytes.of_str(w))) } }
+        for x in s.outline.parts {
+            // `NS_SWIFT_NAME(LGCart.storageKey)` puts something of C into a class, for Swift.
+            if x.outer == parsers.outline.TOP && s.language != .Swift { for a in x.also {
+                let whole = a[0..a.find("(") ?? a.len()].clone()
+                if !whole.contains(".") || !names.contains(last_name(whole)) { continue }
+                for n in named(c, last_name(whole[0..whole.len() - last_name(whole).len() - 1].clone())) { note_member(mut out, n, last_name(whole)) }
+            } }
+            if x.outer == parsers.outline.TOP || !with_asked && s.outline.parts[x.outer].kind == .Protocol { continue }
+            let n = s.nodes[x.outer]
+            let found = names_behind_dot(x, last_name(s.outline.parts[x.outer].name), s.language, names, fronts)
+            for w in found { note_member(mut out, n, w) }
+        }
+    }
+    for (f, o) in c.closed { if !c.homeless.contains(f) { for x in o.parts { if x.outer != parsers.outline.TOP { for w in names_behind_dot(x, last_name(o.parts[x.outer].name), if c.files[f].ends_with(".swift") { .Swift } else { .C }, names, fronts) { let _ = out.anywhere.insert(mark_of(std.bytes.of_str(w))) } } } } }
+    out
+}
+
+/// Notes that the type `n` has something called `name`, or that a type without a node has.
+priv fn note_member(mut into: Members, n: u64, name: str) {
+    let mark = mark_of(std.bytes.of_str(name))
+    if n == NOWHERE_ELSE {
+        let _ = into.anywhere.insert(mark)
+        return
+    }
+    let i = into.by_type.ensure(n, Set.new())
+    into.by_type.with_value_mut(i) { mut set => let _ = set.insert(mark) }
+}
+
+/// What the code at some place can say without anything in front, because it is in a type.
+priv struct Within {
+    /// The types and protocols that it is in, and all above these, as far as the project says something about them.
+    nodes: Vec<u64> = [],
+    /// Everything that these are kinds of, by name.
+    kinds: Set<str> = Set.new(),
+    /// Nobody here can say what one of these has.
+    is_open: bool = false,
+    /// One of them is of iOS, so that a library can add something to it.
+    is_of_ios: bool = false,
+    /// One of them is of C: a structure, whose parts are not told by its name, `origin` of a `CGRect`, or an enum or constants, whose names Swift cuts out of those in C, `touchDown` of a `UIControl.Event`.
+    is_of_c: bool = false,
+}
+
+/// Whether iOS has something called `name` in one of the types in `w`.
+priv fn has_there(has: Names, w: Within, name: str) -> bool { w.is_of_c && has.tails.contains(mark_of(std.bytes.of_str(name))) || (has.owned.get_cloned(name) ?? []).view_of().any({ t => t == "*" || w.kinds.contains(t) || t == OF_A_STRUCT && w.is_of_c }) }
+
+/// Whether `name`, of a type to which somebody adds something, is what Swift calls an enum of C or a type of constants: `UIControl.Event`, and `CLError.Code` for the errors of a framework.
+priv fn is_tag(has: Names, name: str) -> bool { last_name(name) == "Code" || has.tags.contains(last_two(name)) }
+
+/// The last two words of `name`: `UIControl.Event` of `UIKit.UIControl.Event`.
+priv fn last_two(name: str) -> str { if name.contains(".") { "${last_name(front_of(name))}.${last_name(name)}" } else { name.clone() } }
+
+/// Whether `name` is in a type of which iOS does not have it: the `State` of an `LGShop` is none of those of iOS.
+priv fn is_in_another(has: Names, name: str) -> bool {
+    let front = last_name(front_of(name))
+    if front.is_empty() || has.modules.contains(front) || (has.nested.get_cloned(last_name(name)) ?? []).contains(front) { return false }
+    // What `NS_ERROR_ENUM(CLErrorDomain, CLError)` says is a `CLError.Code` stands nowhere.
+    !(last_name(name) == "Code" && forms_in_c(front).view_of().any({ w => has.declared.contains(w) }))
+}
+
+/// Whether `name` is in a type of iOS, and something that is in none is called the same: `Text.Layout` is nothing of the kind of a `Layout`, and what it has, nobody lists here.
+priv fn is_namesake(c: Code, has: Names, name: str) -> bool {
+    let front = last_name(front_of(name))
+    !front.is_empty() && !has.modules.contains(front) && !c.modules.contains(front) && has.homes.contains(last_name(name)) && !is_tag(has, name)
+}
+
+/// What stands around the place `at` in the file with the index `file`. `outside` are the nodes of types from elsewhere, by their names.
+priv fn surroundings(c: Code, has: Names, file: u64, at: u64, outside: Map<str, Vec<u64>>) -> Within {
+    let out = Within {}
+    let s = c.source_of[file]
+    if s == NOWHERE_ELSE { return Within { is_open: true } }
+    let left: Vec<u64> = []
+    let names: Vec<str> = []
+    let n = type_around(c, file, at)
+    while n != NOWHERE_ELSE {
+        left.push(n)
+        out.is_open = out.is_open || c.nodes[n].sort == .Outside && is_namesake(c, has, c.nodes[n].name)
+        n = c.nodes[n].outer
+    }
+    for i in 0..c.sources[s].outline.parts.len() {
+        let x = c.sources[s].outline.parts[i]
+        if x.from > at { break }
+        if x.to <= at || !(declares_type(x.kind) || x.kind is .Extension | .Protocol) { continue }
+        if c.sources[s].nodes[i] == NOWHERE_ELSE { out.is_open = true }
+        // `extension Loadable where Self: UIView`
+        for b in x.bounds {
+            left.append_move(named(c, b))
+            names.push(last_name(b))
+            out.is_of_ios = true
+        }
+    }
+    // A type in a function has no node, and says itself what it is.
+    let inner = kinds_in_function(c, has, file, at)
+    left.append_move(inner.nodes)
+    out.is_open = out.is_open || inner.is_open
+    out.is_of_ios = out.is_of_ios || !inner.names.is_empty()
+    names.append_move(inner.names)
+    let all = all_above(c, has, left, names, outside)
+    all.is_open = all.is_open || out.is_open
+    all.is_of_ios = all.is_of_ios || out.is_of_ios
+    all
+}
+
+/// What the types in functions around some place say that they are.
+priv struct InFunction {
+    /// What of it the project declares, and the names of all else.
+    nodes: Vec<u64> = [],
+    names: Vec<str> = [],
+    /// Nobody here knows one of these.
+    is_open: bool = false,
+}
+
+/// So many types in functions of one source are told apart.
+priv const MOST_INNER: u64 = 2_000
+
+/// What the types in functions around the place `at` in the file with the index `file` inherit from and conform to, also through others of that source.
+priv fn kinds_in_function(c: Code, has: Names, file: u64, at: u64) -> InFunction {
+    let out = InFunction {}
+    if file >= c.heads.len() || c.heads[file].inner.is_empty() { return out }
+    let all = c.heads[file].inner.view_of()
+    if all.len() > MOST_INNER { return InFunction { is_open: true } }
+    let left = [i for i in 0..all.len() if all[i].from < at && at < all[i].to]
+    if left.is_empty() { return out }
+    // The types around the function, for one that is in these.
+    let (around, n): (Vec<u64>, u64) = ([], type_around(c, file, at))
+    while n != NOWHERE_ELSE {
+        around.push(n)
+        n = c.nodes[n].outer
+    }
+    let (seen, steps): (Set<u64>, u64) = (Set.new(), 0)
+    while (try left.pop()).ok() is .Some(i) {
+        if out.is_open || !seen.insert(i) { continue }
+        out.names.append_move(implied_by(all[i].kind))
+        for x in all[i].supers ?? [] {
+            // One in another function can be called the same, and which of all these is meant, nobody asks here.
+            let others = c.heads[file].inner_named.get_cloned(mark_of(std.bytes.of_str(x))) ?? []
+            let here = named(c, x)
+            if here.is_empty() { here = nested_from(c, around, x) }
+            if here.is_empty() && (others.is_empty() || is_told_of(c, has, last_name(x))) { out.names.push(last_name(x)) }
+            out.is_open = out.is_open || here.is_empty() && others.is_empty() && !is_told_of(c, has, last_name(x))
+            steps += 1 + others.len() + here.len()
+            if steps > FAR { return InFunction { is_open: true } }
+            left.append_move(others)
+            out.nodes.append_move(here)
+        }
+        out.is_open = out.is_open || all[i].supers.is_none()
+    }
+    out
+}
+
+/// The nodes of types from elsewhere to which the project adds something, by their names.
+priv fn nodes_outside(c: Code) -> Map<str, Vec<u64>> {
+    let out: Map<str, Vec<u64>> = Map.new()
+    for n in 0..c.nodes.len() { if c.nodes[n].sort == .Outside { out.push_entry(c.nodes[n].short.clone(), n) } }
+    out
+}
+
+/// The types with the nodes `left`, those called `names`, and all above them.
+priv fn all_above(c: Code, has: Names, move left: Vec<u64>, move names: Vec<str>, outside: Map<str, Vec<u64>>) -> Within {
+    let out = Within {}
+    let seen: Set<u64> = Set.new()
+    loop {
+        while (try left.pop()).ok() is .Some(t) {
+            if !seen.insert(t) { continue }
+            if seen.len() > FAR {
+                out.is_open = true
+                return out
+            }
+            out.nodes.push(t)
+            left.append_move(above(c, t))
+            // An extension of something that is called the same can be about this one all the same.
+            if c.nodes[t].sort != .Outside { left.append_move(outside.get_cloned(c.nodes[t].short) ?? []) }
+            for k in if t < c.own_kin.len() { c.own_kin[t].clone() } else { own_kin_of(c, t) } {
+                names.push(k.name.clone())
+                out.is_of_ios = out.is_of_ios || !k.also_here
+                out.is_of_c = out.is_of_c || k.itself && (!has.nominal.contains(k.name) || is_tag(has, c.nodes[t].name))
+                // A protocol that is called like a class is the `NSFileProviderItemProtocol`.
+                if (try std.text.strip_suffix(k.name, "Protocol")).ok() is .Some(stem) && !k.also_here && has.nominal.contains(stem) { names.push(stem.clone()) }
+                // What a macro makes of it, and what a library has that is not here, or only in machine code, nobody can say. And of an enum in a header of the project, nobody looks for that here.
+                if c.mute_says.contains(k.name) || k.itself && is_in_another(has, c.nodes[t].name) || !(k.itself && (has.nominal.contains(k.name) || has.of_c.contains(k.name)) || is_told_of(c, has, k.name) || k.also_here) { out.is_open = true }
+            }
+            names.append_move(implied_kinds(c, t))
+        }
+        for x in climbed(c, names, has).items_view() { if out.kinds.insert(x.clone()) { left.append_move(outside.get_cloned(x) ?? []) } }
+        names = []
+        if left.is_empty() { return out }
+    }
+}
+
+/// Whether somebody here says what a type or a protocol called `name` has in it: iOS or a library that is there.
+priv fn is_told_of(c: Code, has: Names, name: str) -> bool { has.nominal.contains(name) || has.above.contains(name) || c.their_types.contains(name) || name == "AnyObject" || GIVES_NOTHING[..].any({ g => g == name }) || has.nominal.contains(std.text.strip_suffix(name, "Protocol") ?? name) }
+
+/// What the type `n` is without saying it: an `enum` with a type of its values has a `RawValue`, and every actor is an `Actor`.
+priv fn implied_kinds(c: Code, n: u64) -> Vec<str> { implied_by(if any_part(c, n, { x => x.kind == .Enum }) { "enum" } else if any_part(c, n, { x => x.kind == .Actor }) { "actor" } else { "" }) }
+
+/// The same for a type that begins with `kind`.
+priv fn implied_by(kind: str) -> Vec<str> { match kind { "enum" => ["RawRepresentable", "Hashable", "Equatable"], "actor" => ["Actor", "AnyActor", "DistributedActor", "Sendable"], _ => [] } }
+
+/// Whether a type around that place, or one above it, has something called that in it, as far as the project says so.
+priv fn is_member_there(m: Members, w: Within, name: str) -> bool {
+    let mark = mark_of(std.bytes.of_str(name))
+    m.anywhere.contains(mark) || w.nodes.view_of().any({ n => m.by_type.get_view(n) is .Some(set) && set.contains(mark) })
+}
+
+/// Which of `all` nobody declares: neither the project where the code can mean it, by `m`, nor iOS, by `has`. A header of C or a library can still do so: see [[left_bare]].
+priv fn undeclared_bare(c: Code, all: [Bare], m: Members, has: Names, sight: Sight) -> Vec<Unheard> {
+    // A header can bring a library along that is not here, and what a macro writes stands nowhere.
+    if all.is_empty() || brings_strangers(c) || c.near.len() > 0 { return [] }
+    let (written, lacking, outside) = (targets_with_macros(c), targets_lacking(c), nodes_outside(c))
+    let left: Vec<Unheard> = []
+    let (file, mine): (u64, Set<str>) = (NOWHERE_ELSE, Set.new())
+    for b in all {
+        if c.foreign[b.file] || sees_mute(c, b.file) || c.makers_of[b.file].view_of().any({ t => written.contains(t) }) { continue }
+        if b.file != file {
+            file = b.file
+            mine = modules_for(c, sight, b.file, has.brings)
+        }
+        // `os.log("...")` has its module in front.
+        if mine.contains(b.name) || C_MODULES[..].any({ x => x == b.name }) || is_in_reach(homes_there(has, b.name), mine) { continue }
+        let w = surroundings(c, has, b.file, b.at, outside)
+        if w.is_open || w.is_of_ios && c.makers_of[b.file].view_of().any({ t => lacking.contains(t) }) || is_member_there(m, w, b.name) || has_there(has, w, b.name) { continue }
+        left.push(Unheard { name: b.name.clone(), front: "", file: b.file, at: b.at })
+    }
+    left
+}
+
+/// Those of `all` that neither the headers of C declare, by `known`, nor a library, nor Xcode while it builds, by `made`.
+priv fn left_bare(c: Code, has: Names, move all: Vec<Unheard>, known: Set<str>, theirs: Theirs, mut made: Option<OfXcode>) -> Vec<(str, u64, u64)> needs { ir.ProjectSource, std.tasks.Tasks } {
+    all.retain { u => !known.contains(u.name) }
+    let heard = if all.is_empty() || theirs.files.is_empty() { Set.new() } else { heard_from_others(c, all, theirs) }
+    let left = [(u.name.clone(), u.file, u.at) for u in all if !heard.contains(u.name)]
+    drop_made(c, has, mut made, mut left)
+    first_of_each(c, left)
+}

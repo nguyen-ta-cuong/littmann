@@ -1,0 +1,1043 @@
+/// What a project folder says: the resources its targets ship, which of them the code
+/// asks for by name, the files that are copies of each other, and what is imported.
+namespace engine
+
+/// What a resource is, which decides how code asks for it.
+@derive(Eq, Copy)
+priv enum ResourceKind {
+    /// An `.imageset`.
+    Image,
+    /// A `.dataset`.
+    Data,
+    /// A file copied as it is.
+    File,
+    /// A file that is there for people or tools, and that no app opens.
+    Stray,
+}
+
+/// Whether something uses a resource.
+@derive(Eq)
+priv enum State {
+    Used,
+    /// Nothing the scan can read does.
+    Unused,
+    /// Nothing names it, and the code in `place` builds names that it matches.
+    Built { pattern: str, place: str },
+    /// Nothing names it, and the code in `place` has the beginning of its name in full. Some code
+    /// may add the rest.
+    Begun { stub: str, place: str },
+    /// Nothing that the scan can read names it, and `place` has the name in it, a file of a kind that nobody here knows. When nobody has `seen` that, it is a library
+    /// that may ask for it by a name which cannot be read there.
+    Mentioned { place: str, seen: bool },
+}
+
+/// Whether code may ask for a resource by a name it puts together.
+priv fn is_doubtful(s: State) -> bool { s is .Built { .. } | .Begun { .. } }
+
+/// One resource that a target ships, in all its sizes.
+priv struct Resource {
+    kind: ResourceKind,
+    /// What people call it: `Icons/close`, or `intro.json`.
+    name: str,
+    /// Its set, among the project's.
+    set: Option<u64>,
+    /// Its files, or the folder of its set.
+    paths: Vec<str>,
+    /// Indexes of its files in the tree. What such a file says about itself is no use.
+    files: Vec<u64>,
+    bytes: u64,
+    /// How many of these bytes are in each of `paths`.
+    lengths: Vec<u64>,
+    /// Numbers of the names that stand for it.
+    numbers: Vec<u64>,
+    /// What a name built at run time has to be to mean it, in the form for comparing.
+    texts: Vec<str>,
+    /// The number of its name without its last part, such as `onboarding` for `onboarding-en`, and
+    /// that name. Code that has it in full may add the rest.
+    stub: Option<(u64, str)>,
+    state: State,
+    /// Other apps in the project have it too, so that whether it can go is for their code to say as well.
+    shared: bool = false,
+    /// Those of them that need it, when nothing in the opened app does.
+    needed_by: Vec<str> = [],
+}
+
+/// Identical files that ship from more than one place.
+priv struct Copies {
+    bytes: u64,
+    paths: Vec<str>,
+}
+
+/// What the files of a project mention, or some of them.
+priv struct Mentions {
+    /// The first file that uses each name, or [[NOWHERE]]. The number of files stands for a build setting, and the one
+    /// after it for the inputs of build scripts.
+    used: Vec<u64>,
+    /// Whether a list that a tool made has the name.
+    listed: Vec<bool>,
+    /// What the names look like that something builds, as far as they can be those of resources.
+    shapes: Vec<Shape>,
+    /// Every name that code builds, with the files that do. It can be that of a class as well.
+    built: Vec<(str, Vec<str>)>,
+    /// Extensions of the files that code asks for whatever their names are.
+    endings: Set<str>,
+    /// Lookups whose name comes from a variable: of images, of data sets, of files, and of something that nobody knows here.
+    blind: [u64; 4],
+    /// Lookups that ask a constant for the name, each with that, its kind, and the file that it is in.
+    constants: Vec<(str, parsers.refs.Lookup, u64)>,
+    /// Settings that say what an image is called, each with the list that asks for it.
+    settings: Vec<(str, u64)>,
+    /// The name of the first file with such a lookup.
+    blind_in: str,
+    /// Extensions of files whose names are all built, so that any of them may be meant.
+    vague: Set<str>,
+}
+
+/// Where the lookups of `kind` are counted.
+priv fn slot(kind: parsers.refs.Lookup) -> u64 {
+    match kind {
+        .Image => 0,
+        .Data => 1,
+        .File => 2,
+        .Any => 3,
+    }
+}
+
+/// How many lookups take their name from a variable.
+priv fn Mentions.blind_total(m: Mentions) -> u64 { m.blind[0] + m.blind[1] + m.blind[2] + m.blind[3] }
+
+/// Notes a lookup in the file at `path` whose name nobody can read.
+priv fn Mentions.miss(mut m: Mentions, kind: parsers.refs.Lookup, path: str) {
+    if m.blind_in.is_empty() { m.blind_in = base_name(path) }
+    m.blind[slot(kind)] += 1
+}
+
+/// One import statement.
+priv struct Import {
+    module: str,
+    /// Index of the file it is in.
+    file: u64,
+}
+
+/// Everything the project folder says.
+priv struct Project {
+    /// The folder as the user wrote it.
+    root: str,
+    /// How many folders above it the root of its repository is. `.None` when it is in none.
+    above: Option<u64>,
+    tree: parsers.tree.Tree,
+    build: parsers.build.Build,
+    /// The app that somebody opened.
+    app: Option<parsers.apps.App>,
+    sets: Vec<parsers.xcassets.AssetSet>,
+    resources: Vec<Resource>,
+    copies: Vec<Copies>,
+    imports: Vec<Import>,
+    /// Which app each file is part of, once somebody opened one. First those of the tree, then the unlisted ones.
+    whose: Vec<parsers.build.Whose>,
+    /// By target: whether an app other than the opened one is made of it.
+    theirs: Vec<bool>,
+    /// What everything mentions that is not known to be part of other apps alone.
+    said: Mentions,
+    /// The same for all files, when some are only part of others.
+    said_by_all: Option<Mentions>,
+    /// Sizes of the files that targets copy, by their index in the tree.
+    sizes: Map<u64, u64>,
+    /// Files searched for names.
+    scanned: u64,
+    catalogs: u64,
+    /// Files that could not be read.
+    unreadable: Vec<ir.SourceError>,
+    /// Source files that a target lists and that are nowhere.
+    lost: Set<str>,
+    /// Why this is not all that the app is made of, if something says so.
+    doubt: Option<Doubt>,
+    /// A part of another app is not here, and may ask for what that shares with the opened one.
+    theirs_lost: bool,
+    /// Libraries that the app uses and whose code is not here, by the names of their modules. Each of them can ask for a file or a picture of the app by its name.
+    unseen: Vec<str>,
+    /// Whether somebody has said where the packages of others are, so that what is missing is not there either.
+    has_packages: bool,
+    /// Modules of which only some sources are here.
+    torn: Vec<str>,
+}
+
+/// Files worth asking about when nothing names them.
+priv const LOOSE: [str; 17] = [
+    ".png", ".jpg", ".jpeg", ".heic", ".webp", ".pdf", ".svg", ".json", ".lottie", ".mp4", ".mov", ".wav", ".mp3", ".ttf", ".otf", ".mlmodel", ".usdz",
+]
+
+/// Files made for people and tools.
+priv const STRAY: [str; 10] = [".md", ".sh", ".psd", ".sketch", ".txt", ".xcconfig", ".py", ".rb", ".yml", ".yaml"]
+
+/// Beginnings of names that iOS or an SDK looks for on its own.
+priv const IMPLICIT: [str; 10] = [
+    "Default", "LaunchImage", "Icon", "AppIcon", "iTunesArtwork", "amplifyconfiguration", "amplify_outputs", "awsconfiguration", "google-services", "agconnect-services",
+]
+
+priv fn has_ending(path: str, endings: [str]) -> bool { parsers.paths.has_ending(path, endings) }
+
+priv fn is_bitmap(path: str) -> bool { has_ending(path, [".png", ".jpg", ".jpeg", ".heic", ".webp"]) }
+
+priv fn is_picture(path: str) -> bool { is_bitmap(path) || has_ending(path, [".pdf", ".svg"]) }
+
+/// `name` without its extension and without what says which screen a picture is for.
+priv fn plain_name(name: str) -> str {
+    let end = name.rfind(".") ?? name.len()
+    let stem = name[0..end].clone()
+    for mark in ["~ipad", "~iphone", "@2x", "@3x"] { stem = std.text.strip_suffix(stem, mark) ?? stem }
+    stem
+}
+
+/// The extension of `name` with its dot, or nothing.
+priv fn extension(name: str) -> str { name[name.rfind(".") ?? name.len()..].clone() }
+
+/// Whether `path` is in a folder of tests, whose lookups say nothing about the app.
+priv fn is_test_path(path: str) -> bool { parsers.paths.is_test(path) }
+
+/// Whether `path` is content for previews, which an archive leaves out.
+priv fn is_preview(b: parsers.build.Build, path: str) -> bool {
+    if path.contains("Preview Content/") { return true }
+    for p in b.previews {
+        if path == p || (path.starts_with(p) && path.byte(p.len()) == '/') { return true }
+    }
+    false
+}
+
+/// Whether any target that ships copies the file at index `file`.
+priv fn file_ships(b: parsers.build.Build, file: u64) -> bool {
+    for m in parsers.build.targets_of(b.copied, file) {
+        if b.targets[m.target].ships { return true }
+    }
+    false
+}
+
+/// Reads every Xcode project and package manifest in the project folder, and of those in annexes the ones that
+/// something refers to. With `app`, only what that is built from ships.
+priv fn read_build(tree: parsers.tree.Tree, app: Option<parsers.apps.App>) -> parsers.build.Build needs { ir.ProjectSource } {
+    let out = parsers.build.Build {}
+    for i in 0..tree.own() {
+        let f = tree.files[i]
+        read_targets(f, tree, mut out)
+        // The workspace inside a project knows no more than the project.
+        if f.ends_with(".xcworkspace/contents.xcworkspacedata") && !f.contains(".xcodeproj/") { parsers.xcode.read_workspace(f, tree, mut out) }
+        if f == "Podfile.lock" || f.ends_with("/Podfile.lock") { parsers.pods.read(f, tree, mut out) }
+    }
+    if !tree.workspace.is_empty() { parsers.xcode.read_workspace(tree.workspace, tree, mut out) }
+    let seen: Set<str> = Set.new()
+    let next: u64 = 0
+    while next < out.leads.len() {
+        let f = out.leads[next].clone()
+        next += 1
+        if parsers.tree.is_outside(f) && tree.index_of(f).is_some() && seen.insert(f.clone()) { read_targets(f, tree, mut out) }
+        // `cocos2d/build/cocos2d_libs.xcodeproj`: the folder is called like one with products of a build, and has a project all the same.
+        if f.ends_with(".pbxproj") && !parsers.tree.is_outside(f) && tree.index_of(f).is_none() && tree.ignored.view_of().any({ i => base_name(i) == "build" && parsers.tree.is_in(f, i) }) && (try ir.ProjectSource.size(f)).is_ok() && seen.insert(f.clone()) { read_targets(f, tree, mut out) }
+    }
+    out.finish()
+    if app is .Some(opened) { parsers.apps.settle(mut out, opened) }
+    out
+}
+
+/// Reads the file at `path` if it defines targets.
+priv fn read_targets(path: str, tree: parsers.tree.Tree, mut into: parsers.build.Build) needs { ir.ProjectSource } {
+    if path.ends_with(".xcodeproj/project.pbxproj") { parsers.xcode.read(path, tree, mut into) }
+    // Xcode 27.2 has a form of its own for new projects.
+    if path.ends_with(".xcodeproj/project.xcproj") { into.partial.push(ir.SourceError { path: path.clone(), reason: "it is in the new project format of Xcode 27, which is not read yet" }) }
+    if path == "Package.swift" || path.ends_with("/Package.swift") { parsers.swiftpm.read(path, tree, mut into) }
+}
+
+/// The part of `name` that code may hold in full and complete later. Short parts are too common
+/// to mean anything: `icon` is no sign that `icon-share` is used.
+priv fn stub_of(name: str, mut names: parsers.refs.Names) -> Option<(u64, str)> {
+    let end = name.len()
+    while end > 0 && std.text.is_ascii_digit(name.byte(end - 1)) { end -= 1 }
+    if end == name.len() {
+        while end > 0 && !(name.byte(end - 1) is '-' | '_') { end -= 1 }
+    }
+    while end > 0 && name.byte(end - 1) is '-' | '_' { end -= 1 }
+    if end < MIN_STUB { return .None }
+    let stub = name[0..end].clone()
+    .Some((names.text(stub), stub))
+}
+
+priv const MIN_STUB: u64 = 8
+
+/// `name` without the number at its end, or `.None` when it has none.
+priv fn series_of(name: str) -> Option<str> {
+    let end = name.len()
+    while end > 0 && std.text.is_ascii_digit(name.byte(end - 1)) { end -= 1 }
+    if end == name.len() { return .None }
+    while end > 0 && name.byte(end - 1) is '-' | '_' { end -= 1 }
+    if end == 0 { .None } else { .Some(name[0..end].clone()) }
+}
+
+/// Pictures that are numbered are one after the other in an animation, and `animatedImageNamed("spin")` asks for all of
+/// them by what they have in common, however short that is. A picture by itself with a number, such as the second try
+/// of somebody, is none of these.
+priv fn note_series(mut all: Vec<Resource>, mut names: parsers.refs.Names) {
+    let series: Map<str, Vec<u64>> = Map.new()
+    for i in 0..all.len() {
+        if all[i].stub.is_none() && (all[i].kind == .Image || (all[i].kind == .File && is_picture(all[i].name))) && series_of(all[i].texts[all[i].texts.len() - 1]) is .Some(s) { series.push_entry(s, i) }
+    }
+    for k in 0..series.len() {
+        let members = series.values_view()[k].clone()
+        // Two sets with one name are one picture.
+        let first = all[members[0]].name.clone()
+        if !members.view_of().any({ i => all[i].name != first }) { continue }
+        let stub = series.keys_view()[k].clone()
+        let number = names.text(stub)
+        for i in members { all[i].stub = .Some((number, stub.clone())) }
+    }
+}
+
+/// The sets of catalogs that ship. When nothing says what is built, every set counts.
+priv fn asset_resources(b: parsers.build.Build, sets: [parsers.xcassets.AssetSet], mut names: parsers.refs.Names) -> Vec<Resource> {
+    let ships: Set<str> = Set.new()
+    for c in b.catalogs {
+        if b.targets[c.target].ships { let _ = ships.insert(c.catalog.clone()) }
+    }
+    let out: Vec<Resource> = []
+    for i in 0..sets.len() {
+        let s = sets[i]
+        if is_preview(b, s.path) || (b.targets.len() > 0 && !ships.contains(s.catalog)) { continue }
+        let last = std.path.file_name(s.name) ?? s.name.clone()
+        let numbers: Vec<u64> = [names.text(s.name)]
+        numbers.append_move(names.symbol(last))
+        // Code that asks for the atlas gets every sprite in it.
+        if !s.atlas.is_empty() {
+            numbers.push(names.text(s.atlas))
+            numbers.append_move(names.symbol(s.atlas))
+        }
+        out.push(Resource {
+            kind: if s.is_data { .Data } else { .Image },
+            name: s.name.clone(),
+            set: .Some(i),
+            paths: [s.path.clone()],
+            files: [],
+            bytes: s.bytes(),
+            lengths: [s.bytes()],
+            numbers,
+            texts: [parsers.forms.one(s.name)],
+            stub: stub_of(s.name, mut names),
+            state: .Used,
+        })
+    }
+    out
+}
+
+/// The folder of `path` without the language it may be for.
+priv fn neutral_folder(path: str) -> str { parsers.paths.neutral_folder(path) }
+
+/// The files that ship by themselves, with the sizes and translations of one file as one
+/// resource. Files that came with a folder are left out: code may find them by listing it.
+priv fn file_resources(b: parsers.build.Build, tree: parsers.tree.Tree, sizes: Map<u64, u64>, mut names: parsers.refs.Names, mut out: Vec<Resource>) {
+    let known: Map<str, u64> = Map.new()
+    // An Info.plist that a target names in its settings has no business in its resources.
+    let own_plists = [t.setting("INFOPLIST_FILE", "") for t in b.targets]
+    for m in b.copied {
+        if m.in_folder || !b.targets[m.target].ships { continue }
+        let path = tree.files[m.file]
+        let file = std.path.file_name(path) ?? path.clone()
+        let own_plist = own_plists.view_of().any({ p => !p.is_empty() && (path == p || path.ends_with("/$p")) })
+        let stray = own_plist || has_ending(file, STRAY)
+        if (!stray && !has_ending(file, LOOSE)) || is_preview(b, path) { continue }
+        let stem = plain_name(file)
+        if IMPLICIT[..].any({ n => stem.starts_with(n) }) { continue }
+        let ending = extension(file)
+        let key = "${neutral_folder(path)}/$stem$ending"
+        let bytes = sizes.lookup(m.file) ?? 0
+        if known.lookup_str(key) is .Some(at) {
+            if !out[at].files.contains(m.file) {
+                out[at].files.push(m.file)
+                out[at].paths.push(path.clone())
+                out[at].bytes += bytes
+                out[at].lengths.push(bytes)
+            }
+            continue
+        }
+        known.insert(key, out.len())
+        // The setting that names the Info.plist is no reason to copy it.
+        let numbers: Vec<u64> = if own_plist { [] } else { [names.text(file), names.text("$stem$ending"), names.text(stem)] }
+        if !own_plist { numbers.append_move(names.symbol("$stem$ending")) }
+        // `url(forResource: "countries", withExtension: "geo.json")`
+        if !own_plist && (try stem.find(".")).ok() is .Some(dot) && dot > 0 { numbers.push(names.text(stem[0..dot])) }
+        if is_picture(file) {
+            numbers.append_move(names.symbol(stem))
+            // Older code can say for which screen it wants one, or for which device.
+            for mark in ["@2x", "@3x", "~ipad", "~iphone", "@2x~ipad", "@2x~iphone", "@3x~iphone"] { for name in ["$stem$mark", "$stem$mark$ending"] { numbers.push(names.text(name)) } }
+        }
+        // Xcode makes a class with the model's name.
+        if ending == ".mlmodel" { numbers.push(names.word(parsers.xcode.module_name(stem))) }
+        out.push(Resource {
+            kind: if stray { .Stray } else { .File },
+            name: "$stem$ending",
+            set: .None,
+            paths: [path.clone()],
+            files: [m.file],
+            bytes,
+            lengths: [bytes],
+            numbers,
+            texts: [parsers.forms.one("$stem$ending"), parsers.forms.one(stem)],
+            stub: stub_of(stem, mut names),
+            state: .Used,
+        })
+    }
+}
+
+/// The length of every file that a target which ships copies.
+priv fn copied_sizes(b: parsers.build.Build, tree: parsers.tree.Tree) -> Map<u64, u64> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let files: Vec<u64> = []
+    for m in b.copied {
+        if b.targets[m.target].ships && (files.len() == 0 || files[files.len() - 1] != m.file) { files.push(m.file) }
+    }
+    let sizes = std.tasks.par_map_dynamic(files, 32) { f => ir.ProjectSource.size(tree.files[f]) ?? 0 }
+    let out: Map<u64, u64> = Map.with_capacity(files.len())
+    for i in 0..files.len() { out.insert(files[i], sizes[i]) }
+    out
+}
+
+/// The longest file worth searching for names.
+priv const MAX_SOURCE_BYTES: u64 = 268_435_456
+
+/// Files with a text that an app can show. Nobody reads them as code, and in one that a target copies, a picture may have its name.
+priv const PAGES: [str; 4] = [".md", ".markdown", ".txt", ".text"]
+
+/// Pages and scripts that a web view shows, with the files beside them.
+priv const WEB: [str; 5] = [".html", ".htm", ".xhtml", ".js", ".mjs"]
+
+/// What one file mentions, or why it could not be read, or `.None` when no name can be in it. A snapshot that somebody saved inside the project names every
+/// asset of the app, and with it in the scan none would look unused. When the app ships the file, it may be `shown`.
+priv fn search(path: str, shown: bool, names: parsers.refs.Names) -> Option<Result<parsers.refs.Found, ir.SourceError>> needs { ir.ProjectSource } {
+    let page: bool = shown && has_ending(path, PAGES)
+    let kind = parsers.refs.syntax_of(path)
+    let .Some(syntax) = if page { Option.Some(parsers.refs.Syntax.Page) } else { kind } else { return .None }
+    let data = std.bytes.Bytes.new()
+    if (try ir.ProjectSource.read(path, MAX_SOURCE_BYTES, mut data)).err() is .Some(e) { return .Some(.Err(e.clone())) }
+    if parsers.own.is_list(path) || parsers.own.is_document(data) { return .None }
+    let out = mentioned_in(path, data, syntax, names)
+    if shown && has_ending(path, WEB) { parsers.refs.ask_in_page(data, mut out) }
+    .Some(.Ok(out))
+}
+
+/// What the file at `path` says, as far as that is about names of files. A translation is for people: it may have such a name in it, and puts none together. Whoever asks for something by a
+/// translated text asks by a name that nobody can read.
+priv fn mentioned_in(path: str, data: [u8], syntax: parsers.refs.Syntax, names: parsers.refs.Names) -> parsers.refs.Found {
+    let out = parsers.refs.scan(data, syntax, names)
+    if has_ending(path, [".strings", ".stringsdict", ".xcstrings"]) { out.made.clear() }
+    out
+}
+
+/// Scans the project in the folder that the user calls `root`. It is at `home`, and the root of its repository
+/// is so many folders `above` it, as far as the host knows. The one at `workspace` may say where its other
+/// parts are. `app` is the one that somebody opened, and `packages` are folders with the code of libraries.
+priv fn read_project(root: str, home: str, above: Option<u64>, workspace: Option<str>, app: Option<parsers.apps.App>, packages: [str], options: Options) -> Project needs { ir.ProjectSource, std.tasks.Tasks } fails { Error } {
+    let limits = parsers.tree.Options { include_pods: options.include_pods }
+    let tree = parsers.tree.walk_at(limits, place_in_repository(home, above).0)
+    if tree.files.len() == 0 && tree.unreadable.len() > 0 { fail Error.Source { error: tree.unreadable[0].clone() } }
+    tree.home = home_of(root, home)
+    tree.workspace = file_of(tree, workspace)
+    let (own, sets) = scope {
+        let b = fork { read_build(tree, app) }
+        let s = fork { parsers.xcassets.read(tree) }
+        (std.tasks.Task.join_ok(move b), std.tasks.Task.join_ok(move s))
+    }
+    let build = read_along(mut tree, move own, above, app, limits)
+    for e in build.unread { if !tree.unreadable.contains(e) { tree.unreadable.push(e.clone()) } }
+    if tree.borrowed > 0 { sets.append_move(parsers.xcassets.read_borrowed(tree)) }
+    let sizes = copied_sizes(build, tree)
+    let names = parsers.refs.Names.new()
+    let resources = asset_resources(build, sets, mut names)
+    file_resources(build, tree, sizes, mut names, mut resources)
+    note_series(mut resources, mut names)
+    // The files a project compiles count even when `.gitignore` hides them.
+    let files = tree.files.clone()
+    let hidden: Set<str> = Set.new()
+    for f in build.unlisted { if hidden.insert(f.path.clone()) { files.push(f.path.clone()) } }
+    // So do those that it only shows, such as a header that something compiled takes in. One that is not there is no loss.
+    for f in build.named { if !hidden.contains(f) && (try ir.ProjectSource.size(f)).is_ok() && hidden.insert(f.clone()) { files.push(f.clone()) } }
+    let shown: Set<str> = Set.new()
+    for m in build.copied { if build.targets[m.target].ships && (has_ending(tree.files[m.file], PAGES) || has_ending(tree.files[m.file], WEB)) { let _ = shown.insert(tree.files[m.file].clone()) } }
+    let found = std.tasks.par_map_dynamic(files, 4) { f => search(f, shown.contains(f), names) }
+    look_again(mut found, files, mut names)
+    let out = Project {
+        root: root.clone(),
+        above,
+        tree,
+        build,
+        app: app.clone(),
+        sets,
+        resources,
+        copies: [],
+        imports: [],
+        whose: [],
+        theirs: [],
+        said: silence(names),
+        said_by_all: .None,
+        sizes,
+        scanned: 0,
+        catalogs: 0,
+        unreadable: [],
+        lost: Set.new(),
+        doubt: .None,
+        theirs_lost: false,
+        unseen: [],
+        has_packages: packages.len() > 0,
+        torn: [],
+    }
+    out.take(found, files, names)
+    settle_settings(mut out, files)
+    settle_constants(mut out, files)
+    look_closer(mut out, packages)
+    out.copies = find_copies(out, options.min_dup_bytes)
+    out
+}
+
+/// Reads the sources of Swift once more when one of them has another name for `Image` of SwiftUI: only then does anybody see that `Picture(name)` asks for one.
+priv fn look_again(mut found: Vec<Option<Result<parsers.refs.Found, ir.SourceError>>>, files: [str], mut names: parsers.refs.Names) needs { ir.ProjectSource, std.tasks.Tasks } {
+    for answer in found { if answer is .Some(.Ok(f)) { for a in f.aliases { if !names.aliases.contains(a) { names.aliases.push(a.clone()) } } } }
+    if names.aliases.is_empty() { return }
+    let sources: Vec<u64> = [i for i in 0..files.len() if files[i].ends_with(".swift")]
+    let again = std.tasks.par_map_dynamic(sources, 4) { i => search(files[i], false, names) }
+    for k in 0..sources.len() { if again[k].is_some() { found[sources[k]] = again[k].clone() } }
+}
+
+/// The absolute path of the project folder, or nothing: what the host says, or the user.
+priv fn home_of(root: str, home: str) -> str { if home.is_empty() && root.starts_with("/") { std.path.normalize(root) } else { home.clone() } }
+
+/// The file in the workspace at `path` that says what it puts together, as seen from the project folder, or
+/// nothing without one.
+priv fn file_of(tree: parsers.tree.Tree, path: Option<str>) -> str { if path is .Some(p) { tree.locate("", "$p/contents.xcworkspacedata") ?? "" } else { "" } }
+
+/// In place of a file, for a name that a setting or a build phase of the project has.
+priv const SETTING: str = "a build setting"
+
+/// In place of a file, for a name that nothing uses.
+priv const NOWHERE: u64 = std.u64.MAX
+
+/// What there is to say before any file was read.
+priv fn silence(names: parsers.refs.Names) -> Mentions {
+    Mentions { used: [NOWHERE for _ in 0..names.len()], listed: [false for _ in 0..names.len()], shapes: [], built: [], endings: Set.new(), blind: [0; 4], constants: [], settings: [], blind_in: "", vague: Set.new() }
+}
+
+/// What `files` mention, or with `apart` those that are not known to be part of other apps alone.
+priv fn mentions_in(p: Project, found: [Option<Result<parsers.refs.Found, ir.SourceError>>], files: [str], names: parsers.refs.Names, apart: bool) -> Mentions {
+    let out = silence(names)
+    // A file that is a resource itself does not use itself.
+    let own: Map<u64, u64> = Map.new()
+    for r in 0..p.resources.len() {
+        for f in p.resources[r].files { own.insert(f, r) }
+    }
+    // The files with each pattern: those of code, and those of everything else.
+    let (patterns, made): (Map<str, Vec<u64>>, Map<str, Vec<u64>>) = (Map.new(), Map.new())
+    for i in 0..found.len() {
+        let .Some(.Ok(f)) = found[i] else { continue }
+        if apart && p.whose[i] == .Others { continue }
+        let itself = own.lookup(i)
+        for n in f.names {
+            if itself is .Some(r) && p.resources[r].numbers.contains(n) { continue }
+            // Code says more about a file than a list of what a build script reads.
+            if out.used[n] == NOWHERE || is_file_list(files, out.used[n]) { out.used[n] = i }
+        }
+        for n in f.listed { out.listed[n] = true }
+        if is_only_for_tests(p.build, files, i) { continue }
+        for e in f.endings { let _ = out.endings.insert(".${std.text.ascii_lower_str(e)}") }
+        for x in f.patterns { note_file(mut patterns, x, i) }
+        for x in f.made { note_file(mut made, x, i) }
+        for b in f.blind { out.miss(b, files[i]) }
+        for (name, kind) in f.constants { out.constants.push((name.clone(), kind, i)) }
+        for name in f.settings { out.settings.push((name.clone(), i)) }
+    }
+    // Whoever goes through a list with all images can show any of them, when a tool wrote one from the catalogs.
+    if out.listed.contains(true) {
+        for i in 0..found.len() {
+            let .Some(.Ok(f)) = found[i] else { continue }
+            if (!apart || p.whose[i] != .Others) && !is_only_for_tests(p.build, files, i) { for kind in f.sweeps { out.miss(kind, files[i]) } }
+        }
+    }
+    for text in p.build.texts {
+        let f = parsers.refs.scan(text, .Words, names)
+        for n in f.names { if out.used[n] == NOWHERE || is_file_list(files, out.used[n]) { out.used[n] = files.len() } }
+        for x in f.made { note_file(mut made, x, files.len()) }
+        // `LAUNCH_LOGO = "Launch Logo"` is one name.
+        if text.contains(" ") && !text.contains("\n") {
+            let whole = parsers.refs.scan("\"$text\"", .Quoted, names)
+            for n in whole.names { if out.used[n] == NOWHERE { out.used[n] = files.len() } }
+            for x in whole.made { note_file(mut made, x, files.len()) }
+        }
+    }
+    // An image is made of any name where something of that type gets `.init(name)`, also when two files say that together.
+    let pictured: Set<str> = Set.new()
+    for i in 0..found.len() { if found[i] is .Some(.Ok(f)) { if !apart || p.whose[i] != .Others { for x in f.pictured { let _ = pictured.insert(x.clone()) } } } }
+    for i in 0..found.len() {
+        let .Some(.Ok(f)) = found[i] else { continue }
+        if (!apart || p.whose[i] != .Others) && f.given.view_of().any({ x => pictured.contains(x) }) && !is_only_for_tests(p.build, files, i) { out.miss(.Image, files[i]) }
+    }
+    for text in p.build.inputs {
+        for n in parsers.refs.scan(text, .Words, names).names { if out.used[n] == NOWHERE { out.used[n] = files.len() + 1 } }
+    }
+    for i in 0..patterns.len() {
+        let pattern = patterns.keys_view()[i].clone()
+        let by = [files[f].clone() for f in patterns.values_view()[i]]
+        if names.may_be(pattern) { out.shapes.push(shape_of(pattern, by)) }
+        out.built.push((pattern, by))
+    }
+    for i in 0..made.len() { out.shapes.push(shape_of(made.keys_view()[i], [if f < files.len() { files[f].clone() } else { SETTING.clone() } for f in made.values_view()[i]])) }
+    for s in out.shapes { if !s.vague.is_empty() { let _ = out.vague.insert(s.vague.clone()) } }
+    out
+}
+
+/// Notes that the file `file` has the pattern `x`. Files come one after the other.
+priv fn note_file(mut all: Map<str, Vec<u64>>, x: str, file: u64) {
+    let k = all.ensure(x.clone(), [])
+    all.with_value_mut(k) { mut by => if by.len() == 0 || by[by.len() - 1] != file { by.push(file) } }
+}
+
+/// Whether the file at `index` is there for tests alone: only targets with tests have it, or none has it and its folder is called like one of tests. The screens of a
+/// driving test can lie in a folder `Tests` of the app.
+priv fn is_only_for_tests(b: parsers.build.Build, files: [str], index: u64) -> bool {
+    let by = parsers.build.targets_of(b.compiled, index)
+    // `driving_test.json` in an app is what the app asks its people.
+    if by.len() == 0 { !file_ships(b, index) && (is_test_path(files[index]) || is_test_elsewhere(files[index])) } else { by.all({ m => b.targets[m.target].product == .Test }) }
+}
+
+/// Whether the file at `path` is a test in another language: `__tests__/Flag.js`, `Flag.test.tsx`, `flag_spec.rb`, `FlagTest.kt`.
+priv fn is_test_elsewhere(path: str) -> bool {
+    if parsers.refs.syntax_of(path) is .Some(.Swift) | .Some(.C) { return false }
+    let name = base_name(path)
+    let stem = name[0..name.rfind(".") ?? name.len()].clone()
+    path.contains("__tests__/") || has_ending(stem, [".test", ".spec", "_test", "_spec"]) || has_ending(name, ["Test.kt", "Tests.kt", "Test.java", "Tests.java"])
+}
+
+/// Notes what the files mention, and with it which resources are used.
+priv fn Project.take(mut p: Project, found: [Option<Result<parsers.refs.Found, ir.SourceError>>], files: [str], names: parsers.refs.Names) {
+    for i in 0..found.len() {
+        let .Some(answer) = found[i] else { continue }
+        match answer {
+            .Err(e) => {
+                // An unlisted file may well be missing until a build makes it.
+                if i < p.tree.files.len() { p.unreadable.push(e.clone()) } else { let _ = p.lost.insert(files[i].clone()) }
+            },
+            .Ok(f) => {
+                // A page that the app shows is none of its sources.
+                if parsers.refs.syntax_of(files[i]).is_some() { p.scanned += 1 }
+                for m in f.imports { p.imports.push(Import { module: m.clone(), file: i }) }
+            },
+        }
+    }
+    // One with nothing but colors in it is a catalog as well.
+    let seen: Set<str> = Set.new()
+    for path in p.tree.files { if parsers.build.catalog_of(path) is .Some(catalog) { let _ = seen.insert(catalog.to_owned()) } }
+    p.catalogs = seen.len()
+    p.theirs = parsers.build.reach(p.build, p.build.others.clone())
+    let holders = if p.build.others.is_empty() { [[] for _ in files] } else { holders_of_files(p.build, files) }
+    divide(mut p, holders)
+    p.said = mentions_in(p, found, files, names, true)
+    for r in mut p.resources { r.state = state_of(r, p.said, files) }
+    if p.whose.contains(.Others) {
+        let all = mentions_in(p, found, files, names, false)
+        ask_others(mut p, all, found, files, holders)
+        p.said_by_all = .Some(all)
+    }
+}
+
+/// The largest file that is searched for a name without knowing what kind of file it is.
+priv const MAX_CLOSER_BYTES: u64 = 67_108_864
+
+/// What can have the name of a resource in it and use nothing: pictures, sound, film and fonts, what is written for people,
+/// and what Xcode and Git keep about a project. All of that lists files, or talks about them.
+priv const SILENT: [str; 74] = [
+    "png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "avif", "tif", "tiff", "bmp", "ico", "icns", "pdf", "ai", "eps", "psd", "sketch", "fig", "xd",
+    "mp3", "wav", "m4a", "aac", "caf", "aif", "aiff", "aifc", "flac", "ogg", "opus", "mid", "mp4", "mov", "m4v", "avi", "webm", "mkv", "ttf", "otf", "ttc", "woff", "woff2", "eot",
+    "md", "markdown", "rst", "adoc", "txt", "log", "patch", "diff", "pbxproj", "xcscheme", "xcworkspacedata", "xctestplan", "xcuserstate", "xcbkptlist", "xcsettings", "resolved", "lock",
+    "pem", "cer", "p12", "mobileprovision", "provisionprofile", "swiftdoc", "swiftmodule", "swiftsourceinfo", "modulemap", "car", "zip", "gz", "xcactivitylog",
+]
+
+/// Whether the file at `path` may use a resource although the scan does not know how to read it.
+priv fn may_use(path: str) -> bool {
+    let name = base_name(path)
+    if parsers.refs.syntax_of(path).is_some() || name.starts_with(".") || path.ends_with("/Contents.json") || name is "CodeResources" | "LICENSE" | "NOTICE" | "CODEOWNERS" | "README" | "CHANGELOG" { return false }
+    let ending = std.text.ascii_lower_str(std.path.extension(name) ?? "")
+    !SILENT[..].any({ e => e == ending })
+}
+
+/// Whether `name` is somewhere in `data`: in a text as a word of its own, and in anything else wherever it is.
+priv fn has_name(data: [u8], name: [u8], is_text: bool) -> bool {
+    let at: u64 = 0
+    while at < data.len() {
+        let found = std.bytes.find(data, at, data.len(), name)
+        if found == data.len() { return false }
+        let end = found + name.len()
+        if !is_text || ((found == 0 || !is_name_part(data[found - 1])) && (end == data.len() || !is_name_part(data[end]))) { return true }
+        at = found + 1
+    }
+    false
+}
+
+priv fn is_name_part(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c >= 0x80 }
+
+/// Kinds of files that a library has for its own build, and that are in no app.
+priv const OF_TOOLS: [str; 11] = [".sh", ".rb", ".py", ".lua", ".gradle", ".podspec", ".podspec.json", ".xcconfig", ".xcfilelist", ".kts", ".cs"]
+
+/// Whether `name` is a text in `data`, the code of somebody else, or the name of a file in one: `"hero"`, `'img/hero.png'`, `<string>hero</string>`. A word of such code
+/// that is in no text means something of its own.
+priv fn has_quoted(data: [u8], name: [u8], is_xml: bool) -> bool {
+    let at: u64 = 0
+    while at < data.len() {
+        let found = std.bytes.find(data, at, data.len(), name)
+        if found == data.len() { return false }
+        let end = found + name.len()
+        let (front, behind): (u8, u8) = (if found > 0 { data[found - 1] } else { 0 }, if end < data.len() { data[end] } else { 0 })
+        if front is '"' | '\'' | '`' | '/' && behind is '"' | '\'' | '`' | '.' | '@' | '~' || front == '>' && behind == '<' { return true }
+        if is_xml {
+            // `<string>img/hero.png</string>`, and a text that has a line of its own between two tags.
+            let (from, to): (u64, u64) = (found, end)
+            while from > 0 && data[from - 1] <= ' ' { from -= 1 }
+            while to < data.len() && data[to] <= ' ' { to += 1 }
+            if (front == '/' || from > 0 && data[from - 1] == '>') && (behind is '.' | '@' | '~' || to < data.len() && data[to] == '<') { return true }
+        }
+        at = found + 1
+    }
+    false
+}
+
+/// Swift puts a text of so many bytes or fewer into the instructions, where no search finds it.
+priv const MAX_HIDDEN_NAME: u64 = 15
+
+/// What machine code has in it when it asks for a picture or a file by a name: parts of selectors, a class, how Swift writes `Image` of SwiftUI, and where the files of an app are.
+priv const ASKING: [str; 9] = ["imageNamed:", "ForResource:", "ForResources", "NSDataAsset", "7SwiftUI5ImageV", "bundlePath", "bundleURL", "resourcePath", "resourceURL"]
+
+/// Whether the machine code `data` was written in Swift and asks for something by a name. Then a short one can be meant, and nobody sees which.
+priv fn hides_names(data: [u8]) -> bool {
+    ["__swift5_", "_swift_"][..].any({ w => std.bytes.find(data, 0, data.len(), w) < data.len() }) && ASKING[..].any({ w => std.bytes.find(data, 0, data.len(), w) < data.len() })
+}
+
+/// The resources that would certainly be unused as far as anybody knows by now, each with the name to look for.
+priv fn suspects_in(p: Project) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    for i in 0..p.resources.len() {
+        let r = p.resources[i]
+        if r.state != .Unused || r.kind == .Stray || r.needed_by.len() > 0 || confidence_of(p, r) != .High { continue }
+        let stem = if r.set.is_some() { std.path.file_name(r.name) ?? r.name.clone() } else { plain_name(r.name) }
+        out.push((i, stem.clone()))
+        if !parsers.forms.is_plain(stem) { out.push((i, parsers.forms.one(stem))) }
+    }
+    out
+}
+
+/// So many settings are looked up for the names of images. A project has a handful.
+priv const MAX_SETTINGS: u64 = 10_000
+
+/// Whether the project writes down what the setting `name` is, in each of its configurations, so that a search finds that text or a part of it. `values` has all settings of the
+/// project. One can lead to the next: `LAUNCH_LOGO = $(BRAND_LOGO)`. What nobody sets can come from whoever starts the build.
+priv fn is_written_down(name: str, values: Map<str, Vec<str>>, mut steps: u64) -> bool {
+    let (left, seen): (Vec<str>, Set<str>) = ([name.clone()], Set.new())
+    while (try left.pop()).ok() is .Some(next) {
+        // Nobody knows where it ends.
+        if steps == 0 { return false }
+        steps -= 1
+        // `$(inherited)` is what the others say.
+        if next == "inherited" || !seen.insert(next.clone()) { continue }
+        let .Some(mine) = values.get_view(next) else { return false }
+        for v in mine.view_of() { if parsers.refs.setting_in(v) is .Some(further) { left.push(further) } else if parsers.refs.is_made_of_holes(v) { return false } }
+    }
+    true
+}
+
+/// The same for the settings that say what an image in a property list is called.
+priv fn settle_settings(mut p: Project, files: [str]) needs { ir.ProjectSource } {
+    if p.said.settings.is_empty() || suspects_in(p).is_empty() { return }
+    let values: Map<str, Vec<str>> = Map.new()
+    for (key, value) in p.build.said { values.push_entry(key.clone(), value.clone()) }
+    for f in files { if f.ends_with(".xcconfig") { for s in parsers.xcconfig.settings_in(project_text(f) ?? "") { values.push_entry(s.key.clone(), s.value.clone()) } } }
+    let steps = MAX_SETTINGS
+    for (name, file) in p.said.settings.clone() { if !is_written_down(name, values, mut steps) { p.said.miss(.Image, files[file]) } }
+    if move std.mem.take(mut p.said_by_all) is .Some(all) {
+        steps = MAX_SETTINGS
+        for (name, file) in all.settings.clone() { if !is_written_down(name, values, mut steps) { all.miss(.Image, files[file]) } }
+        p.said_by_all = .Some(all)
+    }
+}
+
+/// A lookup that asks a constant for the name, `UIImage(named: Names.logo)`, is as blind as any other, unless the constant is a text wherever the project gives it
+/// a value: then that is a name in the code like all others. This takes a second look at the sources, so nobody asks before something would be certain.
+priv fn settle_constants(mut p: Project, files: [str]) needs { ir.ProjectSource, std.tasks.Tasks } {
+    let wanted: Set<str> = Set.new()
+    for (name, _, _) in p.said.constants { let _ = wanted.insert(name.clone()) }
+    if p.said_by_all is .Some(all) { for (name, _, _) in all.constants { let _ = wanted.insert(name.clone()) } }
+    if wanted.is_empty() || suspects_in(p).is_empty() { return }
+    let seen = std.tasks.par_map_dynamic([i for i in 0..files.len()], 4) { i =>
+        let path = files[i].clone()
+        let none: Vec<(str, bool)> = []
+        let language: parsers.lexer.Language = match parsers.refs.syntax_of(path) {
+            .Some(.Swift) => .Swift,
+            .Some(.C) => .C,
+            _ => return none,
+        }
+        let data = std.bytes.Bytes.new()
+        if is_only_for_tests(p.build, files, i) || (try ir.ProjectSource.read(path, MAX_SOURCE_BYTES, mut data)).is_err() { return none }
+        parsers.refs.values_of(data, language, wanted)
+    }
+    // Whether it is a text everywhere, for each one that gets a value somewhere.
+    let texts: Map<str, bool> = Map.new()
+    for all in seen { for (name, is_text) in all { texts.insert(name.clone(), is_text && (texts.get_cloned(name) ?? true)) } }
+    for (name, kind, file) in p.said.constants.clone() { if texts.get_cloned(name) != .Some(true) { p.said.miss(kind, files[file]) } }
+    if move std.mem.take(mut p.said_by_all) is .Some(all) {
+        for (name, kind, file) in all.constants.clone() { if texts.get_cloned(name) != .Some(true) { all.miss(kind, files[file]) } }
+        p.said_by_all = .Some(all)
+    }
+}
+
+/// Before anybody calls a resource certainly unused, every file of a kind that nobody here knows is searched for its name.
+/// A scene of some game engine, a library that came without its code, or a script in a language of its own may ask for it. So may the code of
+/// others: that of a pod, of a framework or in one of the folders `packages`, what else is in the repository, and what a walk leaves out.
+priv fn look_closer(mut p: Project, packages: [str]) needs { ir.ProjectSource, std.tasks.Tasks } {
+    let suspects = suspects_in(p)
+    if suspects.is_empty() { return }
+    // The files, each with whether it is the code of somebody else. What a target lists was read as its code, wherever it lies.
+    let places: Vec<(str, bool)> = [(f.clone(), false) for f in p.tree.files if may_use(f)]
+    let read: Set<str> = Set.new()
+    for f in p.build.unlisted { if read.insert(f.path.clone()) && may_use(f.path) { places.push((f.path.clone(), false)) } }
+    let own = places.len()
+    let others = dead.files_of_others(foreign_folders(p, packages), [x.clone() for x in p.tree.products if has_ending(x, [".framework", ".xcframework"])])
+    for f in others.code { places.push((f.clone(), true)) }
+    let code = places.len()
+    // A theme of a pod can say what the logo of the app is called. What React Native has in JavaScript asks for what it is told.
+    for f in others.data { if !has_ending(f, OF_TOOLS) && !f.contains("node_modules/") { places.push((f.clone(), true)) } }
+    let libraries = places.len()
+    let rest = parsers.tree.rest_of(parsers.tree.Options {}, place_in_repository(p.tree.home, p.above).0)
+    for f in rest.files { if may_use(f) || parsers.refs.syntax_of(f).is_some() { places.push((f.clone(), true)) } }
+    let aside = [a.clone() for a in p.tree.aside if !parsers.tree.is_outside(a)]
+    aside.append_cloned(rest.aside)
+    // What Xcode keeps of a build in there names every image that the app has.
+    for f in code_aside(p, aside, p.tree.with(rest)).files { if !read.contains(f) && !f.contains(".build/") && !base_name(f).starts_with("GeneratedAssetSymbols") { places.push((f.clone(), true)) } }
+    let names = parsers.refs.Names.new()
+    for (i, name) in suspects {
+        let _ = names.text(name)
+        for t in p.resources[i].texts { let _ = names.text(t) }
+    }
+    let numbered = [(k, places[k].0.clone(), places[k].1) for k in 0..places.len()]
+    let hits = std.tasks.par_map_dynamic(numbered, 2) { place =>
+        let (k, path, is_theirs) = place.clone()
+        let out = Closer {}
+        let data = std.bytes.Bytes.new()
+        // A library that is larger, or cannot be read, can ask for any of them. That something else does is far-fetched.
+        if (try ir.ProjectSource.read(path, MAX_CLOSER_BYTES, mut data)).is_err() {
+            if k >= own && k < code { for (i, _) in suspects { out.names.push((i, false)) } }
+        } else {
+            let all = data.view_of()
+            if parsers.own.is_document(all) { return out }
+            let is_text = std.bytes.count_byte(all[0..std.num.min(all.len(), 8_192)], 0) == 0
+            let syntax: Option<parsers.refs.Syntax> = if is_theirs && is_text { parsers.refs.syntax_of(path) } else { .None }
+            let is_code: bool = syntax is .Some(.Swift) | .Some(.C) | .Some(.Quoted) | .Some(.Other) || syntax is .Some(.Xml) && k < libraries
+            let hides: bool = is_theirs && !is_text && hides_names(all)
+            for (i, name) in suspects {
+                let seen: bool = if is_code { has_quoted(all, name, syntax is .Some(.Xml)) } else { has_name(all, name, is_text) }
+                if seen || hides && name.len() <= MAX_HIDDEN_NAME { out.names.push((i, seen)) }
+            }
+            let made: Vec<str> = if is_theirs && !is_text { parsers.refs.built_in(all, names) } else { [] }
+            if syntax is .Some(kind) && !is_test_path(path) && !is_test_elsewhere(path) {
+                let said = mentioned_in(path, all, kind, names)
+                made.append_cloned(said.patterns)
+                made.append_cloned(said.made)
+                // The screens of React Native, and code that is shared with Android, lie beside the project and are part of the app. A library asks for what it is told.
+                if kind == .Other && k >= libraries { out.blind = said.blind.clone() }
+            }
+            let known: Set<str> = Set.new()
+            for x in made {
+                if !names.may_be(x) || !known.insert(x.clone()) { continue }
+                let shape = shape_of(x, [path.clone()])
+                for (i, _) in suspects { if can_build(shape, p.resources[i].texts) { out.built.push((i, x.clone())) } }
+            }
+        }
+        out
+    }
+    for k in 0..places.len() {
+        // Who has the name in it says more than who may ask for it.
+        for (i, seen) in hits[k].names { if p.resources[i].state == .Unused || seen && p.resources[i].state is .Mentioned { seen: false, .. } { p.resources[i].state = .Mentioned { place: base_name(places[k].0), seen } } }
+        for (i, x) in hits[k].built { if p.resources[i].state is .Unused | .Mentioned { seen: false, .. } { p.resources[i].state = .Built { pattern: x.clone(), place: base_name(places[k].0) } } }
+        for kind in hits[k].blind { p.said.miss(kind, places[k].0) }
+    }
+}
+
+/// What a file says that lies around the code of the app: the numbers of the resources that it may ask for, each with whether it has the name in it, of those that a name can be
+/// which it builds, each with how that looks, and lookups that nobody can read.
+priv struct Closer {
+    names: Vec<(u64, bool)> = [],
+    built: Vec<(u64, str)> = [],
+    blind: Vec<parsers.refs.Lookup> = [],
+}
+
+/// What a name built by some code has to look like, in the forms it is compared in.
+priv struct Shape {
+    pattern: str,
+    /// The files with such code, and the name of the first one.
+    files: Vec<str>,
+    place: str,
+    /// The pattern in the form for comparing, as are the next two.
+    whole: str,
+    /// Without the folders before the name.
+    tail: str,
+    /// Without folders and without the extension.
+    bare: str,
+    /// The same when nobody knows the extension: `flag_*` of `flag_*.*`. With any of them, code can ask for the image `flag_de`.
+    stem: str,
+    /// The extension, when nothing else of the name is known.
+    vague: str,
+}
+
+/// Whether `text` has a letter or a digit. A pattern without one would match every name.
+priv fn says_something(text: str) -> bool { std.bytes.of_str(text).view_of().any({ c => std.text.is_ascii_alnum(c) || c >= 0x80 }) }
+
+priv fn shape_of(pattern: str, files: [str]) -> Shape {
+    let whole = parsers.forms.one(pattern)
+    let from: u64 = 0
+    if (try whole.rfind("/")).ok() is .Some(slash) { from = slash + 1 }
+    let tail = whole[from..].clone()
+    // `*l.send` of a script and `Nimbus-*.app` end in nothing that a picture or a file of the app has.
+    let ending = if parsers.refs.ends_like_file(tail) || extension(tail).contains("*") { extension(tail) } else { "" }
+    // `*.*` ends in anything, and so does `name.*`.
+    let bare = parsers.refs.without_scale(if ending.contains("*") { tail.clone() } else { tail[0..tail.len() - ending.len()].clone() })
+    let known = says_something(bare)
+    let stem = if ending.contains("*") && !ending.contains(" ") { parsers.refs.without_scale(tail[0..tail.len() - ending.len()].clone()) } else { "" }
+    Shape {
+        pattern: pattern.clone(),
+        files: files.to_vec(),
+        place: if files.len() > 0 { base_name(files[0]) } else { "" },
+        whole,
+        tail: if known { tail } else { "" },
+        bare: if known { bare } else { "" },
+        stem: if says_something(stem) { stem } else { "" },
+        vague: if known || !says_something(ending) { "" } else { ending },
+    }
+}
+
+/// Whether a name of the shape `s` can be the resource with the names `texts`.
+priv fn can_build(s: Shape, texts: [str]) -> bool {
+    if s.bare.is_empty() {
+        // `Flags/*` has the folder of a catalog, and nothing else of the name.
+        let all = s.whole[0..s.whole.len() - s.vague.len()].clone()
+        return all.contains("/") && says_something(all) && texts.any({ t => parsers.refs.can_be(all, t) })
+    }
+    // An image in a folder of a catalog can have an extension behind its name as well: `Icons/home.png`.
+    let folder = s.whole[0..s.whole.len() - s.tail.len()].clone()
+    let forms: Vec<str> = [s.whole.clone(), s.tail.clone(), s.bare.clone(), "$folder${s.bare}"]
+    if !s.stem.is_empty() { forms.append_move([s.stem.clone(), "$folder${s.stem}"]) }
+    texts.any({ t => forms.view_of().any({ f => !f.is_empty() && parsers.refs.can_be(f, t) }) })
+}
+
+/// Whether the file at `index` lists what a build script reads, or the project does, which comes after all files and the
+/// build settings. A build needs those, and the app need not.
+priv fn is_file_list(files: [str], index: u64) -> bool { index == files.len() + 1 || (index < files.len() && files[index].ends_with(".xcfilelist")) }
+
+priv fn state_of(r: Resource, said: Mentions, files: [str]) -> State {
+    if r.kind is .File | .Stray && said.endings.contains(std.text.ascii_lower_str(extension(r.name))) { return .Used }
+    for n in r.numbers {
+        if said.used[n] != NOWHERE && !(r.kind == .Stray && is_file_list(files, said.used[n])) { return .Used }
+        // The list a tool makes of fonts and files may be how the app finds them.
+        if said.listed[n] && r.kind == .File { return .Used }
+    }
+    // Of several ways to build it, the one that says most about the name is the one to look at.
+    let best: Option<u64> = .None
+    for i in 0..said.shapes.len() { if (best is .None || said.shapes[i].bare.len() > said.shapes[best ?? 0].bare.len()) && can_build(said.shapes[i], r.texts) { best = .Some(i) } }
+    if best is .Some(i) { return .Built { pattern: said.shapes[i].pattern.clone(), place: said.shapes[i].place.clone() } }
+    if r.stub is .Some(stub) {
+        let at = said.used[stub.0]
+        if at != NOWHERE { return .Begun { stub: stub.1.clone(), place: if at < files.len() { base_name(files[at]) } else { SETTING } } }
+    }
+    .Unused
+}
+
+/// A file that ships, and where it is from: its set, or itself.
+priv struct Shipped {
+    path: str,
+    home: str,
+    bytes: u64,
+}
+
+/// Pictures, media, fonts and data that ship from more than one place with the same content.
+/// Like the files of an app, only those of equal length are read.
+priv fn find_copies(p: Project, min_bytes: u64) -> Vec<Copies> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let files: Vec<Shipped> = []
+    let floor = std.num.max(min_bytes, 1)
+    for r in p.resources {
+        let .Some(i) = r.set else { continue }
+        for f in p.sets[i].files {
+            if f.listed && f.bytes >= floor { files.push(Shipped { path: f.path.clone(), home: p.sets[i].path.clone(), bytes: f.bytes }) }
+        }
+    }
+    let last: Option<u64> = .None
+    for m in p.build.copied {
+        let path = p.tree.files[m.file]
+        if !p.build.targets[m.target].ships || last == .Some(m.file) || !has_ending(path, LOOSE) || is_preview(p.build, path) { continue }
+        last = .Some(m.file)
+        let bytes = p.sizes.lookup(m.file) ?? 0
+        if bytes >= floor { files.push(Shipped { path: path.clone(), home: path.clone(), bytes }) }
+    }
+    files.sort_by { a, b => b.bytes.cmp(a.bytes).then(a.path.cmp(b.path)) }
+    let twins: Vec<Shipped> = []
+    for i in 0..files.len() {
+        if (i > 0 && files[i - 1].bytes == files[i].bytes) || (i + 1 < files.len() && files[i + 1].bytes == files[i].bytes) { twins.push(files[i].clone()) }
+    }
+    let digests = std.tasks.par_map_dynamic(twins, 2) { f => digest(f.path) }
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..twins.len() {
+        if digests[i] is .Some(d) { groups.push_entry("${twins[i].bytes} $d", i) }
+    }
+    let out: Vec<Copies> = []
+    for g in groups.values_view() {
+        let homes: Vec<str> = []
+        for i in g.view_of() { if !homes.contains(twins[i].home) { homes.push(twins[i].home.clone()) } }
+        if homes.len() > 1 { out.push(Copies { bytes: twins[g[0]].bytes, paths: [twins[i].path.clone() for i in g.view_of()] }) }
+    }
+    out
+}
+
+/// The BLAKE3 of the file at `path` as text, or `.None` when it cannot be read.
+priv fn digest(path: str) -> Option<str> needs { ir.ProjectSource } {
+    let data = std.bytes.Bytes.new()
+    if (try ir.ProjectSource.read(path, MAX_SOURCE_BYTES, mut data)).is_err() { return .None }
+    let hex = std.bytes.Bytes.new()
+    for b in std.hash.blake3(data) { hex.push_hex(b.to_u64(), 2, .Lower) }
+    .Some(std.text.from_utf8_lossy(hex))
+}
+
+/// Whether all of the project was there, and was read and understood.
+priv fn is_whole(p: Project) -> bool {
+    p.doubt.is_none() && !p.tree.truncated && p.tree.unreadable.len() == 0 && p.unreadable.len() == 0 && p.build.partial.len() == 0
+}
+
+/// How many lookups cannot be read, and how many ways to build a name match a resource that
+/// nothing names.
+priv fn dynamic_references(p: Project) -> u64 {
+    let patterns: Set<str> = Set.new()
+    for r in p.resources {
+        if r.state is .Built { pattern, .. } { let _ = patterns.insert(pattern.clone()) }
+    }
+    p.said.blind_total() + patterns.len()
+}
+
+/// Says what limits the answers of the project scan.
+priv fn project_warnings(p: Project, mut out: Vec<ir.Warning>) {
+    let lost = p.tree.unreadable.len() + p.unreadable.len()
+    if p.doubt is .Some(d) { out.push(warning(ir.W_PROJECT_PARTIAL, doubt_text(d))) }
+    if p.build.unknown && p.app is .Some(a) {
+        let name = std.text.strip_suffix(a.file, ".app") ?? a.file
+        out.push(warning(ir.W_PROJECT_APP_UNKNOWN, "none of the ${parsers.apps.phone_apps(p.build).len()} apps in the project is $name${if a.id.is_empty() { "" } else { " (${a.id})" }}, so the findings are about all of them"))
+    }
+    if p.tree.truncated {
+        out.push(warning(ir.W_PROJECT_PARTIAL, "the project has more files than one scan covers: the rest was not looked at"))
+    } else if lost > 0 {
+        let first = if p.tree.unreadable.len() > 0 { p.tree.unreadable[0].clone() } else { p.unreadable[0].clone() }
+        out.push(warning(ir.W_PROJECT_PARTIAL, "${count_of(lost, "path")} could not be read; the first is ${first.path}: ${first.reason}"))
+    }
+    for e in p.build.partial { out.push(warning(ir.W_PBXPROJ_PARSE_PARTIAL, "${e.path}: ${e.reason}")) }
+    if p.unseen.len() > 0 {
+        let first = cut(p.unseen[0], 26)
+        let what = match p.unseen.len() { 1 => "$first, whose code is", 2 => "$first and another library whose code is", n => "$first and ${n - 1} other libraries whose code is" }
+        out.push(warning(ir.W_PROJECT_LIBRARIES_MISSING, "the app uses $what not here, so no unused image or file is certain. ${if p.has_packages { "Let Xcode fetch ${if p.unseen.len() == 1 { "it" } else { "them" }}" } else { "Give ${if p.unseen.len() == 1 { "its" } else { "their" }} folder with --packages" }}"))
+    }
+    let blind = p.said.blind_total()
+    if dynamic_references(p) > 0 {
+        out.push(warning(ir.W_PROJECT_DYNAMIC_REFS, "${count_of(blind, "lookup")} by variable${if blind == 0 { "" } else if blind == 1 { " (in ${p.said.blind_in})" } else { " (the first in ${p.said.blind_in})" }} and ${count_of(dynamic_references(p) - blind, "name pattern")} may load resources that nothing names"))
+    }
+}

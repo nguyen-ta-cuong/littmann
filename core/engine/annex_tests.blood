@@ -1,0 +1,541 @@
+/// What the app needs from other repositories is read along with its project, and nothing else there is.
+namespace engine
+
+/// The manifest of the package `name`, which uses the packages in the folders `others`.
+priv fn package_of_kit(name: str, others: [(str, str)]) -> Vec<u8> {
+    let (places, wants) = (std.text.join([".package(path: \"${o.1}\")" for o in others], ", "), std.text.join(["\"${o.0}\"" for o in others], ", "))
+    text("let package = Package(name: \"$name\", products: [.library(name: \"$name\", targets: [\"$name\"])], dependencies: [$places], targets: [.target(name: \"$name\", dependencies: [$wants]), .testTarget(name: \"${name}Tests\")])")
+}
+
+/// A picture `name` of so many bytes in the catalog `catalog`.
+priv fn picture(catalog: str, name: str, bytes: u64) -> Vec<(str, Vec<u8>)> { harness.imageset(catalog, name, ["2x"], bytes, bytes) }
+
+/// The files of an app in a repository of its own that uses the package `Kit`, whose folder is `kit`, and `more`.
+priv fn nimbus_with(kit: str, move more: Vec<(str, Vec<u8>)>) -> Vec<(str, Vec<u8>)> {
+    let files = picture("App/M.xcassets", "old", 1_000)
+    files.push(("App/a.swift", text("import Kit\nlet a = UIImage(named: \"logo\")")))
+    files.push(("Nimbus.xcodeproj/project.pbxproj", one_app(harness.XcodeTarget { packages: [("Kit", kit.clone())], ..synced() }).bytes()))
+    files.append_move(more)
+    files
+}
+
+/// The package `Kit` in a repository of its own at `../Kit`, with an app that shows what it can do.
+priv fn kit(others: [(str, str)]) -> Vec<(str, Vec<u8>)> {
+    let files = picture("../Kit/Sources/Kit/K.xcassets", "glyph", 2_000)
+    files.append_move(picture("../Kit/Sources/Kit/K.xcassets", "logo", 3_000))
+    files.append_move(picture("../Kit/Demo/D.xcassets", "demo", 4_000))
+    files.append_move([
+        ("../Kit/Package.swift", package_of_kit("Kit", others)), ("../Kit/Sources/Kit/k.swift", text("import UIKit")), ("../Kit/Tests/KitTests/t.swift", text("import XCTest")),
+        ("../Kit/Demo/Demo.xcodeproj/project.pbxproj", one_app(harness.XcodeTarget { name: "Demo", folders: [("", [])] }).bytes()),
+    ])
+    files
+}
+
+/// Scans the project in `/work/nimbus`, the root of whose repository is so many folders `above`.
+priv fn scan_beside(move files: Vec<(str, Vec<u8>)>, above: Option<u64>) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    begin(mut files)
+    provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+        let a = analyze(Request { project: .Some("/work/nimbus"), above }, Options {})?
+        assert a.project is .Some(p) && p.also_scanned_total == p.also_scanned.len() && look_ahead("/work/nimbus", above, .None).folder == p.suggested_root_path
+        a
+    }
+}
+
+/// What the warnings of `a` say, so that a failing test tells it.
+priv fn said_in(a: ir.Analysis) -> str { std.text.join([w.message.clone() for w in a.warnings], "; ") }
+
+/// The folders that were read along.
+priv fn beside_of(a: ir.Analysis) -> str { if a.project is .Some(p) { std.text.join(p.also_scanned, " ") } else { "" } }
+
+/// Every finding of `a` about an unused image, with what to do.
+priv fn unused_in(a: ir.Analysis) -> Vec<str> { ["${ir.wire_name(f.confidence)} ${std.path.file_name(f.source_paths[0]) ?? ""}: ${f.remediation}" for f in a.findings if f.rule == .UnusedXcasset] }
+
+test "a package in a repository of its own is read along" {
+    provide { std.tasks.PoolTasks } {
+        // What the package shows is in use, and what only its own demo has is in no app of this project.
+        let expected = ["medium glyph.imageset: Delete glyph.imageset only if no other app that uses Kit needs it", "high old.imageset: Delete old.imageset"]
+        for (place, above) in [("../Kit", Option<u64>.Some(0)), ("../Kit", .None), ("/work/Kit", .Some(0)), ("../nimbus/../Kit", .Some(0))] {
+            let a = scan_beside(nimbus_with(place, kit([])), above)?
+            assert said_in(a) == ""
+            assert a.capabilities.project_scan == .Ok && beside_of(a) == "../Kit"
+            assert unused_in(a) == expected
+            assert a.project is .Some(p) && p.suggested_root_path.is_none() && p.scanned_xcassets == 3
+        }
+        // The code of the package can show pictures of the app too.
+        let shown = kit([])
+        shown.push(("../Kit/Sources/Kit/more.swift", text("let o = UIImage(named: \"old\", in: .main, with: nil)\nlet g = Image(.glyph)")))
+        assert unused_in(scan_beside(nimbus_with("../Kit", move shown), .Some(0))?).is_empty()
+        // In the repository of the app, all of that is scanned at once instead, with everybody who uses it.
+        let a = scan_beside(nimbus_with("../Kit", kit([])), .Some(1))?
+        assert gap_in(a).ends_with("Scan /work instead") && beside_of(a) == "" && unused_in(a) == ["medium old.imageset: Delete old.imageset only if the code that was not scanned does not name it"]
+    }
+}
+
+test "for a picture in a shared package, every condition is in the advice" {
+    provide { std.tasks.PoolTasks } {
+        let others = "no other app that uses Kit needs it"
+        for (code, expected) in [
+            ("let g = UIImage(named: \"gl\\(end)\")", "low glyph.imageset: Delete glyph.imageset only if the code that builds the name does not ask for it, and $others"),
+            ("let g = UIImage(named: name)", "medium glyph.imageset: Delete glyph.imageset only if a lookup by variable does not ask for it, and $others"),
+        ] {
+            let files = nimbus_with("../Kit", kit([]))
+            files.push(("../Kit/Sources/Kit/more.swift", text(code)))
+            assert unused_in(scan_beside(move files, .Some(0))?).contains(expected)
+        }
+    }
+}
+
+test "what a package needs in turn is read along as well, wherever it is" {
+    provide { std.tasks.PoolTasks } {
+        // `Local` is in the project, though the way there leads through a folder outside.
+        let files = nimbus_with("../Kit", kit([("Core", "../Core"), ("Look", "Modules/Look")]))
+        files.append_move([
+            ("../Core/Package.swift", package_of_kit("Core", [("Deep", "../../far/Deep"), ("Local", "../nimbus/Local")])), ("../Core/Sources/Core/c.swift", text("import Deep")),
+            ("/far/Deep/Package.swift", package_of_kit("Deep", [])), ("/far/Deep/Sources/Deep/d.swift", text("let d = UIImage(named: \"old\")")),
+            ("Local/Package.swift", package_of_kit("Local", [])), ("Local/Sources/Local/l.swift", text("import UIKit")),
+            ("../Kit/Modules/Look/Package.swift", package_of_kit("Look", [])), ("../Kit/Modules/Look/Sources/Look/l.swift", text("import UIKit")),
+        ])
+        files.append_move(picture("../Kit/Modules/Look/Sources/Look/L.xcassets", "leaf", 5_000))
+        files.append_move(picture("Local/Sources/Local/L.xcassets", "near", 6_000))
+        let a = scan_beside(files.clone(), .Some(0))?
+        assert said_in(a) == ""
+        assert beside_of(a) == "../Core ../Kit /far/Deep"
+        assert unused_in(a) == ["high near.imageset: Delete near.imageset", "medium leaf.imageset: Delete leaf.imageset only if no other app that uses Kit needs it", "medium glyph.imageset: Delete glyph.imageset only if no other app that uses Kit needs it"]
+        // A part of a chain that is not there is as good as the whole one.
+        let cut = scan_beside(files.filter({ f => !f.0.starts_with("/far/") }), .Some(0))?
+        assert gap_in(cut) == "the scan did not find /far/Deep, a part of the app that may use what looks unused" && beside_of(cut) == "../Core ../Kit"
+        assert unused_in(cut).contains("medium glyph.imageset: Delete glyph.imageset only if the code that was not scanned does not name it, and no other app that uses Kit needs it")
+    }
+}
+
+test "packages that need each other are read once, and the report names each and no folder around them" {
+    provide { std.tasks.PoolTasks } {
+        let files = nimbus_with("../Kit", kit([("Core", "../platform/Packages/Core")]))
+        files.append_move([
+            ("../platform/Packages/Core/Package.swift", package_of_kit("Core", [("Kit", "../../../Kit"), ("Deep", "../Deep")])), ("../platform/Packages/Core/Sources/Core/c.swift", text("import Kit")),
+            ("../platform/Packages/Deep/Package.swift", package_of_kit("Deep", [("Core", "../Core")])), ("../platform/Packages/Deep/Sources/Deep/d.swift", text("import Core")),
+            ("../platform/Packages/Else/Package.swift", package_of_kit("Else", [])),
+        ])
+        let a = scan_beside(files.clone(), .Some(0))?
+        assert said_in(a) == ""
+        assert beside_of(a) == "../Kit ../platform/Packages/Core ../platform/Packages/Deep"
+        assert unused_in(a) == ["medium glyph.imageset: Delete glyph.imageset only if no other app that uses Kit needs it", "high old.imageset: Delete old.imageset"]
+        // Files that a target takes from the same place are no second entry.
+        files.retain { f => f.0 != "Nimbus.xcodeproj/project.pbxproj" }
+        let target = harness.XcodeTarget { packages: [("Kit", "../Kit")], sources: ["../platform/a.swift", "../platform/Tools/b.swift"], ..synced() }
+        files.append_move([("Nimbus.xcodeproj/project.pbxproj", one_app(target).bytes()), ("../platform/a.swift", b""), ("../platform/Tools/b.swift", b"")])
+        assert beside_of(scan_beside(move files, .Some(0))?) == "../Kit ../platform"
+    }
+}
+
+test "nothing is read but what the project refers to" {
+    provide { std.tasks.PoolTasks } {
+        // Each of these has the name of the image, and it would not look unused if one was read.
+        let names = text("let o = UIImage(named: \"old\")")
+        let others: Vec<(str, Vec<u8>)> = [
+            ("../o.swift", names.clone()), ("../Kit-old/Package.swift", package_of_kit("Kit", [])), ("../Kit-old/o.swift", names.clone()), ("../Core/Package.swift", package_of_kit("Core", [])), ("../Core/Sources/Core/o.swift", names.clone()),
+            ("../Kit/.build/checkouts/o.swift", names.clone()), ("../Kit/Pods/P/o.swift", names.clone()), ("/work/o.swift", names.clone()),
+        ]
+        let files = nimbus_with("../Kit", kit([]))
+        files.append_cloned(others)
+        // The workspace shows a package that no target of the app uses.
+        let shown = files.clone()
+        shown.push(("All.xcworkspace/contents.xcworkspacedata", text("<Workspace><FileRef location = \"group:Nimbus.xcodeproj\"></FileRef><FileRef location = \"group:../Core\"></FileRef></Workspace>")))
+        for all in [files.clone(), shown] {
+            let a = scan_beside(all.clone(), .Some(0))?
+            assert said_in(a) == ""
+            assert beside_of(a) == "../Kit" && unused_in(a).contains("high old.imageset: Delete old.imageset")
+        }
+        // Without the package there is nothing to follow, and a folder without a manifest is none.
+        for gone in ["../Kit/", "../Kit/Package.swift"] {
+            let without = scan_beside(files.filter({ f => !f.0.starts_with(gone) }), .Some(0))?
+            assert gap_in(without) == "the scan did not find ../Kit, a part of the app that may use what looks unused" && beside_of(without) == ""
+            assert unused_in(without) == ["medium old.imageset: Delete old.imageset only if the code that was not scanned does not name it"]
+        }
+        // A package around the project has everything beside it.
+        let around = nimbus_with("..", [("../Package.swift", package_of_kit("Kit", []))])
+        around.append_cloned(others)
+        assert gap_in(scan_beside(move around, .Some(0))?) == "the scan did not see the package in .., a part of the app that may use what looks unused"
+    }
+}
+
+/// An app that uses the product `Kit` of some package, as Xcode often writes it, and shows those at `shown`.
+/// `../Box` has it, `../Tools` does not say what it has, and `../Other` and `../Kit` have something else.
+priv fn nimbus_showing(shown: [str]) -> Vec<(str, Vec<u8>)> {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { packages: [("Kit", "")], ..synced() }], shown: [("wrapper", s.clone()) for s in shown] }
+    let out = picture("App/M.xcassets", "old", 1_000)
+    out.append_move([
+        ("App/a.swift", text("import Kit")), ("Nimbus.xcodeproj/project.pbxproj", project.bytes()),
+        ("../Box/Package.swift", package_of_kit("Kit", [])), ("../Box/Sources/Kit/k.swift", text("import UIKit")),
+        ("../Kit/Package.swift", package_of_kit("Extras", [])), ("../Kit/Sources/Extras/k.swift", text("let o = UIImage(named: \"old\")")),
+        ("../Other/Package.swift", package_of_kit("Other", [])), ("../Other/Sources/Other/k.swift", text("let o = UIImage(named: \"old\")")),
+        ("../Tools/Package.swift", text("let package = Package(name: \"Tools\", products: Support.products, targets: [.target(name: \"Tools\")])")), ("../Tools/Sources/Tools/k.swift", text("import UIKit")),
+    ])
+    out
+}
+
+test "of several packages, only the one is read that has what is missing" {
+    provide { std.tasks.PoolTasks } {
+        // Each of the others names the picture, so it would not look unused if one of them was read. The one with
+        // the right name is not the right one, and one that computes its products counts when no other has it.
+        let cases: Vec<(Vec<str>, str)> = [(["../Box", "../Kit", "../Other"], "../Box"), (["../Other", "../Tools", "../Box"], "../Box"), (["../Gone", "../Other", "../Box"], "../Box"), (["../Other", "../Tools", "../Kit"], "../Tools")]
+        for (shown, beside) in cases {
+            let a = scan_beside(nimbus_showing(shown.clone()), .Some(0))?
+            assert said_in(a) == ""
+            assert beside_of(a) == beside && unused_in(a) == ["high old.imageset: Delete old.imageset"]
+        }
+        // None of them has it, so none is read, and none is what is missing.
+        let none = scan_beside(nimbus_showing(["../Other", "../Kit"]), .Some(0))?
+        assert beside_of(none) == "" && gap_in(none) == "the scan did not see Kit, a part of the app that may use what looks unused. Scan the folder that has all of it, or add its workspace"
+        // One that is not there may be the one.
+        assert gap_in(scan_beside(nimbus_showing(["../Other", "../Gone"]), .Some(0))?) == "the scan did not find ../Gone, a part of the app that may use what looks unused"
+    }
+}
+
+test "without knowing where the project is, nothing with an absolute path is read along" {
+    provide { std.tasks.PoolTasks } {
+        for (root, home, beside) in [("nimbus", "/work/nimbus", "../Kit"), ("nimbus", "", ""), ("/work/nimbus/", "", "../Kit")] {
+            let files = nimbus_with("/work/Kit", kit([]))
+            // On a disk both names lead to the same place, and in memory each has its own files.
+            for f in kit([]) { files.push((f.0.replace("../Kit", "/work/Kit"), f.1.clone())) }
+            begin(mut files)
+            provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+                let a = analyze(Request { project: .Some(root.clone()), home: home.clone(), above: .Some(0) }, Options {})?
+                assert beside_of(a) == beside && gap_in(a).is_empty() == !beside.is_empty()
+            }
+        }
+    }
+}
+
+/// A project beside that of the app that makes `Kit.framework`, and a demo with pictures of its own.
+priv fn kit_project(folder: str, sources: str) -> Vec<(str, Vec<u8>)> {
+    let framework = harness.XcodeTarget { name: "Kit", kind: "framework", folders: [(sources.clone(), [])], settings: [("STRIP_INSTALLED_PRODUCT", "NO"), ("SKIP_INSTALL", "YES")], config: "Kit.xcconfig" }
+    let project = harness.XcodeProject { targets: [framework, harness.XcodeTarget { name: "Demo", folders: [("Demo", [])], embeds: ["Kit"], settings: [("STRIP_INSTALLED_PRODUCT", "NO")] }] }
+    [("$folder/Kit.xcodeproj/project.pbxproj", project.bytes()), ("$folder/Kit.xcconfig", b"DEAD_CODE_STRIPPING = NO\n")]
+}
+
+test "another Xcode project is read along for the framework that it makes" {
+    provide { std.tasks.PoolTasks } {
+        let target = harness.XcodeTarget { links: ["Kit.framework"], ..synced() }
+        for (folder, sources, beside) in [("../Kit", "Sources", "../Kit"), ("..", "Kit/Sources", "../Kit.xcodeproj ../Kit/Sources")] {
+            let files = picture("App/M.xcassets", "old", 1_000)
+            files.append_move(kit_project(folder, sources))
+            files.append_move(picture("../Kit/Sources/K.xcassets", "glyph", 2_000))
+            files.append_move(picture("../Kit/Demo/D.xcassets", "demo", 4_000))
+            files.append_move([
+                ("App/main.swift", text("import Kit")), ("../Kit/Sources/k.swift", text("import UIKit")), ("../o.swift", text("let o = UIImage(named: \"old\")")),
+                // Nobody reads the demo, so nobody can say that it has no beginning.
+                ("../Kit/Demo/d.swift", text("@main struct Demo: App {}")),
+                ("Nimbus.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target.clone()], shown: [("wrapper.pb-project", "$folder/Kit.xcodeproj")] }.bytes()),
+            ])
+            let a = scan_beside(files, .Some(0))?
+            assert a.capabilities.project_scan == .Ok
+            assert beside_of(a) == beside && unused_in(a) == ["medium glyph.imageset: Delete glyph.imageset only if no other app that uses Kit needs it", "high old.imageset: Delete old.imageset"]
+            // Its settings count for what the app has of it, and not for its demo. The file that some are in was
+            // read too, but where the project lies in the folder around both.
+            let settings = ["${ir.wire_name(f.confidence)} ${f.summary} | ${f.remediation}" for f in a.findings if f.rule == .SuboptimalReleaseBuildSetting]
+            assert settings.contains("medium STRIP_INSTALLED_PRODUCT = NO leaves the symbols in the app (Kit) | Other apps may use Kit too. Set STRIP_INSTALLED_PRODUCT = YES for Release. Xcode strips when it archives, or with DEPLOYMENT_POSTPROCESSING = YES")
+            assert settings.view_of().any({ s => s.starts_with("medium DEAD_CODE_STRIPPING = NO") }) == (folder == "../Kit")
+        }
+    }
+}
+
+test "in another Xcode project, folders for previews and files that a second target takes count as they do here" {
+    provide { std.tasks.PoolTasks } {
+        // `Look` takes one catalog out of a folder that belongs to `Kit`, and the app links only `Look`.
+        let kit = harness.XcodeTarget { name: "Kit", kind: "framework", folders: [("Sources", ["L.xcassets"])] }
+        let look = harness.XcodeTarget { name: "Look", kind: "framework", folders: [("Look", [])], lent: [("Sources", ["L.xcassets"])], settings: [("DEVELOPMENT_ASSET_PATHS", "\"Look/Try out\"")] }
+        let other = harness.XcodeProject { targets: [kit, look], shown: [("folder", "../Core")] }
+        let files = picture("App/M.xcassets", "old", 1_000)
+        files.append_move(picture("../Kit/Sources/L.xcassets", "leaf", 2_000))
+        files.append_move(picture("../Kit/Sources/K.xcassets", "only_kit", 2_500))
+        files.append_move(picture("../Kit/Look/Try out/T.xcassets", "trial", 3_000))
+        let app = harness.XcodeProject { targets: [harness.XcodeTarget { links: ["Look.framework"], packages: [("Core", "")], ..synced() }], shown: [("wrapper.pb-project", "../Kit/Look.xcodeproj"), ("folder", "../Core")] }
+        files.append_move([
+            ("App/a.swift", text("import Look\nimport Core")), ("Nimbus.xcodeproj/project.pbxproj", app.bytes()), ("../Kit/Look.xcodeproj/project.pbxproj", other.bytes()), ("../Kit/Look/l.swift", text("import UIKit")),
+            // Nothing but a folder in the navigator says that this package is there.
+            ("../Core/Package.swift", package_of_kit("Core", [])), ("../Core/Sources/Core/c.swift", text("import UIKit")),
+        ])
+        files.append_move(picture("../Core/Sources/Core/C.xcassets", "core", 4_000))
+        let a = scan_beside(move files, .Some(0))?
+        assert said_in(a) == ""
+        assert beside_of(a) == "../Core ../Kit"
+        assert unused_in(a) == ["medium core.imageset: Delete core.imageset only if no other app that uses Core needs it", "medium leaf.imageset: Delete leaf.imageset only if no other app that uses Kit needs it", "high old.imageset: Delete old.imageset"]
+    }
+}
+
+test "files and folders that a target takes from elsewhere are read, and not what lies beside them" {
+    provide { std.tasks.PoolTasks } {
+        let target = harness.XcodeTarget { name: "A", sources: ["App/a.swift", "../Common/UI/b.swift"], resources: ["App/M.xcassets", "../Common/Look.xcassets", "../Common/LICENSE"], folders: [("../Common/Views", ["old.swift"])] }
+        let names = text("let o = UIImage(named: \"old\")")
+        let files = picture("App/M.xcassets", "old", 1_000)
+        files.append_move(picture("App/M.xcassets", "used", 1_500))
+        files.append_move(picture("../Common/Look.xcassets", "leaf", 2_000))
+        files.append_move(picture("../Common/Other.xcassets", "other", 3_000))
+        files.append_move([
+            ("App/a.swift", text("let a = 1")), ("../Common/UI/b.swift", text("let u = UIImage(named: \"used\")")), ("../Common/Views/v.swift", text("import UIKit")),
+            ("../Common/UI/o.swift", names.clone()), ("../Common/LICENSE", names.clone()), ("../Common/Tools/o.swift", names),
+            ("Nimbus.xcodeproj/project.pbxproj", one_app(target).bytes()), ("../Common/Views/Demo/Demo.xcodeproj/project.pbxproj", b"x"),
+        ])
+        files.append_move(picture("../Common/Views/V.xcassets", "view", 2_500))
+        let a = scan_beside(files.clone(), .Some(0))?
+        // Both are in something that people call `Common`, whatever else is in one of its folders.
+        assert said_in(a) == ""
+        assert beside_of(a) == "../Common" && unused_in(a) == ["medium view.imageset: Delete view.imageset only if no other app that uses Common needs it", "medium leaf.imageset: Delete leaf.imageset only if no other app that uses Common needs it", "high old.imageset: Delete old.imageset"]
+        // Of a single one, the report says no more than that.
+        for (sources, beside) in [(["App/a.swift", "../Common/UI/b.swift"], "../Common/UI/b.swift"), (["../Common/UI/b.swift", "../Common/UI/o.swift"], "../Common/UI")] {
+            let few = files.filter({ f => !f.0.ends_with("project.pbxproj") })
+            few.push(("Nimbus.xcodeproj/project.pbxproj", one_app(harness.XcodeTarget { name: "A", sources: sources.to_vec(), resources: ["App/M.xcassets"] }).bytes()))
+            assert beside_of(scan_beside(move few, .Some(0))?) == beside
+        }
+        // One that is gone is missing, whatever else is there.
+        let cut = scan_beside(files.filter({ f => f.0 != "../Common/UI/b.swift" }), .Some(0))?
+        assert gap_in(cut) == "the scan did not find ../Common, a part of the app that may use what looks unused"
+        assert unused_in(cut).contains("medium used.imageset: Delete used.imageset only if the code that was not scanned does not name it")
+    }
+}
+
+test "the code of local pods from another folder counts" {
+    provide { std.tasks.PoolTasks } {
+        let files = picture("App/M.xcassets", "old", 1_000)
+        files.append_move(picture("App/M.xcassets", "used", 1_500))
+        files.append_move(picture("../Pod/Assets/P.xcassets", "leaf", 2_000))
+        files.append_move([
+            ("App/a.swift", b""), ("Nimbus.xcodeproj/project.pbxproj", one_app(synced()).bytes()), ("Podfile.lock", text("EXTERNAL SOURCES:\n  Pod:\n    :path: \"../Pod\"\n  Gone:\n    :path: \"../Gone\"\n")),
+            ("../Pod/Pod.podspec", b""), ("../Pod/Classes/p.m", text("[UIImage imageNamed:@\"used\"];")),
+        ])
+        // Which of its resources ship, only the project says that CocoaPods makes.
+        let cut = scan_beside(files.clone(), .Some(0))?
+        assert gap_in(cut) == "the scan did not find ../Gone, a part of the app that may use what looks unused" && beside_of(cut) == "../Pod"
+        files.push(("../Gone/g.m", b""))
+        let a = scan_beside(move files, .Some(0))?
+        assert said_in(a) == ""
+        assert beside_of(a) == "../Gone ../Pod" && unused_in(a) == ["high old.imageset: Delete old.imageset"]
+    }
+}
+
+/// The findings of the rule `rule` in `a`, with what to do.
+priv fn advice_in(a: ir.Analysis, rule: ir.Rule) -> str { std.text.join(["${ir.wire_name(f.confidence)} ${std.text.join(f.source_paths, "+")}: ${f.remediation}" for f in a.findings if f.rule == rule], "\n") }
+
+test "a finding that asks for a change in a shared package says so, and is never a sure one" {
+    provide { std.tasks.PoolTasks } {
+        let files = nimbus_with("../Kit", kit([("Core", "../Core"), ("Extra", "../Extra")]))
+        let copy = harness.filler(80_000, 7)
+        files.append_move(harness.imageset("../Kit/Sources/Kit/K.xcassets", "logo", ["1x", "2x"], 90_000, 9))
+        files.retain { f => !f.0.ends_with("logo.imageset/logo.png") }
+        files.append_move(harness.imageset("App/M.xcassets", "tab", ["1x", "2x"], 70_000, 3))
+        files.append_move([
+            ("App/b.swift", text("let t = UIImage(named: \"tab\"); let d = Bundle.main.url(forResource: \"intro\", withExtension: \"mp4\")")), ("App/intro.mp4", copy.clone()),
+            ("../Core/Package.swift", package_of_kit("Core", [])), ("../Core/Sources/Core/c.swift", text("import UIKit")), ("../Core/Sources/Core/R.lproj/intro.mp4", copy),
+            ("../Extra/Package.swift", package_of_kit("Extra", [])), ("../Extra/Sources/Extra/e.swift", text("import UIKit")), ("../Kit/Sources/Kit/u.swift", text("import Core")),
+        ])
+        let a = scan_beside(move files, .Some(0))?
+        assert said_in(a) == ""
+        assert beside_of(a) == "../Core ../Extra ../Kit"
+        assert advice_in(a, .UnusedSpmDependency) == "medium ../Kit/Package.swift: Other apps may use Kit too. Remove Extra from the dependencies of Kit, and build to confirm that nothing needs it"
+        // What the app can change for itself is as sure as ever, whoever else has the same problem.
+        let both = nimbus_with("../Kit", kit([("Extra", "../Extra")]))
+        both.retain { f => f.0 != "Nimbus.xcodeproj/project.pbxproj" }
+        both.append_move([
+            ("Nimbus.xcodeproj/project.pbxproj", one_app(harness.XcodeTarget { packages: [("Kit", "../Kit"), ("Extra", "../Extra")], ..synced() }).bytes()),
+            ("../Extra/Package.swift", package_of_kit("Extra", [])), ("../Extra/Sources/Extra/e.swift", text("import UIKit")),
+        ])
+        assert advice_in(scan_beside(move both, .Some(0))?, .UnusedSpmDependency) == "high ../Kit/Package.swift+Nimbus.xcodeproj/project.pbxproj: Remove Extra from the dependencies of A, and build to confirm that nothing needs it"
+        assert advice_in(a, .DuplicateSourceResource) == "medium ../Core/Sources/Core/R.lproj/intro.mp4+App/intro.mp4: Other apps may use Core too. Keep one copy, in a catalog or a framework that everything using it can reach"
+    }
+}
+
+test "old picture sizes and copies in several bundles, in a shared package" {
+    provide { std.tasks.PoolTasks } {
+        let kit_manifest = package_of_kit("Kit", [])
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/a.swift", text("import Kit\nlet t = UIImage(named: \"tab\")")), ("Share/s.swift", text("import Kit")), ("../Kit/Package.swift", kit_manifest),
+            ("../Kit/Sources/Kit/k.swift", text("let l = UIImage(named: \"logo\", in: .module, with: nil)")), ("../Kit/Sources/Kit/notes.md", b"x"),
+        ]
+        files.append_move(harness.imageset("App/M.xcassets", "tab", ["1x", "2x"], 70_000, 3))
+        files.append_move(harness.imageset("../Kit/Sources/Kit/K.xcassets", "logo", ["1x", "2x"], 90_000, 9))
+        let share = harness.XcodeTarget { name: "Share", kind: "app-extension", folders: [("Share", [])], packages: [("Kit", "../Kit")] }
+        let app = harness.XcodeTarget { packages: [("Kit", "../Kit")], embeds: ["Share"], ..synced() }
+        files.push(("Nimbus.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [app, share] }.bytes()))
+        let a = scan_beside(move files, .Some(0))?
+        assert said_in(a) == ""
+        assert beside_of(a) == "../Kit"
+        let fix = "Delete the @1x files and their entries in Contents.json. The @2x and @3x files stay"
+        assert advice_in(a, .Redundant1xAsset) == "medium ../Kit/Sources/Kit/K.xcassets/logo.imageset/logo.png: Other apps may use Kit too. $fix\nhigh App/M.xcassets/tab.imageset/tab.png: $fix"
+        assert advice_in(a, .MultiTargetResource) == "medium ../Kit/Sources/Kit/K.xcassets: Other apps may use Kit too. Keep it in one framework that the app and its extensions embed, and load it from there"
+    }
+}
+
+test "a shared package belongs to those whom its own repository names" {
+    provide { std.tasks.PoolTasks } {
+        let files = nimbus_with("../Kit", kit([("Core", "../Core"), ("Look", "../Look")]))
+        files.append_move([
+            ("../Core/Package.swift", package_of_kit("Core", [])), ("../Core/Sources/Core/c.swift", b""), ("../Look/Package.swift", package_of_kit("Look", [])), ("../Look/Sources/Look/l.swift", b""),
+            ("Package.resolved", text("{\"pins\":[{\"identity\":\"own\",\"location\":\"https://x.test/own\",\"state\":{}}],\"version\":2}")), ("../Kit/Package.resolved", text("{\"pins\":[{\"identity\":\"theirs\",\"location\":\"https://x.test/theirs\",\"state\":{}}],\"version\":2}")),
+        ])
+        files.append_move(picture("../Look/Sources/Look/L.xcassets", "leaf", 5_000))
+        let maps: Vec<Companion> = [Companion { name: "m.txt", data: harness.LinkMap { path: "/b/A.app/A", objects: ["/b/P/Kit.o", "/b/P/Core.o", "/b/P/Look.o", "/b/A.build/Release-iphoneos/A.build/Objects-normal/arm64/a.o"], symbols: [("__text", i + 1, 100, "_s$i") for i in 0u64..4] }.bytes() }]
+        for (own, theirs, expected) in [
+            // `*` is everything in the repository, and nothing beside it.
+            (("CODEOWNERS", "* @app"), ("../Kit/.github/CODEOWNERS", "* @kit\n/Demo/ @demo"), "A @app, Core @unowned, Kit @kit, Look @unowned; glyph.imageset @kit, leaf.imageset @unowned, old.imageset @app"),
+            // Whoever writes down a way out of it means it, and knows better than the package.
+            ((".littmann-owners.json", "{\"rules\":[{\"path\":\"App\",\"owner\":\"@app\"},{\"path\":\"../Core\",\"owner\":\"@core\"},{\"path\":\"../Kit/Sources\",\"owner\":\"@mine\"},{\"module\":\"Look\",\"owner\":\"@look\"}]}"), ("../Kit/CODEOWNERS", "* @kit"), "A @app, Core @core, Kit @mine, Look @look; glyph.imageset @mine, leaf.imageset @unowned, old.imageset @app"),
+            // Nobody asked for owners here, so nobody has to hear that those of the package are of no use.
+            (("notes.md", "x"), ("../Kit/.littmann-owners.json", "{"), "A , Core , Kit , Look ; glyph.imageset , leaf.imageset , old.imageset "),
+            (("CODEOWNERS", "* @app"), ("../Kit/.littmann-owners.json", "{"), "A @app, Core @unowned, Kit @unowned, Look @unowned; glyph.imageset @unowned, leaf.imageset @unowned, old.imageset @app"),
+        ] {
+            let all = files.clone()
+            all.append_move([(own.0.clone(), text(own.1)), (theirs.0.clone(), text(theirs.1))])
+            begin(mut all)
+            provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move all), parsers.assetutil.AssetCatalogTool.Absent } {
+                let a = analyze(Request { project: .Some("/work/nimbus"), above: .Some(0), linkmaps: [Companion { name: m.name.clone(), data: m.data.clone() } for m in maps] }, Options {})?
+                let modules = ["${m.name} ${m.owner ?? ""}" for m in a.modules]
+                modules.sort()
+                let found = ["${std.path.file_name(f.source_paths[0]) ?? ""} ${f.owner ?? ""}" for f in a.findings if f.rule == .UnusedXcasset]
+                found.sort()
+                assert "${std.text.join(modules, ", ")}; ${std.text.join(found, ", ")}" == expected
+                assert [p.identity.clone() for p in a.packages] == ["own"]
+                let skipped = own.0 == "CODEOWNERS" && theirs.1 == "{"
+                assert [w.message.clone() for w in a.warnings] == (if skipped { ["../Kit/.littmann-owners.json: not a JSON object with a list of rules"] } else { [] })
+            }
+        }
+    }
+}
+
+test "a summary lists some of the folders, and how many there are" {
+    provide { std.tasks.PoolTasks } {
+        let others = [("P${i + 10}", "../P${i + 10}") for i in 0u64..12]
+        let files = nimbus_with("../Kit", kit(others))
+        for (name, folder) in others {
+            files.push(("$folder/Package.swift", package_of_kit(name, [])))
+            files.push(("$folder/Sources/$name/p.swift", text("import UIKit")))
+        }
+        let a = scan_beside(move files, .Some(0))?
+        assert said_in(a) == ""
+        assert a.project is .Some(p) && p.also_scanned.len() == 13 && p.also_scanned[0] == "../Kit" && p.also_scanned[12] == "../P21"
+        let page = summarize(a, "0", Page { rows: 5 }, .None)
+        assert page.project is .Some(s) && s.also_scanned == ["../Kit", "../P10", "../P11", "../P12", "../P13"] && s.also_scanned_total == 13
+    }
+}
+
+/// Scans the project in `/work/nimbus`, a repository of its own, with the workspace `/work/All.xcworkspace` that has
+/// `inside`.
+priv fn scan_with(inside: str, move files: Vec<(str, Vec<u8>)>) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    begin(mut files)
+    files.push(("../All.xcworkspace/contents.xcworkspacedata", text("<?xml version=\"1.0\"?>\n<Workspace version = \"1.0\">$inside</Workspace>")))
+    let workspace = Option<str>.Some("/work/All.xcworkspace")
+    provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+        let a = analyze(Request { project: .Some("/work/nimbus"), above: .Some(0), workspace: workspace.clone() }, Options {})?
+        // Whoever looks ahead knows whether the workspace makes a difference.
+        let alone = analyze(Request { project: .Some("/work/nimbus"), above: .Some(0) }, Options {})?
+        assert look_ahead("/work/nimbus", .Some(0), workspace).needs_workspace || beside_of(a) == beside_of(alone)
+        a
+    }
+}
+
+priv fn refs(places: [str]) -> str { std.text.join(["<FileRef location = \"$p\"></FileRef>" for p in places], "") }
+
+/// The project `nimbus`, whose app uses the products and frameworks of `target`, and beside it everything that
+/// [[scan_with]] may show: each of them names the picture `old`, but for what the app needs.
+priv fn nimbus_among_others(move target: harness.XcodeTarget) -> Vec<(str, Vec<u8>)> {
+    let names = text("let o = UIImage(named: \"old\")")
+    let files = picture("App/M.xcassets", "old", 1_000)
+    let core = harness.XcodeProject { targets: [harness.XcodeTarget { name: "CoreIOS", kind: "framework", folders: [("Sources", [])], settings: [("PRODUCT_NAME", "Core")] }] }
+    let ferry = harness.XcodeProject { targets: [harness.XcodeTarget { name: "Ferry", folders: [("Sources", [])] }] }
+    files.append_move([
+        ("App/a.swift", text("import Kit\nimport Core\nimport Look")), ("Nimbus.xcodeproj/project.pbxproj", one_app(target).bytes()),
+        ("../Kit/Package.swift", package_of_kit("Kit", [])), ("../Kit/Sources/Kit/k.swift", text("import UIKit")),
+        ("../Core/Core.xcodeproj/project.pbxproj", core.bytes()), ("../Core/Sources/c.swift", text("import UIKit")),
+        ("../Look/Package.swift", package_of_kit("Look", [])), ("../Look/Sources/Look/l.swift", text("import UIKit")),
+        ("../ferry/Ferry.xcodeproj/project.pbxproj", ferry.bytes()), ("../ferry/Sources/f.swift", names.clone()),
+        ("../Else/Package.swift", package_of_kit("Else", [])), ("../Else/Sources/Else/e.swift", names),
+    ])
+    files
+}
+
+test "a workspace says where the packages and projects of the app are, and what is not the app's stays unread" {
+    provide { std.tasks.PoolTasks } {
+        let target = harness.XcodeTarget { packages: [("Kit", ""), ("Look", "https://x.test/Look.git")], links: ["Core.framework"], ..synced() }
+        let all = ["group:ferry/Ferry.xcodeproj", "group:nimbus/Nimbus.xcodeproj", "group:Else", "group:Core/Core.xcodeproj", "group:Look", "group:Kit"]
+        let a = scan_with(refs(all), nimbus_among_others(target.clone()))?
+        // Xcode builds the copy of Look that is here, and not the one on the server.
+        assert said_in(a) == ""
+        assert beside_of(a) == "../Core ../Kit ../Look" && unused_in(a) == ["high old.imageset: Delete old.imageset"]
+        // However it is written, and in groups with places of their own.
+        let grouped = "<Group location = \"container:Core\" name = \"C\">${refs(["group:Core.xcodeproj"])}</Group><Group location = \"absolute:/work\">${refs(["group:Look", "group:nimbus/../Kit"])}</Group>"
+        assert beside_of(scan_with(grouped, nimbus_among_others(target.clone()))?) == "../Core ../Kit ../Look"
+        // It knows only a part of it, or nothing.
+        let part = scan_with(refs(["group:Kit", "group:ferry/Ferry.xcodeproj"]), nimbus_among_others(target.clone()))?
+        assert gap_in(part) == "the scan did not see Core.framework, a part of the app that may use what looks unused. Scan the folder that has all of it" && beside_of(part) == "../Kit"
+        for nothing in ["", refs(["group:Else"]), "<FileRef location = "] { assert gap_in(scan_with(nothing, nimbus_among_others(target.clone()))?).starts_with("the scan did not see Core.framework and 1 more part of the app") }
+        // An app that needs nothing from elsewhere gets nothing from there.
+        assert beside_of(scan_with(refs(all), nimbus_among_others(harness.XcodeTarget { packages: [("Lottie", "https://x.test/lottie-ios")], ..synced() }))?) == ""
+    }
+}
+
+test "a package from a server can use another one of which the workspace has a copy" {
+    provide { std.tasks.PoolTasks } {
+        let files = nimbus_among_others(harness.XcodeTarget { packages: [("Kit", "https://x.test/Kit")], ..synced() })
+        files.retain { f => f.0 != "../Kit/Package.swift" }
+        // Core Data Kit has a name of its own, and its folder that of the repository.
+        let source = "let package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], dependencies: [.package(url: \"https://x.test/look-kit.git\", from: \"1.0.0\"), .package(url: \"https://x.test/else.git\", from: \"1.0.0\")], targets: [.target(name: \"Kit\", dependencies: [.product(name: \"LookUI\", package: \"look-kit\")])])"
+        files.append_move([("../Kit/Package.swift", text(source)), ("../look-kit/Package.swift", package_of_kit("LookUI", [])), ("../look-kit/Sources/LookUI/l.swift", text("let o = UIImage(named: \"old\")"))])
+        let a = scan_with(refs(["group:nimbus/Nimbus.xcodeproj", "group:Kit", "group:look-kit", "group:Else", "group:Look"]), files)?
+        assert said_in(a) == ""
+        assert beside_of(a) == "../Kit ../look-kit" && unused_in(a).is_empty()
+    }
+}
+
+test "what only the workspace knows can be in the same repository" {
+    provide { std.tasks.PoolTasks } {
+        let files = nimbus_among_others(harness.XcodeTarget { packages: [("Kit", "")], ..synced() })
+        files.push(("../All.xcworkspace/contents.xcworkspacedata", text("<Workspace>${refs(["group:Kit", "group:Else"])}</Workspace>")))
+        provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+            let workspace = Option<str>.Some("/work/All.xcworkspace")
+            let a = analyze(Request { project: .Some("/work/nimbus"), above: .Some(1), workspace: workspace.clone() }, Options {})?
+            assert a.project is .Some(p) && p.suggested_root_path == .Some("/work") && p.also_scanned.is_empty()
+            assert look_ahead("/work/nimbus", .Some(1), workspace) == Outlook { folder: .Some("/work"), needs_workspace: true }
+            // Without it, nothing says where the package is but that it should be in the repository.
+            assert look_ahead("/work/nimbus", .Some(1), .None) == Outlook { folder: .Some("/work"), needs_workspace: false }
+        }
+    }
+}
+
+test "the workspace is of no use when a manifest says where the package is" {
+    // The app uses a package in its own folder, which uses one beside the repository.
+    let own = harness.XcodeTarget { packages: [("Own", "Own")], ..synced() }
+    let files = nimbus_among_others(own)
+    files.append_move([("Own/Package.swift", package_of_kit("Own", [("Kit", "../../Kit")])), ("Own/Sources/Own/o.swift", text("import Kit")), ("../All.xcworkspace/contents.xcworkspacedata", text("<Workspace>${refs(["group:Kit"])}</Workspace>"))])
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        assert look_ahead("/work/nimbus", .Some(0), .Some("/work/All.xcworkspace")) == Outlook { folder: .None, needs_workspace: false }
+    }
+}
+
+test "which apps the projects of a workspace make" {
+    let nimbus = harness.XcodeProject { targets: [
+        harness.XcodeTarget { name: "Nimbus", settings: [("PRODUCT_NAME", "Nimbus Beta"), ("PRODUCT_BUNDLE_IDENTIFIER", "com.acme.$(TARGET_NAME)")] },
+        harness.XcodeTarget { name: "Share", kind: "app-extension" }, harness.XcodeTarget { name: "Mac", settings: [("SDKROOT", "macosx")] }, harness.XcodeTarget { name: "Other", settings: [("PRODUCT_BUNDLE_IDENTIFIER", "$(PREFIX).other")] },
+        // What the files say about a variable is put in, and what they do not say is not made up.
+        harness.XcodeTarget { name: "Third App", settings: [("PRODUCT_NAME", "$(BRAND) $(TARGET_NAME)"), ("BRAND", "Acme"), ("PRODUCT_BUNDLE_IDENTIFIER", "$${ROOT}.$(PRODUCT_NAME:rfc1034identifier)"), ("ROOT", "com.acme")] },
+        harness.XcodeTarget { name: "Round", settings: [("PRODUCT_NAME", "$(A)"), ("A", "$(B)"), ("B", "$(A)"), ("PRODUCT_BUNDLE_IDENTIFIER", "$(PRODUCT_NAME:lower)")] },
+    ] }
+    let files: Vec<(str, Vec<u8>)> = [
+        ("All.xcworkspace/contents.xcworkspacedata", text("<Workspace>${refs(["group:Kit", "group:app/Nimbus.xcodeproj", "group:../far/Far.xcodeproj", "group:app/Nimbus.xcodeproj"])}</Workspace>")),
+        ("app/Nimbus.xcodeproj/project.pbxproj", nimbus.bytes()),
+    ]
+    // One target can make a second app in a configuration of its own, which the project has as well.
+    let brands = harness.XcodeProject { targets: [
+        harness.XcodeTarget { name: "Brand", settings: [("PRODUCT_NAME", "One"), ("PRODUCT_BUNDLE_IDENTIFIER", "$(COMPANY).one")], beta: [("PRODUCT_NAME", "Two"), ("PRODUCT_BUNDLE_IDENTIFIER", "$(COMPANY).two")] },
+        // Its Debug build has no id, and says no more than this. What becomes of a variable is known, but for what nobody needs in a name.
+        harness.XcodeTarget { name: "Plain", settings: [("PRODUCT_BUNDLE_IDENTIFIER", "com.plain")] }, harness.XcodeTarget { name: "Loud", settings: [("PRODUCT_BUNDLE_IDENTIFIER", "$(COMPANY:upper).loud")] }, harness.XcodeTarget { name: "Odd", settings: [("PRODUCT_BUNDLE_IDENTIFIER", "$(COMPANY:suffix=.x).odd")] },
+    ], beta: [("COMPANY", "com.beta")] }
+    brands.settings.push(("COMPANY", "com.acme"))
+    files.push(("Brands.xcodeproj/project.pbxproj", brands.bytes()))
+    provide { ir.ProjectSource.Memory(move files) } {
+        assert std.text.join(["${a.file} ${a.id}" for a in apps_in("Brands.xcodeproj")], "; ") == "One.app com.acme.one; Brand.app ; Two.app com.beta.two; Plain.app com.plain; Loud.app COM.ACME.loud; Odd.app "
+        assert projects_in("All.xcworkspace") == ["app/Nimbus.xcodeproj", "../far/Far.xcodeproj"] && projects_in("Gone.xcworkspace").is_empty()
+        // A Debug build has a name of its own here, and for each app there is one.
+        assert std.text.join(["${a.file} ${a.id}" for a in apps_in("app/Nimbus.xcodeproj")], "; ") == "Nimbus Beta.app com.acme.Nimbus; Nimbus.app ; Other.app ; Acme Third App.app com.acme.Acme-Third-App; Third App.app ; Round.app "
+        assert apps_in("Gone.xcodeproj").is_empty()
+    }
+}

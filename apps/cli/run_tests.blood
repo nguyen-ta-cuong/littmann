@@ -1,0 +1,257 @@
+/// The contract of one invocation: which streams carry what, and the exit code, for every command
+/// line that does not produce a report (`summary_tests.blood` covers those). Each test runs
+/// `respond` against an in-memory file system.
+namespace littmann
+
+/// A machine with an empty disk, nothing in its environment, and tools that print nothing.
+priv bundle TestHost = { std.sys.MemFs, std.sys.Env.Empty, std.sys.Process.Test, std.tasks.PoolTasks }
+
+priv fn run(line: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    respond(std.text.split_whitespace(line))
+}
+
+/// The `error` member of the JSON envelope on `r`'s stdout.
+priv fn error_of(r: Reply) -> ErrorBody fails { std.json.Bad } {
+    std.json.decode<ErrorDoc>(r.out)?.error
+}
+
+/// A file system holding one build, its project folder and its companion inputs.
+priv fn seed() -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("App.ipa", "PK")?
+    std.sys.write_text("App-head.ipa", "PK")?
+    std.sys.write_text("base.json", "{}")?
+    std.sys.write_text("App-LinkMap.txt", "# Path: App\n")?
+    std.sys.Fs.make_dir_all("MyiOSApp")?
+}
+
+test "summary with nothing to analyze is E_INVALID_ARGS" {
+    provide { TestHost } {
+        let r = run("summary")
+        let e = error_of(r)?
+        assert r.code == 2
+        assert e.code == "E_INVALID_ARGS" && e.exit_code == 2
+        assert r.err == "littmann: error[E_INVALID_ARGS]: summary needs an ARTIFACT, --project PATH, or both"
+    }
+}
+
+test "a missing artifact, project, snapshot or build is E_FILE_NOT_FOUND" {
+    provide { TestHost } {
+        for line in ["summary Gone.ipa", "summary --project Gone", "query gone.json --kind file", "diff gone.json also-gone.ipa"] {
+            let r = run(line)
+            assert r.code == 2
+            assert error_of(r)?.code == "E_FILE_NOT_FOUND"
+        }
+    }
+}
+
+test "a companion path the user typed must exist" {
+    provide { TestHost } {
+        seed()?
+        for flag in ["--linkmap", "--resolved", "--owners"] {
+            let r = run("summary App.ipa $flag gone.txt")
+            let e = error_of(r)?
+            assert r.code == 2
+            assert e.code == "E_FILE_NOT_FOUND"
+            assert e.message == "$flag not found: gone.txt"
+        }
+    }
+}
+
+test "an artifact that is not an .ipa, .xcarchive or .app is refused before it is opened" {
+    provide { TestHost } {
+        let r = run("summary App.apk")
+        assert r.code == 2
+        assert error_of(r)?.code == "E_INVALID_ARGS"
+    }
+}
+
+test "out-of-range numbers are E_INVALID_ARGS" {
+    provide { TestHost } {
+        seed()?
+        for line in ["query base.json --kind file --limit 0", "query base.json --kind file --limit 201", "summary App.ipa --top-n 0", "diff base.json App-head.ipa --top-n 0"] {
+            let r = run(line)
+            assert r.code == 2
+            assert error_of(r)?.code == "E_INVALID_ARGS"
+        }
+    }
+}
+
+test "a command line the derive refuses is E_INVALID_ARGS with the usage on stderr" {
+    provide { TestHost } {
+        let r = run("summary App.ipa --nope")
+        let e = error_of(r)?
+        assert r.code == 2
+        assert e.code == "E_INVALID_ARGS"
+        assert e.message.contains("--nope")
+        assert !e.message.starts_with("error:")
+        assert r.err.contains("Usage: littmann summary")
+    }
+}
+
+test "an option that needs another one says so" {
+    provide { TestHost } {
+        seed()?
+        let r = run("summary App.ipa --include-pods")
+        assert r.code == 2 && error_of(r)?.message == "--include-pods needs --project PATH"
+        let file = run("summary --project App.ipa")
+        assert file.code == 2 && error_of(file)?.message == "'App.ipa' is a file, and --project needs a folder"
+    }
+}
+
+test "a companion that is not what it should be stops the run and says why" {
+    provide { TestHost } {
+        seed()?
+        std.sys.write_text("bad.json", "{}")?
+        let cases = [
+            ("summary --project MyiOSApp --linkmap App-LinkMap.txt", "App-LinkMap.txt: its list of object files or sections cannot be read"),
+            ("summary --project MyiOSApp --resolved bad.json", "bad.json: not a Package.resolved file"),
+            ("summary --project MyiOSApp --owners bad.json", "bad.json: not a JSON object with a list of rules"),
+        ]
+        for c in cases {
+            let r = run(c.0)
+            let e = error_of(r)?
+            assert r.code == 2 && e.code == "E_FILE_NOT_FOUND" && e.message == c.1
+        }
+    }
+}
+
+test "the error envelope carries both versions and ends with one newline" {
+    provide { TestHost } {
+        let r = run("summary")
+        let doc = std.json.decode<ErrorDoc>(r.out)?
+        assert doc.schema_version == ir.SCHEMA_VERSION
+        assert doc.tool_version == TOOL_VERSION
+        assert r.out.ends_with("}\n") && r.out.lines().len() == 1
+    }
+}
+
+test "--format markdown keeps stdout empty on failure" {
+    provide { TestHost } {
+        let r = run("summary Gone.ipa --format markdown")
+        assert r.code == 2
+        assert r.out == ""
+        assert r.err == "littmann: error[E_FILE_NOT_FOUND]: artifact not found: Gone.ipa"
+        // So it does when nobody understands the rest of the line, however the format is written.
+        for format in ["--format markdown", "--format=markdown"] {
+            let odd = run("summary $format --nonsense")
+            assert "$format ${odd.code} ${odd.out}${odd.err.contains("--nonsense")}" == "$format $EXIT_USAGE true"
+            assert run("dead-code $format").out == "**Nothing was compared or listed, E_INVALID_ARGS:** the following required arguments were not provided: \\<PROJECT>.\n"
+        }
+    }
+}
+
+test "help and version are plain text on stdout with exit 0" {
+    provide { TestHost } {
+        let help = run("--help")
+        assert help.code == 0 && help.err == ""
+        assert help.out.contains("Usage: littmann <COMMAND>")
+        let sub = run("diff --help")
+        assert sub.code == 0 && sub.out.contains("--budget-install-delta <BYTES>")
+        let version = run("--version")
+        assert version.code == 0 && version.out == "$TOOL_VERSION\n"
+    }
+}
+
+test "summary mode follows which inputs were given" {
+    let .Summary(artifact) = cli.parse<Cli>(["summary", "App.ipa"])? else { assert false }
+    let .Summary(project) = cli.parse<Cli>(["summary", "--project", "."])? else { assert false }
+    let .Summary(both) = cli.parse<Cli>(["summary", "App.ipa", "--project", "."])? else { assert false }
+    assert artifact.mode()? == ir.Mode.Artifact
+    assert project.mode()? == ir.Mode.Project
+    assert both.mode()? == ir.Mode.Combined
+}
+
+test "every code of the catalog has its exit code" {
+    assert ErrorCode.InvalidArgs.exit() == 2
+    assert ErrorCode.FileNotFound.exit() == 2
+    assert ErrorCode.ZipCorrupt.exit() == 2
+    assert ErrorCode.SnapshotSchemaMismatch.exit() == 2
+    assert ErrorCode.BudgetExceeded.exit() == 1
+    assert ErrorCode.AssetutilStrictFail.exit() == 3
+    assert ErrorCode.Internal.exit() == 70
+}
+
+test "a document that cannot be written is E_INTERNAL" {
+    let f = unwritable()
+    assert f.code == ErrorCode.Internal
+    assert f.line() == "littmann: error[E_INTERNAL]: could not write the document to stdout"
+}
+
+test "agent-guide lists every code, every subcommand and every flag" {
+    provide { TestHost } {
+        let r = run("agent-guide")
+        assert r.code == 0 && r.err == ""
+        assert r.out.starts_with("littmann $TOOL_VERSION agent guide (schema_version ${ir.SCHEMA_VERSION})\n")
+        for code in ERROR_CODES {
+            assert r.out.contains(code.name())
+        }
+        let flags = [
+            "--project", "--linkmap", "--resolved", "--owners", "--save-snapshot", "--top-n",
+            "--min-dup-bytes", "--estimate-deflate", "--strict-assets", "--include-pods", "--format",
+            "--quiet", "--kind", "--owner", "--module", "--category", "--confidence",
+            "--path-prefix", "--min-bytes", "--search", "--sort", "--limit", "--cursor",
+            "--budget-install-delta", "--budget-download-delta", "--budget-total-install",
+            "--fail-on-new-duplicate-bytes", "--fail-on-new-findings",
+        ]
+        for flag in flags {
+            assert r.out.contains(flag)
+        }
+        for usage in ["Usage: littmann summary", "Usage: littmann query", "Usage: littmann diff"] {
+            assert r.out.contains(usage)
+        }
+    }
+}
+
+test "agent-guide has a part for each subcommand, and nothing is in none of them" {
+    provide { TestHost } {
+        let whole = run("agent-guide").out.lines()
+        let seen: Set<str> = Set.new()
+        for name in ["summary", "query", "diff", "dead-code"] {
+            let part = run("agent-guide $name")
+            assert part.code == 0 && part.out.starts_with("littmann $TOOL_VERSION agent guide (schema_version ${ir.SCHEMA_VERSION}), for $name\n")
+            assert part.out.contains("\nEXIT CODES\n") && part.out.contains("\nCOMMAND $name\n") && part.out.contains("\nSTREAMS\n")
+            let lines = part.out.lines()
+            // Less than half of it, and word for word what the whole says.
+            assert "$name ${lines.len() * 2 < whole.len()}" == "$name true"
+            for i in 1..lines.len() {
+                assert whole.contains(lines[i])
+                let _ = seen.insert(lines[i].clone())
+            }
+        }
+        for i in 1..whole.len() { assert seen.contains(whole[i]) }
+        assert !run("agent-guide dead-code").out.contains("QUERY KINDS") && run("agent-guide query").out.contains("QUERY KINDS")
+    }
+}
+
+test "agent-guide names every field of the report" {
+    provide { TestHost } {
+        let guide = run("agent-guide").out
+        let fields = [
+            "reclaimable_install_bytes", "reclaimable_basis", "source_paths_total", "drilldown_cmd",
+            "snapshot_path", "download_bytes_estimated", "confidence", "<rule>:<8 hex digits>",
+            "W_DIFF_CAPABILITY_MISMATCH", "budget_violations",
+        ]
+        for field in fields {
+            assert guide.contains(field)
+        }
+    }
+}
+
+test "agent-guide prints the per-kind table query validates against" {
+    provide { TestHost } {
+        let guide = run("agent-guide").out
+        for kind in ir.ALL_KINDS {
+            let filters = kind.filter_flags(" ")
+            let keys = kind.sort_names(" ")
+            assert guide.contains("  ${kind.name()}\n    filters  $filters\n    sort     $keys\n")
+        }
+    }
+}
+
+test "the workflow in agent-guide diffs two snapshots saved from the same inputs" {
+    provide { TestHost } {
+        let guide = run("agent-guide").out
+        assert guide.contains("--save-snapshot head.json")
+        assert guide.contains("littmann diff base.json head.json --budget-install-delta 0")
+    }
+}

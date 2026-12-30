@@ -1,0 +1,165 @@
+/// The bounded document `summary` prints.
+namespace engine
+
+/// How much of the analysis a page shows.
+@derive(Copy)
+pub struct Page {
+    /// Rows in each ranked list.
+    pub rows: u64 = 10,
+    /// Paths each finding lists.
+    pub paths: u64 = 3,
+    /// Whether a diff lists files, modules, assets and duplicates at all.
+    pub parts: bool = true,
+}
+
+/// The most bytes of an `Info.plist` value a report repeats. Real ones are a tenth of this.
+priv const MAX_VALUE: u64 = 256
+
+priv fn bounded(value: Option<str>) -> Option<str> {
+    match value {
+        .Some(v) => .Some(cut(v, MAX_VALUE)),
+        .None => .None,
+    }
+}
+
+/// The artifact with the values from its `Info.plist` cut to their bound.
+priv fn bounded_artifact(artifact: Option<ir.Artifact>) -> Option<ir.Artifact> {
+    let .Some(a) = artifact else { return .None }
+    .Some(ir.Artifact {
+        name: cut(a.name, MAX_VALUE),
+        bundle_id: bounded(a.bundle_id),
+        version: bounded(a.version),
+        build: bounded(a.build),
+        min_os_version: bounded(a.min_os_version),
+        ..a.clone()
+    })
+}
+
+/// The project with no more than `rows` of the folders that were read along.
+priv fn bounded_project(project: Option<ir.Project>, rows: u64) -> Option<ir.Project> {
+    let .Some(p) = project else { return .None }
+    .Some(ir.Project { also_scanned: first(p.also_scanned, rows), other_apps: first(p.other_apps, rows), ..p.clone() })
+}
+
+/// The first `n` of `all`.
+priv fn first(all: [str], n: u64) -> Vec<str> { all[0..std.num.min(n, all.len())].to_vec() }
+
+/// Each category's bytes, largest first.
+priv fn breakdown(a: ir.Analysis) -> Vec<ir.CategoryShare> {
+    let out: Vec<ir.CategoryShare> = []
+    let .Some(artifact) = a.artifact else { return out }
+    for category in ir.CATEGORIES {
+        let files: u64 = 0
+        let install_bytes: u64 = 0
+        let packed: u64 = 0
+        for f in a.files {
+            if f.category == category {
+                files += 1
+                // A snapshot can hold any number, and this runs on snapshots as well.
+                install_bytes = std.u64.saturating_add(install_bytes, f.install_bytes)
+                packed = std.u64.saturating_add(packed, f.download_bytes ?? 0)
+            }
+        }
+        if files > 0 {
+            out.push(ir.CategoryShare {
+                category,
+                install_bytes,
+                download_bytes: if artifact.download_bytes.is_some() { .Some(packed) } else { .None },
+                share_pct: ir.share_pct(install_bytes, artifact.install_bytes),
+            })
+        }
+    }
+    // Stable, so categories of equal size keep the order of `ir.CATEGORIES`.
+    out.sort_by { x, y => y.install_bytes.cmp(x.install_bytes) }
+    out
+}
+
+/// `f` with no more than `paths` paths of each kind.
+priv fn finding_row(f: ir.Finding, paths: u64, drilldown_cmd: Option<str>) -> ir.FindingRow {
+    ir.FindingRow {
+        id: f.id.clone(),
+        rule: f.rule,
+        severity: f.severity,
+        confidence: f.confidence,
+        reclaimable_install_bytes: f.reclaimable_install_bytes,
+        reclaimable_basis: f.reclaimable_basis,
+        owner: f.owner.clone(),
+        bundle_paths: first(f.bundle_paths, paths),
+        bundle_paths_total: f.bundle_paths.len(),
+        source_paths: first(f.source_paths, paths),
+        source_paths_install_bytes: f.source_paths_install_bytes.view_of()[0..std.num.min(paths, f.source_paths_install_bytes.len())].to_vec(),
+        source_paths_total: f.source_paths.len(),
+        summary: f.summary.clone(),
+        remediation: f.remediation.clone(),
+        drilldown_cmd: drilldown_cmd.clone(),
+    }
+}
+
+/// `text` as one word of a shell command.
+pub fn shell_word(text: str) -> str {
+    let plain = std.bytes.of_str(text).view_of().all { b => std.text.is_ascii_alnum(b) || b is '/' | '.' | '_' | '-' | '+' | ',' | ':' | '@' | '%' }
+    let word = if plain && !text.is_empty() { text.clone() } else { "'${text.replace("'", "'\\''")}'" }
+    // What starts with a dash would be read as an option.
+    if text.starts_with("-") { "./$word" } else { word }
+}
+
+/// How much dead code there is, and how to see it.
+priv fn dead_summary(a: ir.Analysis) -> Option<ir.DeadCodeSummary> {
+    let .Some(scan) = a.dead_code else { return .None }
+    let root = if a.project is .Some(p) { p.root_path.clone() } else { "." }
+    .Some(ir.DeadCodeSummary { sdk: scan.sdk.clone(), totals: scan.totals(), doubts_total: scan.doubts.len(), drilldown_cmd: "littmann dead-code ${shell_word(root)}" })
+}
+
+/// `all` in the same order, but for what limits most of the answers, which comes first, and for linker maps that were not needed, which come last: a list of these is
+/// cut, and nobody should miss that a part of the app was not there.
+priv fn by_weight(all: [ir.Warning]) -> Vec<ir.Warning> {
+    let (first, others, last): (Vec<ir.Warning>, Vec<ir.Warning>, Vec<ir.Warning>) = ([], [], [])
+    for w in all { if w.code == ir.W_PROJECT_PARTIAL || w.code == ir.W_PBXPROJ_PARSE_PARTIAL { first.push(w.clone()) } else if w.code == ir.W_LINKMAP_UNMATCHED { last.push(w.clone()) } else { others.push(w.clone()) } }
+    first.append_move(others)
+    first.append_move(last)
+    first
+}
+
+/// The report for `a`, showing one `page` of it. `snapshot` is where all of it was saved, as the
+/// user wrote the path, and each finding then says how to read the rest of it from there.
+pub fn summarize(a: ir.Analysis, tool_version: str, page: Page, snapshot: Option<str>) -> ir.AnalysisReport {
+    let categories = breakdown(a)
+    categories.truncate(page.rows)
+    let warnings = by_weight(a.warnings)
+    warnings.truncate(page.rows)
+    let findings: Vec<ir.FindingRow> = []
+    for f in a.findings {
+        if findings.len() == page.rows { break }
+        let more: Option<str> = match snapshot {
+            .Some(path) => .Some("littmann query ${shell_word(path)} --kind finding --search ${shell_word(f.id)}"),
+            .None => .None,
+        }
+        findings.push(finding_row(f, page.paths, more))
+    }
+    let whole = match a.artifact { .Some(x) => x.install_bytes, .None => 0 }
+    let owners: Vec<ir.OwnerShare> = []
+    for o in a.owners {
+        if owners.len() == page.rows { break }
+        owners.push(ir.OwnerShare {
+            owner: cut(o.owner, MAX_VALUE),
+            install_bytes: o.install_bytes,
+            reclaimable_install_bytes: o.reclaimable_install_bytes,
+            share_pct: ir.share_pct(o.install_bytes, whole),
+        })
+    }
+    ir.AnalysisReport {
+        schema_version: ir.SCHEMA_VERSION,
+        tool_version: tool_version.clone(),
+        mode: a.mode,
+        artifact: bounded_artifact(a.artifact),
+        project: bounded_project(a.project, page.rows),
+        capabilities: a.capabilities,
+        warnings,
+        breakdown_by_category: categories,
+        top_owners: owners,
+        findings,
+        findings_total: a.findings.len(),
+        dead_code: dead_summary(a),
+        snapshot_path: snapshot.clone(),
+    }
+}

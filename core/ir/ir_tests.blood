@@ -1,0 +1,137 @@
+/// The arithmetic and naming facts the rest of the workspace relies on.
+namespace ir
+
+test "share_pct rounds to the nearest whole number" {
+    assert share_pct(82_400_000, 194_820_112) == 42
+    assert share_pct(46_100_000, 194_820_112) == 24
+    assert share_pct(74_200_100, 194_820_112) == 38
+    assert share_pct(1, 200) == 1 && share_pct(1, 201) == 0
+    assert share_pct(0, 0) == 0 && share_pct(5, 0) == 0
+}
+
+test "share_pct stays within 0 to 100 for any two sizes" (seed: u64, mut t: std.Tape) {
+    let part = t.uint_span(0, std.u64.MAX)
+    let whole = t.uint_span(0, std.u64.MAX)
+    let pct = share_pct(part, whole)
+    assert pct <= 100
+    assert whole == 0 || share_pct(whole, whole) == 100
+    assert share_pct(0, whole) == 0
+}
+
+test "a percentage above 100 does not decode" {
+    let row = "{\"category\":\"localization\",\"install_bytes\":1,\"download_bytes\":null,\"share_pct\":101}"
+    assert (try std.json.decode<CategoryShare>(row)).is_err()
+    assert std.json.decode<CategoryShare>(row.replace("101", "100"))?.share_pct == 100
+}
+
+test "wire names are the JSON spellings, and the CLI reads the same ones" {
+    assert wire_name(Category.MainExecutable) == "main_executable"
+    assert wire_name(Rule.ExcessiveLinkeditRatio) == "excessive_linkedit_ratio"
+    assert wire_name(ArtifactKind.Xcarchive) == "xcarchive"
+    for c in CATEGORIES {
+        assert Category.parse(wire_name(c))? == c
+    }
+    for c in [Confidence.High, Confidence.Medium, Confidence.Low] {
+        assert Confidence.parse(wire_name(c))? == c
+    }
+}
+
+test "finding ids are stable, ignore path order, and separate rules and subjects" {
+    let a = finding_id(.DuplicateBundleFiles, ["a.json", "b/a.json"])
+    assert a == finding_id(.DuplicateBundleFiles, ["b/a.json", "a.json"])
+    assert a.starts_with("duplicate_bundle_files:") && a.len() == "duplicate_bundle_files:".len() + 8
+    assert a != finding_id(.StraySimulatorSlice, ["a.json", "b/a.json"])
+    assert a != finding_id(.DuplicateBundleFiles, ["a.jsonb/a.json"])
+    assert a != finding_id(.DuplicateBundleFiles, ["a.json", "b/a.json", "c"])
+    // Pinned: a saved snapshot and a later build must agree on this value.
+    assert finding_id(.DuplicateBundleFiles, ["Lottie.json"]) == "duplicate_bundle_files:fca3219c"
+}
+
+priv fn finding(id: str, bytes: u64, severity: Severity) -> Finding {
+    Finding {
+        id: id.clone(),
+        rule: .DuplicateBundleFiles,
+        severity,
+        confidence: .High,
+        reclaimable_install_bytes: bytes,
+        reclaimable_basis: .Artifact,
+        bundle_paths: [],
+        summary: "",
+        remediation: "",
+        owner: .None,
+        source_paths: [],
+    }
+}
+
+test "findings rank by bytes, then severity, then id" {
+    let fs = [
+        finding("z", 10, .Medium),
+        finding("b", 10, .High),
+        finding("a", 10, .High),
+        finding("c", 99, .Low),
+    ]
+    fs.sort_by { a, b => a.cmp_rank(b) }
+    let order = [f.id.clone() for f in fs]
+    assert std.text.join(order, " ") == "c a b z"
+}
+
+test "duplicate waste keeps one copy" {
+    let g = DuplicateGroup { blake3_hex: "", unit_install_bytes: 100, paths: ["a", "b", "c"], owner: .None }
+    assert g.waste_install_bytes() == 200
+}
+
+test "artifact kind comes from the extension" {
+    assert ArtifactKind.of_path("build/App.ipa") == .Some(ArtifactKind.Ipa)
+    assert ArtifactKind.of_path("App.IPA") == .Some(ArtifactKind.Ipa)
+    assert ArtifactKind.of_path("App.xcarchive/") == .Some(ArtifactKind.Xcarchive)
+    assert ArtifactKind.of_path("Payload/App.app") == .Some(ArtifactKind.App)
+    assert ArtifactKind.of_path("App.apk").is_none()
+    assert ArtifactKind.of_path("ipa").is_none()
+}
+
+test "memory source answers short reads at the end and nothing past it" {
+    provide { ArtifactSource.Memory(b"0123456789") } {
+        let b = std.bytes.Bytes.new()
+        assert ArtifactSource.size("")? == 10
+        assert ArtifactSource.read_at("", 8, 5, mut b)? == 2
+        assert ArtifactSource.read_at("", 10, 5, mut b)? == 0
+        assert ArtifactSource.read_at("", std.u64.MAX, 5, mut b)? == 0
+        assert b.to_str()? == "89"
+        assert (try ArtifactSource.list("")).is_err()
+    }
+}
+
+priv fn names(dir: str) -> str needs { ProjectSource } fails { SourceError } {
+    std.text.join([if i.kind == .Folder { "${i.name}/" } else { i.name.clone() } for i in ProjectSource.list(dir)?], " ")
+}
+
+test "a project in memory lists the folders its paths name" {
+    let files: Vec<(str, Vec<u8>)> = [("App/a.swift", b"let a"), ("App/Sub/b.swift", b"b"), ("App/Sub/c.swift", b"c"), ("Apple.txt", b"x")]
+    provide { ProjectSource.Memory(move files) } {
+        assert names("")? == "App/ Apple.txt"
+        assert names("App")? == "a.swift Sub/"
+        assert names("App/Sub")? == "b.swift c.swift"
+        assert ProjectSource.size("App/a.swift")? == 5
+        let b = std.bytes.Bytes.new()
+        ProjectSource.read("App/a.swift", 5, mut b)?
+        assert b.view_of().eq(b"let a")
+        let .Err(long) = try ProjectSource.read("App/a.swift", 4, mut b) else { assert false }
+        assert long == SourceError { path: "App/a.swift", reason: "longer than 4 bytes" }
+        assert (try ProjectSource.list("Gone")).is_err() && (try ProjectSource.size("App")).is_err()
+    }
+}
+
+test "a run without an input says so instead of reading nothing" {
+    provide { ProjectSource.Absent, ArtifactSource.Absent } {
+        let b = std.bytes.Bytes.new()
+        assert (try ProjectSource.list("")).is_err() && (try ProjectSource.size("x")).is_err() && (try ProjectSource.read("x", 9, mut b)).is_err()
+        assert (try ArtifactSource.list("")).is_err() && (try ArtifactSource.size("x")).is_err() && (try ArtifactSource.read_at("x", 0, 9, mut b)).is_err()
+    }
+}
+
+test "every rule is spelled the way the docs spell it" {
+    assert wire_name(Rule.Redundant1xAsset) == "redundant_1x_asset"
+    assert wire_name(Rule.UnusedSpmDependency) == "unused_spm_dependency"
+    assert wire_name(Rule.SuboptimalReleaseBuildSetting) == "suboptimal_release_build_setting"
+    assert wire_name(Rule.NonAppFileInBundlePhase) == "non_app_file_in_bundle_phase"
+}

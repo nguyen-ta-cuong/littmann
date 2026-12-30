@@ -1,0 +1,128 @@
+/// LinkMaps large and small, whole and damaged.
+namespace parsers.linkmap
+
+priv fn read(text: [u8]) -> LinkMap fails { Error } { provide { std.tasks.Tasks.Deterministic } { parse(text)? } }
+
+priv fn sample() -> harness.LinkMap {
+    harness.LinkMap {
+        objects: ["/b/App.build/Objects-normal/arm64/Home.o", "/b/Release-iphoneos/Core.o", "libLottie.a(Player.o)"],
+        symbols: [
+            ("__text", 0, 16, "__mh_header"), ("__text", 1, 100, "_main"), ("__text", 2, 200, "_$$s4Core3runyyF"), ("__text", 3, 300, "-[Player play]"),
+            ("__cstring", 3, 12, "literal string: a\\nb"), ("__objc_nlclslist", 3, 8, "anon"), ("__bss", 1, 4_096, "_buffer"),
+        ],
+        dead: [(2, 40, "_unused"), (3, 60, "_also")],
+    }
+}
+
+/// The rows of a table, one after another.
+priv fn rows(parts: [ir.SymbolRow.SoA]) -> Vec<ir.SymbolRow> {
+    let out: Vec<ir.SymbolRow> = []
+    for p in parts {
+        let v = p.view_of()
+        for i in 0..p.len() {
+            out.push(ir.SymbolRow { address: v.address[i], bytes: v.bytes[i], object: v.object[i], section: v.section[i], name_at: v.name_at[i], name_len: v.name_len[i] })
+        }
+    }
+    out
+}
+
+test "the header, the sections and every symbol" {
+    let text = sample().bytes()
+    let m = read(text)?
+    assert m.path == "/tmp/b/Release-iphoneos/Sample.app/Sample" && m.arch == "arm64" && m.skipped == 0
+    assert m.objects == ["linker synthesized", "/b/App.build/Objects-normal/arm64/Home.o", "/b/Release-iphoneos/Core.o", "libLottie.a(Player.o)"]
+    assert [s.name.clone() for s in m.sections] == ["__text", "__cstring", "__objc_nlclslist", "__bss"]
+    assert m.sections[0] == Section { address: 0x1_0000_4000, bytes: 616, segment: "__TEXT", name: "__text" }
+    let live = rows(m.live)
+    assert live.len() == 7
+    assert live[1].address == 0x1_0000_4010 && live[1].bytes == 100 && live[1].object == 1 && live[1].section == 0
+    assert [r.section for r in live] == [0, 0, 0, 0, 1, 2, 3]
+    let name = text.view_of()[live[4].name_at..live[4].name_at + live[4].name_len.to_u64()]
+    assert name.eq(b"literal string: a\\nb")
+    let dead = rows(m.dead)
+    assert [(r.object, r.bytes, r.section) for r in dead] == [(2, 40, ir.NO_SECTION), (3, 60, ir.NO_SECTION)]
+}
+
+test "totals count what is in the file, and who runs at load" {
+    let text = sample().bytes()
+    let t = read(text)?.totals(text)
+    assert [o.bytes for o in t] == [16, 100, 200, 320] && [o.symbols for o in t] == [1, 2, 1, 3]
+    assert [o.dead_bytes for o in t] == [0, 0, 40, 60] && [o.runs_at_load for o in t] == [false, false, false, true]
+}
+
+test "a file with C++ globals runs at load" {
+    let text = harness.LinkMap { objects: ["libA.a(a.o)", "libA.a(b.o)"], symbols: [("__text", 1, 20, "__GLOBAL__sub_I_a.cpp"), ("__text", 2, 20, "_other")] }.bytes()
+    assert [o.runs_at_load for o in read(text)?.totals(text)] == [false, true, false]
+}
+
+test "modules come from targets, libraries, frameworks and packages" {
+    let cases = [
+        ("/D/App.build/Release-iphoneos/My App.build/Objects-normal/arm64/a.o", "My App"), ("/b/Release-iphoneos/Core.o", "Core"),
+        ("libLottie.a(Player.o)", "Lottie"), ("/x/libBar.a[arm64][12](b (1).o)", "Bar"), ("Stat.framework/Stat(force.o)", "Stat"),
+        ("/S/usr/lib/libSystem.tbd", "libSystem"), ("/usr/lib/system/libsystem_c.dylib", "system_c"), ("linker synthesized", "linker synthesized"), ("main.o", "main"),
+        ("Kit.framework/Kit", "Kit"), ("lib.a(x.o)", "lib"),
+    ]
+    for c in cases { assert module_of(c.0) == c.1 }
+}
+
+test "lines longer than 4 KB and bytes that are not UTF-8 stay exact" {
+    let m = sample()
+    m.symbols.push(("__text", 1, 8, std.text.repeat("_$$sVeryLong", 1_000)))
+    let text = m.bytes()
+    // The last byte of `_main` becomes one that no UTF-8 text has.
+    let at = std.bytes.find(text, 0, text.len(), "_main")
+    text[at + 4] = 0xff
+    let live = rows(read(text)?.live)
+    assert live.len() == 8 && live[1].name_len == 5
+    assert text.view_of()[live[1].name_at..live[1].name_at + 5].eq(b"_mai\xff")
+    assert live[4].name_len == 11_000
+}
+
+test "the answer does not depend on how the text is divided" {
+    let m = harness.LinkMap { objects: ["a.o", "b.o"], symbols: [("__text", 1 + i % 2, 4 + i % 7, "_symbol_number_$i") for i in 0..30_000] }
+    let text = m.bytes()
+    assert text.len() > 3 * MIN_PIECE
+    let whole = rows(read(text)?.live)
+    let wide = provide { std.tasks.PoolTasks } { parse(text)? }
+    assert whole.len() == 30_000 && rows(wide.live) == whole && wide.skipped == 0
+    for i in 0..whole.len() { assert whole[i].bytes == 4 + i % 7 }
+}
+
+test "what cannot be read is counted, and the rest is kept" {
+    let text = sample().bytes()
+    text.push_bytes(b"0x1 no tab\n0xZZ\t0x1\t[  1] x\n0x1\t0x2\t[ 99] beyond\n0x1\t0x2\t[  1\n0x10")
+    let m = read(text)?
+    assert m.skipped == 5 && rows(m.live).len() == 7
+}
+
+test "the beginning of a LinkMap says which build it is of, wherever it ends" {
+    let text = sample().bytes()
+    let all = start_of(text)?
+    assert all.path == "/tmp/b/Release-iphoneos/Sample.app/Sample" && all.arch == "arm64" && all.whole
+    assert all.sections == read(text)?.sections && all.sections.len() == 4
+    let first = std.bytes.find(text, 0, text.len(), "\n") + 1
+    let symbols = std.bytes.find(text, 0, text.len(), "# Symbols:\n") + 11
+    for end in 0..text.len() {
+        match try start_of(text[0..end]) {
+            .Ok(s) => {
+                assert end >= first && s.path == all.path && s.whole == (end >= symbols)
+                // Half a number is no number: a section is there as it is, or not yet.
+                for x in s.sections { assert all.sections.contains(x) }
+            },
+            .Err(e) => assert end < first && e == .NotALinkMap,
+        }
+    }
+    assert (try start_of(b"# Path: x\n# Sections:\n0x1 0x2\n")).err() == .Some(Error.BadHeader)
+    // Nobody needs the object files for that, so nothing can be wrong with them, and there can be none.
+    let odd = b"# Path: x\n# Arch: arm64\n# Object files:\n[ 9] not the first\n# Sections:\n0x1\t0x2\t__TEXT\t__text\n# Symbols:\n"
+    assert start_of(odd)?.sections.len() == 1 && (try read(odd)).err() == .Some(Error.BadHeader)
+    assert start_of(b"# Path: x\n# Object files:\n# Sections:\n0x1\t0x2\t__TEXT\t__text\n# Symbols:\n")?.sections.len() == 1
+}
+
+test "a file that is no LinkMap is refused" {
+    assert (try read(b"")).err() == .Some(Error.NotALinkMap) && (try read(b"hello")).err() == .Some(Error.NotALinkMap)
+    assert (try read(b"# Path: x\n# Arch: arm64\n")).err() == .Some(Error.BadHeader)
+    assert (try read(b"# Path: x\n# Object files:\n[  1] skipped zero\n# Symbols:\n")).err() == .Some(Error.BadHeader)
+    assert (try read(b"# Path: x\n# Sections:\n0x1 0x2\n# Symbols:\n")).err() == .Some(Error.BadHeader)
+    assert rows(read(b"# Path: x\n# Symbols:\n")?.live).len() == 0
+}

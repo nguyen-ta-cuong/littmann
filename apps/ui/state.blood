@@ -1,0 +1,1507 @@
+/// What the window knows, and how it changes. `update` is all there is to it: a
+/// host passes it what the user did, and then does what is in `orders`.
+namespace viewer
+
+@derive(Eq, Show, Copy)
+pub enum Tab { Map, Changes, History, Binaries, Symbols, Code }
+
+@derive(Eq, Show, Copy)
+pub enum ColorBy { Category, Owner }
+
+/// What the panel beside the map lists. Beside the map of changes, the contents are the changes.
+@derive(Eq, Show, Copy)
+pub enum Side { Findings, Contents, Notes }
+
+/// What is in full color. Everything else on the map steps back.
+@derive(Eq, Show, Copy)
+pub enum Focus {
+    All,
+    Category(ir.Category),
+    Owner(u32),
+    /// The files of this finding, by its position in the analysis.
+    Finding(u64),
+    /// What the search on the map found.
+    Matches,
+    /// What came to differ from the other build in this way.
+    Change(Change),
+}
+
+/// One of the two sidebars.
+@derive(Eq, Show, Copy)
+pub enum Edge { Left, Right }
+
+/// Which sidebars the user wants to see.
+@derive(Eq, Show, Copy, std.Json)
+pub struct Sides {
+    pub left: bool = true,
+    pub right: bool = true,
+}
+
+/// The lists that scroll.
+@derive(Eq, Show, Copy)
+pub enum List {
+    Legend, Findings, Contents, Matches, Notes, Binaries, Symbols,
+    /// Beside the map of changes: the parts that changed, the findings that came or went, and what
+    /// could not be compared.
+    Changes, Apart, Gaps,
+    /// The builds of the app, the latest first.
+    Builds,
+    /// Code that nothing uses, and the lines of one of these.
+    Code, CodeLines,
+}
+
+/// Where a path starts.
+@derive(Eq, Show, Copy)
+pub enum Root {
+    App,
+    Project,
+    Base,
+    /// The folder with the snapshots that the app keeps.
+    Shelf,
+}
+
+/// An app that one click opens.
+@derive(Eq, Show)
+pub struct Place {
+    pub inputs: Inputs,
+    pub title: str,
+    /// Its version, or what else was given with it.
+    pub about: str = "",
+    /// When it was made or last opened: `Today, 21:04`.
+    pub when: str = "",
+    /// Its version without the number of the build, which tells one release from another.
+    pub version: str = "",
+    /// Whether this is a snapshot that the app kept, and not the app itself.
+    pub kept: bool = false,
+    /// Whether it is a later build than the one on screen.
+    pub later: bool = false,
+    /// How much it takes when it is installed, and how much the build before it does, as far as that is
+    /// known.
+    pub bytes: Option<u64> = Option<u64>.None,
+    pub before: Option<u64> = Option<u64>.None,
+}
+
+/// An archive that Xcode made while the app was open, or since it was last open.
+@derive(Eq, Show)
+pub struct Arrival {
+    pub path: str,
+    /// What its app is called, `Nimbus`, and the id that all builds of it have.
+    pub app: str,
+    pub id: str,
+    /// Its version, `7.4.1 (4125)`, if the app says one.
+    pub version: str = "",
+    /// When it was made: `Today, 21:04`, and in nanoseconds since 1970. A script can make two archives
+    /// in one second.
+    pub when: str = "",
+    pub made: u64 = 0,
+    /// How much its app takes, and how much the one in the archive before it, once it was analyzed.
+    pub bytes: Option<u64> = Option<u64>.None,
+    pub before: Option<u64> = Option<u64>.None,
+}
+
+/// How much a build grew or shrank since the one before it, or how large it is when there is none.
+pub fn growth_text(bytes: Option<u64>, before: Option<u64>) -> str {
+    let .Some(now) = bytes else { return "" }
+    let .Some(was) = before else { return engine.size_text(now) }
+    if now == was { "same size" } else { signed_text(ir.signed_delta(was, now)) }
+}
+
+/// What people call it: `Nimbus 7.4.1 (4125)`.
+pub fn Arrival.name(a: Arrival) -> str { if a.version.is_empty() { a.app.clone() } else { "${a.app} ${a.version}" } }
+
+/// Why something that should go to the Trash is still in the project.
+@derive(Eq, Show)
+pub enum Stay {
+    /// The project has changed since the analysis: something may use it, or it is not there anymore.
+    Changed,
+    /// The Xcode project with this name has more to do with it than Littmann knows how to change.
+    Tangled { project: str },
+    /// It is the last resource of this target of a package, which needs one.
+    Last { target: str },
+    /// macOS would not move it, or not write to the project.
+    Refused,
+}
+
+/// How the analysis of an archive ended that nobody asked for by name.
+@derive(Eq, Show, Copy)
+pub enum Keeping {
+    /// There is a snapshot of it.
+    Kept,
+    /// It could not be read, or there is no room for its snapshot.
+    Failed,
+    /// It was told to stop, and did.
+    Stopped,
+}
+
+pub enum Msg {
+    /// The user wants to choose a file for this.
+    Pick(InputKind),
+    /// These were chosen or dropped together, each for what it is good for.
+    Give { files: Vec<(InputKind, str)> },
+    /// The start screen offers these: archives that Xcode made, and what was open before.
+    Offer { archives: Vec<Place>, opened: Vec<Place> },
+    Open { place: Place },
+    /// These files explain `artifact`. The user decides.
+    Suggest { artifact: str, found: Inputs },
+    /// Yes to what was suggested as this. For a LinkMap that is a yes for all builds of the app.
+    Accept(InputKind),
+    /// These are other builds of `artifact`, the newest first.
+    OfferBuilds { artifact: str, builds: Vec<Place> },
+    /// These are all builds of `artifact` that this Mac knows, the first one first. One without a size
+    /// can be measured.
+    OfferHistory { artifact: str, history: Vec<Place> },
+    /// How large the files at these paths are: some of what was ordered with [[Order.Measure]]. One that
+    /// cannot be opened has no size.
+    Measured { sizes: Vec<(str, Option<u64>)> },
+    /// The pointer is in the room of this build on the chart.
+    PointAt { build: Option<u64> },
+    /// Everything about the build at this position of the history, in a list that then has `room`
+    /// points. A second time takes that back.
+    ShowBuild { build: u64, room: f32 },
+    /// Compare the app with the build at `base`, which these LinkMaps belong to. `when` says when it
+    /// was open, if it is a snapshot that the app kept.
+    Compare { base: str, linkmaps: Vec<str>, when: str = "" },
+    /// Try the same build again.
+    CompareAgain,
+    /// Show the builds that the app can be compared with, or no longer.
+    ChooseBase { open: bool },
+    /// Xcode made this archive.
+    Arrive { archive: Arrival },
+    /// What came of the archive that was ordered with [[Order.Keep]], how much its app takes, how much the
+    /// one in the archive before it, and where that is, if it is still there.
+    Kept { end: Keeping, bytes: Option<u64> = Option<u64>.None, before: Option<u64> = Option<u64>.None, earlier: Option<str> = Option<str>.None },
+    /// The user is back at the window, or somewhere else on their Mac.
+    Attend { here: bool },
+    /// Whether the user wants new archives to be analyzed by themselves.
+    Watch { yes: bool },
+    /// Open the app at this path the way one is that was dropped on the window, and compare it with the
+    /// build at `base`.
+    OpenFile { path: str, base: Option<str> = Option<str>.None },
+    Take { kind: InputKind, name: str },
+    /// Something was dropped that this app has no use for.
+    Refuse { name: str },
+    /// A word from the host about something it did or could not do.
+    Say { note: str },
+    /// Files are held over the window, or no longer.
+    Hold { over: bool },
+    Again,
+    Cancel,
+    Dismiss,
+    /// Show this sidebar, or hide it. A `narrow` window has room for only one of them.
+    Flip { edge: Edge, narrow: bool },
+    /// The pointer is on this piece of the bar on top, or on a free place in it, or somewhere else.
+    Over { piece: Option<Piece> },
+    /// The pointer stayed on the piece that it came to at this turn.
+    Explain { turn: u64 },
+    /// A double-click on the bar on top.
+    Enlarge,
+    ShowTab(Tab),
+    ShowSide(Side),
+    CountBy(SizeBy),
+    PaintBy(ColorBy),
+    /// Fill the map with this folder, or with the file it is known to have parts of.
+    Enter(u32),
+    /// One folder up, or out of whatever is in focus.
+    Back,
+    /// The pointer is on this cell, at this place on the map.
+    Hover { cell: Option<Hovered> },
+    Put(Focus),
+    /// The finding at this position, in a list that then has `room` points.
+    Choose { finding: u64, room: f32 },
+    /// Up or down in the findings.
+    Step { down: bool, room: f32 },
+    /// Only findings of this group.
+    Filter(Option<Group>),
+    /// Every part of the app with this in its name.
+    Find { text: str },
+    /// Everything about this part of the app.
+    Select(u32),
+    /// The folder with this part of the app, and everything about it.
+    GoTo(u32),
+    /// Everything about this change, which has to be in sight on a map of this size, and in a list
+    /// that then has `room` points.
+    Show { node: u32, map: (f32, f32), room: f32 },
+    /// Show a file in the Finder.
+    Reveal { path: str, root: Root },
+    CopyText { text: str },
+    CopyCommand,
+    /// Move what the findings at these positions are about to the Trash.
+    Sweep { findings: Vec<u64> },
+    /// What came of that, by the ids of the findings: what is in the Trash now, what is not, and the names of the
+    /// Xcode projects that changed with it.
+    Swept { gone: Vec<str>, stay: Vec<(str, Stay)>, projects: Vec<str> },
+    /// Take what these findings are about out of the Trash again.
+    PutBack { findings: Vec<str> },
+    /// What came of that.
+    IsBack { back: Vec<str>, stay: Vec<str> },
+    /// List this much of the dead code, or what has this in its name or path.
+    ListCode(Sure),
+    SearchCode { text: str },
+    /// Show the one at this position of the list, in a list of `room` points.
+    ShowCode { at: u64, room: f32 },
+    /// The one above or below it.
+    StepCode { down: bool, room: f32 },
+    /// Tick the one with this id, with what goes along, or no longer.
+    Tick { id: str },
+    TickAll,
+    /// What the file at this path says, or nothing when it cannot be read.
+    HaveCode { path: str, text: Option<str> },
+    /// Take out what is ticked.
+    Bury,
+    /// What came of that: what is gone, how many lines that were, and what is still there. After that come the previews that went along, each with
+    /// something in use that it showed as well, or nothing.
+    Buried { gone: Vec<str>, lines: u64, stay: Vec<(str, CodeStay)>, previews: Vec<(str, str)> },
+    /// Bring back what went last, and whether that worked.
+    Unbury,
+    Unburied { back: bool },
+    Scroll { list: List, by: f32, room: f32 },
+    /// To this part of the list: 0 is its start, and 1 its end.
+    ScrollTo { list: List, part: f32, room: f32 },
+    Search { text: str },
+    SortSymbols(SymbolSort),
+    /// The cursor goes to the search of what is on screen.
+    FindSomething,
+    /// The word about something that was done has been there long enough.
+    Forget { note: u64 },
+    /// Whether the app is to look for newer versions of itself once a day.
+    LookDaily { yes: bool },
+    /// Look for one. With `aloud`, the user wants to know, and otherwise it was only time for it.
+    LookForNewer { aloud: bool },
+    /// What the website said.
+    Looked(Answer),
+    /// Show all about the newer version, or no longer.
+    ShowNewer { open: bool },
+    GetNewer,
+    /// So many percent of what was ordered at this turn are here.
+    Arriving { turn: u64, percent: u64 },
+    StopGetting,
+    /// All of it is here, unless `why` says why not.
+    GotNewer { turn: u64, why: Option<str> = Option<str>.None },
+    /// End this version, and start the newer one.
+    StartNewer,
+}
+
+/// What the pointer is on.
+@derive(Copy)
+pub struct Hovered {
+    pub node: u32,
+    /// How many small things the cell stands for, or 0 when it is `node` itself.
+    pub more: u32 = 0,
+    /// Where the pointer is, and where the cell is.
+    pub x: f32,
+    pub y: f32,
+    pub at: ui.Rect,
+    /// The size of the map then. In another one the cell is somewhere else.
+    pub room: (f32, f32),
+}
+
+/// Something that the user should know while they work with another app.
+@derive(Eq, Show)
+pub struct Notice {
+    pub title: str,
+    pub text: str,
+    /// The archive that this is about, and the one before it. A click opens both, side by side.
+    pub path: str,
+    pub earlier: Option<str> = Option<str>.None,
+}
+
+/// When an app grew by more than this, that is worth disturbing somebody who works in another one.
+pub const NOTICED: u64 = ir.MB
+
+/// What the host does for the window.
+@derive(Eq, Show)
+pub enum Order {
+    /// About the job on the app.
+    Job(JobOrder),
+    /// About the job on the build it is compared with.
+    Base(JobOrder),
+    /// Ask the user for a file, and answer with [[Msg.Give]].
+    Pick(InputKind),
+    /// Put this on the clipboard.
+    Copy { text: str },
+    /// Show this in the Finder.
+    Reveal { path: str, root: Root },
+    /// Move what these findings are about to the Trash, if they are still as sure as each was, and answer with
+    /// [[Msg.Swept]].
+    Sweep { findings: Vec<(str, ir.Confidence)> },
+    /// Take that back, the last one first, and answer with [[Msg.IsBack]].
+    PutBack { findings: Vec<str> },
+    /// Read these files of the project, and answer with [[Msg.HaveCode]] for each.
+    ReadCode { paths: Vec<str> },
+    /// Take these declarations out of the project, if they are still as sure as each was, and answer with [[Msg.Buried]].
+    Bury { wanted: Vec<(str, ir.Confidence)> },
+    /// Take the last of that back, and answer with [[Msg.Unburied]].
+    Unbury,
+    /// Open the app at this path with everything that belongs to it, beside the build at `base`.
+    Open { path: str, base: Option<str> = Option<str>.None },
+    /// Find out the sizes that are missing in the history, and answer with [[Msg.Measured]] as they come.
+    /// At the end there is a new [[Msg.OfferHistory]].
+    Measure,
+    /// Analyze this archive for the snapshot of it, beside everything else, and answer with
+    /// [[Msg.Kept]].
+    Keep { path: str },
+    /// Stop with that. The answer comes all the same.
+    StopKeeping,
+    /// Tell the user this wherever they are.
+    Notify(Notice),
+    /// Do with the window what the user has set for a double-click on its title.
+    Enlarge,
+    /// Ask the website which version is the latest, and answer with [[Msg.Looked]].
+    LookForNewer { turn: u64 },
+    /// Fetch the newer version, and answer with [[Msg.Arriving]] on the way and [[Msg.GotNewer]] at the end.
+    GetNewer { turn: u64 },
+    /// Stop with that. The answer comes all the same.
+    StopGetting { turn: u64 },
+    /// Put the newer version in the place of this one, end the app and start it again with what is on screen. When that
+    /// does not work, answer with [[Msg.GotNewer]].
+    StartNewer,
+    /// Open this page in the browser.
+    Visit { url: str },
+}
+
+/// Where the user is on a map that is not on screen.
+@derive(Copy)
+pub struct Spot {
+    pub root: u32 = 0,
+    pub left: u32 = 0,
+    pub zooms: u64 = 0,
+    pub selected: u32 = NOBODY,
+    pub side: Side = Side.Findings,
+}
+
+/// The first look at what changed is at the list of it.
+priv const CHANGES_SPOT: Spot = Spot { side: Side.Contents }
+
+pub struct State {
+    pub dark: bool = true,
+    /// Whether the user wants as little motion as possible. Blood stands still then.
+    pub calm: bool = false,
+    /// How far the buttons of the window reach into the bar on top, over which macOS draws them. In full
+    /// screen it has none. This is what macOS 27 needs, until the host knows it for this Mac.
+    pub buttons_w: f32 = 79.0,
+    /// Which sidebars the user wants to see, and which one of them where only one has room: the last one
+    /// that they called for.
+    pub sides: Sides = Sides {},
+    pub alone: Option<Edge> = Option<Edge>.None,
+    /// What the pointer is on in the bar on top, how often that changed, and whether to say what it is.
+    pub over: Option<Piece> = Option<Piece>.None,
+    pub overs: u64 = 0,
+    pub tip: bool = false,
+    pub inputs: Inputs = Inputs {},
+    pub jobs: Jobs<Report, str>,
+    pub tab: Tab = Tab.Map,
+    pub side: Side = Side.Findings,
+    pub size_by: SizeBy = SizeBy.Install,
+    pub color_by: ColorBy = ColorBy.Category,
+    /// What fills the map, what did before, and how often that changed.
+    pub root: u32 = 0,
+    pub left: u32 = 0,
+    pub zooms: u64 = 0,
+    /// Counts what may have changed how the map looks. The map is painted again when this moves
+    /// on, and not when only the pointer does.
+    pub changes: u64 = 0,
+    pub hovered: Option<Hovered> = Option<Hovered>.None,
+    pub focus: Focus = Focus.All,
+    /// Whether each node of the tree is in focus, or nothing when all are.
+    pub lit: Vec<bool> = [],
+    /// How far each list is scrolled. A list of a million rows is too long for 32 bits.
+    pub scrolled: [f64; 13] = [0.0; 13],
+    /// What the start screen offers.
+    pub archives: Vec<Place> = [],
+    pub opened: Vec<Place> = [],
+    /// Files that would explain the app on screen, and that nobody has said yes to yet.
+    pub found: Inputs = Inputs {},
+    /// The group the findings are filtered by, and those that are left, by position.
+    pub group: Option<Group> = Option<Group>.None,
+    pub listed: Vec<u64> = [],
+    /// The app beside another build of it, when both are there.
+    pub compared: Option<Comparison> = Option<Comparison>.None,
+    /// Whether the map shows what changed. `root` and everything else here that names a node is
+    /// about the map on screen, and `away` about the other one.
+    pub on_changes: bool = false,
+    pub away: Spot = CHANGES_SPOT,
+    /// The changes that are listed: those in focus, or all of them.
+    pub changed: Vec<u32> = [],
+    /// Other builds of the app, and whether the user looks for one of them.
+    pub builds: Vec<Place> = [],
+    pub choosing: bool = false,
+    /// All builds of the app that this Mac knows, the first one first, whether that is known yet, and
+    /// whether a worker is finding out the sizes that are missing.
+    pub history: Vec<Place> = [],
+    pub traced: bool = false,
+    pub measuring: bool = false,
+    /// The build on the chart that the pointer is at, and the one that was clicked on.
+    pub pointed: Option<u64> = Option<u64>.None,
+    pub past: Option<u64> = Option<u64>.None,
+    /// The archives that Xcode made since the app was last open, by number from 1 on, and
+    /// what is still to be done about them.
+    pub arrived: Vec<Arrival> = [],
+    pub backlog: Backlog = Backlog {},
+    /// Those that were analyzed, by number, and that the user cannot have read a word about yet. The
+    /// word on screen is about the first `told` of them.
+    pub kept: Vec<u64> = [],
+    pub told: u64 = 0,
+    /// What is searched for on the map, what has it in its name, and what that takes together.
+    pub find: str = "",
+    pub matches: Vec<u32> = [],
+    pub matched_bytes: u64 = 0,
+    /// The part of the app that was clicked on, or [[NOBODY]], and the findings about it.
+    pub selected: u32 = NOBODY,
+    pub related: Vec<u64> = [],
+    pub search: str = "",
+    pub symbol_sort: SymbolSort = SymbolSort.Size,
+    /// The rows of the table of symbols.
+    pub symbol_rows: Vec<u32> = [],
+    /// Whether files are held over the window.
+    pub held: bool = false,
+    /// A word about what was just done, the size that it ends with, and below it a line for each thing
+    /// that it is about, with a size as well.
+    pub note: str = "",
+    pub note_size: str = "",
+    pub note_lines: Vec<(str, str)> = [],
+    /// How many words there were.
+    pub notes: u64 = 0,
+    /// Whether the word is about something that can be taken back.
+    pub note_undo: bool = false,
+    /// The findings whose files are in the Trash, by their ids: those that went together, the last ones last. And whether
+    /// some are on their way there, or back.
+    pub swept: Vec<Vec<str>> = [],
+    pub sweeping: bool = false,
+    /// The review of dead code, and whether the last thing that can be taken back is some of that.
+    pub code: Code = Code {},
+    pub undo_code: bool = false,
+    /// Whether the user is somewhere else. A word waits for them.
+    pub absent: bool = false,
+    /// Whether the host can look for newer versions of the app at all, and whether the user wants that once a day, if they
+    /// have said so.
+    pub can_look: bool = false,
+    pub looks: Option<bool> = Option<bool>.None,
+    /// The newer version that is known, whether the user waits for the website's answer, and whether the card about it is
+    /// open. And how many orders there were that go online.
+    pub newer: Option<Newer> = Option<Newer>.None,
+    pub asking: bool = false,
+    pub showing: bool = false,
+    pub online: u64 = 0,
+    pub orders: Vec<Order> = [],
+}
+
+pub fn State.new(dark: bool) -> State { State { dark, alone: .Some(.Right), jobs: Jobs.new<Report, str>() } }
+
+/// Whether the user wants to see this sidebar in a window that has room for both, or for only one.
+pub fn State.wants(s: State, edge: Edge, narrow: bool) -> bool { if narrow { s.alone == .Some(edge) } else if edge == .Left { s.sides.left } else { s.sides.right } }
+
+/// Starts with the sidebars that the user had the last time.
+pub fn State.recall_sides(mut s: State, sides: Sides) {
+    s.sides = sides
+    s.alone = if sides.right { .Some(.Right) } else if sides.left { .Some(.Left) } else { .None }
+}
+
+/// Which sidebars a window of `w` points has now, and whether it could have one on the right: the menu of
+/// the Mac app says the same as the buttons.
+pub fn State.open_sides(s: State, w: f32) -> (bool, bool, bool) {
+    let p = plan_of(s, w, 0.0)
+    (p.has_left, p.has_right, p.beside)
+}
+
+/// What a click on the button for this sidebar sends in a window of `w` points.
+pub fn flip(edge: Edge, w: f32) -> Msg { .Flip { edge, narrow: w < BOTH_W } }
+
+/// Shows a sidebar, or hides it. Where only one has room, the other one leaves for it, and is back as soon
+/// as the window is wider. One that is hidden does not bring back the other: nobody asked for that.
+priv fn State.flip(mut s: State, edge: Edge, narrow: bool) {
+    let yes = !s.wants(edge, narrow)
+    if edge == .Left { s.sides.left = yes } else { s.sides.right = yes }
+    let other: Edge = if edge == .Left { .Right } else { .Left }
+    s.alone = if yes { .Some(edge) } else if !narrow && s.wants(other, false) { .Some(other) } else { .None }
+}
+
+/// How long the pointer stays on a symbol before the window says what it is.
+priv const EXPLAIN_MS: i64 = 600
+
+/// The report on screen.
+pub fn State.report(s: State) -> Option<view Report> from { s } {
+    let phase: view Phase<Report, str> = s.jobs.app.phase
+    // Only a view of the phase can lend what is in it.
+    match phase { .Ready { report, .. } => .Some(report), _ => .None }
+}
+
+/// The report on the build that the app is compared with.
+pub fn State.base(s: State) -> Option<view Report> from { s } {
+    let phase: view Phase<Report, str> = s.jobs.base.phase
+    match phase { .Ready { report, .. } => .Some(report), _ => .None }
+}
+
+pub fn State.comparison(s: State) -> Option<view Comparison> from { s } {
+    let compared: view Option<Comparison> = s.compared
+    match compared { .Some(c) => .Some(c), .None => .None }
+}
+
+/// The changes, while the map shows them.
+pub fn State.changes_shown(s: State) -> Option<view Comparison> from { s } { if s.on_changes { s.comparison() } else { .None } }
+
+/// The files that are in use as `kind`: what was given, and after that the LinkMaps that came by
+/// themselves with a build on screen.
+pub fn State.names(s: State, kind: InputKind) -> Vec<str> {
+    let out = s.inputs.names(kind)
+    if kind == .LinkMap && s.report() is .Some(r) { out.append_cloned(r.linkmaps) }
+    if kind == .BaseMap && s.base() is .Some(b) { out.append_cloned(b.linkmaps) }
+    out
+}
+
+/// What the map shows: the app, or what changed in it.
+pub fn State.tree(s: State) -> Option<view Tree> from { s } {
+    if s.on_changes { return match s.comparison() { .Some(c) => .Some(c.tree), .None => .None } }
+    match s.report() { .Some(r) => .Some(r.tree), .None => .None }
+}
+
+/// The size that counts on the map. What changed is known in installed bytes only.
+pub fn State.counted(s: State) -> SizeBy { if s.on_changes { .Install } else { s.size_by } }
+
+/// The file name of the other build, with its folder when the app has the same name.
+pub fn State.base_file(s: State) -> str {
+    let path = s.inputs.base ?? ""
+    let name = std.path.file_name(path) ?? path.clone()
+    if name != (std.path.file_name(s.inputs.artifact ?? "") ?? "") { return name }
+    let folder = std.path.file_name(std.path.parent(path) ?? "") ?? ""
+    if folder.is_empty() { name } else { "$folder/$name" }
+}
+
+/// What the other build is called: its version, or when that is the one on screen as well, the time
+/// when it was open, or the name of its file.
+pub fn State.base_name(s: State) -> str {
+    let name = if s.base() is .Some(b) { version_of(b.analysis) } else { "" }
+    if !name.is_empty() && name != s.version() { return name }
+    if s.inputs.base_when.is_empty() { s.base_file() } else { s.inputs.base_when.clone() }
+}
+
+/// The same for the middle of a sentence.
+pub fn State.base_phrase(s: State) -> str {
+    let name = s.base_name()
+    if !name.is_empty() && name == s.inputs.base_when { "the snapshot of $name" } else { name }
+}
+
+/// The version of the app on screen, as people write it.
+pub fn State.version(s: State) -> str { if s.report() is .Some(r) { version_of(r.analysis) } else { "" } }
+
+priv fn version_of(a: ir.Analysis) -> str { if a.artifact is .Some(x) { ir.version_text(x.version, x.build) } else { "" } }
+
+/// What a list says about a snapshot that the app kept.
+pub const KEPT_ABOUT: str = "Snapshot kept by Littmann"
+
+/// What compares the app with `b`.
+pub fn Place.compare(b: Place) -> Msg { .Compare { base: b.inputs.artifact.clone() ?? "", linkmaps: b.inputs.linkmaps.clone(), when: if b.kept { b.when.clone() } else { "" } } }
+
+/// The earlier build to compare with that is the best guess: the latest one of another release, or
+/// else the latest.
+pub fn State.suggested(s: State) -> Option<Place> {
+    let version = if s.report() is .Some(r) && r.analysis.artifact is .Some(a) { a.version ?? "" } else { "" }
+    let earlier = [b.clone() for b in s.builds if !b.later]
+    let i = earlier.find_index({ b => !b.version.is_empty() && b.version != version }) ?? 0
+    earlier.get_cloned(i)
+}
+
+/// The latest of the new archives of the app on screen, unless it is on screen itself.
+pub fn State.newest(s: State) -> Option<Arrival> {
+    let .Some(r) = s.report() else { return .None }
+    let id = if r.analysis.artifact is .Some(a) { a.bundle_id ?? "" } else { "" }
+    for step in 0..s.arrived.len() {
+        let a = s.arrived[s.arrived.len() - 1 - step]
+        if a.id == id { return if s.inputs.artifact == .Some(a.path.clone()) { .None } else { .Some(a.clone()) } }
+    }
+    .None
+}
+
+/// The archive that is being analyzed by itself.
+pub fn State.keeping(s: State) -> Option<Arrival> { if s.backlog.at_work() is .Some(n) { s.arrived.get_cloned(n - 1) } else { .None } }
+
+pub fn State.offset(s: State, list: List) -> f64 { s.scrolled[place_of(list)] }
+
+priv fn place_of(list: List) -> u64 { match list { .Legend => 0, .Findings => 1, .Contents => 2, .Matches => 3, .Notes => 4, .Binaries => 5, .Symbols => 6, .Changes => 7, .Apart => 8, .Gaps => 9, .Builds => 10, .Code => 11, .CodeLines => 12 } }
+
+/// The height of one row of a list. Rows of one height can be found without counting.
+pub fn List.row(list: List) -> f32 { match list { .Legend => 28.0, .Findings => 80.0, .Contents => 34.0, .Matches => 46.0, .Notes => 76.0, .Binaries => 30.0, .Symbols => 26.0, .Changes => 46.0, .Apart => 80.0, .Gaps => 76.0, .Builds => 46.0, .Code => 46.0, .CodeLines => 17.0 } }
+
+/// How many rows a list has.
+pub fn State.rows(s: State, list: List) -> u64 {
+    let .Some(r) = s.report() else { return 0 }
+    if list is .Changes | .Apart | .Gaps || (list == .Legend && s.tab == .Changes && s.compared.is_some()) {
+        let .Some(c) = s.comparison() else { return 0 }
+        return match list {
+            .Changes => s.changed.len(),
+            .Apart => c.new.len() + c.fixed.len(),
+            .Gaps => c.notes.len(),
+            _ => if s.color_by == .Category || c.owners.is_empty() { c.categories.len() } else { c.owners.len() },
+        }
+    }
+    match list {
+        .Legend => if s.color_by == .Category { categories(r.analysis, s.size_by).len() } else { r.tree.owners.len() },
+        .Findings => s.listed.len(),
+        .Matches => s.matches.len(),
+        // The other map has folders of its own.
+        .Contents => if s.on_changes { 0 } else { r.tree.children(s.root, s.size_by).len() },
+        .Notes => r.analysis.warnings.len(),
+        .Binaries => slices(r.analysis).len(),
+        .Symbols => s.symbol_rows.len(),
+        .Builds => s.history.len(),
+        .Code => s.code.listed.len(),
+        .CodeLines => s.code.lines.len(),
+        .Changes | .Apart | .Gaps => 0,
+    }
+}
+
+/// How far a list can scroll in a window of `room` points.
+priv fn State.reach(s: State, list: List, room: f32) -> f64 { std.num.max(s.rows(list).to_f64() * list.row().to_f64() - room.to_f64(), 0.0) }
+
+/// The categories that the app has files of with their sizes, the largest first.
+pub fn categories(a: ir.Analysis, by: SizeBy) -> Vec<(ir.Category, u64)> {
+    let out: Vec<(ir.Category, u64)> = []
+    for c in ir.CATEGORIES {
+        let bytes: u64 = 0
+        let files: u64 = 0
+        for f in a.files {
+            if f.category != c { continue }
+            files += 1
+            bytes = std.u64.saturating_add(bytes, if by == .Install { f.install_bytes } else { f.download_bytes ?? 0 })
+        }
+        if files > 0 { out.push((c, bytes)) }
+    }
+    out.sort_by { x, y => y.1.cmp(x.1) }
+    out
+}
+
+/// Every slice of every binary, by position: the binary, and the slice in it.
+pub fn slices(a: ir.Analysis) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for i in 0..a.binaries.len() { for k in 0..a.binaries[i].slices.len() { out.push((i.to_u32(), k.to_u32())) } }
+    out.sort_by { x, y =>
+        let (p, q) = (a.binaries[x.0.to_u64()].slices[x.1.to_u64()].bytes, a.binaries[y.0.to_u64()].slices[y.1.to_u64()].bytes)
+        q.cmp(p).then(a.binaries[x.0.to_u64()].path.cmp(a.binaries[y.0.to_u64()].path))
+    }
+    out
+}
+
+/// Tells the backlog something, and passes its orders to the host.
+priv fn State.tend(mut s: State, event: BacklogEvent) {
+    for order in s.backlog.on(event) { s.orders.push(match order { .Start { archive } => .Keep { path: s.arrived[archive - 1].path.clone() }, .Stop => .StopKeeping }) }
+}
+
+/// Moves the jobs on, and passes their orders to the host.
+priv fn State.move_on(mut s: State, move event: JobsEvent<Report, str>) {
+    let orders = s.jobs.on(move event)
+    // An archive that is on screen needs no other analysis. All others make room for the user before
+    // the user's own job starts, and go on after it.
+    let shown: Vec<Option<str>> = [if s.report().is_some() { s.inputs.artifact.clone() } else { .None }, if s.base().is_some() { s.inputs.base.clone() } else { .None }]
+    for i in 0..s.arrived.len() { if shown.contains(.Some(s.arrived[i].path.clone())) { s.tend(.Seen { archive: i + 1 }) } }
+    s.tend(.Busy { yes: s.jobs.is_busy() })
+    for (who, order) in orders { s.orders.push(match who { .App => .Job(order), .Base => .Base(order) }) }
+    // A comparison is there exactly as long as both of its builds.
+    if s.compared.is_some() && (s.report().is_none() || s.base().is_none()) { s.end_comparison() }
+}
+
+/// Analyzes what was given, once there is enough of it.
+priv fn State.submit(mut s: State) {
+    if !s.inputs.is_enough() { return }
+    s.move_on(.Analyze { compare: s.inputs.can_compare() })
+    s.start_over()
+}
+
+/// Analyzes the build that the app is compared with.
+priv fn State.submit_base(mut s: State) {
+    s.choosing = false
+    // Until there is an app, the other build waits for it.
+    if s.inputs.can_compare() { s.move_on(.Compare) }
+}
+
+/// Offers the build that the app is compared with, for when the user wants it back.
+priv fn State.keep_offering(mut s: State) {
+    let .Some(path) = s.inputs.base.clone() else { return }
+    if s.builds.any({ b => b.inputs.artifact == .Some(path.clone()) }) { return }
+    let version = if s.base() is .Some(b) && b.analysis.artifact is .Some(a) { a.version.clone() ?? "" } else { "" }
+    let first = Place { inputs: Inputs { artifact: .Some(path.clone()), linkmaps: s.inputs.base_linkmaps.clone() }, title: if s.base() is .Some(b) && !version_of(b.analysis).is_empty() { version_of(b.analysis) } else { s.base_file() }, about: if s.inputs.base_when.is_empty() { s.base_file() } else { KEPT_ABOUT.clone() }, when: s.inputs.base_when.clone(), version, kept: !s.inputs.base_when.is_empty() }
+    // The list on screen is short, and this is what the user had in hand.
+    let builds: Vec<Place> = [first]
+    builds.append_move(std.mem.take(mut s.builds))
+    s.builds = builds
+}
+
+/// Puts the two builds beside each other, once both are there.
+priv fn State.compare(mut s: State) {
+    let next: Option<Comparison> = .None
+    if s.report() is .Some(r) && s.base() is .Some(b) { next = .Some(Comparison.of(b, r)) }
+    s.end_comparison()
+    s.compared = move next
+    if s.on_changes {
+        if !s.find.is_empty() { s.search_map(s.find.clone()) } else { s.light() }
+    }
+}
+
+/// Forgets the comparison, and where the user was in it.
+priv fn State.end_comparison(mut s: State) {
+    s.compared = .None
+    s.changed = []
+    if s.focus is .Change(_) { s.let_go() }
+    if !s.on_changes {
+        s.away = CHANGES_SPOT
+        return
+    }
+    s.hovered = .None
+    s.lit = []
+    s.matches = []
+    s.unselect()
+    s.be_at(CHANGES_SPOT)
+}
+
+/// Shows the map from `spot`.
+priv fn State.be_at(mut s: State, spot: Spot) {
+    s.root = spot.root
+    s.left = spot.left
+    s.zooms = spot.zooms
+    s.selected = spot.selected
+    s.side = spot.side
+}
+
+/// Forgets everything that was about the report before.
+priv fn State.start_over(mut s: State) {
+    s.on_changes = s.tab == .Changes
+    s.be_at(if s.on_changes { CHANGES_SPOT } else { Spot {} })
+    s.away = if s.on_changes { Spot {} } else { CHANGES_SPOT }
+    s.compared = .None
+    s.changed = []
+    s.choosing = false
+    s.history = []
+    s.traced = false
+    s.measuring = false
+    s.pointed = .None
+    s.past = .None
+    // The new analysis is of the project without them.
+    s.swept = []
+    s.sweeping = false
+    s.code = Code {}
+    s.undo_code = false
+    s.note_undo = false
+    s.hovered = .None
+    s.focus = .All
+    s.lit = []
+    s.scrolled = [0.0; 13]
+    s.group = .None
+    s.listed = []
+    s.find = ""
+    s.matches = []
+    s.related = []
+    s.search = ""
+    s.symbol_sort = .Size
+    s.symbol_rows = []
+}
+
+/// A worker's answer about the build that the app is compared with.
+pub fn State.answer_base(mut s: State, job: u64, move end: End<Report, str>) {
+    s.changes += 1
+    let had = s.base().is_some()
+    s.move_on(.Answer { who: .Base, job, end })
+    if !had && s.base().is_some() { s.compare() }
+}
+
+/// A worker's answer about the app. The machine decides whether it still counts.
+pub fn State.answer(mut s: State, job: u64, move end: End<Report, str>) {
+    s.changes += 1
+    let had = s.report().is_some()
+    s.move_on(.Answer { who: .App, job, end })
+    if had { return }
+    let .Some(r) = s.report() else { return }
+    let rows: Vec<u32> = if r.symbols is .Some(symbols) { symbols.by_size.clone() } else { [] }
+    let owned = r.tree.owners.len() > 0
+    let packed = r.tree.nodes[0].download_bytes > 0
+    let lists_app = r.analysis.artifact.is_some()
+    let listed = listed_findings(r.analysis, .None)
+    s.symbol_rows = rows
+    s.listed = listed
+    if !owned { s.color_by = .Category }
+    if !packed { s.size_by = .Install }
+    // A project alone has nothing to draw, and its findings are beside every tab.
+    if !lists_app { s.show_tab(.Code) }
+    open_code(mut s)
+    if s.base().is_some() { s.compare() }
+}
+
+/// Marks what `s.focus` is about, and the folders around it.
+priv fn State.light(mut s: State) {
+    let lit: Vec<bool> = []
+    if s.tree() is .Some(t) && s.focus != .All {
+        lit = match s.focus {
+            .All => [],
+            .Category(c) => [n.kind != .Folder && n.category == c for n in t.nodes],
+            .Owner(o) => [n.kind != .Folder && n.owner == o for n in t.nodes],
+            .Finding(i) => if s.report() is .Some(r) && i < r.analysis.findings.len() { marked(r, t, i) } else { [] },
+            .Matches => found_marks(t, s.matches),
+            .Change(kind) => if s.comparison() is .Some(c) { [t.nodes[i].count == 0 && c.sizes[i].change() == kind for i in 0..t.nodes.len()] } else { [] },
+        }
+        // The files of a finding need not have changed.
+        if s.on_changes && s.focus is .Finding(_) && !lit.contains(true) { lit = [] }
+        for step in 0..lit.len() {
+            let i = lit.len() - 1 - step
+            let parent = t.nodes[i].parent
+            if lit[i] && parent != NOBODY { lit[parent.to_u64()] = true }
+        }
+    }
+    s.lit = lit
+    s.list_changes()
+}
+
+/// Lists what changed: everything, or what is in focus.
+priv fn State.list_changes(mut s: State) {
+    let changed: Vec<u32> = []
+    if s.changes_shown() is .Some(c) { changed = [x for x in c.rows if s.lit.is_empty() || s.lit[x.to_u64()]] }
+    s.changed = changed
+    s.scrolled[place_of(.Changes)] = 0.0
+}
+
+/// The nodes that the finding at `index` is about. On the map of changes they go by their names, since it has nodes of
+/// its own.
+priv fn marked(r: Report, t: Tree, index: u64) -> Vec<bool> {
+    let a = r.analysis
+    let named: Set<str> = Set.new()
+    for x in r.spots.about(a, a.findings[index]) {
+        let _ = named.insert(match x.0 { .File(i) => a.files[i].path.clone(), .Module(i) => "${a.modules[i].binary}\n${a.modules[i].name}", .Asset(i) => "${a.assets[i].catalog}\n${a.assets[i].name}" })
+    }
+    [match n.kind {
+        .Module | .Asset => named.contains("${n.path}\n${n.name}"),
+        // Of a file with parts, that is the one which no module and no asset accounts for.
+        .Rest => named.contains(n.path),
+        .File => n.count == 0 && named.contains(n.path),
+        .Folder => false,
+    } for n in t.nodes]
+}
+
+/// The nodes that a search found, each with everything in it.
+priv fn found_marks(t: Tree, matches: [u32]) -> Vec<bool> {
+    let out = [false for _ in t.nodes]
+    for m in matches { out[m.to_u64()] = true }
+    // A node comes after what it is in.
+    for i in 1..out.len() { if out[t.nodes[i].parent.to_u64()] { out[i] = true } }
+    out
+}
+
+priv fn State.put(mut s: State, focus: Focus) {
+    // A second click takes it back.
+    s.focus = if s.focus == focus { .All } else { focus }
+    s.light()
+    // What came into focus may be somewhere else in the app.
+    if s.lit.len() > 0 && !s.lit[s.root.to_u64()] { s.enter(0) }
+}
+
+/// Brings the row at `index` into sight in a list of `room` points.
+priv fn State.bring(mut s: State, list: List, index: u64, room: f32) {
+    let row = list.row().to_f64()
+    let top = index.to_f64() * row
+    let from = std.num.min(std.num.max(s.offset(list), top + row - room.to_f64()), top)
+    s.scrolled[place_of(list)] = std.num.clamp(from, 0.0, s.reach(list, room))
+}
+
+/// Brings the finding at `index` into focus, and into sight in a list of `room` points.
+priv fn State.choose(mut s: State, index: u64, room: f32) {
+    s.unselect()
+    s.stop_search()
+    s.put(.Finding(index))
+    if s.changes_shown() is .Some(c) {
+        s.bring(.Apart, c.new.find_index({ i => i == index }) ?? 0, room)
+    } else {
+        s.bring(.Findings, s.listed.find_index({ i => i == index }) ?? 0, room)
+    }
+}
+
+/// Puts everything back in full color.
+priv fn State.let_go(mut s: State) {
+    s.focus = .All
+    s.lit = []
+    s.list_changes()
+}
+
+priv fn State.stop_search(mut s: State) {
+    if s.find.is_empty() { return }
+    s.find = ""
+    s.matches = []
+    s.matched_bytes = 0
+    if s.focus == .Matches { s.let_go() }
+}
+
+/// Searches the whole app for `text`, which puts everything else out of focus.
+priv fn State.search_map(mut s: State, text: str) {
+    let matches: Vec<u32> = []
+    let bytes: u64 = 0
+    if s.tree() is .Some(t) {
+        matches = matches_of(t, text, s.counted())
+        bytes = bytes_of(t, matches, s.counted())
+    }
+    s.unselect()
+    s.find = text.clone()
+    s.matches = matches
+    s.matched_bytes = bytes
+    s.scrolled[place_of(.Matches)] = 0.0
+    s.focus = if text.trim().is_empty() { .All } else { .Matches }
+    s.light()
+    if s.focus == .Matches { s.side = .Contents }
+}
+
+priv fn State.unselect(mut s: State) {
+    s.selected = NOBODY
+    s.related = []
+}
+
+/// Shows everything about `node`. A second click on it takes that back.
+priv fn State.select(mut s: State, node: u32) {
+    let again = s.selected == node
+    s.unselect()
+    if again { return }
+    let related: Vec<u64> = []
+    if s.tree() is .Some(t) && s.report() is .Some(r) {
+        if node.to_u64() >= t.nodes.len() { return }
+        let here = if s.changes_shown() is .Some(c) { c.twins[node.to_u64()] } else { node }
+        if here != NOBODY { related = findings_about(r, here) }
+    }
+    s.selected = node
+    s.related = related
+}
+
+priv fn State.enter(mut s: State, node: u32) {
+    let fits = if s.tree() is .Some(t) { node.to_u64() < t.nodes.len() && t.nodes[node.to_u64()].count > 0 } else { false }
+    if !fits || node == s.root { return }
+    s.unselect()
+    s.left = s.root
+    s.root = node
+    s.zooms += 1
+    s.hovered = .None
+    s.scrolled[place_of(.Contents)] = 0.0
+}
+
+/// Goes to the folder that `node` is in, and shows everything about it.
+priv fn State.go_to(mut s: State, node: u32) {
+    let folder = if s.tree() is .Some(t) && node.to_u64() < t.nodes.len() { t.nodes[node.to_u64()].parent } else { NOBODY }
+    if folder == NOBODY { return }
+    s.enter(folder)
+    if s.selected != node { s.select(node) }
+}
+
+/// What is selected, on the map that is not on screen.
+priv fn State.twin(s: State) -> u32 {
+    let .Some(c) = s.comparison() else { return NOBODY }
+    if s.selected == NOBODY { return NOBODY }
+    if s.on_changes { return c.twins[s.selected.to_u64()] }
+    (c.twins.find_index({ t => t == s.selected }) ?? NOBODY.to_u64()).to_u32()
+}
+
+/// Puts the other map on screen. What is selected on this one is looked at on that one too, and
+/// otherwise the user is where they left it.
+priv fn State.turn_over(mut s: State) {
+    let twin = s.twin()
+    let here = Spot { root: s.root, left: s.left, zooms: s.zooms, selected: s.selected, side: s.side }
+    let there = s.away
+    s.away = here
+    s.on_changes = !s.on_changes
+    s.unselect()
+    s.be_at(Spot { selected: NOBODY, ..there })
+    // The app knows no kind of change, and nobody who owned something in the other build alone.
+    let foreign = match s.focus {
+        .Change(_) => true,
+        .Owner(o) => if s.report() is .Some(r) { o.to_u64() >= r.tree.owners.len() } else { true },
+        _ => false,
+    }
+    if foreign { s.focus = .All }
+    if s.find.is_empty() { s.light() } else { s.search_map(s.find.clone()) }
+    if twin != NOBODY { s.go_to(twin) } else if there.selected != NOBODY { s.select(there.selected) }
+}
+
+priv fn State.show_tab(mut s: State, tab: Tab) {
+    s.tab = tab
+    s.hovered = .None
+    s.pointed = .None
+    s.measure()
+    if (tab == .Changes && !s.on_changes) || (tab == .Map && s.on_changes) { s.turn_over() }
+}
+
+/// Has the sizes found out that the history misses, once somebody looks at it.
+priv fn State.measure(mut s: State) {
+    if s.tab != .History || s.measuring || !s.history.any({ b => b.bytes.is_none() }) { return }
+    s.measuring = true
+    s.orders.push(.Measure)
+}
+
+/// Takes in what is known now about the builds of the app. The one that the user looks at stays.
+priv fn State.trace(mut s: State, move history: Vec<Place>) {
+    let past: Option<u64> = .None
+    if s.past is .Some(i) {
+        let b = s.history[i]
+        // The file of a build can go while its size stays.
+        past = history.find_index({ x => x.title == b.title && x.when == b.when && (x.bytes == b.bytes || b.bytes.is_none()) })
+    }
+    s.history = history
+    s.traced = true
+    s.measuring = false
+    s.pointed = .None
+    s.past = past
+    s.measure()
+}
+
+priv fn State.list_symbols(mut s: State) {
+    let rows: Vec<u32> = []
+    if s.report() is .Some(r) && r.symbols is .Some(symbols) { rows = symbols.rows(s.search, s.symbol_sort) }
+    s.symbol_rows = rows
+    s.scrolled[place_of(.Symbols)] = 0.0
+}
+
+/// How long a word of so many letters about what was done stays: a second to notice it, and then what
+/// it takes to read it.
+priv fn note_ms(letters: u64) -> i64 { std.num.max(1_000 + 55 * std.num.min(letters, 1_000).to_i64(), 2_000) }
+
+/// Puts a word about something on screen.
+pub fn State.say(mut s: State, note: str, mut cmds: ui.Cmds<Msg>) { s.announce(note, "", [], false, mut cmds) }
+
+/// Puts a word on screen that ends with `size` and has `lines` below it. With `undo`, it has a way back.
+pub fn State.announce(mut s: State, note: str, size: str, move lines: Vec<(str, str)>, undo: bool, mut cmds: ui.Cmds<Msg>) {
+    s.note = note.clone()
+    s.note_size = size.clone()
+    s.note_lines = lines
+    s.note_undo = undo
+    s.notes += 1
+    s.let_read(mut cmds)
+}
+
+/// Gives the user the time to read the word on screen, unless they are somewhere else. Then it waits.
+priv fn State.let_read(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    if s.absent || s.note.is_empty() { return }
+    let letters = s.note.len() + s.note_size.len()
+    for x in s.note_lines { letters += x.0.len() + x.1.len() }
+    let ms = note_ms(letters)
+    // Whoever may want it back needs a moment to think.
+    if s.note_undo { ms = std.num.max(ms, UNDO_MS) }
+    cmds.after(std.time.millis(ms), .Forget { note: s.notes })
+    s.kept = s.kept[s.told..].to_vec()
+    s.told = 0
+}
+
+/// Lets the user know that the archive with this number grew by a lot, if they are somewhere else. In
+/// front of the window they read it there.
+priv fn State.notify(mut s: State, archive: u64, earlier: Option<str>) {
+    let a = s.arrived[archive - 1].clone()
+    let (.Some(now), .Some(was)) = (a.bytes, a.before) else { return }
+    if !s.absent || now <= was || now - was <= NOTICED { return }
+    let what = if a.version.is_empty() { "It" } else { a.version.clone() }
+    let more = if earlier.is_some() { " Click to see what changed." } else { "" }
+    s.orders.push(.Notify(Notice { title: "${a.app} grew by ${engine.size_text(now - was)}", text: "$what takes ${engine.size_text(now)} installed, up from ${engine.size_text(was)}.$more", path: a.path, earlier: earlier.clone() }))
+}
+
+/// Says which archives were analyzed since the user was here, the latest first, and how much each of
+/// them grew.
+priv fn State.tell_news(mut s: State, mut cmds: ui.Cmds<Msg>) {
+    let news = [s.arrived[n - 1].clone() for n in s.kept]
+    news.sort_by { a, b => b.made.cmp(a.made) }
+    s.told = s.kept.len()
+    if news.len() == 1 { return s.announce("Analyzed ${news[0].name()}", growth_text(news[0].bytes, news[0].before), [], false, mut cmds) }
+    s.announce("Analyzed ${news.len()} new archives", "", [(a.name(), growth_text(a.bytes, a.before)) for a in news], false, mut cmds)
+}
+
+/// The name of the field that searches the symbols.
+pub fn search_field() -> ui.Id { ui.key("root").child("all").child("body").child("main").child("bar").child("search") }
+
+/// The name of the field that searches the map.
+pub fn find_field() -> ui.Id { ui.key("root").child("all").child("body").child("main").child("bar").child("find") }
+
+/// How long the way back from the Trash stays on screen.
+priv const UNDO_MS: i64 = 8_000
+
+/// Whether what the finding at `i` is about can go to the Trash from here: nothing names it, and the app knows the project
+/// that it is in.
+pub fn State.can_sweep(s: State, i: u64) -> bool {
+    let .Some(r) = s.report() else { return false }
+    // A snapshot can be from another Mac, and then its paths lead nowhere.
+    let is_build = if s.inputs.artifact is .Some(path) { ir.ArtifactKind.of_path(path).is_some() } else { true }
+    s.inputs.project.is_some() && is_build && i < r.analysis.findings.len() && !r.done[i] && engine.is_removable(r.analysis.findings[i], engine.has_whole_project(r.analysis))
+}
+
+/// Whether nobody has to look at the finding at `i` first.
+priv fn is_certain(s: State, i: u64) -> bool { if s.report() is .Some(r) { r.analysis.findings[i].confidence == .High } else { false } }
+
+/// All of the findings in the list that can go together. Whoever has to look at each of them does so one by one.
+pub fn State.sweepable(s: State) -> Vec<u64> { [i for i in s.listed if s.can_sweep(i) && is_certain(s, i)] }
+
+/// What people call that which `f` is about, as the finding does: `'old.png' (75 KB) is in the app, ...`. The name of its
+/// first file would be that for one screen, or in one language.
+priv fn thing_of(f: ir.Finding) -> str {
+    let end = f.summary.find("' (") ?? 0
+    if f.summary.starts_with("'") && end > 1 { f.summary[1..end].clone() } else { std.path.file_name(f.source_paths[0]) ?? f.source_paths[0].clone() }
+}
+
+/// The findings on screen with these ids.
+priv fn State.those(s: State, ids: [str]) -> Vec<ir.Finding> {
+    let .Some(r) = s.report() else { return [] }
+    [f.clone() for f in r.analysis.findings if ids.any({ id => id == f.id })]
+}
+
+/// `sunrise-hero`, `3 unused assets` or `3 unused files`.
+priv fn things_text(all: [ir.Finding]) -> str { if all.len() == 1 { thing_of(all[0]) } else { "${engine.grouped(all.len())} unused ${if all.all({ f => f.rule == .UnusedXcasset }) { "assets" } else { "files" }}" } }
+
+/// Notes in the report what is in the Trash.
+priv fn State.settle(mut s: State) {
+    let gone: Vec<str> = []
+    for x in s.swept { gone.append_cloned(x) }
+    let none: Phase<Report, str> = .Idle
+    let phase = std.mem.replace(mut s.jobs.app.phase, move none)
+    s.jobs.app.phase = match move phase {
+        .Ready { job, report } => {
+            report.settle(gone)
+            .Ready { job, report }
+        },
+        .Analyzing { job } => .Analyzing { job },
+        .Cancelling { job } => .Cancelling { job },
+        .Failed { job, error } => .Failed { job, error },
+        .Idle => .Idle,
+    }
+}
+
+/// Why `name` is still in the project, in one line.
+priv fn stay_text(name: str, why: Stay) -> str {
+    match why {
+        .Changed => "$name stays, because the project has changed. Refresh to see how",
+        .Tangled { project } => "$name stays. Delete it in Xcode, which has more to change in $project",
+        .Last { target } => "$name stays. It is the last resource of $target, and its code would not build without one",
+        .Refused => "$name could not be moved to the Trash",
+    }
+}
+
+/// Takes in what went to the Trash, and says it.
+priv fn State.have_swept(mut s: State, gone: Vec<str>, stay: [(str, Stay)], projects: [str], mut cmds: ui.Cmds<Msg>) {
+    // Another app may be on screen by now, and what it has to do with these files is anybody's guess.
+    let ours = s.sweeping
+    s.sweeping = false
+    let went = s.those(gone)
+    let left: Vec<(str, str)> = []
+    for x in stay { for f in s.those([x.0.clone()]) { left.push((stay_text(thing_of(f), x.1), "")) } }
+    if gone.is_empty() {
+        if left.len() == 1 { return s.say(left[0].0.clone(), mut cmds) }
+        return s.announce("Nothing was moved to the Trash", "", left, false, mut cmds)
+    }
+    if !ours || went.is_empty() { return s.say("Moved to the Trash", mut cmds) }
+    let there = if projects.is_empty() { "" } else { " and out of ${if projects.len() == 1 { projects[0].clone() } else { "${projects.len()} Xcode projects" }}" }
+    s.swept.push(gone.clone())
+    s.undo_code = false
+    s.settle()
+    s.announce("Moved ${things_text(went)} to the Trash$there", "", left, true, mut cmds)
+}
+
+/// Takes in what is back from there.
+priv fn State.have_back(mut s: State, back: [str], stay: [str], mut cmds: ui.Cmds<Msg>) {
+    if !s.sweeping { return }
+    s.sweeping = false
+    let batches: Vec<Vec<str>> = []
+    for x in s.swept {
+        let rest = [id.clone() for id in x if !back.any({ b => b == id })]
+        if rest.len() > 0 { batches.push(rest) }
+    }
+    s.swept = batches
+    s.settle()
+    let (home, away) = (s.those(back), s.those(stay))
+    if away.len() > 0 { return s.say("${things_text(away)} ${if away.len() == 1 { "is" } else { "are" }} still in the Trash. Something else is in the old place, or the Xcode project has changed since", mut cmds) }
+    if home.len() > 0 { s.say("${things_text(home)} ${if home.len() == 1 { "is" } else { "are" }} back in the project", mut cmds) }
+}
+
+/// Moves the state on by one message.
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    if !(msg is .Hover { .. } | .PointAt { .. } | .Scroll { .. } | .ScrollTo { .. } | .Over { .. } | .Explain { .. }) { s.changes += 1 }
+    match move msg {
+        .Pick(kind) => s.orders.push(.Pick(kind)),
+        .Give { files } => {
+            s.held = false
+            // The app goes first, because a new one takes the LinkMaps of the old one away.
+            for f in files { if f.0 == .Artifact { s.inputs.give(f.0, f.1) } }
+            for f in files { if !(f.0 is .Artifact | .Workspace) { s.inputs.give(f.0, f.1) } }
+            // And the workspace last, because another project takes that away.
+            for f in files { if f.0 == .Workspace { s.inputs.give(f.0, f.1) } }
+            // What was found beside the project before is no offer for this one.
+            if files.any({ f => f.0 is .Project | .Workspace }) {
+                s.found.project = .None
+                s.found.workspace = .None
+            }
+            if files.any({ f => f.0 == .Artifact }) {
+                s.found = Inputs {}
+                s.builds = []
+            }
+            // Files of the other build alone leave the app on screen.
+            if files.any({ f => !(f.0 is .Base | .BaseMap) }) { s.submit() } else { s.submit_base() }
+        },
+        .Offer { archives, opened } => {
+            s.archives = archives
+            s.opened = opened
+        },
+        .Open { place } => {
+            s.inputs = place.inputs
+            s.found = Inputs {}
+            s.builds = []
+            s.submit()
+        },
+        .Suggest { artifact, found } => {
+            if s.inputs.artifact != .Some(artifact) { return }
+            s.found = found
+            // Those are in use already, or none fits.
+            if s.inputs.finds_maps { s.found.linkmaps.clear() }
+        },
+        // The one of this build comes the same way as that of the next one.
+        .Accept(.LinkMap) => {
+            s.inputs.finds_maps = true
+            s.found.linkmaps.clear()
+            s.submit()
+            s.say("LinkMaps of this app are now added automatically", mut cmds)
+        },
+        .Accept(kind) => {
+            for name in s.found.names(kind) { s.inputs.give(kind, name) }
+            // Alone, the folder would lack what only the workspace says.
+            if kind == .Project { for name in s.found.names(.Workspace) { s.inputs.give(.Workspace, name) } }
+            if kind is .Project | .Workspace {
+                s.found.project = .None
+                s.found.workspace = .None
+            }
+            s.submit()
+        },
+        .OfferBuilds { artifact, builds } => if s.inputs.artifact == .Some(artifact) { s.builds = builds },
+        .OfferHistory { artifact, history } => if s.inputs.artifact == .Some(artifact) { s.trace(history) },
+        .Measured { sizes } => {
+            for b in mut s.history {
+                if b.bytes.is_some() { continue }
+                for (path, bytes) in sizes { if b.inputs.artifact == .Some(path.clone()) { b.bytes = bytes } }
+            }
+        },
+        .PointAt { build } => s.pointed = build,
+        .ShowBuild { build, room } => {
+            if build >= s.history.len() { return }
+            s.past = if s.past == .Some(build) { .None } else { .Some(build) }
+            if s.past.is_some() { s.bring(.Builds, s.history.len() - 1 - build, room) }
+        },
+        .Compare { base, linkmaps, when } => {
+            if s.inputs.artifact == .Some(base.clone()) { return s.say("That is the build on screen", mut cmds) }
+            s.inputs.give(.Base, base)
+            s.inputs.base_linkmaps = linkmaps
+            s.inputs.base_when = when
+            s.submit_base()
+            if s.report().is_some() || s.jobs.app.is_busy() { s.show_tab(.Changes) }
+        },
+        .Arrive { archive } => {
+            let path = Option<str>.Some(archive.path.clone())
+            let seen = (s.report().is_some() && s.inputs.artifact == path) || (s.base().is_some() && s.inputs.base == path)
+            s.arrived.push(archive)
+            if !seen { s.tend(.Came { archive: s.arrived.len() }) }
+        },
+        .Kept { end, bytes, before, earlier } => {
+            if end == .Kept && s.backlog.now is .Some(n) {
+                s.arrived[n - 1].bytes = bytes
+                s.arrived[n - 1].before = before
+                s.kept.push(n)
+                s.notify(n, earlier)
+            }
+            s.tend(.Answer { whole: end != .Stopped })
+            // One word for all of them, once the Mac is quiet again.
+            if s.backlog.is_at_rest() && s.kept.len() > s.told { s.tell_news(mut cmds) }
+        },
+        .Attend { here } => {
+            let back = here && s.absent
+            s.absent = !here
+            if back { s.let_read(mut cmds) }
+        },
+        .Watch { yes } => s.tend(.Want { yes }),
+        .OpenFile { path, base } => s.orders.push(.Open { path, base }),
+        .CompareAgain => s.submit_base(),
+        .ChooseBase { open } => s.choosing = open,
+        .Take { kind: .Base, name } => {
+            s.keep_offering()
+            s.inputs.take(.Base, name)
+            s.choosing = false
+            s.move_on(.Part)
+        },
+        .Take { kind: .BaseMap, name } => {
+            s.inputs.take(.BaseMap, name)
+            s.submit_base()
+        },
+        .Take { kind, name } => {
+            let rest = s.inputs.clone()
+            rest.take(kind, name)
+            // What is on screen is about something.
+            if rest.is_enough() || s.jobs.app.phase is .Idle {
+                if s.inputs.finds_maps && !rest.finds_maps { s.say("LinkMaps of this app are no longer added automatically", mut cmds) }
+                s.inputs = rest
+                s.submit()
+            }
+        },
+        .Refuse { name } => s.say("${std.path.file_name(name) ?? name} is nothing $APP can read", mut cmds),
+        .Say { note } => s.say(note, mut cmds),
+        .Hold { over } => s.held = over,
+        .Again => {
+            s.tip = false
+            s.submit()
+        },
+        .Flip { edge, narrow } => {
+            s.tip = false
+            s.flip(edge, narrow)
+        },
+        .Over { piece } => {
+            s.over = piece
+            s.overs += 1
+            s.tip = false
+            if piece is .Some(.LeftSide | .RightSide | .Update | .Again | .Open) { cmds.after(std.time.millis(EXPLAIN_MS), .Explain { turn: s.overs }) }
+        },
+        .Explain { turn } => if s.overs == turn && s.over.is_some() { s.tip = true },
+        .Enlarge => s.orders.push(.Enlarge),
+        .Cancel => s.move_on(.Cancel),
+        .Dismiss => s.move_on(.Dismiss),
+        .ShowTab(tab) => s.show_tab(tab),
+        .ShowSide(side) => s.side = side,
+        .CountBy(by) => {
+            s.size_by = by
+            s.hovered = .None
+            if !s.find.is_empty() { s.search_map(s.find.clone()) }
+        },
+        .PaintBy(by) => {
+            s.color_by = by
+            s.scrolled[place_of(.Legend)] = 0.0
+            if s.focus is .Category(_) | .Owner(_) { s.let_go() }
+        },
+        .Enter(node) => s.enter(node),
+        .Back => {
+            if s.tab == .History {
+                // What is behind this tab is somewhere else, and stays as it is.
+                s.past = .None
+            } else if s.choosing {
+                s.choosing = false
+            } else if s.selected != NOBODY {
+                s.unselect()
+            } else if !s.find.is_empty() {
+                s.stop_search()
+            } else if s.focus != .All {
+                s.let_go()
+            } else if s.tree() is .Some(t) && s.root != 0 {
+                s.enter(t.nodes[s.root.to_u64()].parent)
+            }
+        },
+        .Hover { cell } => s.hovered = cell,
+        .Put(focus) => {
+            s.stop_search()
+            s.unselect()
+            s.put(focus)
+        },
+        .Filter(group) => {
+            let listed: Vec<u64> = if s.report() is .Some(r) { listed_findings(r.analysis, group) } else { [] }
+            s.group = group
+            s.listed = listed
+            s.scrolled[place_of(.Findings)] = 0.0
+            s.unselect()
+            if s.focus is .Finding(_) { s.let_go() }
+        },
+        .Find { text } => s.search_map(text),
+        .Select(node) => s.select(node),
+        .GoTo(node) => s.go_to(node),
+        .Show { node, map, room } => {
+            let cells: Vec<Cell> = if s.tree() is .Some(t) { lay_out(t, s.root, ui.Rect { x: 0.0, y: 0.0, w: map.0, h: map.1 }, s.counted()) } else { [] }
+            // What has a cell already is only pointed out. Going somewhere else would cost the user
+            // their place for nothing.
+            if cells.any({ c => c.node == node && !(c.kind is .More { .. }) }) { s.select(node) } else { s.go_to(node) }
+            if s.changed.find_index({ x => x == node }) is .Some(i) { s.bring(.Changes, i, room) }
+        },
+        .Reveal { path, root } => s.orders.push(.Reveal { path, root }),
+        .CopyText { text } => {
+            s.orders.push(.Copy { text })
+            s.say("Copied", mut cmds)
+        },
+        .Choose { finding, room } => s.choose(finding, room),
+        .Step { down, room } => {
+            let count = s.rows(.Findings)
+            if count == 0 || s.tab != .Map { return }
+            let next = match s.focus {
+                .Finding(i) => {
+                    let at = s.listed.find_index({ x => x == i }) ?? 0
+                    if down { std.num.min(at + 1, count - 1) } else { std.u64.saturating_sub(at, 1) }
+                },
+                _ => 0,
+            }
+            let index = s.listed[next]
+            if s.focus != .Finding(index) { s.choose(index, room) }
+        },
+        .CopyCommand => {
+            if s.report() is .Some(r) && s.focus is .Finding(i) {
+                // The agent starts with the same files as this window.
+                let given = s.inputs.clone()
+                given.linkmaps = s.names(.LinkMap)
+                s.orders.push(.Copy { text: given.agent_command(r.analysis.findings[i].id, r.packages) })
+                s.say("Copied the command for your agent", mut cmds)
+            }
+        },
+        .Sweep { findings } => {
+            let wanted: Vec<(str, ir.Confidence)> = if s.report() is .Some(r) { [(r.analysis.findings[i].id.clone(), r.analysis.findings[i].confidence) for i in findings if s.can_sweep(i)] } else { [] }
+            if wanted.is_empty() || s.sweeping { return }
+            s.sweeping = true
+            s.orders.push(.Sweep { findings: wanted })
+        },
+        .Swept { gone, stay, projects } => s.have_swept(gone, stay, projects, mut cmds),
+        .PutBack { findings } => {
+            if findings.is_empty() || s.sweeping { return }
+            s.sweeping = true
+            s.note = ""
+            s.orders.push(.PutBack { findings })
+        },
+        .IsBack { back, stay } => s.have_back(back, stay, mut cmds),
+        .ListCode(sure) => {
+            s.code.sure = sure
+            s.scrolled[place_of(.Code)] = 0.0
+            s.list_code()
+        },
+        .SearchCode { text } => {
+            s.code.search = text
+            s.scrolled[place_of(.Code)] = 0.0
+            s.list_code()
+        },
+        .ShowCode { at, room } => {
+            if s.code.listed.get_cloned(at) is .Some(i) {
+                s.show_code(.Some(i))
+                s.bring(.Code, at, room)
+            }
+        },
+        .StepCode { down, room } => {
+            let now = if s.code.shown is .Some(at) { s.code.listed.find_index({ x => x == at }) ?? 0 } else { 0 }
+            let next = if down { std.num.min(now + 1, std.u64.saturating_sub(s.code.listed.len(), 1)) } else { std.u64.saturating_sub(now, 1) }
+            if next != now && s.code.listed.get_cloned(next) is .Some(i) {
+                s.show_code(.Some(i))
+                s.bring(.Code, next, room)
+            }
+        },
+        .Tick { id } => if !s.code.busy { tick_code(mut s, id) },
+        .TickAll => if !s.code.busy { tick_all_code(mut s) },
+        .HaveCode { path, text } => have_code(mut s, path, text),
+        .Bury => bury_code(mut s),
+        .Buried { gone, lines, stay, previews } => have_buried(mut s, gone, lines, stay, previews, mut cmds),
+        .Unbury => unbury_code(mut s),
+        .Unburied { back } => have_unburied(mut s, back, mut cmds),
+        .Scroll { list, by, room } => s.scrolled[place_of(list)] = std.num.clamp(s.offset(list) + by.to_f64(), 0.0, s.reach(list, room)),
+        .ScrollTo { list, part, room } => s.scrolled[place_of(list)] = std.num.clamp(part.to_f64(), 0.0, 1.0) * s.reach(list, room),
+        .Search { text } => {
+            s.search = text
+            s.list_symbols()
+        },
+        .SortSymbols(sort) => {
+            s.symbol_sort = sort
+            s.list_symbols()
+        },
+        .FindSomething => {
+            if s.tab == .Binaries { s.tab = .Symbols }
+            if s.tab == .History { s.show_tab(.Map) }
+            cmds.focus(if s.tab == .Symbols { search_field() } else if s.tab == .Code { code_field() } else { find_field() })
+        },
+        .Forget { note } => if s.notes == note { s.note = "" },
+        .LookDaily { yes } => s.looks = .Some(yes),
+        .LookForNewer { aloud } => look_for_newer(mut s, aloud, mut cmds),
+        .Looked(answer) => hear(mut s, move answer, mut cmds),
+        .ShowNewer { open } => {
+            s.tip = false
+            s.showing = open && s.newer.is_some()
+        },
+        .GetNewer => get_newer(mut s),
+        .Arriving { turn, percent } => if s.awaits(turn) && s.newer.clone() is .Some(n) { s.newer = .Some(Newer { progress: .Coming { percent: std.num.min(percent, 100) }, ..n }) },
+        .StopGetting => stop_getting(mut s),
+        .GotNewer { turn, why } => have_newer(mut s, turn, why, mut cmds),
+        .StartNewer => start_newer(mut s),
+    }
+}

@@ -1,0 +1,395 @@
+/// `littmann dead-code`: what nothing in a project uses, one page at a time, and on request a patch that takes it
+/// out, whether something is used, whether what was taken out is gone, and what is new since another state of the project. The project
+/// itself is only ever read.
+namespace littmann
+
+/// Whether the folder `path` is the folder `home` or in it, by what they are and not by how somebody writes them: on most Macs, `APP` is `App`.
+priv fn is_inside(path: str, home: str) -> bool needs { std.sys.Fs } {
+    let goal = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(home)) ?? (return false)
+    let at = host.macos.real_path(path)
+    loop {
+        if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(if at.is_empty() { "." } else { at }))) is .Ok(s) && s.inode == goal.inode && s.dev == goal.dev { return true }
+        if at.is_empty() || at == "/" { return false }
+        at = std.path.parent(at) ?? ""
+    }
+}
+
+/// Fails unless a patch can go to `path`. One in the project would be a part of it.
+priv fn check_patch(path: str, project: str, baseline: Option<str>) -> () needs { std.sys.Fs } fails { Failure } {
+    if path.is_empty() || path == "-" || path.ends_with("/") { fail invalid("--patch needs the path of a file, got '$path'") }
+    let folder = std.path.parent(path) ?? ""
+    let place = if folder.is_empty() { "." } else { folder }
+    if !host.macos.is_folder(place) { fail invalid("--patch: there is no folder '$place'") }
+    if is_inside(place, project) { fail invalid("--patch: '$path' is in the project, and would become a part of it. Choose a place outside") }
+    if baseline is .Some(other) && host.macos.is_folder(other) && is_inside(place, other) { fail invalid("--patch: '$path' is in the baseline, and would become a part of it. Choose a place outside") }
+    // Another file at one of their paths is left alone, also a patch that git wrote.
+    let beside = "$path.json"
+    if head_at(path, "--patch")? is .Some(head) && !parsers.own.is_patch(head) { fail invalid("--patch: '$path' exists and was not written by this command, so it was left alone") }
+    if head_at(beside, "--patch")? is .Some(head) && !parsers.own.is_patch_list(head) { fail invalid("--patch: '$beside' exists and was not written by this command, so it was left alone") }
+}
+
+/// The answers to doubts on the command line, and what has to stay by its name.
+priv fn choices(a: DeadCodeArgs) -> ir.Decisions fails { Failure } {
+    let out = ir.Decisions {}
+    for text in a.settle {
+        let at = text.find("=") ?? (fail invalid("--settle '$text' does not say what the place can ask for: write $text=none when that is nothing in the project, or $text=LegacyBanner,Legacy*Cell"))
+        let said = text[at + 1..].trim()
+        let names = [n.trim() for n in said.split(",") if !n.trim().is_empty()]
+        // A list of empty variables is no answer either.
+        if names.is_empty() { fail invalid("--settle '$text' names nothing: write none when the place asks for nothing in the project") }
+        out.settled.push(ir.Settled { doubt: text[0..at].clone(), names: if said == "none" { [] } else { names }, because: "--settle" })
+    }
+    for name in a.keep { if !engine.is_id(name) { out.keep.push(ir.Kept { name: name.clone(), because: "--keep" }) } }
+    out
+}
+
+/// The names of what the ids among `keep` stand for: each has to stay with all that it uses, which only a new look at the code can tell.
+priv fn named_by_id(keep: [str], scan: ir.DeadCodeScan) -> Vec<ir.Kept> fails { Failure } {
+    let out: Vec<ir.Kept> = []
+    for id in keep {
+        if !engine.is_id(id) { continue }
+        let name = [d.name.clone() for d in scan.all if d.id == id].get_cloned(0) ?? (fail invalid("--keep: nothing dead has the id '$id'. The code may have changed: list it again"))
+        out.push(ir.Kept { name, because: "--keep" })
+    }
+    out
+}
+
+/// The ids of what `flag` names in `values`: an id as it is, and a name when only one entry can be meant by it. `found` has all of them, as nothing is kept there
+/// because of `--keep`.
+priv fn ids_named(flag: str, values: [str], found: engine.DeadRun) -> Vec<str> fails { Failure } {
+    let out: Vec<str> = []
+    let meant = found.meant(values)
+    for i in 0..values.len() {
+        let v = values[i]
+        match meant[i] {
+            .Entry { id } => out.push(id.clone()),
+            .Nothing => fail invalid(if engine.is_id(v) { "$flag: nothing dead has the id '$v'. The code may have changed: list it again" } else { "$flag: the project declares nothing called '$v'" }),
+            other => fail invalid("$flag '$v': ${engine.why_no_entry(v, other)}"),
+        }
+    }
+    out
+}
+
+/// The ids of what goes into the patch: what `--only` names, or everything certain in what is listed and what `--also` names. `q` is what the
+/// list shows. `before` is what was dead without what `--keep` names: whatever that uses is not dead anymore, and stays with it. After the ids
+/// that go come those that stay because of this.
+priv fn chosen(a: DeadCodeArgs, scan: ir.DeadCodeScan, before: engine.DeadRun, q: engine.DeadQuestion) -> (Vec<str>, Vec<ir.LeftOut>) fails { Failure } {
+    let out: Vec<str> = []
+    let kept: Vec<ir.LeftOut> = []
+    let (only, also) = (ids_named("--only", a.only, before)?, ids_named("--also", a.also, before)?)
+    let named = only.clone()
+    named.append_cloned(also)
+    let stay = [id.clone() for id in named if !scan.all.view_of().any({ d => d.id == id })]
+    let asked = if stay.is_empty() { Set.new() } else { before.ids_about(a.keep) }
+    for id in stay { kept.push(ir.LeftOut { id: id.clone(), reason: if asked.contains(id) { "--keep says that it has to stay" } else { "Something that has to stay uses it" } }) }
+    for d in scan.all {
+        // An answer to a doubt says nothing about who else has the name, or whether somebody keeps it.
+        let is_sure: bool = d.confidence == .High || (a.take_settled && d.waits_for == .Some(.Answers)) || (a.take_agreed && d.agreed.is_some())
+        // Who names one means it, wherever it lies.
+        if named.contains(d.id) || only.is_empty() && is_sure && engine.is_wanted(d, q) { out.push(d.id.clone()) }
+    }
+    (out, kept)
+}
+
+/// The most that a patch lists of what it leaves out, and of what goes along.
+priv const MOST_LEFT_OUT: u64 = 20
+
+/// `text` as one word for a shell.
+priv fn shell_word(text: str) -> str {
+    let plain: bool = std.bytes.of_str(text).view_of().all({ c => std.text.is_ascii_alnum(c) || c is '/' | '.' | '_' | '-' | '+' | ',' | '=' | ':' | '@' })
+    if plain && !text.is_empty() { text.clone() } else { "'${text.replace("'", "'\\''")}'" }
+}
+
+/// Writes the patch for `burial` to `path`, and beside it what it takes out. Paths in it begin at the root of the repository, as git has
+/// them, or at the project folder when that is in none.
+priv fn write_patch(path: str, root: str, request: engine.Request, scan: ir.DeadCodeScan, burial: engine.Burial, projects: [str]) -> ir.DeadPatch needs { std.sys.Fs } fails { Failure } {
+    let (front, whole_of_it) = engine.place_in_repository(request.home, request.above)
+    let top = if whole_of_it.is_empty() { root.clone() } else { whole_of_it }
+    let edits: Vec<dead.Edit> = []
+    let files: Vec<ir.RemovedFile> = []
+    let (gone, lines): (u64, u64) = (0, 0)
+    for e in burial.edits {
+        let stat = try std.sys.Fs.lstat("$root/${e.path}")
+        edits.push(dead.Edit { runs: stat is .Ok(s) && s.mode & 0o100 != 0, ..e.clone() })
+        files.push(ir.RemovedFile { path: parsers.tree.join(front, e.path), before: digest(e.before), after: if e.goes { .None } else { .Some(digest(e.after())) } })
+        if e.goes { gone += 1 }
+        lines += e.lines_removed()
+    }
+    let going: Set<str> = Set.new()
+    for id in burial.goes { let _ = going.insert(id.clone()) }
+    let items = [ir.RemovedItem { id: d.id.clone(), name: d.name.clone(), kind: d.kind, confidence: d.confidence, places: [ir.CodePlace { path: parsers.tree.join(front, p.path), ..p.clone() } for p in d.places], previews: [ir.CodePlace { path: parsers.tree.join(front, p.path), ..p.clone() } for p in d.previews] } for d in scan.all if going.contains(d.id)]
+    let removed = ir.Removed { schema_version: ir.SCHEMA_VERSION, tool_version: TOOL_VERSION, folder: front.clone(), projects: [parsers.tree.join(front, f) for f in projects], names: burial.names.clone(), shared_names: burial.shared_names.clone(), items, files }
+    let removed_path = "$path.json"
+    try {
+        std.sys.Fs.write_atomic(path, dead.patch(edits, front))?
+        std.sys.Fs.write_atomic(removed_path, std.bytes.of_str("${std.json.encode(removed)}\n"))?
+    } catch { e => fail Failure { code: ErrorCode.Internal, message: "cannot write the patch to $path: ${e.kind.message()}" } }
+    let folder = std.path.parent(path) ?? ""
+    let whole = "${host.macos.real_path(if folder.is_empty() { "." } else { folder })}/${std.path.file_name(path) ?? path}"
+    ir.DeadPatch {
+        path: path.clone(),
+        removed_path,
+        apply_cmd: "git -C ${shell_word(top)} -c core.autocrlf=false apply --whitespace=nowarn ${shell_word(whole)}",
+        declarations: burial.goes.len(),
+        files_changed: edits.len() - gone,
+        files_deleted: gone,
+        lines_removed: lines,
+        left_out: [ir.LeftOut { id: x.0.clone(), reason: engine.plain_text(x.1) } for x in burial.stays.view_of()[0..std.num.min(MOST_LEFT_OUT, burial.stays.len())]],
+        left_out_total: burial.stays.len(),
+        along: [ir.LeftOut { id: x.0.clone(), reason: engine.plain_text(x.1) } for x in burial.along.view_of()[0..std.num.min(MOST_LEFT_OUT, burial.along.len())]],
+        along_total: burial.along.len(),
+        emptied: [ir.EmptiedFile { path: parsers.tree.join(front, x.0), reason: engine.plain_text(x.1) } for x in burial.emptied.view_of()[0..std.num.min(MOST_LEFT_OUT, burial.emptied.len())]],
+        emptied_total: burial.emptied.len(),
+    }
+}
+
+priv fn digest(data: [u8]) -> str {
+    let hex = std.bytes.Bytes.new()
+    for b in std.hash.blake3(data) { hex.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(hex)
+}
+
+/// The most that a verification lists.
+priv const MOST_LEFTOVERS: u64 = 50
+
+/// Whether what the list at `path` says is gone from the project of `job`, in which `found` is dead now, and from the built `app`.
+priv fn check_removed(path: str, root: str, request: engine.Request, job: host.macos.Job, found: engine.DeadRun, app: Option<str>) -> ir.Verification needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    must_exist("--verify", path)?
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let removed = try { std.json.decode<ir.Removed>(text)? } catch { std.json.Bad { .. } => fail invalid("--verify: '$path' is not the list that --patch writes beside a patch") }
+    if removed.schema_version != ir.SCHEMA_VERSION { fail invalid("--verify: '$path' has the version ${removed.schema_version}, and this program reads ${ir.SCHEMA_VERSION}") }
+    let (_, whole_of_it) = engine.place_in_repository(request.home, request.above)
+    let top = if whole_of_it.is_empty() { root.clone() } else { whole_of_it }
+    let (unpatched, other): (Vec<str>, Vec<str>) = ([], [])
+    for f in removed.files {
+        let now = (try std.sys.Fs.read("$top/${f.path}")).ok()
+        match (f.after, now) {
+            (.None, .None) => {},
+            (.None, .Some(_)) => unpatched.push(f.path.clone()),
+            // Somebody has taken out the rest of it as well.
+            (.Some(_), .None) => other.push(f.path.clone()),
+            (.Some(sum), .Some(data)) => {
+                let is = digest(data)
+                if is == f.before { unpatched.push(f.path.clone()) } else if is != sum { other.push(f.path.clone()) }
+            },
+        }
+    }
+    // In another project, all of it is gone as well.
+    if removed.projects.len() > 0 && !removed.projects.view_of().any({ f => std.sys.Fs.exists("$top/$f") ?? false }) { fail invalid("--verify: '$path' is about the project with ${removed.projects[0]}, and there is nothing of that name here") }
+    // Where the names were nowhere anymore. Beside that folder, somebody else may have the same ones.
+    let place = std.path.join(top, removed.folder)
+    let there = if host.macos.is_folder(place) { host.macos.Job { project: .Some(place), ..job.clone() } } else { job.clone() }
+    let left = [ir.Leftover { path: parsers.tree.join(removed.folder, l.path), ..l.clone() } for l in there.leftovers(removed.names)]
+    // One of several with the same name has none that says so.
+    let said: Set<str> = Set.new()
+    for x in removed.names { let _ = said.insert(x.clone()) }
+    for l in left { let _ = said.insert(l.name.clone()) }
+    let gone: Set<str> = Set.new()
+    for x in removed.items { if !said.contains(x.name) { let _ = gone.insert(x.id.clone()) } }
+    if gone.len() > 0 {
+        for d in found.scan.all { if gone.contains(d.id) && d.places.len() > 0 { left.push(ir.Leftover { name: d.name.clone(), path: parsers.tree.join(engine.place_in_repository(request.home, request.above).0, d.places[0].path), line: d.places[0].line }) } }
+    }
+    let unseen: Vec<str> = []
+    if app is .Some(folder) {
+        must_exist("--artifact", folder)?
+        if !host.macos.is_folder(folder) || !(std.sys.Fs.exists("$folder/Info.plist") ?? false) && !(std.sys.Fs.exists("$folder/Contents/Info.plist") ?? false) { fail invalid("--artifact with --verify needs the folder of a built .app or .xcarchive, got '$folder'") }
+        // The app itself is called like its module, also where no project says what that is.
+        let modules = found.modules()
+        modules.insert(dead.module_word(parsers.paths.stem(folder)), true)
+        let there = host.macos.leftovers_in_app(folder, removed, modules)
+        for l in there.left { left.push(ir.Leftover { path: "$folder/${l.path}", ..l.clone() }) }
+        unseen = there.unseen
+    }
+    ir.Verification {
+        passed: unpatched.is_empty() && left.is_empty(),
+        names_checked: removed.names.len(),
+        unpatched_files_total: unpatched.len(),
+        unpatched_files: unpatched.view_of()[0..std.num.min(MOST_LEFTOVERS, unpatched.len())].to_vec(),
+        other_files_total: other.len(),
+        other_files: other.view_of()[0..std.num.min(MOST_LEFTOVERS, other.len())].to_vec(),
+        leftovers_total: left.len(),
+        leftovers: left.view_of()[0..std.num.min(MOST_LEFTOVERS, left.len())].to_vec(),
+        unseen_names_total: unseen.len(),
+        unseen_names: unseen.view_of()[0..std.num.min(MOST_LEFTOVERS, unseen.len())].to_vec(),
+    }
+}
+
+/// `text`, the beginning of paths, as the project has them: without `./` and without the folder of the project in front. Fails when nothing in
+/// the project begins like that, since an empty answer would look like good news.
+priv fn prefix_in(text: str, project: str, found: engine.DeadRun) -> str needs { std.sys.Fs } fails { Failure } {
+    let out = std.text.strip_prefix(text, "./") ?? text
+    for home in [project.clone(), host.macos.real_path(project)] { if home != "." && !home.is_empty() { out = std.text.strip_prefix(out, "$home/") ?? out } }
+    if !found.has_path(out) { fail invalid("--path-prefix: no path in the project begins with '$out'") }
+    out
+}
+
+/// Fails when an option came without a value. In a script, a variable that is empty would ask for everything.
+priv fn check_texts(a: DeadCodeArgs) -> () fails { Failure } {
+    let one = [("--about", a.about.clone()), ("--owner", a.owner.clone()), ("--search", a.search.clone())]
+    let all: Vec<(str, Vec<str>)> = [(x.0.clone(), if x.1 is .Some(text) { [text.clone()] } else { [] }) for x in one]
+    all.append_move([("--path-prefix", a.path_prefix.clone()), ("--only", a.only.clone()), ("--also", a.also.clone()), ("--keep", a.keep.clone()), ("--packages", a.packages.clone())])
+    for (flag, values) in all { for v in values { if v.trim().is_empty() { fail invalid("$flag needs a value, and got an empty one") } } }
+}
+
+/// How uncertain `c` is, as a number.
+priv fn doubtfulness(c: ir.Confidence) -> u64 { match c { .High => 0, .Medium => 1, .Low => 2 } }
+
+/// The absolute path of `path`. When nobody can say in which folder this runs, all are seen from the same one.
+priv fn full_path(path: str) -> str needs { std.sys.Fs } {
+    let real = host.macos.real_path(path)
+    if real.starts_with("/") { real } else { "/$real" }
+}
+
+/// How somebody gets the other state of a project that a gate compares with.
+priv const BEFORE: str = "git worktree add --detach ../before BASE. BASE is the commit before the change: HEAD^1 in a job of GitHub for a pull request (actions/checkout with fetch-depth: 2), what git merge-base main HEAD says for a branch, and HEAD as long as nothing is committed"
+
+/// `e`, which stopped the look at the baseline at `path`. A list of decisions there has the name of the one in the project, and that one has been read.
+priv fn about_baseline(e: host.macos.JobError, path: str) -> Failure {
+    let f = job_failure(e, "--baseline")
+    let is_list: bool = e is .Stopped { error: .Companion { .. }, .. }
+    Failure { code: f.code, message: if is_list { "--baseline: in '$path', ${f.message}. Give one list for both sides with --decisions PATH, which takes the place of this one" } else { "--baseline: ${f.message}" } }
+}
+
+/// Whether the baseline of `old`, which is `base`, has the same code as the project of `job`, which is `found`, and no commit says that it is another state all the same: a change can be about a
+/// picture or a job of CI alone.
+priv fn is_same_state(job: host.macos.Job, found: engine.DeadRun, old: host.macos.Job, base: engine.DeadRun) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    if host.macos.commit_at(job.project ?? "") is .Some(a) && host.macos.commit_at(old.project ?? "") is .Some(b) && a != b { return false }
+    job.print_of_code(found) == old.print_of_code(base)
+}
+
+/// Fails when the scan of `project`, which is `found`, has read code of the baseline at `path`, or that of the baseline, `base`, code of the project: whatever the one uses looks
+/// used in the other then. A scan of a folder reads the rest of its repository too, but for other worktrees and what git ignores.
+priv fn check_apart(found: engine.DeadRun, project: str, base: engine.DeadRun, path: str) -> () needs { std.sys.Fs } fails { Failure } {
+    let (mine, theirs) = (full_path(project), full_path(path))
+    let reads: bool = found.has_code_in(mine, theirs)
+    if !reads && !base.has_code_in(theirs, mine) { return }
+    let (inside, around) = (is_inside(path, project), is_inside(project, path))
+    let what: str = if inside { "'$path' is in the project, and would be a part of it" } else if around { "the project is in '$path', and would be a part of it" } else if reads { "'$path' is in the repository of the project, and all code in there counts as something that uses it" } else { "the project is in the repository of '$path', and all code in there counts as something that uses it" }
+    fail invalid("--baseline: $what. Put the state before the change beside the project: $BEFORE")
+}
+
+/// Fails when options do not fit together.
+priv fn check_options(a: DeadCodeArgs) -> () needs { std.sys.Fs } fails { Failure } {
+    check_texts(a)?
+    if a.limit == 0 || a.limit > MAX_LIMIT { fail invalid("--limit must be between 1 and $MAX_LIMIT, got ${a.limit}") }
+    if a.patch.is_none() && (a.only.len() > 0 || a.also.len() > 0 || a.take_settled || a.take_agreed) { fail invalid("--only, --also, --take-settled and --take-agreed say what goes into a patch: add --patch PATH") }
+    if a.only.len() > 0 && a.also.len() > 0 { fail invalid("--also adds to all that is certain, and --only takes nothing else: name all of them with --only") }
+    if a.out.format == .Github { for (flag, is_there) in [("--about", a.about.is_some()), ("--doubts", a.doubts)] { if is_there { fail invalid("--format github has a note for each thing that nothing uses, and $flag asks for something else. Choose json or markdown") } } }
+    if a.doubts { for (flag, is_there) in [("--patch", a.patch.is_some()), ("--about", a.about.is_some()), ("--baseline", a.baseline.is_some()), ("--verify", a.verify.is_some())] { if is_there { fail invalid("--doubts lists the places that somebody has to look at, and nothing else: leave out $flag") } } }
+    if a.artifact.is_some() && a.verify.is_none() { fail invalid("--artifact is checked with --verify PATH") }
+    if a.fail_on_new.is_some() && a.baseline.is_none() { fail invalid("--fail-on-new needs --baseline PATH to know what is new") }
+    if a.confidence is .Some(c) {
+        let named: bool = a.only.len() > 0 || a.also.len() > 0
+        if a.patch.is_some() && c != .High && !a.take_settled && !a.take_agreed && !named { fail invalid("--patch takes out what is certain, and --confidence ${ir.wire_name(c)} leaves all of that out. Name what you have looked at with --only") }
+        if a.fail_on_new is .Some(sure) && doubtfulness(c) > doubtfulness(sure) { fail invalid("--confidence ${ir.wire_name(c)} leaves out what --fail-on-new ${ir.wire_name(sure)} looks for") }
+    }
+    // What is certain waits for nothing.
+    if a.waits_for.len() > 0 {
+        if a.confidence == .Some(.High) { fail invalid("--confidence high leaves only what is certain, and that waits for nothing. Leave out --waits-for") }
+        if a.patch.is_some() && !a.take_settled && !a.take_agreed && a.only.is_empty() && a.also.is_empty() { fail invalid("--patch takes out what is certain, and --waits-for leaves all of that out. Name what you have looked at with --only") }
+        if a.fail_on_new.is_some() { fail invalid("--waits-for leaves out what is certain, and --fail-on-new looks for that") }
+    }
+    if a.patch is .Some(path) { check_patch(path, a.project, a.baseline)? }
+    if a.baseline is .Some(path) {
+        if !host.macos.is_folder(path) { fail Failure { code: ErrorCode.FileNotFound, message: "--baseline: there is no folder '$path'" } }
+    }
+}
+
+/// Where the workspace of `a` is for the baseline at `path`: at the same place in that checkout, or the very same when it lies beside both.
+priv fn workspace_of(a: DeadCodeArgs, path: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(mine) = a.workspace else { return .None }
+    let there = std.path.normalize("${host.macos.real_path(path)}/${parsers.tree.seen_from(host.macos.real_path(a.project), host.macos.real_path(mine))}")
+    .Some(if host.macos.is_folder(there) { there } else { mine.clone() })
+}
+
+priv fn dead_code(a: DeadCodeArgs) -> Reply needs { std.sys.Env, std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let started = std.perf.now_ns()
+    check_options(a)?
+    let more = choices(a)?
+    let job = host.macos.Job { project: .Some(a.project.clone()), workspace: a.workspace.clone(), owners: a.owners.clone(), packages: a.packages.clone(), decisions: a.decisions.clone(), xcode: std.sys.Env.var("DEVELOPER_DIR") }
+    try {
+        let request = job.request()?
+        // An id, and whatever else is named, is only in the list as long as nothing is kept.
+        let is_named: bool = a.keep.len() > 0 && (a.keep.view_of().any({ k => engine.is_id(k) }) || a.only.len() + a.also.len() > 0)
+        let before: Option<engine.DeadRun> = if is_named { .Some(job.find_dead(request, ir.Decisions { keep: [], ..more.clone() })?) } else { .None }
+        if before is .Some(all) { more.keep.append_move(named_by_id(a.keep, all.scan)?) }
+        let found = job.find_dead(request, more)?
+        // Who protects something that is not there believes that it is protected.
+        for x in found.strangers { if more.settled.view_of().any({ s => s.doubt == x }) { fail invalid("--settle: there is no doubt '$x'. The code there may have changed: look again") } else if more.keep.view_of().any({ k => k.name == x }) { fail invalid("--keep: the project declares nothing called '$x'") } else if more.settled.view_of().any({ s => s.names.contains(x) }) { fail invalid("--settle: the project declares nothing called '$x'. With a slip in a name, everything else would count as looked at") } }
+        let prefixes: Vec<str> = []
+        for x in a.path_prefix { prefixes.push(prefix_in(x, a.project, found)?) }
+        let args = DeadCodeArgs { path_prefix: prefixes, ..a.clone() }
+        if args.owner is .Some(name) && !found.owners.contains(name) {
+            fail invalid(if found.owners.is_empty() { "--owner: the project has no owners. Name a file with --owners PATH, or give it a CODEOWNERS" } else { "--owner: no rule names '$name' as the first owner. There are ${std.text.join(found.owners.view_of()[0..std.num.min(5, found.owners.len())].to_vec(), ", ")}${if found.owners.len() > 5 { " and ${found.owners.len() - 5} more" } else { "" }}" })
+        }
+        let q = engine.DeadQuestion { confidence: args.confidence, owner: args.owner.clone(), path_prefix: args.path_prefix.clone(), waits_for: args.waits_for.clone(), search: args.search.clone(), doubts: args.doubts, limit: args.limit, cursor: args.cursor.clone() }
+        // Who gives a baseline asks what is new, and not for all of the rest.
+        let gate = Option<ir.DeadGate>.None
+        let causes: Map<str, ir.NewCause> = Map.new()
+        let unseen: Vec<str> = []
+        let unneeded = Option<str>.None
+        let is_same: bool = false
+        if args.baseline is .Some(path) {
+            let old = host.macos.Job { project: .Some(path.clone()), workspace: workspace_of(args, path), packages: args.packages.clone(), decisions: args.decisions.clone(), xcode: job.xcode.clone() }
+            let base = try { old.find_dead(old.request()?, more)? } catch { e => fail about_baseline(e, path) }
+            check_apart(found, args.project, base, path)?
+            if engine.cannot_compare(found, base) is .Some(why) { fail invalid("--baseline: $why") }
+            if args.fail_on_new == .Some(.High) { if found.blind_spot() is .Some(why) { fail invalid("--fail-on-new high could never fail here, since nothing is certain: $why, or ask for medium") } }
+            unseen = engine.new_and_unseen(found, base)
+            unneeded = engine.no_longer_missed(found, base)
+            let compared = engine.compare_dead(found, base, path, args.fail_on_new ?? args.confidence ?? (if args.waits_for.is_empty() { ir.Confidence.High } else { .Low }), q)
+            // It would pass, although nobody can say whether it should.
+            if args.fail_on_new == .Some(.High) { if compared.cannot_say() is .Some(why) { fail invalid("--fail-on-new high: $why") } }
+            is_same = compared.new.is_empty() && compared.doubts.is_empty() && compared.gate.less_certain_total == 0 && is_same_state(job, found, old, base)
+            gate = .Some(ir.DeadGate { failed: compared.gate.failed && args.fail_on_new.is_some(), ..compared.gate.clone() })
+            for x in compared.new { causes.insert(x.id.clone(), x.cause) }
+            q.among = .Some([x.id.clone() for x in compared.new])
+            q.asked = .Some(compared.doubts.clone())
+        }
+        let report = engine.dead_report(found, args.project, q, TOOL_VERSION)?
+        report.gate = gate
+        let settings = [x.clone() for x in unseen if x.ends_with(".xcconfig")]
+        unseen.retain { x => !settings.contains(x) }
+        if settings.len() > 0 { report.warnings.push(ir.Warning { code: ir.W_PROJECT_PARTIAL, message: "${std.text.join(settings, ", ")} came with this change and ${if settings.len() == 1 { "is" } else { "are" }} not here, so nobody knows which code ${if settings.len() == 1 { "it switches" } else { "they switch" }} on, and all of that counts" }) }
+        if unseen.len() > 0 { report.warnings.push(ir.Warning { code: ir.W_PROJECT_PARTIAL, message: "${std.text.join(unseen, ", ")} came with this change and ${if unseen.len() == 1 { "is" } else { "are" }} not here, so less than usual can be said about what a library finds by its name. Fetch packages with xcodebuild -resolvePackageDependencies -clonedSourcePackagesDirPath PATH, and give them with --packages PATH/checkouts" }) }
+        if unneeded is .Some(what) { report.warnings.push(ir.Warning { code: ir.W_PROJECT_PARTIAL, message: "$what was missing in the baseline, and nothing here needs it anymore. What only that used is not called new" }) }
+        if is_same { report.warnings.push(ir.Warning { code: ir.W_PROJECT_PARTIAL, message: "both sides have the same code, so nothing can be new. The baseline has to be the state before the change: $BEFORE" }) }
+        for d in mut report.rows { d.cause = causes.get_cloned(d.id) }
+        if args.patch is .Some(path) {
+            let (wanted, kept) = if before is .Some(all) { chosen(args, found.scan, all, q)? } else { chosen(args, found.scan, found, q)? }
+            let burial = job.bury(found, wanted)
+            for x in kept { burial.stays.push((x.id.clone(), x.reason.clone())) }
+            for d in mut report.rows { d.in_patch = burial.goes.contains(d.id) }
+            report.patch = .Some(write_patch(path, args.project, request, found.scan, burial, found.landmarks())?)
+        }
+        if args.about is .Some(name) {
+            let (all, total) = job.about(found, name)
+            if total == 0 && engine.is_id(name) { fail invalid("--about: ${engine.why_no_entry(name, dead.Meaning.Nothing)}") }
+            report.about = .Some(all)
+            report.rows_total = total
+            report.next_cursor = .None
+            report.rows = []
+            report.doubts = []
+        }
+        found.say_why(mut report)
+        if args.verify is .Some(path) { report.verification = .Some(check_removed(path, args.project, request, job, found, args.artifact)?) }
+        let is_bad: bool = (report.gate is .Some(g) && g.failed) || (report.verification is .Some(v) && !v.passed)
+        let out = match args.out.format {
+            .Json => {
+                // Paths and names are exact here, and no build server takes one for an order to its log: `##[group]`, `##vso[...]`.
+                let text = std.json.encode(report).replace("##", "#\\u0023")
+                text.push("\n")
+                text
+            },
+            .Markdown => dead_markdown(report),
+            .Github => dead_notes(report, engine.place_in_repository(request.home, request.above).0),
+        }
+        let took = (std.perf.now_ns() - started) / 1_000_000
+        Reply { code: if is_bad { EXIT_BUDGET } else { EXIT_OK }, out, err: if args.out.quiet { "" } else { "littmann: ${counted(report.inputs.read_files, "file")} with code in $took ms" } }
+    } catch {
+        engine.QueryError.Cursor => fail invalid("--cursor is not from this list: the code has changed since, or the filters are others. Begin again without it"),
+        engine.QueryError.Missing { reason } => fail invalid(reason),
+        Failure { code, message } => fail Failure { code, message },
+        e => fail job_failure(e, "PROJECT"),
+    }
+}

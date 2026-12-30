@@ -1,0 +1,498 @@
+/// What Xcode leaves on a Mac that saves a developer from looking for files: the archives it made,
+/// and for an app the folder it was built from and the LinkMaps of that build.
+/// Nobody asked for any of it by name, so what cannot be read is as good as missing.
+namespace host.macos
+
+/// Below the user's home folder.
+priv const ARCHIVES: str = "Library/Developer/Xcode/Archives"
+priv const BUILDS: str = "Library/Developer/Xcode/DerivedData"
+
+/// In a build folder: a folder for every scheme that was archived there.
+priv const ARCHIVED: str = "Build/Intermediates.noindex/ArchiveIntermediates"
+
+/// An archive that Xcode made.
+@derive(Eq, Show)
+pub struct Archive {
+    pub path: str,
+    /// The app in it: `Nimbus`.
+    pub name: str,
+    pub build: Build,
+    pub made: std.time.Timestamp,
+}
+
+/// What an app says about itself.
+@derive(Eq, Show)
+pub struct Build {
+    pub bundle_id: Option<str> = Option<str>.None,
+    /// `7.4.0`, and the number of the build, `4120`.
+    pub version: Option<str> = Option<str>.None,
+    pub number: Option<str> = Option<str>.None,
+}
+
+/// As people write it, `7.4.0 (4120)`, or empty when the app does not say.
+pub fn Build.text(b: Build) -> str { ir.version_text(b.version, b.number) }
+
+priv fn entries(folder: str) -> Vec<std.sys.DirEntry> needs { std.sys.Fs } { std.sys.Fs.list(folder) ?? [] }
+
+/// When the file or folder at `path` was changed, or 1970 when there is none.
+pub fn changed(path: str) -> std.time.Timestamp needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? (return std.time.Timestamp { ns: 0 })
+    stat.modified
+}
+
+/// When the app at `path` was built. Xcode writes into an archive again when it is uploaded, and not
+/// into the app in it.
+pub fn built(path: str) -> std.time.Timestamp needs { std.sys.Fs } {
+    let root = trimmed(path)
+    if root.ends_with(".xcarchive") && app_in(root) is .Some(app) { changed(app) } else { changed(root) }
+}
+
+/// The strings that `keys` have in the property list at `path`.
+priv fn read_plist(path: str, keys: [str]) -> Vec<Option<str>> needs { std.sys.Fs } {
+    let data = std.sys.Fs.read(path) ?? []
+    (try parsers.plist.strings(data, keys)).ok() ?? [Option<str>.None for _ in keys]
+}
+
+/// The `.app` in the archive at `path`.
+priv fn app_in(path: str) -> Option<str> needs { std.sys.Fs } {
+    for e in entries("$path/Products/Applications") { if e.name.ends_with(".app") { return .Some("$path/Products/Applications/${e.name}") } }
+    .None
+}
+
+/// What the `.app` folder at `path` says about itself.
+priv fn build_in(path: str) -> Build needs { std.sys.Fs } {
+    let said = read_plist("$path/Info.plist", ["CFBundleIdentifier", "CFBundleShortVersionString", "CFBundleVersion"])
+    Build { bundle_id: said[0].clone(), version: said[1].clone(), number: said[2].clone() }
+}
+
+/// What the app in the `.ipa` at `path` is called, and what it says about itself.
+priv fn look_into_ipa(path: str) -> (str, Build) needs { std.sys.Fs } fails { engine.Error, ir.SourceError } {
+    provide { DiskFile(path) } {
+        let opened = engine.open(.Ipa, std.path.file_name(path) ?? "", parsers.bundle.Limits {})?
+        let said = opened.names()
+        (opened.bundle.app_name.clone(), Build { bundle_id: said.0.clone(), version: said.1.clone(), number: said.2.clone() })
+    }
+}
+
+/// What tells the build at `path` from every other, as `engine.build_id` says it of an analysis, or
+/// `.None` when there is no app that can be opened.
+pub fn build_id(path: str) -> Option<str> needs { std.sys.Fs } {
+    let root = trimmed(path)
+    let .Some(kind) = ir.ArtifactKind.of_path(root) else { return .None }
+    (try id_at(root, kind)).ok()
+}
+
+priv fn id_at(path: str, kind: ir.ArtifactKind) -> str needs { std.sys.Fs } fails { engine.Error, ir.SourceError } {
+    let name = std.path.file_name(path) ?? ""
+    if kind == .Ipa { provide { DiskFile(path) } { engine.open(kind, name, parsers.bundle.Limits {})?.build_id()? } } else { provide { DiskFolder(path) } { engine.open(kind, name, parsers.bundle.Limits {})?.build_id()? } }
+}
+
+/// How much the app at `path` takes when it is installed, or `.None` when it cannot be opened. This
+/// looks at every file in it, and reads next to nothing.
+pub fn install_bytes(path: str) -> Option<u64> needs { std.sys.Fs } {
+    let root = trimmed(path)
+    let .Some(kind) = ir.ArtifactKind.of_path(root) else { return .None }
+    (try bytes_at(root, kind)).ok()
+}
+
+priv fn bytes_at(path: str, kind: ir.ArtifactKind) -> u64 needs { std.sys.Fs } fails { engine.Error, ir.SourceError } {
+    let name = std.path.file_name(path) ?? ""
+    if kind == .Ipa { provide { DiskFile(path) } { engine.open(kind, name, parsers.bundle.Limits {})?.install_bytes() } } else { provide { DiskFolder(path) } { engine.open(kind, name, parsers.bundle.Limits {})?.install_bytes() } }
+}
+
+/// The binaries of the app at `path`, of which this reads the headers.
+priv fn read_binaries(path: str, kind: ir.ArtifactKind) -> Vec<ir.Binary> needs { std.sys.Fs } fails { engine.Error, ir.SourceError } {
+    let name = std.path.file_name(path) ?? ""
+    if kind == .Ipa { provide { DiskFile(path) } { engine.open(kind, name, parsers.bundle.Limits {})?.binaries()? } } else { provide { DiskFolder(path) } { engine.open(kind, name, parsers.bundle.Limits {})?.binaries()? } }
+}
+
+/// What the app at `path` says about itself, whatever kind of artifact it is. This reads no more of
+/// it than that takes.
+pub fn build_at(path: str) -> Build needs { std.sys.Fs } {
+    let root = trimmed(path)
+    match ir.ArtifactKind.of_path(root) {
+        .Some(.App) => build_in(root),
+        .Some(.Xcarchive) => if app_in(root) is .Some(app) { build_in(app) } else { Build {} },
+        .Some(.Ipa) => {
+            let (_, build) = look_into_ipa(root) ?? ("", Build {})
+            build
+        },
+        .None => Build {},
+    }
+}
+
+/// The order of two versions, number by number: 7.10 comes after 7.9.
+priv fn version_order(a: str, b: str) -> std.Ordering {
+    let (x, y) = (a.split("."), b.split("."))
+    for i in 0..std.num.max(x.len(), y.len()) {
+        let (p, q) = (x.get_cloned(i) ?? "0", y.get_cloned(i) ?? "0")
+        let (n, m) = (std.num.parse_u64(p) ?? 0, std.num.parse_u64(q) ?? 0)
+        let order = n.cmp(m)
+        if order != .Equal { return order }
+    }
+    .Equal
+}
+
+/// Which of two builds is the earlier one: by version, then by number, and when both say the same or
+/// nothing, by the times they were made.
+pub fn build_order(a: Build, made: std.time.Timestamp, b: Build, other: std.time.Timestamp) -> std.Ordering {
+    version_order(a.version ?? "", b.version ?? "").then(version_order(a.number ?? "", b.number ?? "")).then(made.ns.cmp(other.ns))
+}
+
+/// The apps at `paths`, the latest build first.
+pub fn latest_first(paths: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let known: Vec<(Build, std.time.Timestamp, str)> = []
+    for p in paths { known.push((build_at(p), built(p), p.clone())) }
+    known.sort_by { a, b => build_order(b.0, b.1, a.0, a.1) }
+    [k.2.clone() for k in known]
+}
+
+/// The archives below the folder `home`, each with the time its app was built, the newest first. An
+/// upload changes the archive, and neither that time nor its place. `body` says whether it wants more
+/// of them.
+@inline
+priv fn each_archive(home: str, body: (str, std.time.Timestamp) -> bool) needs { std.sys.Fs } {
+    // One folder for each day, named like 2026-12-25.
+    let days = [e.name.clone() for e in entries("$home/$ARCHIVES")]
+    days.sort()
+    while days.len() > 0 {
+        let day = "$home/$ARCHIVES/${days.pop() ?? ""}"
+        let found = [(built("$day/${e.name}"), "$day/${e.name}") for e in entries(day) if e.name.ends_with(".xcarchive")]
+        found.sort_by { a, b => b.0.ns.cmp(a.0.ns).then(a.1.cmp(b.1)) }
+        for (made, path) in found { if !body(path, made) { return } }
+    }
+}
+
+/// The newest `most` archives below the folder `home`, the newest first.
+pub fn recent_archives(home: str, most: u64) -> Vec<Archive> needs { std.sys.Fs } {
+    let out: Vec<Archive> = []
+    each_archive(home) { path, made =>
+        if app_in(path) is .Some(app) { out.push(Archive { path: path.clone(), name: stem_of(app), build: build_in(app), made }) }
+        out.len() < most
+    }
+    out
+}
+
+/// Whether the archive at `path` is where Xcode puts the ones that it makes.
+pub fn is_from_xcode(home: str, path: str) -> bool { path.starts_with("$home/$ARCHIVES/") }
+
+/// The newest `most` archives of the app `name` that `mine` is a build of.
+pub fn archives_of(home: str, name: str, mine: Build, most: u64) -> Vec<Archive> needs { std.sys.Fs } {
+    let out: Vec<Archive> = []
+    each_archive(home) { path, made =>
+        if app_in(path) is .Some(app) {
+            let build = build_in(app)
+            // Two apps can have one name, and one app has one id.
+            let same = if build.bundle_id.is_some() && mine.bundle_id.is_some() { build.bundle_id == mine.bundle_id } else { stem_of(app) == name }
+            if same { out.push(Archive { path: path.clone(), name: stem_of(app), build, made }) }
+        }
+        out.len() < most
+    }
+    out
+}
+
+/// The name of the file or folder at `path` without its extension.
+priv fn stem_of(path: str) -> str {
+    let name = std.path.file_name(trimmed(path)) ?? ""
+    name[0..name.rfind(".") ?? name.len()].clone()
+}
+
+/// `name` as Xcode writes it at the start of the name of a build folder.
+priv fn as_folder(name: str) -> str { std.text.ascii_lower_str(name.replace(" ", "_")) }
+
+/// How many build folders of one app are looked through. Every copy of its sources has one.
+priv const MOST_FOLDERS: u64 = 12
+
+/// The folders that the app at `path` may have been built in: the one it lies in, or those in which its
+/// scheme was archived, and those that are named after that or after the app, the one used last first. Xcode
+/// names them after the workspace or project that was open, and that can be called anything.
+priv fn build_folders(home: str, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = "$home/$BUILDS"
+    let inside = std.text.strip_prefix(path, "$all/") ?? ""
+    let end = inside.find("/") ?? 0
+    if end > 0 { return ["$all/${inside[0..end]}"] }
+    // `xcodebuild -derivedDataPath` puts the same anywhere.
+    let products = path.find("/Build/Products/") ?? 0
+    if products > 0 { return [path[0..products].clone()] }
+    let names: Vec<str> = [stem_of(path)]
+    if path.ends_with(".xcarchive") {
+        if read_plist("$path/Info.plist", ["SchemeName"])[0] is .Some(scheme) { names.push(scheme.clone()) }
+        if app_in(path) is .Some(app) { names.push(stem_of(app)) }
+    }
+    // Whoever keeps an `.ipa` may have put the version into its name.
+    if path.ends_with(".ipa") {
+        let (app, _) = look_into_ipa(path) ?? ("", Build {})
+        if !app.is_empty() { names.push(app.clone()) }
+    }
+    let found: Vec<(str, bool, i64)> = []
+    for e in entries(all) {
+        // `Nimbus-fzqabcdefghijklmnopqrstuvwx`: a name, and where the project is as a code.
+        let name = as_folder(e.name[0..e.name.rfind("-") ?? 0].clone())
+        let archived: bool = false
+        for n in names { if !archived && !n.is_empty() { archived = std.sys.Fs.exists("$all/${e.name}/$ARCHIVED/$n") ?? false } }
+        if !archived && !names.view_of().any({ n => !n.is_empty() && as_folder(n) == name }) { continue }
+        found.push(("$all/${e.name}", archived, changed("$all/${e.name}/info.plist").ns))
+    }
+    // Where it was archived says more than a name.
+    found.sort_by { a, b => b.1.cmp(a.1).then(b.2.cmp(a.2)).then(a.0.cmp(b.0)) }
+    [found[i].0.clone() for i in 0..std.num.min(found.len(), MOST_FOLDERS)]
+}
+
+/// Where Xcode checked out the packages of the project in the folder `project`: in the build folder of what it opened there, of several the
+/// one used last. Their code says what they could ask the app for.
+pub fn packages_of(home: str, project: str) -> Vec<str> needs { std.sys.Fs } {
+    let root = real_path(project)
+    let best: Option<(str, std.time.Timestamp)> = .None
+    for e in entries("$home/$BUILDS") {
+        let folder = "$home/$BUILDS/${e.name}"
+        let packages = "$folder/SourcePackages/checkouts"
+        if !is_folder(packages) { continue }
+        let .Some(place) = read_plist("$folder/info.plist", ["WorkspacePath"])[0].clone() else { continue }
+        let opened = real_path(folder_of(place))
+        if !(opened == root || opened.starts_with("$root/")) { continue }
+        let when = changed("$folder/info.plist")
+        if best.is_none() || best is .Some(b) && b.1 < when { best = .Some((packages, when)) }
+    }
+    if best is .Some(b) { [b.0.clone()] } else { [] }
+}
+
+/// Whether a folder of build products on the way to a LinkMap has this name.
+priv fn leads_to_maps(name: str) -> bool {
+    name.ends_with(".build") || name.ends_with("-iphoneos") || name == "ArchiveIntermediates" || name == "IntermediateBuildFilesPath"
+}
+
+/// Adds the LinkMaps for devices in `folder` and up to `depth` folders below it.
+priv fn find_maps(folder: str, depth: u64, any: bool, mut out: Vec<(str, std.time.Timestamp)>) needs { std.sys.Fs } {
+    for e in entries(folder) {
+        let path = "$folder/${e.name}"
+        if e.name.contains("-LinkMap-") && e.name.contains("arm64") && e.name.ends_with(".txt") {
+            out.push((path, changed(path)))
+        } else if depth > 0 && e.kind is .Dir && (any || leads_to_maps(e.name)) {
+            // The one folder with a name that says nothing is that of the scheme.
+            find_maps(path, depth - 1, e.name == "ArchiveIntermediates", mut out)
+        }
+    }
+}
+
+/// Where the sources of an app are.
+@derive(Eq, Show)
+pub struct Sources {
+    /// The folder with its project, and with all that this needs from the same repository.
+    pub folder: str,
+    /// The workspace that the app is built from, when that is somewhere else and only it says where other
+    /// parts of the app are.
+    pub workspace: Option<str> = Option<str>.None,
+}
+
+/// An app by what tells it from others: its name, `Nimbus`, and its bundle id. Either can be empty.
+priv struct Wanted {
+    name: str,
+    id: str,
+}
+
+/// What Xcode opened, a workspace, a project or the folder of a package, and the project in it that makes the
+/// app, if one does.
+priv struct Opened {
+    path: str,
+    project: Option<str>,
+    /// How sure that is, from 0 to [[SAME_APP]].
+    likeness: u64,
+}
+
+/// It has the bundle id of the app.
+priv const SAME_APP: u64 = 3
+
+/// Whether `path` is something that Xcode opens and that stands for a project, a workspace or the project itself.
+pub fn is_opened_by_xcode(path: str) -> bool { trimmed(path).ends_with(".xcworkspace") || trimmed(path).ends_with(".xcodeproj") }
+
+/// The folder that the workspace, the project or the package at `opened` is in.
+priv fn folder_of(opened: str) -> str { if is_opened_by_xcode(opened) { std.path.parent(opened) ?? "" } else { opened.clone() } }
+
+/// How much the Xcode project at `path` looks like the one of `app`: it makes an app with that id, or with that
+/// name, or some app, or none.
+priv fn likeness(path: str, app: Wanted) -> u64 needs { std.sys.Fs } {
+    let best: u64 = 0
+    for made in (provide { DiskProject(std.path.parent(path) ?? "") } { engine.apps_in(std.path.file_name(path) ?? "") }) {
+        best = std.num.max(best, if !app.id.is_empty() && made.id == app.id { SAME_APP } else if made.file == "${app.name}.app" { 2 } else { 1 })
+    }
+    best
+}
+
+/// Finds the project of `app` in `path`, which is what Xcode opened. When several make apps and none looks like
+/// this one, it is none of them.
+priv fn look_into(path: str, app: Wanted) -> Opened needs { std.sys.Fs } {
+    let folder = folder_of(path)
+    let projects: Vec<str> = if path.ends_with(".xcodeproj") { [path.clone()] } else { [] }
+    if path.ends_with(".xcworkspace") {
+        for p in (provide { DiskProject(folder) } { engine.projects_in(std.path.file_name(path) ?? "") }) { projects.push(std.path.normalize(std.path.join(folder, p))) }
+    }
+    let out = Opened { path: path.clone(), project: .None, likeness: 0 }
+    let others: u64 = 0
+    for p in projects {
+        let found = likeness(p, app)
+        if found == 1 { others += 1 }
+        if found > out.likeness { out = Opened { path: path.clone(), project: .Some(p.clone()), likeness: found } }
+        if found == SAME_APP { break }
+    }
+    if out.likeness == 1 && others > 1 { Opened { path: path.clone(), project: .None, likeness: 0 } } else { out }
+}
+
+/// What Xcode opened to build the app at `path`, as far as it knows and as long as the folder is there. When
+/// several of its build folders have a scheme of that name, it is the one that makes this very app, and of
+/// several copies of the sources the one that was used last.
+priv fn opened_for(home: str, path: str) -> Option<Opened> needs { std.sys.Fs } {
+    let app = Wanted { name: app_name(path), id: build_at(path).bundle_id ?? "" }
+    let best: Option<Opened> = .None
+    for folder in build_folders(home, trimmed(path)) {
+        let .Some(place) = read_plist("$folder/info.plist", ["WorkspacePath"])[0].clone() else { continue }
+        if folder_of(place).is_empty() || !is_folder(folder_of(place)) { continue }
+        let found = look_into(place, app)
+        let least: u64 = if best is .Some(b) { b.likeness + 1 } else { 0 }
+        if found.likeness >= least { best = .Some(found) }
+        if best is .Some(b) && b.likeness == SAME_APP { break }
+    }
+    best
+}
+
+/// The root of the git repository that `folder` is in, and whether that is a submodule: a part of the
+/// repository around it.
+priv fn repository_of(folder: str) -> Option<(str, bool)> needs { std.sys.Fs } {
+    let .Some(n) = above_in_repository(folder) else { return .None }
+    let root = std.path.normalize("$folder/${std.text.repeat("../", n)}")
+    // Of anything else that is a folder.
+    let link = std.sys.Fs.read_text("$root/.git") ?? ""
+    .Some((root, link.contains("/modules/")))
+}
+
+/// Whether the project in the folder `project` belongs to other sources than what lies in `folder`: it is in a
+/// repository of its own, or not below it.
+priv fn is_elsewhere(project: str, folder: str) -> bool needs { std.sys.Fs } {
+    let around = repository_of(folder)
+    match repository_of(project) {
+        .None => around.is_some() || !parsers.tree.is_in(project, folder),
+        .Some((root, submodule)) => if around is .Some((other, _)) { root != other && !(submodule && parsers.tree.is_in(root, other)) } else { true },
+    }
+}
+
+/// The sources that `opened` leads to. A workspace often lies in the folder above several repositories, and then
+/// they are those of the app alone: around them are projects that have nothing to do with it.
+priv fn sources_in(opened: Opened) -> Sources needs { std.sys.Fs, std.tasks.Tasks } {
+    let folder = folder_of(opened.path)
+    let workspace: Option<str> = .None
+    if opened.project is .Some(p) && is_elsewhere(std.path.parent(p) ?? "", folder) {
+        folder = std.path.parent(p) ?? ""
+        workspace = .Some(opened.path.clone())
+    }
+    let above = above_in_repository(folder)
+    // Nothing is around it that would be of the same repository.
+    if workspace.is_none() && (above.is_none() || above == .Some(0)) { return Sources { folder } }
+    let seen = look(folder, workspace)
+    if seen.folder is .Some(better) {
+        folder = better.clone()
+        // With all of its repository, the project may know by itself where everything is.
+        if workspace.is_some() { seen = look(folder, workspace) }
+    }
+    Sources { folder, workspace: if seen.needs_workspace { workspace } else { .None } }
+}
+
+priv fn look(folder: str, workspace: Option<str>) -> engine.Outlook needs { std.sys.Fs, std.tasks.Tasks } { provide { DiskProject(folder) } { engine.look_ahead(folder, above_in_repository(folder), workspace) } }
+
+/// The sources that the app at `path` was built from, as far as Xcode knows.
+pub fn sources_of(home: str, path: str) -> Option<Sources> needs { std.sys.Fs, std.tasks.Tasks } { if opened_for(home, path) is .Some(opened) { .Some(sources_in(opened)) } else { .None } }
+
+/// The sources that the workspace or project at `path` leads to. With several apps in it, those of the one at
+/// `artifact`.
+pub fn sources_at(path: str, artifact: Option<str>) -> Sources needs { std.sys.Fs, std.tasks.Tasks } {
+    let app = if artifact is .Some(a) { Wanted { name: app_name(a), id: build_at(a).bundle_id ?? "" } } else { Wanted { name: "", id: "" } }
+    sources_in(look_into(std.path.normalize(trimmed(path)), app))
+}
+
+/// What Xcode knows about the sources of the app at `path` that is worth an offer to somebody who has the
+/// project folder `given`: the workspace that says where the rest is, or the repository of the app when `given`
+/// is the folder above it that only the workspace is in.
+pub fn better_sources(home: str, path: str, given: str) -> (Option<str>, Option<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(opened) = opened_for(home, path) else { return (.None, .None) }
+    let .Some(project) = opened.project.clone() else { return (.None, .None) }
+    let (place, folder) = (std.path.normalize(trimmed(given)), folder_of(opened.path))
+    if !is_elsewhere(std.path.parent(project) ?? "", folder) { return (.None, .None) }
+    if real_path(place) == real_path(folder) {
+        let s = sources_in(opened)
+        return (.Some(s.folder), s.workspace)
+    }
+    // One in that folder is read with the rest of it.
+    let helps = parsers.tree.is_in(real_path(project), real_path(place)) && !parsers.tree.is_in(real_path(opened.path), real_path(place)) && look(place, .Some(opened.path.clone())).needs_workspace
+    (.None, if helps { .Some(opened.path.clone()) } else { .None })
+}
+
+/// How much of a LinkMap is read to find out what it is of, one step after the other. The first has
+/// the name of the binary in it, the second nearly always all that comes before the symbols, and no
+/// app has so many object files that the third is not enough.
+priv const START_BYTES: [u64; 3] = [4_096, 1_048_576, 67_108_864]
+
+/// Which of `binaries` the LinkMap at `map` describes, by path and CPU. One of another build
+/// describes none.
+priv fn described_by(map: str, binaries: [ir.Binary]) -> Option<(str, str)> needs { std.sys.Fs } {
+    for most in START_BYTES {
+        let start = start_of(map, most)
+        match engine.fit(start, binaries) {
+            .Of { path, arch } => return .Some((path, arch)),
+            .No => return .None,
+            // The end of the file.
+            .More => if start.len() < most { return .None },
+        }
+    }
+    .None
+}
+
+/// Takes the slice for `arch` out of the binary at `path`, which needs no other LinkMap.
+priv fn done_with(mut binaries: Vec<ir.Binary>, path: str, arch: str) {
+    for b in mut binaries { if b.path == path { b.slices.retain { s => s.arch.name() != arch } } }
+    binaries.retain { b => b.slices.len() > 0 }
+}
+
+/// The LinkMaps that Xcode wrote when it made this very build of the app at `path`: one for every
+/// binary that it has one for and that none of those at `given` describes.
+pub fn linkmaps_for(home: str, path: str, given: [str]) -> Vec<str> needs { std.sys.Fs } { [m.0.clone() for m in matching(home, path, given)] }
+
+/// Whether Xcode still has the LinkMap that it wrote for the main executable of this very build. Every
+/// copy of the sources has its own, and the next archive from there takes its place.
+pub fn has_linkmap(home: str, path: str) -> bool needs { std.sys.Fs } { matching(home, path, []).any({ m => !m.1.contains("/") }) }
+
+/// Those LinkMaps, each with the path of the binary in the app that it describes.
+priv fn matching(home: str, path: str, given: [str]) -> Vec<(str, str)> needs { std.sys.Fs } {
+    let root = trimmed(path)
+    let kind = ir.ArtifactKind.of_path(root) ?? (return [])
+    let maps: Vec<(str, std.time.Timestamp)> = []
+    for folder in build_folders(home, root) { find_maps("$folder/Build/Intermediates.noindex", 7, false, mut maps) }
+    if maps.is_empty() { return [] }
+    // Of two that fit, the later one: they are the same but for what has no size.
+    maps.sort_by { a, b => b.1.ns.cmp(a.1.ns).then(a.0.cmp(b.0)) }
+    let left = read_binaries(root, kind) ?? []
+    for map in given { if described_by(map, left) is .Some((binary, arch)) { done_with(mut left, binary, arch) } }
+    let out: Vec<(str, str)> = []
+    for (map, _) in maps {
+        if left.is_empty() { break }
+        if described_by(map, left) is .Some((binary, arch)) {
+            done_with(mut left, binary, arch)
+            out.push((map.clone(), binary))
+        }
+    }
+    out
+}
+
+/// Where the file at `path` in the app `artifact` is on this Mac. Inside of an `.ipa` nothing is,
+/// so the `.ipa` itself is the answer.
+pub fn place_in(artifact: str, path: str) -> str needs { std.sys.Fs } {
+    let root = trimmed(artifact)
+    let app = if root.ends_with(".xcarchive") { app_in(root) ?? root.clone() } else { root.clone() }
+    if root.ends_with(".ipa") || path.is_empty() { return app }
+    let inside = "$app/$path"
+    if std.sys.Fs.exists(inside) ?? false { inside } else { app }
+}
+
+/// The name of the app at `path`. An archive is named after its scheme and the time, so there the
+/// app in it counts.
+pub fn app_name(path: str) -> str needs { std.sys.Fs } {
+    if trimmed(path).ends_with(".xcarchive") && app_in(trimmed(path)) is .Some(app) { return stem_of(app) }
+    stem_of(path)
+}

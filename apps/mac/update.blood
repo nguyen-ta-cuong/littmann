@@ -1,0 +1,245 @@
+/// A newer version of the app: whether there is one, fetching it, and putting it in the place of this one.
+/// What goes online is in `update.m`, and only when the user has said yes to it. What may take the place of this
+/// app is decided by its signature, and by nothing that the website says.
+namespace viewer.mac
+
+/// `update.m`, for any thread.
+pub shareable extern service Online {
+    fn ask(turn: u64, address: [u8], mut into: [u8]) -> u64 = "littmann_update_ask"
+    fn load(turn: u64, address: [u8], path: [u8], bytes: u64, mut into: [u8]) -> u64 = "littmann_update_load"
+    fn loaded() -> u64 = "littmann_update_loaded"
+    fn stop(turn: u64) = "littmann_update_stop"
+    fn is_ours(path: [u8], id: [u8]) -> u64 = "littmann_update_is_ours"
+    fn home(mut into: [u8]) -> u64 = "littmann_update_home"
+    fn may_replace(path: [u8]) -> u64 = "littmann_update_may_replace"
+    fn room(path: [u8], mut into: [u8]) -> u64 = "littmann_update_room"
+    fn system() -> u64 = "littmann_update_system"
+    fn reopen(path: [u8], with: [u8]) -> u64 = "littmann_update_reopen"
+}
+
+/// Where new versions come from, and what macOS knows about apps. Whatever goes online has a turn, a number that is higher
+/// than all before it.
+pub shareable service Updates {
+    /// The text of the website that says which version is the latest, or `.None` without an answer.
+    fn latest(turn: u64) -> Option<str>;
+    /// Fetches the file at `url`, which has `bytes` bytes, to a new one at `path`. Answers its SHA-256, or `.None` when it
+    /// did not come as a whole.
+    fn load(turn: u64, url: str, path: str, bytes: u64) -> Option<str>;
+    /// How much of it is here.
+    fn loaded() -> u64;
+    /// Ends all of that up to this turn, also what has not begun.
+    fn stop(turn: u64);
+    /// Whether the maker of this app signed what is at `path`, and Apple has looked at it: the app with this `id`, or a
+    /// disk image when that is empty.
+    fn is_ours(path: str, id: str) -> bool;
+    /// Where this app is.
+    fn home() -> str;
+    /// Whether something else can take the place of what is at `path`.
+    fn may_replace(path: str) -> bool;
+    /// An empty folder on the same disk as `path`.
+    fn room(path: str) -> Option<str>;
+    /// The version of macOS: 27002 for 27.2.
+    fn system() -> u64;
+    /// Has the app at `path` opened once this one has ended, with the file `with` unless that is empty.
+    fn reopen(path: str, with: str) -> bool;
+}
+
+/// The first `len` bytes of `room`, unless there are none.
+priv fn text_in(room: [u8], len: u64) -> Option<str> { if len == 0 { .None } else { .Some(std.text.from_utf8_lossy(room[0..len])) } }
+
+/// The website, and this Mac.
+pub layer Updates.OfWebsite: Updates needs { Online } {
+    fn latest(turn: u64) -> Option<str> {
+        let room = [0u8; 16_384]
+        let len = Online.ask(turn, LATEST_FILE, mut room)
+        text_in(room, len)
+    }
+    fn load(turn: u64, url: str, path: str, bytes: u64) -> Option<str> {
+        let room = [0u8; 64]
+        let len = Online.load(turn, url, path, bytes, mut room)
+        text_in(room, len)
+    }
+    fn loaded() -> u64 { Online.loaded() }
+    fn stop(turn: u64) { Online.stop(turn) }
+    fn is_ours(path: str, id: str) -> bool { Online.is_ours(path, id) != 0 }
+    fn home() -> str {
+        let room = [0u8; 4_096]
+        let len = Online.home(mut room)
+        text_in(room, len) ?? ""
+    }
+    fn may_replace(path: str) -> bool { Online.may_replace(path) != 0 }
+    fn room(path: str) -> Option<str> {
+        let room = [0u8; 4_096]
+        let len = Online.room(path, mut room)
+        text_in(room, len)
+    }
+    fn system() -> u64 { Online.system() }
+    fn reopen(path: str, with: str) -> bool { Online.reopen(path, with) != 0 }
+}
+
+/// Below which address all versions are, and where the website says which one is the latest.
+priv const DOWNLOADS: str = "https://littmann.dev/download"
+priv const LATEST_FILE: str = "https://littmann.dev/download/latest.json"
+
+/// The id of the app, which every version has.
+priv const APP_ID: str = "dev.littmann.viewer"
+
+/// A version as the website describes it. What this version does not know is for later ones.
+@derive(Eq, Show, std.Json)
+priv struct Release {
+    version: str,
+    url: str,
+    sha256: str,
+    bytes: u64,
+    /// The oldest macOS that it runs on: `15.0`.
+    macos: str = "",
+    /// What is new in it, a sentence each.
+    news: Vec<str> = [],
+}
+
+/// No version is as large as this, and the card about one has no room for more than that.
+priv const MAX_BYTES: u64 = 200_000_000
+priv const MAX_NEWS: u64 = 5
+priv const MAX_SENTENCE: u64 = 140
+
+/// The three numbers of the version `text`, or `.None` when it is none.
+priv fn numbers(text: str) -> Option<(u64, u64, u64)> {
+    let parts = text.split(".")
+    if parts.len() != 3 { return .None }
+    let out: Vec<u64> = []
+    for p in parts {
+        // `01` and `+1` are not how anybody writes a version.
+        if p.is_empty() || p.len() > 4 || !std.bytes.of_str(p).view_of().all({ c => std.text.is_ascii_digit(c) }) || (p.len() > 1 && p.starts_with("0")) { return .None }
+        out.push(std.text.parse_u64(p) ?? (return .None))
+    }
+    .Some((out[0], out[1], out[2]))
+}
+
+/// Whether `a` is a later version than `b`. What is no version is not.
+priv fn is_later(a: str, b: str) -> bool {
+    let (.Some(x), .Some(y)) = (numbers(a), numbers(b)) else { return false }
+    x.0.cmp(y.0).then(x.1.cmp(y.1)).then(x.2.cmp(y.2)) == .Greater
+}
+
+/// The number that macOS gives the version `text`: 15000 for `15.0`, and 0 when it does not say one.
+priv fn system_of(text: str) -> u64 {
+    let parts = text.split(".")
+    let major = std.text.parse_u64(parts[0]) ?? 0
+    let minor = if parts.len() > 1 { std.text.parse_u64(parts[1]) ?? 0 } else { 0 }
+    if major > 999 || minor > 999 { 0 } else { major * 1_000 + minor }
+}
+
+/// The version that `text` describes, when all of it makes sense. The website could be somebody else's by the time that it
+/// is asked, so nothing in this is believed: a file has its address by its version, and is checked once it is here.
+priv fn release_in(text: str) -> Option<Release> {
+    let r = (try std.json.decode<Release>(text)).ok() ?? (return .None)
+    if numbers(r.version).is_none() || r.url != "$DOWNLOADS/${r.version}/littmann.dmg" || r.bytes == 0 || r.bytes > MAX_BYTES || r.macos.len() > 8 { return .None }
+    if r.sha256.len() != 64 || !std.bytes.of_str(r.sha256).view_of().all({ c => std.text.is_ascii_digit(c) || (c >= 'a' && c <= 'f') }) { return .None }
+    let news: Vec<str> = []
+    for n in r.news {
+        if news.len() == MAX_NEWS { break }
+        // One sentence is one line, however it was written.
+        let line = std.text.join([w.clone() for w in n.replace("\t", " ").replace("\r", " ").replace("\n", " ").split(" ") if !w.is_empty()], " ")
+        if !line.is_empty() { news.push(if line.len() <= MAX_SENTENCE { line } else { "${line[0..line.floor_char_boundary(MAX_SENTENCE)].trim_end()}…" }) }
+    }
+    r.news = news
+    .Some(r)
+}
+
+/// Why the app at `home` cannot take the place of itself, for a person, or `.None` when it can.
+priv fn obstacle(home: str) -> Option<str> needs { Updates } {
+    // From a disk image, or from the place where macOS keeps what was opened right where it was downloaded.
+    if home.starts_with("/Volumes/") || home.contains("/AppTranslocation/") { return .Some("${viewer.APP} is not in your Applications folder yet. Move it there, and it can replace itself.") }
+    if !home.ends_with(".app") || !Updates.is_ours(home, APP_ID) { return .Some("This copy was built on this Mac, and only those from littmann.dev can replace themselves.") }
+    if !Updates.may_replace(home) { return .Some("You may not change ${std.path.parent(home) ?? home}, where ${viewer.APP} is, so it cannot replace itself.") }
+    .None
+}
+
+/// What `r` means for the app at `home`, which has the version `own`.
+priv fn answer_about(r: Release, own: str, home: str) -> viewer.Answer needs { Updates } {
+    if !is_later(r.version, own) { return .Latest }
+    if system_of(r.macos) > Updates.system() { return .Unfit { version: r.version.clone(), macos: r.macos.clone() } }
+    .Newer(viewer.Newer { version: r.version.clone(), news: r.news.clone(), obstacle: obstacle(home) })
+}
+
+/// Asks the website for the latest version. The answer comes with all that is known about that one.
+priv fn ask_website(turn: u64) -> (viewer.Answer, Option<Release>) needs { Updates } {
+    if Updates.latest(turn) is .Some(text) && release_in(text) is .Some(r) { (answer_about(r, ir.TOOL_VERSION, Updates.home()), .Some(r)) } else { (.Nothing, .None) }
+}
+
+/// A version that is on this Mac, was checked, and waits for its turn.
+@derive(Eq, Show)
+priv struct Fresh {
+    version: str,
+    /// The app, and the folder that it is in, which goes with it.
+    app: str,
+    room: str,
+}
+
+/// Runs another program of macOS, and answers whether that went well.
+priv fn did(name: str, args: [str]) -> bool needs { std.sys.Process } {
+    let c = std.sys.command(name)
+    for a in args { std.sys.arg(mut c, a) }
+    std.sys.timeout(mut c, 120_000_000_000)
+    let out: Option<std.sys.Output> = try std.sys.Process.run(c)
+    out.is_some()
+}
+
+/// What the Mac app at `path` says about itself under `key`, or nothing.
+priv fn said_at(path: str, key: str) -> str needs { std.sys.Fs } {
+    let data = std.sys.Fs.read("$path/Contents/Info.plist") ?? (return "")
+    let said = (try parsers.plist.strings(data, [key.clone()])).ok() ?? (return "")
+    said[0].clone() ?? ""
+}
+
+/// The version of the Mac app at `path`, or nothing when there is none.
+priv fn version_at(path: str) -> str needs { std.sys.Fs } { said_at(path, "CFBundleShortVersionString") }
+
+/// Fetches `r`, and gets it ready to take the place of the app at `home`. An error is for a person.
+priv fn fetch(turn: u64, r: Release, home: str) -> Result<Fresh, str> needs { std.sys.Fs, std.sys.Process, Updates } {
+    let .Some(room) = Updates.room(home) else { return .Err("There is no room for the new version on this disk") }
+    let got = fetch_into(turn, r, room)
+    if got.is_err() { std.sys.Fs.remove_tree(room) ?? () }
+    got
+}
+
+priv fn fetch_into(turn: u64, r: Release, room: str) -> Result<Fresh, str> needs { std.sys.Fs, std.sys.Process, Updates } {
+    let (image, disk, app) = ("$room/littmann.dmg", "$room/disk", "$room/${viewer.APP}.app")
+    let .Some(sum) = Updates.load(turn, r.url, image, r.bytes) else { return .Err("The new version did not arrive. Are you online?") }
+    // This says that it came as it was sent.
+    if sum != r.sha256 { return .Err("The new version did not arrive as a whole. Try again") }
+    // And this who sent it, before anybody looks inside.
+    let foreign = "What arrived is not from the maker of ${viewer.APP}, and is gone again"
+    if !Updates.is_ours(image, "") { return .Err(foreign) }
+    let packed = "The new version could not be unpacked"
+    if (try std.sys.Fs.make_dir_all(disk)).is_err() || !did("/usr/bin/hdiutil", ["attach", "-quiet", "-nobrowse", "-noautoopen", "-readonly", "-mountpoint", disk.clone(), image.clone()]) { return .Err(packed) }
+    let copied = did("/usr/bin/ditto", ["$disk/${viewer.APP}.app", app.clone()])
+    let _ = did("/usr/bin/hdiutil", ["detach", "-quiet", "-force", disk.clone()])
+    if !copied { return .Err(packed) }
+    std.sys.Fs.remove(image) ?? ()
+    // An older version has a signature too, and would bring back what was wrong with it.
+    if !Updates.is_ours(app, APP_ID) || version_at(app) != r.version { return .Err(foreign) }
+    // The website says that too, and may be wrong. An app that does not start could not even get the next one.
+    let needs_macos = said_at(app, "LSMinimumSystemVersion")
+    if system_of(needs_macos) > Updates.system() { return .Err("${viewer.APP} ${r.version} needs macOS $needs_macos") }
+    .Ok(Fresh { version: r.version.clone(), app, room: room.clone() })
+}
+
+/// Puts `f` in the place of the app at `home`, in one step, and answers whether it is there. Otherwise that one is as it
+/// was. Nothing is left of the other.
+priv fn take_over(f: Fresh, home: str) -> bool needs { std.sys.Fs, Updates } {
+    // It has lain there for a while. This Mac may also have another version by now.
+    let good = Updates.is_ours(f.app, APP_ID) && version_at(f.app) == f.version && is_later(f.version, version_at(home)) && swap(f.app, home, "${f.room}/old.app")
+    std.sys.Fs.remove_tree(f.room) ?? ()
+    good && version_at(home) == f.version
+}
+
+/// Swaps the folders `new` and `old`, where the disk can do that in one step. Otherwise `old` goes to `aside` first.
+priv fn swap(new: str, old: str, aside: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exchange(new, old)).is_ok() || swap_in_two(new, old, aside) }
+
+priv fn swap_in_two(new: str, old: str, aside: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.rename(old, aside)).is_err() { return false }
+    if (try std.sys.Fs.rename(new, old)).is_ok() { return true }
+    std.sys.Fs.rename(aside, old) ?? ()
+    false
+}

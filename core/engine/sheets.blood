@@ -1,0 +1,101 @@
+/// Small pictures of two builds beside each other. What one of them takes in a shared sheet is worked out
+/// from all that lie there, so a picture more changes the share of every other one a little. That is no change of theirs.
+/// So a picture that has as many pixels there as before counts without its share, and the sheets of all such pictures
+/// together are one part of the catalog.
+namespace engine
+
+/// The name of that part. Xcode begins the names of its sheets like this.
+pub const SHEETS: str = "ZZZZPackedAsset"
+
+/// Whether `a` is from a version before 0.1.3. It has the sheets among the assets, and no picture has a share.
+pub fn lists_sheets(a: ir.Analysis) -> bool {
+    a.assets.view_of().any({ x => x.asset_type == parsers.assetutil.SHEET }) && a.assets.view_of().all({ x => x.sheet_pixels == 0 })
+}
+
+/// What one asset takes in two builds without its share of the sheets, when it has the same pixels there, or when only
+/// one of the builds has shares at all, which makes them `unlike`. `.None` when all of it counts.
+pub fn besides_sheets(was: ir.Asset, now: ir.Asset, unlike: bool) -> Option<(u64, u64)> {
+    if was.sheet_pixels == 0 && now.sheet_pixels == 0 { return .None }
+    if !unlike && was.sheet_pixels != now.sheet_pixels { return .None }
+    let (x, y) = (std.u64.saturating_sub(was.install_bytes, was.sheet_bytes), std.u64.saturating_sub(now.install_bytes, now.sheet_bytes))
+    // The entry of a picture says in which sheet it is, and that takes 4 bytes more in one than in another.
+    let least = std.num.min(x, y)
+    let slack = std.u64.saturating_mul(std.num.max(was.renditions, now.renditions), 4)
+    .Some(if std.num.max(x, y) - least <= slack { (least, least) } else { (x, y) })
+}
+
+priv fn add_to(mut sums: Map<str, u64>, key: str, bytes: u64) {
+    if bytes > 0 { sums.insert(key.clone(), std.u64.saturating_add(sums.lookup_str(key) ?? 0, bytes)) }
+}
+
+/// The assets that count without their shares.
+priv struct Steady {
+    /// What each asset of the base counts with, if it is one of them, and the same for the head.
+    was: Vec<Option<u64>>,
+    now: Vec<Option<u64>>,
+    /// Where such an asset of the head is in the base.
+    twins: Vec<Option<u64>>,
+}
+
+priv fn steady(b: ir.Analysis, h: ir.Analysis) -> Steady {
+    let unlike = lists_sheets(b) != lists_sheets(h)
+    let known: Map<str, u64> = Map.new()
+    for i in 0..b.assets.len() { known.insert("${b.assets[i].catalog}\n${b.assets[i].name}", i) }
+    let out = Steady { was: [.None for _ in b.assets], now: [], twins: [] }
+    for x in h.assets {
+        let sizes: Option<(u64, u64)> = .None
+        let twin = known.lookup_str("${x.catalog}\n${x.name}")
+        if twin is .Some(i) { sizes = besides_sheets(b.assets[i], x, unlike) }
+        if twin is .Some(i) && sizes is .Some(s) { out.was[i] = .Some(s.0) }
+        out.now.push(if sizes is .Some(s) { .Some(s.1) } else { .None })
+        out.twins.push(if sizes.is_some() { twin } else { .None })
+    }
+    out
+}
+
+/// The assets of one side as parts. `own` has what those count with that keep their share.
+priv fn parts_of_assets(assets: [ir.Asset], own: [Option<u64>], unlike: bool) -> Vec<Part> {
+    let out: Vec<Part> = []
+    let sheets: Map<str, u64> = Map.new()
+    for i in 0..assets.len() {
+        let x = assets[i]
+        if unlike && x.asset_type == parsers.assetutil.SHEET {
+            add_to(mut sheets, x.catalog, x.install_bytes)
+            continue
+        }
+        let bytes = own[i] ?? x.install_bytes
+        add_to(mut sheets, x.catalog, x.install_bytes - bytes)
+        out.push(Part { name: x.name.clone(), place: .Some(x.catalog.clone()), bytes })
+    }
+    for i in 0..sheets.len() { out.push(Part { name: SHEETS.clone(), place: .Some(sheets.keys_view()[i].clone()), bytes: sheets.values_view()[i] }) }
+    out
+}
+
+/// The assets of both sides, as they can be compared.
+priv fn asset_parts(b: ir.Analysis, h: ir.Analysis) -> (Vec<Part>, Vec<Part>) {
+    let unlike = lists_sheets(b) != lists_sheets(h)
+    let s = steady(b, h)
+    (parts_of_assets(b.assets, s.was, unlike), parts_of_assets(h.assets, s.now, unlike))
+}
+
+/// What the owners of `h` have, as it can be compared with `b`: where the share of a picture changed and the picture did
+/// not, that is the matter of whoever has the catalog.
+priv fn owner_parts(b: ir.Analysis, h: ir.Analysis) -> Vec<Part> {
+    let (more, less): (Map<str, u64>, Map<str, u64>) = (Map.new(), Map.new())
+    let holders: Map<str, str> = Map.new()
+    for f in h.files { if f.path.ends_with(".car") && f.owner is .Some(o) { holders.insert(f.path.clone(), o.clone()) } }
+    let s = steady(b, h)
+    for i in 0..h.assets.len() {
+        let .Some(at) = s.twins[i] else { continue }
+        let x = b.assets[at]
+        let y = h.assets[i]
+        let .Some(owner) = y.owner else { continue }
+        let .Some(holder) = holders.get_cloned_str(y.catalog) else { continue }
+        let (was, now) = (x.install_bytes - (s.was[at] ?? 0), y.install_bytes - (s.now[i] ?? 0))
+        add_to(mut more, owner, was)
+        add_to(mut less, owner, now)
+        add_to(mut more, holder, now)
+        add_to(mut less, holder, was)
+    }
+    [Part { name: o.owner.clone(), bytes: std.u64.saturating_sub(std.u64.saturating_add(o.install_bytes, more.lookup_str(o.owner) ?? 0), less.lookup_str(o.owner) ?? 0) } for o in h.owners]
+}

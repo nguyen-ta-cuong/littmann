@@ -1,0 +1,156 @@
+/// Which of several apps in a project is the opened one, and whose the targets are.
+namespace parsers.apps
+
+/// A target that makes the app `name`, which every configuration in `called` gives an id and a name.
+priv fn an_app(name: str, called: [(str, str)]) -> parsers.build.Target {
+    parsers.build.Target { product: .App, ships: true, bundle: "$name.app", called: [parsers.build.Calling { id: c.0.clone(), file: c.1.clone() } for c in called], ..a_part(name, "$name.app", []) }
+}
+
+/// A target that is part of others and becomes `bundle`, and that is made of the targets `needs`.
+priv fn a_part(name: str, bundle: str, needs: [u64]) -> parsers.build.Target {
+    parsers.build.Target {
+        name: name.clone(), product: .Framework, defined_in: "A.xcodeproj/project.pbxproj", module: name.clone(), bundle: bundle.clone(), opaque: false, ships: true, other_platforms: false,
+        depends_on: needs.to_vec(), embeds: [], uses: [], levels: [parsers.build.Level { place: "", settings: [], incomplete: false }],
+    }
+}
+
+priv fn made_of(t: parsers.build.Target, needs: [u64]) -> parsers.build.Target { parsers.build.Target { depends_on: needs.to_vec(), ..t.clone() } }
+
+/// The names of the targets that make the app `file` with the id `id`.
+priv fn chosen(targets: [parsers.build.Target], id: str, file: str) -> str {
+    let b = parsers.build.Build { targets: targets.to_vec() }
+    b.finish()
+    std.text.join([b.targets[i].name.clone() for i in makers_of(b, App { id: id.clone(), file: file.clone(), bundles: [] })], "+")
+}
+
+test "the opened app is the one with its id and its name, then with its id, then with its name" {
+    let targets = [
+        an_app("Nimbus", [("com.nimbus", "Nimbus.app"), ("com.nimbus.beta", "Nimbus Beta.app")]), an_app("Alpha", [("com.nimbus", "Alpha.app")]), an_app("Ferry", [("com.ferry", "Ferry.app"), ("", "Tram.app")]), an_app("Bare", [("", "Bare.app")]),
+        an_app("Second", [("com.second", "Bare.app")]),
+    ]
+    for (id, file, expected) in [
+        // Two have the id, and the name tells which one it is.
+        ("com.nimbus", "Nimbus.app", "Nimbus"), ("com.nimbus", "Alpha.app", "Alpha"), ("com.nimbus", "Renamed.app", "Nimbus+Alpha"),
+        // The id is worth more than the name, in whatever configuration it is.
+        ("com.nimbus.beta", "Ferry.app", "Nimbus"), ("com.ferry", "Nimbus.app", "Ferry"),
+        // Without it the name has to do, and an app without an id is not the one of which nobody knows it.
+        ("com.other", "Tram.app", "Ferry"), ("", "Nimbus Beta.app", "Nimbus"), ("", "Other.app", ""), ("com.other", "Other.app", ""), ("", "Bare.app", "Bare+Second"),
+    ] { assert "$id $file: ${chosen(targets, id, file)}" == "$id $file: $expected" }
+}
+
+test "the only app for a phone is the opened one, whatever that is called" {
+    let mac = parsers.build.Target { ships: false, device: "Mac", ..an_app("Nimbus", [("com.nimbus.mac", "Nimbus.app")]) }
+    let watch = an_app("Watch", [("com.nimbus.watch", "Watch.app")])
+    let host = an_app("NimbusTestHost", [("com.nimbus.host", "NimbusTestHost.app")])
+    let phone = made_of(an_app("Phone", [("com.nimbus", "Nimbus.app")]), [1])
+    // Neither the Mac app, nor what is inside of it, nor what only tests run in is another one.
+    assert chosen([phone.clone(), watch.clone(), mac.clone(), host.clone()], "com.acme.beta", "Whatever.app") == "Phone"
+    assert chosen([phone.clone(), watch.clone(), an_app("Other", []), host.clone()], "com.acme.beta", "Whatever.app") == "" && chosen([mac.clone(), host.clone()], "com.nimbus.mac", "Nimbus.app") == ""
+    // These have only half of such a name.
+    for name in ["PaywallsTester", "Hostel"] { assert chosen([phone.clone(), watch.clone(), an_app(name, [])], "com.acme.beta", "Whatever.app") == "" }
+    // It can still be opened by name.
+    assert chosen([phone, watch, host], "com.nimbus.host", "NimbusTestHost.app") == "NimbusTestHost"
+    assert mac.app_name() == "Nimbus (Mac)" && parsers.build.Target { device: "TV", ..an_app("Nimbus-tvOS", []) }.app_name() == "Nimbus-tvOS"
+}
+
+/// Whose each target is once `Harbor.app` with `bundles` in it is open: `+` for the opened app, `-` for others alone,
+/// and `?` when nothing says so. An `x` is for what does not ship.
+priv fn shares(targets: [parsers.build.Target], bundles: [str], vague: bool) -> str {
+    let b = parsers.build.Build { targets: targets.to_vec(), vague }
+    b.finish()
+    settle(mut b, App { id: "com.harbor", file: "Harbor.app", bundles: bundles.to_vec() })
+    std.text.join(["${t.name}${match t.whose { .Opened => "+", .Others => "-", .Nobody => "?" }}${if t.ships { "" } else { "x" }}" for t in b.targets], " ")
+}
+
+test "a target is part of the opened app, of others alone, or nobody knows" {
+    let (harbor, ferry) = (an_app("Harbor", [("com.harbor", "Harbor.app")]), an_app("Ferry", [("com.ferry", "Ferry.app")]))
+    let tests = parsers.build.Target { product: .Test, ships: false, ..a_part("Tests", "", [1, 2]) }
+    let targets = [made_of(harbor, [2]), made_of(ferry, [2, 3]), a_part("Kit", "Kit.framework", [4]), a_part("Wheel", "Wheel.framework", []), a_part("Core", "", []), a_part("Loose", "Loose.framework", []), tests]
+    assert shares(targets, [], false) == "Harbor+ Ferry-x Kit+ Wheel-x Core+ Loose?x Tests?x"
+    // What is in the app is part of it, though the project does not say so. A second one of the name is not, when
+    // the first is.
+    assert shares(targets, ["Loose.framework", "Kit.framework"], false) == "Harbor+ Ferry-x Kit+ Wheel-x Core+ Loose+x Tests?x"
+    let twins = targets.clone()
+    twins[3].bundle = "Kit.framework"
+    assert shares(twins, ["Kit.framework"], false) == "Harbor+ Ferry-x Kit+ Wheel-x Core+ Loose?x Tests?x"
+    // A package can compute what it offers. Then nobody knows what the opened app gets from it.
+    let packages = targets.clone()
+    for i in [2u64, 3] { packages[i].levels = [] }
+    assert shares(packages, [], false) == "Harbor+ Ferry-x Kit+ Wheel-x Core+ Loose?x Tests?x" && shares(packages, [], true) == "Harbor+ Ferry-x Kit+ Wheel?x Core+ Loose?x Tests?x"
+}
+
+test "a library that another project makes is part of the app that links its file" {
+    let library = parsers.build.Target { product: .Library, library: "libWheel.a", ..a_part("Wheel", "", []) }
+    let harbor = parsers.build.Target { embeds: ["libWheel.a"], ..an_app("Harbor", [("com.harbor", "Harbor.app")]) }
+    // The other app names the target itself, and that alone would make the library one of the other app only.
+    assert shares([harbor, made_of(an_app("Ferry", []), [2]), library], [], false) == "Harbor+ Ferry-x Wheel+"
+}
+
+test "an app inside of another one is not one more" {
+    let watch = parsers.build.Target { product: .App, ..a_part("Watch", "Watch.app", []) }
+    let b = parsers.build.Build { targets: [an_app("Harbor", [("com.harbor", "Harbor.app")]), made_of(an_app("Ferry", []), [2]), watch, made_of(an_app("Here", []), [4]), made_of(an_app("There", []), [3])] }
+    b.finish()
+    settle(mut b, App { id: "com.harbor", file: "Harbor.app", bundles: [] })
+    // Of two that hold each other, one is named.
+    assert [b.targets[i].name.clone() for i in b.others] == ["Ferry", "Here"]
+}
+
+test "without a sign of the opened app, every app counts" {
+    let b = parsers.build.Build { targets: [an_app("Harbor", [("com.harbor", "Harbor.app")]), an_app("Ferry", [("com.ferry", "Ferry.app")])] }
+    b.finish()
+    settle(mut b, App { id: "com.tram", file: "Tram.app", bundles: [] })
+    assert b.unknown && b.others.is_empty() && b.targets.view_of().all({ t => t.ships && t.whose == .Nobody })
+    settle(mut b, App { id: "com.ferry", file: "Tram.app", bundles: [] })
+    assert b.others == [0u64] && !b.targets[0].ships && b.targets[1].ships
+    // A project without an app has none that could be meant.
+    let kit = parsers.build.Build { targets: [a_part("Kit", "Kit.framework", [])] }
+    kit.finish()
+    settle(mut kit, App { id: "com.ferry", file: "Ferry.app", bundles: [] })
+    assert !kit.unknown && kit.targets[0].ships
+}
+
+test "fuzz: settings that stand for each other always come to an end" (seed: u64, mut t: std.Tape) {
+    let pieces = ["$$(A)", "$$(B)", "$$(C:rfc1034identifier)", "$${A}", "$$(inherited)", "$$(TARGET_NAME)", "$$(", ")", "$$()", "$$(:)", "é", "x", " ", "$$(A:lower)", "$$(B)$$(B)"]
+    let keys = ["A", "B", "C", ""]
+    let levels: Vec<parsers.build.Level> = []
+    for _ in 0..t.pick(3) + 1 {
+        let settings: Vec<parsers.build.Setting> = []
+        for _ in 0..t.pick(5) { settings.push(parsers.build.Setting { key: keys[t.pick(4)].clone(), conditional: t.pick(9) == 0, value: std.text.join([pieces[t.pick(pieces.len())].clone() for _ in 0..t.pick(5)], "") }) }
+        levels.push(parsers.build.Level { place: "p", settings, incomplete: t.pick(6) == 0 })
+    }
+    for value in parsers.variants.spelled_out(levels, keys[..], "N", "P", "Release") { assert !value.contains("$$(") }
+}
+
+test "fuzz: whatever the targets of a project are, each is part of one side" (seed: u64, mut t: std.Tape) {
+    let names = ["Harbor.app", "Ferry.app", "Kit.framework", "Share.appex", ""]
+    let ids = ["com.harbor", "com.ferry", ""]
+    let count = t.pick(9) + 1
+    let targets: Vec<parsers.build.Target> = []
+    for i in 0..count {
+        let needs = [t.pick(count) for _ in 0..t.pick(4)]
+        let called = [parsers.build.Calling { id: ids[t.pick(3)].clone(), file: names[t.pick(2)].clone() } for _ in 0..t.pick(3)]
+        let kinds = [parsers.build.Product.App, parsers.build.Product.App, parsers.build.Product.Framework, parsers.build.Product.Extension, parsers.build.Product.Test, parsers.build.Product.Library]
+        targets.push(parsers.build.Target { product: kinds[t.pick(6)], ships: t.pick(4) > 0, called, levels: if t.bool() { [] } else { [parsers.build.Level { place: "", settings: [], incomplete: false }] }, ..a_part("T$i", names[t.pick(5)], needs) })
+    }
+    let b = parsers.build.Build { targets, vague: t.pick(4) == 0 }
+    b.finish()
+    let before = b.clone()
+    let app = App { id: ids[t.pick(3)].clone(), file: names[t.pick(2)].clone(), bundles: [names[t.pick(5)].clone() for _ in 0..t.pick(3)] }
+    settle(mut b, app)
+    let found = b.targets.view_of().any({ x => x.whose == .Opened })
+    // Either the app was found, or everything is as it was.
+    if !found { assert b.targets == before.targets && b.others.is_empty() }
+    for i in 0..count {
+        let x = b.targets[i]
+        assert !x.ships || before.targets[i].ships && (!found || x.whose == .Opened)
+        for d in x.depends_on {
+            if x.whose == .Opened { assert b.targets[d].whose == .Opened }
+            if x.whose == .Others && !b.vague { assert b.targets[d].whose != .Nobody }
+        }
+    }
+    for o in b.others { assert b.targets[o].product == .App && b.targets[o].whose != .Opened }
+    // Whoever asks twice gets the same answer.
+    let again = b.clone()
+    settle(mut again, app)
+    assert !found || again == b
+}

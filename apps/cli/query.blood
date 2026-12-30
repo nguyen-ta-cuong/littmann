@@ -1,0 +1,96 @@
+/// `littmann query`: checks that the question fits its `--kind`, by the table in `ir`
+/// that `agent-guide` prints, and has the engine answer it from the files of the snapshot.
+namespace littmann
+
+/// The filters `a` set on the command line.
+pub fn QueryArgs.given(a: QueryArgs) -> Vec<ir.Filter> {
+    let out: Vec<ir.Filter> = []
+    if a.owner.is_some() { out.push(ir.Filter.Owner) }
+    if a.module.is_some() { out.push(ir.Filter.Module) }
+    if a.category.is_some() { out.push(ir.Filter.Category) }
+    if a.confidence.is_some() { out.push(ir.Filter.Confidence) }
+    if a.path_prefix.is_some() { out.push(ir.Filter.PathPrefix) }
+    if a.min_bytes.is_some() { out.push(ir.Filter.MinBytes) }
+    if a.search.is_some() { out.push(ir.Filter.Search) }
+    out
+}
+
+/// Fails `E_INVALID_ARGS` when `a` sets a filter or sort key its `--kind` does not accept. An
+/// option that cannot apply is refused, never silently ignored.
+pub fn QueryArgs.check_applicable(a: QueryArgs) -> () fails { Failure } {
+    let kind = a.kind.name()
+    let filters = a.kind.filters()
+    for f in a.given() {
+        if !filters.contains(f) {
+            let accepted = a.kind.filter_flags(", ")
+            fail invalid("${f.flag()} does not apply to --kind $kind (accepted: $accepted)")
+        }
+    }
+    if a.sort is .Some(key) {
+        if !a.kind.sort_keys().contains(key) {
+            let accepted = a.kind.sort_names(", ")
+            fail invalid("--sort ${key.name()} does not apply to --kind $kind (accepted: $accepted)")
+        }
+    }
+}
+
+priv fn query(a: QueryArgs) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    if a.limit == 0 || a.limit > MAX_LIMIT {
+        fail invalid("--limit must be between 1 and $MAX_LIMIT, got ${a.limit}")
+    }
+    a.check_applicable()?
+    if ir.ArtifactKind.of_path(a.snapshot).is_some() {
+        fail invalid("query reads a snapshot, and '${a.snapshot}' is an artifact: run summary on it with --save-snapshot PATH, and query that PATH")
+    }
+    let saved = load("snapshot", a.snapshot)?
+    let q = engine.Query {
+        kind: a.kind,
+        owner: a.owner.clone(),
+        module: a.module.clone(),
+        category: a.category,
+        confidence: a.confidence,
+        path_prefix: a.path_prefix.clone(),
+        min_bytes: a.min_bytes ?? 0,
+        search: a.search.clone(),
+        sort: a.sort ?? a.kind.sort_keys()[0],
+        limit: a.limit,
+        cursor: a.cursor.clone(),
+    }
+    let report = if a.kind == .Symbol && saved.snapshot.symbols is .Some(symbols) {
+        query_symbols(a.snapshot, symbols, saved, q)?
+    } else {
+        ask(a.snapshot, saved, [], q)?
+    }
+    let out = match a.out.format {
+        .Json => json_line(report),
+        .Markdown => query_markdown(report),
+    }
+    Reply { code: EXIT_OK, out, err: "" }
+}
+
+/// The answer to `q`, or why there is none.
+priv fn ask(path: str, saved: engine.Saved, symbols: [u8], q: engine.Query) -> ir.QueryReport needs { std.tasks.Tasks } fails { Failure } {
+    try { engine.answer(saved, symbols, q, TOOL_VERSION)? } catch {
+        parsers.symbols.Error.NotASymbolFile => fail no_snapshot(symbols_path(path), parsers.symbols.Error.NotASymbolFile.message()),
+        parsers.symbols.Error.Damaged => fail no_snapshot(symbols_path(path), parsers.symbols.Error.Damaged.message()),
+        e => fail invalid(e.message()),
+    }
+}
+
+/// Answers `q` from the symbol file of the snapshot at `path`. It lies beside the snapshot, under
+/// the name it was given then, or under the snapshot's name now.
+priv fn query_symbols(path: str, symbols: ir.SymbolsRef, saved: engine.Saved, q: engine.Query) -> ir.QueryReport needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let named = std.path.join(std.path.parent(path) ?? "", std.path.file_name(symbols.file) ?? "")
+    let at = if std.sys.Fs.exists(named) ?? false { named } else { symbols_path(path) }
+    must_exist("symbol file of $path", at)?
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(at))? } catch { e => fail unreadable(at, e) }
+    let answer = try answer_from(path, at, symbols, map.view_of(), saved, q)
+    // Whatever was read is in the answer already.
+    map.close() ?? ()
+    answer?
+}
+
+priv fn answer_from(path: str, at: str, symbols: ir.SymbolsRef, data: [u8], saved: engine.Saved, q: engine.Query) -> ir.QueryReport needs { std.tasks.Tasks } fails { Failure } {
+    if engine.digest_hex(data) != symbols.blake3_hex { fail no_snapshot(at, "it does not belong to $path: save the snapshot again") }
+    ask(path, saved, data, q)?
+}

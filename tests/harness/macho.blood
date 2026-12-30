@@ -1,0 +1,226 @@
+/// Mach-O images with chosen load commands and section sizes, laid out as `<mach-o/loader.h>` and
+/// `<mach-o/fat.h>` define them.
+namespace harness
+
+/// `cputype`, `cpusubtype`.
+pub const CPU_ARM64: (u32, u32) = (0x0100_000c, 0)
+/// `arm64e`, with the pointer-authentication ABI bits real binaries set in the subtype.
+pub const CPU_ARM64E: (u32, u32) = (0x0100_000c, 0x8000_0002)
+/// 64-bit Intel.
+pub const CPU_X86_64: (u32, u32) = (0x0100_0007, 3)
+/// Watch CPU with 32-bit pointers.
+pub const CPU_ARM64_32: (u32, u32) = (0x0200_000c, 1)
+/// 32-bit iPhone.
+pub const CPU_ARMV7: (u32, u32) = (12, 9)
+
+/// `PLATFORM_IOS`.
+pub const IOS: u32 = 2
+/// `PLATFORM_IOSSIMULATOR`.
+pub const IOS_SIMULATOR: u32 = 7
+
+/// Which command names the platform.
+@derive(Eq, Copy)
+pub enum PlatformCommand { BuildVersion, VersionMinIphoneos, Missing }
+
+/// The image to build.
+pub struct Macho {
+    pub cpu: (u32, u32) = CPU_ARM64,
+    pub platform: u32 = IOS,
+    pub platform_command: PlatformCommand = PlatformCommand.BuildVersion,
+    /// `(name, bytes)` of sections in `__TEXT`.
+    pub sections: Vec<(str, u64)> = [],
+    pub text_bytes: u64 = 16_384,
+    pub data_bytes: u64 = 16_384,
+    pub linkedit_bytes: u64 = 1_024,
+    pub local_symbols: u32 = 0,
+    /// The names in its symbol table, those of the local ones first. Without any, there is no table.
+    pub symbols: Vec<str> = [],
+    pub encrypted: bool = false,
+    /// `MH_EXECUTE`, or `MH_DSYM`, which has no `LC_DYSYMTAB`.
+    pub file_type: u32 = 2,
+    /// Makes the bytes of one image differ from another's.
+    pub seed: u64 = 1,
+}
+
+priv fn push_name(mut b: std.bytes.Bytes, name: str) {
+    b.push_str(name)
+    for _ in name.len()..16 { b.push_byte(0) }
+}
+
+priv fn push_segment(mut b: std.bytes.Bytes, name: str, vmsize: u64, fileoff: u64, filesize: u64, sections: [(str, u64)]) {
+    b.push_u32_le(0x19)
+    b.push_u32_le((72 + 80 * sections.len()).to_u32())
+    push_name(mut b, name)
+    b.push_u64_le(0)
+    b.push_u64_le(vmsize)
+    b.push_u64_le(fileoff)
+    b.push_u64_le(filesize)
+    b.push_u32_le(7)
+    b.push_u32_le(5)
+    b.push_u32_le(sections.len().to_u32())
+    b.push_u32_le(0)
+    for s in sections {
+        push_name(mut b, s.0)
+        push_name(mut b, name)
+        b.push_u64_le(0)
+        b.push_u64_le(s.1)
+        for _ in 0..8 { b.push_u32_le(0) }
+    }
+}
+
+/// `nlist_64` for each of `names`, or `nlist` when `wide` is false, and their texts, which begin with one that is empty.
+priv fn symbol_table(names: [str], wide: bool) -> (Vec<u8>, Vec<u8>) {
+    let (table, texts) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    texts.push_byte(0)
+    for name in names {
+        table.push_u32_le(texts.len().to_u32())
+        table.push_byte(0x0e)
+        table.push_byte(1)
+        table.push_u16_le(0)
+        if wide { table.push_u64_le(0x1_0000_4000) } else { table.push_u32_le(0x4000) }
+        texts.push_str(name)
+        texts.push_byte(0)
+    }
+    (table.view_of().to_vec(), texts.view_of().to_vec())
+}
+
+/// `LC_SYMTAB` for a table that begins at `at`.
+priv fn push_symtab(mut b: std.bytes.Bytes, at: u64, count: u64, table: u64, texts: u64) { for word in [2u64, 24, at, count, at + table, texts] { b.push_u32_le(word.to_u32()) } }
+
+/// The bytes of one 64-bit image: header, load commands, then filler up to its segments' size.
+pub fn Macho.bytes(m: Macho) -> Vec<u8> {
+    let cmds = std.bytes.Bytes.new()
+    let count: u32 = 5
+    let (table, texts) = symbol_table(m.symbols, true)
+    let linkedit_at = m.text_bytes + m.data_bytes
+    let linkedit_bytes = std.num.max(m.linkedit_bytes, if m.symbols.is_empty() { 0 } else { table.len() + texts.len() })
+    push_segment(mut cmds, "__PAGEZERO", 0x1_0000_0000, 0, 0, [])
+    push_segment(mut cmds, "__TEXT", m.text_bytes, 0, m.text_bytes, m.sections)
+    push_segment(mut cmds, "__DATA", m.data_bytes + 4_096, m.text_bytes, m.data_bytes, [("__bss", 4_096)])
+    push_segment(mut cmds, "__LINKEDIT", linkedit_bytes, linkedit_at, linkedit_bytes, [])
+    cmds.push_u32_le(0x1b)
+    cmds.push_u32_le(24)
+    for i in 0..16 { cmds.push_byte((i * 16 + i).to_u8()) }
+    if m.file_type != 10 {
+        cmds.push_u32_le(0x0b)
+        cmds.push_u32_le(80)
+        cmds.push_u32_le(0)
+        cmds.push_u32_le(m.local_symbols)
+        for _ in 0..16 { cmds.push_u32_le(0) }
+        count += 1
+    }
+    if !m.symbols.is_empty() {
+        push_symtab(mut cmds, linkedit_at, m.symbols.len(), table.len(), texts.len())
+        count += 1
+    }
+    if m.platform_command == .BuildVersion {
+        for word in [0x32u32, 24, m.platform, 0x0010_0000, 0x0012_0000, 0] { cmds.push_u32_le(word) }
+        count += 1
+    }
+    if m.platform_command == .VersionMinIphoneos {
+        for word in [0x25u32, 16, 0x000c_0000, 0x000d_0000] { cmds.push_u32_le(word) }
+        count += 1
+    }
+    if m.encrypted {
+        for word in [0x2cu32, 24, 16_384, 4_096, 1, 0] { cmds.push_u32_le(word) }
+        count += 1
+    }
+    let out = std.bytes.Bytes.new()
+    for word in [0xfeed_facfu32, m.cpu.0, m.cpu.1, m.file_type, count, cmds.len().to_u32(), 0x0020_0085, 0] {
+        out.push_u32_le(word)
+    }
+    out.push_bytes(cmds)
+    if !m.symbols.is_empty() {
+        fill(mut out, linkedit_at, m.seed)
+        out.push_bytes(table)
+        out.push_bytes(texts)
+    }
+    fill(mut out, linkedit_at + linkedit_bytes, m.seed)
+    out.view_of().to_vec()
+}
+
+/// The same with 32 bits, as an older watch has it: one segment with its sections, and the symbols behind it.
+pub fn Macho.bytes32(m: Macho) -> Vec<u8> {
+    let cmds = std.bytes.Bytes.new()
+    let (table, texts) = symbol_table(m.symbols, false)
+    let bytes = m.text_bytes.to_u32()
+    cmds.push_u32_le(1)
+    cmds.push_u32_le((56 + 68 * m.sections.len()).to_u32())
+    push_name(mut cmds, "__TEXT")
+    for word in [0x4000u32, bytes, 0, bytes, 5, 5, m.sections.len().to_u32(), 0] { cmds.push_u32_le(word) }
+    for s in m.sections {
+        push_name(mut cmds, s.0)
+        push_name(mut cmds, "__TEXT")
+        for word in [0x4000u32, s.1.to_u32(), 0, 0, 0, 0, 0, 0, 0] { cmds.push_u32_le(word) }
+    }
+    push_symtab(mut cmds, m.text_bytes, m.symbols.len(), table.len(), texts.len())
+    for word in [0x0bu32, 80, 0, m.local_symbols] { cmds.push_u32_le(word) }
+    for _ in 0..16 { cmds.push_u32_le(0) }
+    let out = std.bytes.Bytes.new()
+    for word in [0xfeed_faceu32, m.cpu.0, m.cpu.1, m.file_type, 3, cmds.len().to_u32(), 0x0020_0085] { out.push_u32_le(word) }
+    out.push_bytes(cmds)
+    fill(mut out, m.text_bytes, m.seed)
+    out.push_bytes(table)
+    out.push_bytes(texts)
+    out.view_of().to_vec()
+}
+
+/// A 32-bit image: `MH_MAGIC` and nothing a 64-bit reader may parse.
+pub fn macho32(cpu: (u32, u32), bytes: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for word in [0xfeed_faceu32, cpu.0, cpu.1, 2, 1, 56, 0] { out.push_u32_le(word) }
+    fill(mut out, bytes, 7)
+    out.view_of().to_vec()
+}
+
+/// A universal file of `images`, each aligned to 16 KB as `lipo` does.
+pub fn universal(images: [((u32, u32), Vec<u8>)], wide: bool) -> Vec<u8> {
+    let align: u64 = 16_384
+    let table = std.bytes.Bytes.new()
+    table.push_u32_be(if wide { 0xcafe_babf } else { 0xcafe_babe })
+    table.push_u32_be(images.len().to_u32())
+    let at = align
+    for image in images {
+        table.push_u32_be(image.0.0)
+        table.push_u32_be(image.0.1)
+        if wide {
+            table.push_u64_be(at)
+            table.push_u64_be(image.1.len())
+            table.push_u32_be(14)
+            table.push_u32_be(0)
+        } else {
+            table.push_u32_be(at.to_u32())
+            table.push_u32_be(image.1.len().to_u32())
+            table.push_u32_be(14)
+        }
+        at = (at + image.1.len() + align - 1) / align * align
+    }
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(table)
+    let start = align
+    for image in images {
+        out.resize(start, 0)
+        out.push_bytes(image.1)
+        start = (start + image.1.len() + align - 1) / align * align
+    }
+    out.view_of().to_vec()
+}
+
+/// Extends `b` to `len` bytes that repeat too little to look alike and enough to compress.
+pub fn fill(mut b: std.bytes.Bytes, len: u64, seed: u64) {
+    let x = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1
+    while b.len() < len {
+        x = x ^ (x << 13)
+        x = x ^ (x >> 7)
+        x = x ^ (x << 17)
+        b.push_u64_le(x & 0x0f0f_0f0f_0f0f_0f0f)
+    }
+    b.truncate(len)
+}
+
+/// `len` filler bytes.
+pub fn filler(len: u64, seed: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    fill(mut b, len, seed)
+    b.view_of().to_vec()
+}

@@ -1,0 +1,182 @@
+/// `summary` from a file on disk to the document on stdout, over an in-memory file system.
+namespace littmann
+
+/// Writes `files` under the folder `root`, with the sample's link.
+priv fn lay_out(root: str, files: [(str, Vec<u8>)]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        let path = std.path.join(root, f.0)
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? root)?
+        std.sys.Fs.write(path, f.1)?
+    }
+    std.sys.Fs.symlink("model.dat", std.path.join(root, "latest"))?
+}
+
+/// The report `line` prints, after checking that it succeeded.
+priv fn report_of(line: str) -> ir.AnalysisReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad } {
+    let r = run(line)
+    assert r.code == 0
+    std.json.decode<ir.AnalysisReport>(r.out)?
+}
+
+test "summary prints its document as one line of JSON" {
+    provide { TestHost } {
+        std.sys.Fs.make_dir_all("build")?
+        std.sys.Fs.write("build/Sample.ipa", harness.sample_ipa())?
+        let r = run("summary build/Sample.ipa")
+        assert r.code == 0
+        assert r.out.ends_with("}\n") && r.out.lines().len() == 1
+        assert r.out.starts_with("{\"schema_version\":\"1.0\",\"tool_version\":\"$TOOL_VERSION\",\"mode\":\"artifact\",\"artifact\":{\"name\":\"Sample.ipa\",\"kind\":\"ipa\",\"bundle_id\":\"com.acme.sample\",\"version\":\"4.12.0\",\"build\":\"1842\",\"min_os_version\":\"16.0\",\"architectures\":[\"arm64\"],\"download_bytes\":")
+        // Members appear in the order of `docs/formats.md`, and what is unknown is null, not absent.
+        let at: u64 = 0
+        for key in ["\"project\":null", "\"capabilities\":{", "\"warnings\":[", "\"breakdown_by_category\":[", "\"top_owners\":[]", "\"findings\":[", "\"findings_total\":", "\"snapshot_path\":null"] {
+            at = r.out.find_from(key, at)?
+        }
+        assert r.out.contains("\"owner\":null") && r.out.contains("\"drilldown_cmd\":null")
+        assert r.err.starts_with("littmann: 20 files in ") && r.err.ends_with(" ms")
+    }
+}
+
+test "the same app gives the same findings from an .ipa, an .app and an .xcarchive" {
+    provide { TestHost } {
+        std.sys.Fs.write("Sample.ipa", harness.sample_ipa())?
+        lay_out("Sample.app", harness.sample_files())?
+        lay_out("Sample.xcarchive/Products/Applications/Sample.app", harness.sample_files())?
+        let ipa = report_of("summary Sample.ipa")?
+        for line in ["summary Sample.app", "summary Sample.app/", "summary Sample.xcarchive"] {
+            let other = report_of(line)?
+            assert other.findings == ipa.findings
+            let .Some(a) = other.artifact else { assert false }
+            let .Some(b) = ipa.artifact else { assert false }
+            assert a.install_bytes == b.install_bytes && a.bundle_id == b.bundle_id && a.architectures == b.architectures
+            assert a.download_bytes.is_none() && !a.download_bytes_estimated
+            assert other.capabilities.bundle_zip == ir.Capability.NotApplicable
+            assert other.breakdown_by_category[0].download_bytes.is_none()
+        }
+    }
+}
+
+test "--estimate-deflate estimates what the .ipa would hold, and only for folders" {
+    provide { TestHost } {
+        std.sys.Fs.write("Sample.ipa", harness.sample_ipa())?
+        lay_out("Sample.app", harness.sample_files())?
+        let .Some(real) = report_of("summary Sample.ipa --estimate-deflate")?.artifact else { assert false }
+        let .Some(guess) = report_of("summary Sample.app --estimate-deflate")?.artifact else { assert false }
+        assert !real.download_bytes_estimated && guess.download_bytes_estimated
+        let got = guess.download_bytes ?? 0
+        let want = real.download_bytes ?? 0
+        // The sample stores a little of its content uncompressed, which an estimate cannot know.
+        assert got <= want && got > want * 9 / 10
+    }
+}
+
+test "a damaged .ipa is E_ZIP_CORRUPT and names the artifact" {
+    provide { TestHost } {
+        std.sys.write_text("Bad.ipa", "PK")?
+        let r = run("summary Bad.ipa")
+        let e = error_of(r)?
+        assert r.code == 2 && e.code == "E_ZIP_CORRUPT"
+        assert e.message == "Bad.ipa: not a ZIP archive, or cut short: it has no central directory"
+        assert r.err == "littmann: error[E_ZIP_CORRUPT]: ${e.message}"
+    }
+}
+
+test "a folder without an app is E_FILE_NOT_FOUND" {
+    provide { TestHost } {
+        std.sys.Fs.make_dir_all("Lib.xcarchive/Products/Applications")?
+        let e = error_of(run("summary Lib.xcarchive"))?
+        assert e.code == "E_FILE_NOT_FOUND"
+        assert e.message == "Lib.xcarchive: it contains no app at Products/Applications/*.app"
+        std.sys.Fs.make_dir_all("Bare.xcarchive")?
+        let bare = error_of(run("summary Bare.xcarchive"))?
+        assert bare.code == "E_FILE_NOT_FOUND"
+        assert bare.message.starts_with("cannot read Bare.xcarchive/Products/Applications: ")
+    }
+}
+
+test "a name that disagrees with what is on disk is E_INVALID_ARGS" {
+    provide { TestHost } {
+        std.sys.Fs.make_dir_all("Folder.ipa")?
+        std.sys.write_text("File.app", "x")?
+        assert error_of(run("summary Folder.ipa"))?.message == "'Folder.ipa' is a folder, and an .ipa is a file"
+        let e = error_of(run("summary File.app"))?
+        assert e.code == "E_INVALID_ARGS" && e.message == "'File.app' is a file, and an app artifact is a folder"
+    }
+}
+
+test "--quiet silences stderr and changes nothing on stdout" {
+    provide { TestHost } {
+        std.sys.Fs.write("Sample.ipa", harness.sample_ipa())?
+        let loud = run("summary Sample.ipa")
+        let quiet = run("summary Sample.ipa --quiet")
+        assert quiet.err == "" && quiet.out == loud.out
+    }
+}
+
+test "--top-n cuts the lists and --min-dup-bytes the duplicates" {
+    provide { TestHost } {
+        std.sys.Fs.write("Sample.ipa", harness.sample_ipa())?
+        let all = report_of("summary Sample.ipa")?
+        let one = report_of("summary Sample.ipa --top-n 1")?
+        assert one.findings.len() == 1 && one.breakdown_by_category.len() == 1
+        assert one.findings_total == all.findings_total && all.findings_total == 3
+        let none = report_of("summary Sample.ipa --min-dup-bytes 100000")?
+        assert none.findings_total == 2
+    }
+}
+
+/// An app that fills every list: 12 groups of 4 copies, under paths of about `width` bytes.
+priv fn crowded(width: u64) -> Vec<u8> {
+    let folder = ""
+    while folder.len() < width { folder.push("a-long-folder-name/") }
+    let files: Vec<(str, Vec<u8>)> = [("Info.plist", harness.bplist([("CFBundleExecutable", "A")])), ("A", harness.Macho {}.bytes())]
+    for g in 0..12 {
+        for copy in 0..4 { files.push(("${folder}copy$copy/file-$g.dat", harness.filler(18_000 + g, 50 + g))) }
+    }
+    harness.ipa("A.app", files, harness.ZipStyle {})
+}
+
+test "a default summary never exceeds 16 KB, however long the paths are" {
+    provide { TestHost } {
+        for width in [20u64, 200, 900, 3_000] {
+            std.sys.Fs.write("A.ipa", crowded(width))?
+            let r = run("summary A.ipa")
+            assert r.out.len() <= MAX_SUMMARY_BYTES
+            let doc = std.json.decode<ir.AnalysisReport>(r.out)?
+            // Whatever was left out, the totals still count it.
+            assert doc.findings_total == 12
+            for f in doc.findings { assert f.bundle_paths_total == 4 }
+            if width == 20 { assert doc.findings.len() == 10 && doc.findings[0].bundle_paths.len() == 3 }
+        }
+        // Asking for more rows asks for a longer document.
+        assert run("summary A.ipa --top-n 12").out.len() > MAX_SUMMARY_BYTES
+    }
+}
+
+test "Markdown shows the same facts" {
+    provide { TestHost } {
+        std.sys.Fs.write("Sample.ipa", harness.sample_ipa())?
+        let r = run("summary Sample.ipa --format markdown")
+        let doc = report_of("summary Sample.ipa")?
+        assert r.code == 0 && r.out.starts_with("# Sample.ipa\n")
+        assert r.out.contains("| App | com.acme.sample |") && r.out.contains("| Version | 4.12.0 (1842) |")
+        for row in doc.breakdown_by_category { assert r.out.contains("| ${ir.wire_name(row.category)} | ${engine.grouped(row.install_bytes)} |") }
+        for f in doc.findings { assert r.out.contains(f.id) && r.out.contains(f.summary) }
+        for w in doc.warnings { assert r.out.contains(w.code) }
+    }
+}
+
+test "file names cannot break out of the Markdown" {
+    provide { TestHost } {
+        let copy = harness.filler(60_000, 1)
+        let files = [("A", harness.Macho {}.bytes()), ("x`\n# Injected | heading", copy.clone()), ("y", copy)]
+        std.sys.Fs.write("A.ipa", harness.ipa("A.app", files, harness.ZipStyle {}))?
+        let r = run("summary A.ipa --format markdown")
+        assert r.code == 0 && !r.out.contains("\n# Injected")
+        assert r.out.contains("   - app: `x' # Injected / heading`\n")
+    }
+}
+
+test "numbers are grouped by thousands" {
+    assert engine.grouped(0) == "0" && engine.grouped(999) == "999" && engine.grouped(1_000) == "1,000"
+    assert engine.grouped(12_345_678) == "12,345,678"
+}

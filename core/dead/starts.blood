@@ -1,0 +1,182 @@
+/// How a program starts, and which classes iOS makes by their names when it does. No code says either. But nobody can link an app that has no beginning, and a window or an extension whose
+/// class is nowhere shows nothing. So a source is missing wherever one of these is, and all that only this one uses would look unused.
+namespace dead
+
+/// Whether the source at `path` with the outline `o` starts a program: `@main struct Shop: App`, a `main` of C, `main.swift`, or any other with code outside of all declarations.
+priv fn starts(path: str, o: parsers.outline.Outline) -> bool {
+    parsers.paths.base_name(path) == "main.swift" || o.is_script || o.parts.view_of().any({ x => x.attributes.view_of().any({ a => a is "main" | "UIApplicationMain" | "NSApplicationMain" }) || x.kind is .CFunction | .Prototype && x.name == "main" })
+}
+
+/// What Xcode calls the products that need a beginning of their own. An extension starts in a function of iOS, and an old app for a watch, or one with nothing but stickers, is a finished program.
+priv const PROGRAMS: [str; 3] = ["application", "application.on-demand-install-capable", "tool"]
+
+/// By target, the indexes of its sources, and with them those that git ignores.
+priv fn sources_by_target(p: Input) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in p.build.targets]
+    for m in p.build.compiled { out[m.target].push(m.file) }
+    let hidden: Map<str, u64> = Map.new()
+    for i in p.tree.files.len()..p.files.len() { hidden.insert(p.files[i].clone(), i) }
+    for w in p.build.unlisted { if hidden.lookup_str(w.path) is .Some(i) && w.target < out.len() { out[w.target].push(i) } }
+    out
+}
+
+/// Whether the file at `path` is one of which a compiler makes a part of a program.
+priv fn is_linked_code(path: str) -> bool { path.ends_with(".swift") || parsers.paths.has_ending(path, [".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".s", ".S"]) }
+
+/// The programs of `p` that nothing starts, by the indexes of their targets. The beginning can stand in anything that such a one is linked with.
+priv fn without_beginning(c: Code, p: Input, sources: [Vec<u64>], theirs: Theirs) -> Vec<u64> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out: Vec<u64> = []
+    for t in 0..p.build.targets.len() {
+        let x = p.build.targets[t]
+        if !PROGRAMS[..].any({ k => k == x.kind }) && !p.widgets.contains(t) || sources[t].view_of().any({ i => c.starting.contains(i) }) { continue }
+        // Of a project in another repository, only what the app needs is read, and that is a library and not the demo beside it.
+        if parsers.tree.is_outside(x.defined_in) { continue }
+        // Without any code, Xcode links nothing, and a script can put a program there. Of a package, that its folder is empty is said elsewhere.
+        if !sources[t].view_of().any({ i => is_linked_code(c.files[i]) }) && (x.is_filled || x.is_of_package() || !x.kind.starts_with("application")) || has_other_start(x) { continue }
+        out.push(t)
+    }
+    if out.is_empty() { return out }
+    // A pod can start an app, also one whose code lies here and that only its description says something of.
+    for i in c.starting.items_view() { if i < c.makers_of.len() && c.makers_of[i].is_empty() && c.roles[i] == .Closed && !is_for_tools("${std.path.parent(c.files[i]) ?? ""}/x.swift") { return [] } }
+    // And so can a library in machine code, wherever it lies, and a macro in a header: `LG_APP(ShopDelegate)`.
+    let places = theirs.files.clone()
+    for all in [p.tree.files.view_of(), p.libraries.view_of()] { for f in all { if f.ends_with(".a") || f.ends_with(".o") { places.push(f.clone()) } } }
+    let own = [f.clone() for f in c.files if is_header(f) || is_part(c, f)]
+    let is_begun = std.tasks.par_map_dynamic(places, 8) { path =>
+        let is_source: bool = code_language(path).is_some() || is_c(path)
+        if is_source && !"/$path".contains("/Pods/") || path.ends_with(".h") || path.ends_with(".swiftinterface") || path.ends_with(".apinotes") { return false }
+        let data = text_at(path)
+        // One that is too large to be read, as the engine of a game is.
+        if data.is_empty() && !is_source { return (ir.ProjectSource.size(path) ?? 1) > 0 }
+        if is_source { has_text(data, "main") && starts(path, parsers.outline.read(data, code_language(path) ?? .C)) } else { has_text(data, "\u{0}_main\u{0}") }
+    }
+    if is_begun.contains(true) || std.tasks.par_map_dynamic(own, 8, { path => says_main(text_at(path), .C) }).contains(true) { return [] }
+    let imported = imported_targets(p, c)
+    // What each source and each target says of itself, once for all that are built on it.
+    let told: Map<u64, bool> = Map.new()
+    let has_start: Map<u64, bool> = Map.new()
+    out.retain { t =>
+        let (seen, left): (Set<u64>, Vec<u64>) = (Set.new(), [t])
+        while (try left.pop()).ok() is .Some(x) {
+            if !seen.insert(x) { continue }
+            if !has_start.contains(x) {
+                let is_begun = for i in sources[x] {
+                    if !told.contains(i) { told.insert(i, c.starting.contains(i) || can_start(c, i)) }
+                    if told.get_cloned(i) ?? true { break true }
+                } else { false }
+                has_start.insert(x, is_begun)
+            }
+            if has_start.get_cloned(x) ?? true { return false }
+            let below = p.build.built_on(x)
+            below.append_cloned(imported[x])
+            for d in below { if p.build.targets[d].product is .Framework | .Library { left.push(d) } }
+        }
+        true
+    }
+    out
+}
+
+/// Whether the settings of `t` say that its product is no program, or that it starts somewhere other than in `main`.
+priv fn has_other_start(t: parsers.build.Target) -> bool {
+    if t.setting("MACH_O_TYPE", "mh_execute") != "mh_execute" { return true }
+    t.levels.view_of().any({ l => l.settings.view_of().any({ s => s.key == "OTHER_LDFLAGS" && (" ${s.value} ".contains(" -e ") || s.value.contains("-Wl,-e,")) }) })
+}
+
+/// Whether the file at `path` is a header of C.
+priv fn is_header(path: str) -> bool { parsers.paths.has_ending(path, [".h", ".hh", ".hpp", ".hxx", ".pch"]) }
+
+/// Whether the source with the index `i` can start a program in a way that its outline does not say: nobody can read it, a macro of somebody else writes the `main`, `SDL_main`, or an `#if` stands between
+/// `@main` and its type.
+priv fn can_start(c: Code, i: u64) -> bool needs { ir.ProjectSource } {
+    let path = c.files[i]
+    let data = text_at(path)
+    if data.is_empty() { return (ir.ProjectSource.size(path) ?? 1) > 0 }
+    if code_language(path).is_none() && !is_c(path) { return has_text(data, "main") }
+    let language = code_language(path) ?? .C
+    let src = data.view_of()
+    if says_main(src, language) || !parsers.outline.read(src, language).odd.is_empty() { return true }
+    language == .C && tokens_of(src, .C).any({ t => t.kind == .Word && { let w = src[t.from..t.to] ; w.ends_with(b"_main") || w.ends_with(b"Main") || w.ends_with(b"MAIN") || std.bytes.find(w, 0, w.len(), "MAIN_") < w.len() } })
+}
+
+/// Whether the code `src` says something that starts a program, wherever that stands: `int main(`, also in a macro, a `main` that a macro makes something else of, `@main`, and the name for a linker, `@_cdecl("main")`.
+priv fn says_main(src: [u8], language: parsers.lexer.Language) -> bool {
+    if !has_text(src, "main") && !has_text(src, "ApplicationMain") { return false }
+    let l = parsers.lexer.lexer(src, 0, language)
+    let (before, was_main, past): (u8, bool, u64) = (0, false, 0)
+    loop {
+        let t = l.next()
+        if was_main && t.mark == '(' && language == .C { return true }
+        if t.kind == .End { return false }
+        if t.mark == '#' && t.fresh && language == .C { past = parsers.outline.end_of_directive(src, t.from) }
+        was_main = is_word(src, t, ["main"])
+        if was_main && (before == '@' || t.from < past) || language == .Swift && is_word(src, t, ["UIApplicationMain", "NSApplicationMain"]) || t.kind == .Text && (src[t.from..t.to].eq(b"main") || src[t.from..t.to].eq(b"_main")) { return true }
+        before = t.mark
+    }
+}
+
+/// Makes a question of each program that nothing starts.
+priv fn ask_what_starts(mut c: Code, p: Input, theirs: Theirs) needs { ir.ProjectSource, std.tasks.Tasks } {
+    let sources = sources_by_target(p)
+    for t in without_beginning(c, p, sources, theirs) {
+        let name = p.build.targets[t].name
+        let has_code: bool = sources[t].view_of().any({ i => is_linked_code(c.files[i]) })
+        let text: str = if !has_code { "$name has no source at all, and nothing starts it" } else if p.widgets.contains(t) { "No source of $name has a @main, and a widget without one shows nothing" } else { "No source of $name has a @main or a function main, and nobody can link it without one" }
+        c.questions.push(Question { kind: .MissingSource, path: "@main of $name", is_name: true, is_said: true, targets: [t], modules: imported_by(c, p, [t]), text })
+    }
+}
+
+/// Keys that name the delegate of a window or of an app for a watch, which SwiftUI brings itself.
+priv const OF_SWIFTUI: [str; 2] = ["UISceneDelegateClassName", "WKExtensionDelegateClassName"]
+
+/// Adds to `homes`, by name, the file with the index `file` for each class that the outline `o` declares and that somebody asks for.
+priv fn note_homes(file: u64, o: parsers.outline.Outline, mut homes: Map<str, Vec<u64>>) {
+    for x in o.parts {
+        if !declares_type(x.kind) { continue }
+        let names: Vec<str> = [last_name(x.name)]
+        for a in x.also { names.append_move(words_in(a)) }
+        for name in names { if homes.contains(name) { homes.push_entry(name.clone(), file) } }
+    }
+    // Xcode can read the list as C does, so that a macro stands there for a class: `INFOPLIST_PREPROCESS = YES`.
+    for name in o.defines { if homes.contains(name) { homes.push_entry(name.clone(), file) } }
+}
+
+/// Makes a question of each class that a property list names and that nobody declares: neither the target nor what that is built on, and for a name without a module nobody at all. What the code says as well is asked for with
+/// all other names in there.
+priv fn ask_for_starters(mut c: Code, p: Input, system: Option<Names>, theirs: Theirs) needs { ir.ProjectSource } {
+    if p.starters.is_empty() { return }
+    let homes: Map<str, Vec<u64>> = Map.new()
+    for s in p.starters { let _ = homes.ensure(s.name.clone(), []) }
+    for s in c.sources { note_homes(s.file, s.outline, mut homes) }
+    for (file, o) in c.closed { note_homes(file, o, mut homes) }
+    let (sources, imported) = (sources_by_target(p), imported_targets(p, c))
+    let is_open: bool = system.is_none() || c.foreign.view_of().any({ x => x }) || c.questions.view_of().any({ q => q.kind == .MissingLibrary }) || theirs.files.view_of().any({ f => is_machine_code(f) })
+    let missed: Map<str, (Vec<u64>, str)> = Map.new()
+    let below: Map<u64, Vec<bool>> = Map.new()
+    for s in p.starters {
+        let all = homes.get_cloned(s.name) ?? []
+        if s.own && !below.contains(s.target) { below.insert(s.target, built_from(p, imported, [s.target])) }
+        let mine = below.get_cloned(s.target) ?? []
+        let is_here: bool = if s.own { all.view_of().any({ f => f >= c.makers_of.len() || c.makers_of[f].is_empty() || c.makers_of[f].view_of().any({ t => mine[t] }) }) } else { !all.is_empty() || is_open || c.their_types.contains(s.name) || c.their_names.contains(s.name) || system is .Some(has) && (has.types.contains(s.name) || has.words.contains(s.name)) }
+        let is_said: bool = c.words.find(s.name) is .Some(w) && c.first_said[w].view_of().any({ x => sources[s.target].contains(x.1) })
+        if is_here || is_said || c.made_names.contains(s.name) || OF_SWIFTUI[..].any({ k => k == s.key }) && brings_delegate(c, sources[s.target]) { continue }
+        let known = missed.get_cloned(s.name) ?? ([], "${if s.path.is_empty() { "A setting of ${p.build.targets[s.target].name}" } else { "${s.path}:${s.line}" }} names it as ${s.key}, and nothing here declares it")
+        if !known.0.contains(s.target) { known.0.push(s.target) }
+        missed.insert(s.name.clone(), known)
+    }
+    for (name, (targets, text)) in missed.entries() { c.questions.push(Question { kind: .MissingSource, path: name.clone(), is_said: true, targets: targets.clone(), modules: imported_by(c, p, targets), text: text.clone() }) }
+}
+
+/// Whether nobody needs the delegate that a property list names for an app with `sources`: one that starts with an `App` of SwiftUI has another one, and code can say which one it is.
+priv fn brings_delegate(c: Code, sources: [u64]) -> bool needs { ir.ProjectSource } {
+    sources.any { i =>
+        let is_app: bool = c.starting.contains(i) && outline_of(c, i).parts.view_of().any({ x => x.attributes.contains("main") && x.supers.view_of().any({ s => last_name(s) == "App" }) })
+        is_app || is_linked_code(c.files[i]) && has_text(text_at(c.files[i]), "elegateClass")
+    }
+}
+
+/// What the file with the index `i` declares, or nothing for one that nobody here has read.
+priv fn outline_of(c: Code, i: u64) -> parsers.outline.Outline {
+    if c.source_of[i] != NOWHERE_ELSE { return c.sources[c.source_of[i]].outline.clone() }
+    for (file, o) in c.closed { if file == i { return o.clone() } }
+    parsers.outline.Outline {}
+}

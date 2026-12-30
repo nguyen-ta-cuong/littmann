@@ -1,0 +1,486 @@
+/// What a header of the project declares, something in use needs, and nobody has the code of: a class of Objective-C, a function or a constant of C. A compiler asks for no more than the
+/// header, and only the linker for the rest. Whoever has the header alone has lost the source beside it.
+namespace dead
+
+/// Words above something in C without which an app is linked all the same.
+priv const NOT_NEEDED: [str; 5] = ["weak", "weak_import", "weakref", "unavailable", "alias"]
+
+/// Whether `name` is one that only C has for something outside of all types: `LGCount`, `kLGServer`, `lg_count`. A `reset` can be anything in the code around it, and old headers announce functions that nobody has ever
+/// written. What Xcode writes itself is there: `LGKitVersionNumber`.
+priv fn is_name_of_c(name: str) -> bool {
+    if name.len() < 3 || name.starts_with("_") || name.ends_with("VersionNumber") || name.ends_with("VersionString") { return false }
+    std.text.is_ascii_upper(name.byte(0)) || name.contains("_") || name.byte(0) == 'k' && std.text.is_ascii_upper(name.byte(1))
+}
+
+/// A function or a constant that a header announces for a source.
+priv struct Promise {
+    name: str,
+    /// Which part of the header says so.
+    part: u64,
+    /// For a constant, the word that makes it one of a source: `extern`, or a macro that is called like that, `LG_EXTERN`.
+    word: str = "",
+}
+
+/// Whether `word` is a macro that is called like the word `extern`: `LG_EXTERN`, `FOUNDATION_EXPORT`.
+priv fn is_extern_macro(word: [u8]) -> bool { is_loud_name(word) && (word.ends_with(b"EXTERN") || word.ends_with(b"EXPORT")) }
+
+/// Those of these macros that the source `src` of C defines without that word, and `extern` itself when it is one: `#define LG_EXTERN`. In the one source that does so, the header that announces something declares it.
+priv fn blank_externs(src: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if !has_text(src, "EXTERN") && !has_text(src, "EXPORT") && !has_text(src, "define extern") { return out }
+    let at = std.bytes.find(src, 0, src.len(), "define")
+    while at < src.len() {
+        let end = std.num.min(parsers.outline.end_of_directive(src, at), src.len())
+        let l = parsers.lexer.lexer(src[..end], at + "define".len(), .C)
+        let name = l.next()
+        let word = src[name.from..name.to]
+        if name.kind == .Word && (word.eq(b"extern") || is_extern_macro(word)) && src[parsers.outline.line_start(src, at)..at].all({ b => b is '#' | ' ' | '\t' }) {
+            let says: bool = false
+            loop {
+                let t = l.next()
+                if t.kind == .End { break }
+                says = says || is_word(src, t, ["extern"])
+            }
+            if !says { out.push(std.text.from_utf8_lossy(word)) }
+        }
+        at = std.bytes.find(src, std.num.max(end, at + 1), src.len(), "define")
+    }
+    out
+}
+
+/// The functions and the constants that the header `src` with the outline `o` announces for a source: `int LGCount(int a);`, `extern NSString *const LGServer;`. One with another name for the linker, `asm("_count")`, is none of
+/// these.
+priv fn promised_in(src: [u8], o: parsers.outline.Outline) -> Vec<Promise> {
+    let out: Vec<Promise> = []
+    for k in 0..o.parts.len() {
+        let x = o.parts[k]
+        if x.outer != parsers.outline.TOP || x.traits.hidden || x.to > src.len() || x.attributes.view_of().any({ a => NOT_NEEDED[..].any({ w => w == a }) || a.starts_with("WEAK_") }) || std.bytes.find(src, x.from, x.to, "asm") < x.to { continue }
+        if x.kind == .Prototype && is_name_of_c(x.name) { out.push(Promise { name: x.name.clone(), part: k }) }
+        if x.kind != .Other || x.declares.is_empty() || src.find_byte(x.from, x.to, '=') < x.to || src.find_byte(x.from, x.to, '{') < x.to { continue }
+        let l = parsers.lexer.lexer(src[..x.to], x.from, .C)
+        let first = l.next()
+        // `LG_API extern int LGCount;`
+        let word = if is_word(src, l.next(), ["extern"]) { "extern" } else { std.text.from_utf8_lossy(src[first.from..first.to]) }
+        if word == "extern" || is_extern_macro(std.bytes.of_str(word)) { for name in x.declares { if is_name_of_c(name) { out.push(Promise { name: name.clone(), part: k, word: word.clone() }) } } }
+    }
+    out
+}
+
+/// The functions and constants that headers of the project announce and that no source of C here has, each once. `read` is what each of the `files` declares.
+priv fn without_body(files: [str], roles: [Role], read: [Option<Read>]) -> Vec<str> {
+    if !read.any({ r => r is .Some(o) && o.announced.len() > 0 }) { return [] }
+    // What stands for `extern` everywhere but in one source: `#ifdef LG_MAIN`, `#define LG_EXTERN`.
+    let blank: Set<str> = Set.new()
+    for r in read { if r is .Some(o) { for word in o.blank { let _ = blank.insert(word.clone()) } } }
+    let made: Set<u64> = Set.new()
+    for i in 0..files.len() {
+        let .Some(o) = read[i] else { continue }
+        if files[i].ends_with(".swift") { continue }
+        // A header can have the code as well, below what announces it: `#ifdef LG_IMAGE_IMPLEMENTATION`.
+        let only_said: Set<u64> = Set.new()
+        for x in o.announced { if !blank.contains(x.word) { let _ = only_said.insert(x.part) } }
+        for k in 0..o.outline.parts.len() {
+            let x = o.outline.parts[k]
+            if !(x.kind is .CFunction | .Prototype | .Variable | .Other) || only_said.contains(k) { continue }
+            let _ = made.insert(mark_of(x.name))
+            for names in [x.declares.view_of(), x.alone.view_of()] { for name in names { let _ = made.insert(mark_of(name)) } }
+        }
+        for name in o.outline.defines { let _ = made.insert(mark_of(name)) }
+    }
+    let (out, seen): (Vec<str>, Set<str>) = ([], Set.new())
+    for i in 0..files.len() { if roles[i] == .Open && read[i] is .Some(o) { for x in o.announced { if !made.contains(mark_of(x.name)) && seen.insert(x.name.clone()) { out.push(x.name.clone()) } } } }
+    out
+}
+
+/// Whether the code of something can be where nobody here can look: in a library in machine code, in one that is missing, in a source that is, in what only a build has, or in a library that settings link which are not here.
+priv fn has_hidden_code(c: Code, p: Input, theirs: Theirs) -> bool needs { ir.ProjectSource } {
+    if c.mute_at.len() > 0 || p.unread || !p.blind.is_empty() || p.unfetched.len() > 0 || p.no_projects.len() > 0 || imports_strange(c, theirs) { return true }
+    if c.questions.view_of().any({ q => q.kind == .MissingLibrary || q.kind == .MissingSource && !q.is_said && !q.path.ends_with(".swift") }) { return true }
+    for all in [p.tree.files.view_of(), p.tree.products.view_of(), theirs.files.view_of(), p.libraries.view_of()] { if all.any({ f => is_machine_code(f) }) { return true } }
+    for all in [p.build.gone.view_of(), p.build.unlisted.view_of(), p.build.away.view_of()] { if all.any({ w => is_machine_code(w.path) }) { return true } }
+    // What nobody here can read can be the code of any of them.
+    if c.sources.view_of().any({ s => s.language == .C && !is_header(c.files[s.file]) && !s.outline.odd.is_empty() }) || c.closed.view_of().any({ x => !c.files[x.0].ends_with(".swift") && !x.1.odd.is_empty() }) { return true }
+    links_unseen(p) || c.files.view_of().any({ f => f.ends_with(".modulemap") && links_library(text_at(f), p.sdks) })
+}
+
+/// Whether some source imports a module whose code is nowhere here. That of a module map in the project is in the sources around it.
+priv fn imports_strange(c: Code, theirs: Theirs) -> bool needs { ir.ProjectSource } {
+    if !c.foreign.view_of().any({ x => x }) { return false }
+    let mapped: Set<str> = Set.new()
+    for f in c.files { if f.ends_with(".modulemap") { for m in modules_told(f, std.text.from_utf8_lossy(text_at(f))) { let _ = mapped.insert(first_module(m)) } } }
+    let known = Names { modules: c.system_modules.clone() }
+    for i in 0..c.files.len() { if c.foreign[i] { for x in c.imports[i] { if module_of(x) is .Some(m) && is_strange_module(c, known, theirs, m) && !mapped.contains(first_module(m)) { return true } } } }
+    false
+}
+
+/// Whether some flag for the linker of `p` takes something in that only a build has, `$$(DERIVED_FILE_DIR)/core.o`, or lets code lack something: `-U _LGCount`.
+priv fn links_unseen(p: Input) -> bool {
+    let said = [x.1.clone() for x in p.build.said if x.0 == "OTHER_LDFLAGS"]
+    for t in p.build.targets {
+        said.push(t.flags.clone())
+        for l in t.levels { for s in l.settings { if s.key == "OTHER_LDFLAGS" { said.push(s.value.clone()) } } }
+    }
+    said.view_of().any { flags =>
+        std.text.split_whitespace(flags.replace("\"", " ").replace(",", " ")).view_of().any({ w => w.ends_with(".o") || w is "-U" | "-filelist" | "-bundle_loader" | "dynamic_lookup" || w.starts_with("@") && !["@executable_path", "@loader_path", "@rpath"][..].any({ x => w.starts_with(x) }) })
+    }
+}
+
+/// Whether the module map `src` links whoever imports it with a library that the SDKs at `sdks` do not have: `link "core"`.
+priv fn links_library(src: [u8], sdks: [str]) -> bool needs { ir.ProjectSource } {
+    let all = tokens_of(src, .C)
+    for i in 0..all.len() {
+        if !is_word(src, all[i], ["link"]) || i + 1 == all.len() { continue }
+        let is_framework: bool = is_word(src, all[i + 1], ["framework"])
+        let at = if is_framework { i + 2 } else { i + 1 }
+        if at >= all.len() || all[at].kind != .Text { continue }
+        let name = std.text.from_utf8_lossy(src[all[at].from..all[at].to])
+        let path = if is_framework { "System/Library/Frameworks/$name.framework/$name.tbd" } else { "usr/lib/lib$name.tbd" }
+        if !sdks.any({ s => (try ir.ProjectSource.size(parsers.tree.join(s, path))).is_ok() }) { return true }
+    }
+    false
+}
+
+/// How a linker gets the code of a target.
+@derive(Eq, Copy)
+priv enum Linking {
+    /// Not here: it is a library, and whoever has it can also have what it lacks.
+    Elsewhere,
+    /// Something that is linked here takes out of it what it asks for.
+    Asked,
+    /// All of it: an app, an extension, or a library that comes as a file of its own.
+    Whole,
+}
+
+/// The same for each file, by all of its targets but tests.
+priv fn linking_of_files(c: Code, p: Input) -> Vec<Linking> {
+    let imported = imported_targets(p, c)
+    let of: Vec<Linking> = [if is_linked_itself(t) { .Whole } else { .Elsewhere } for t in p.build.targets]
+    let left = [t for t in 0..of.len() if of[t] == .Whole]
+    while (try left.pop()).ok() is .Some(t) {
+        let below = p.build.built_on(t)
+        below.append_cloned(imported[t])
+        for d in below { if of[d] == .Elsewhere && p.build.targets[d].product is .Framework | .Library | .Other {
+            of[d] = .Asked
+            left.push(d)
+        } }
+    }
+    [if all.view_of().any({ t => of[t] == .Whole }) { .Whole } else if all.view_of().any({ t => of[t] == .Asked }) { .Asked } else { .Elsewhere } for all in c.makers_of]
+}
+
+/// Whether the product of `t` is linked by itself, so that it has all that its code needs.
+priv fn is_linked_itself(t: parsers.build.Target) -> bool {
+    if t.product == .Test || t.setting("MACH_O_TYPE", "") is "staticlib" | "mh_object" { return false }
+    t.product is .App | .Extension || t.kind is "framework" | "library.dynamic" | "tool" | "xpc-service"
+}
+
+/// Whether `x` is the first line of a class of its own in a header of Objective-C: `@interface UIView () <LGPart>` only adds something to one.
+priv fn declares_class(x: parsers.outline.Part) -> bool { x.kind == .Interface && !x.traits.extends && x.supers.len() > 0 }
+
+/// The classes of Objective-C whose header is here and whose code is not. A class of Swift has such a header as well, which Xcode writes, and Swift can have the code for one: `@objc @implementation extension LGTrip`.
+priv fn classes_without_code(c: Code) -> Set<str> needs { ir.ProjectSource } {
+    let told: Map<str, bool> = Map.new()
+    for s in c.sources {
+        if s.language == .Swift { continue }
+        let is_open: bool = c.files[s.file].ends_with(".h") && c.roles[s.file] == .Open
+        // What a header has for an older SDK, or for a system that nobody here builds for, is no class of the project.
+        let left_out: Vec<(u64, u64)> = if is_open && s.outline.parts.view_of().any({ x => x.traits.conditional && declares_class(x) }) { left_out_in(c, s.file) } else { [] }
+        for x in s.outline.parts { if x.kind == .Implementation { told.insert(x.name.clone(), false) } else if is_open && declares_class(x) && told.lookup_str(x.name).is_none() && !is_within(left_out, x.from) { told.insert(x.name.clone(), true) } }
+    }
+    for (_, o) in c.closed { for x in o.parts { if x.kind == .Implementation { told.insert(x.name.clone(), false) } } }
+    for n in 0..c.nodes.len() { if c.nodes[n].sort == .Type && c.nodes[n].spots.view_of().any({ s => c.sources[s.source].language == .Swift && { let x = c.sources[s.source].outline.parts[s.part] ; x.kind != .Extension || x.attributes.view_of().any({ a => a is "implementation" | "_objcImplementation" }) } }) { told.insert(c.nodes[n].short.clone(), false) } }
+    let out: Set<str> = Set.new()
+    for (name, is_open) in told.entries() { if is_open { let _ = out.insert(name.clone()) } }
+    out
+}
+
+/// Whether the linker gets what stands at `at` in the file with the index `file`, by the nodes that are `alive`. It takes out a function that nobody calls, with all that this needs, but no method of Objective-C, nor one that
+/// Swift makes for it, `@objc`: somebody can ask for these by their names. Out of a library it takes a class only when somebody needs it.
+priv fn is_linked_there(c: Code, alive: [bool], file: u64, at: u64, how: Linking) -> bool {
+    let s = c.source_of[file]
+    if s == NOWHERE_ELSE { return how == .Whole }
+    let parts = c.sources[s].outline.parts
+    let i = parts.view_of().partition_point { x => x.from <= at }
+    let k = if i == 0 { parsers.outline.TOP } else { i - 1 }
+    while k != parsers.outline.TOP {
+        let kind = parts[k].kind
+        if parts[k].to > at {
+            if how == .Whole && (kind is .Method | .Implementation | .Category || parts[k].attributes.contains("objc")) { return true }
+            if kind == .Category { return false }
+            if kind != .Method && c.sources[s].nodes[k] != NOWHERE_ELSE { return alive[c.sources[s].nodes[k]] }
+        }
+        k = parts[k].outer
+    }
+    how == .Whole
+}
+
+/// The tokens of the source `src` of Swift from `from` to `to`, with those of the code in its texts, down to `levels` texts in a text: `"\(LGCount(3)) trips"`.
+priv fn tokens_through(src: [u8], from: u64, to: u64, levels: u64) -> Vec<parsers.lexer.Token> {
+    let out: Vec<parsers.lexer.Token> = []
+    let l = parsers.lexer.lexer(src[..to], from, .Swift)
+    loop {
+        let t = l.next()
+        if t.kind == .End { return out }
+        if t.kind == .Text && t.computed && levels > 0 { for p in parsers.lexer.pieces(src, t) { if p.computed { out.append_move(tokens_through(src, p.from, p.to, levels - 1)) } } } else { out.push(t) }
+    }
+}
+
+/// Where the source `src` of Swift needs the code of one of the classes `names`. It makes an object of it, asks it for something, or asks whether something is one. Whoever only takes such an object, keeps
+/// one or hands it on needs none, and neither does a key path, a selector, a type that stands in the class, `LGTrip.Kind`, or who says what something is: `unsafeBitCast(found, to: LGTrip.self)`.
+priv fn needs_in_swift(src: [u8], names: Set<str>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let all = tokens_through(src, 0, src.len(), DEEP_TEXTS)
+    // Up to where a `#selector(...)` or a `#keyPath(...)` goes.
+    let past: u64 = 0
+    for i in 0..all.len() {
+        let t = all[i]
+        if t.mark == '#' && i >= past && i + 2 < all.len() && is_word(src, all[i + 1], ["selector", "keyPath"]) && all[i + 2].mark == '(' {
+            let (deep, k): (u64, u64) = (1, i + 3)
+            while k < all.len() && deep > 0 { if all[k].mark == '(' { deep += 1 } else if all[k].mark == ')' { deep -= 1 } ; k += 1 }
+            past = k
+        }
+        if i < past || t.kind != .Word || !names.contains_bytes(src[t.from..t.to]) { continue }
+        let (before, next): (u8, u8) = (if i > 0 { all[i - 1].mark } else { 0 }, if i + 1 < all.len() && all[i + 1].from == t.to { all[i + 1].mark } else { 0 })
+        if before is '.' | '\\' || i > 0 && is_word(src, all[i - 1], ["func", "class", "struct", "enum", "protocol", "extension", "typealias", "case", "import"]) { continue }
+        let is_asked: bool = next == '.' && i + 2 < all.len() && all[i + 2].kind == .Word && std.text.is_ascii_lower(src[all[i + 2].from]) && !(before == ':' && i > 1 && is_word(src, all[i - 2], ["to"]) && is_word(src, all[i + 2], ["self"]))
+        let is_tested: bool = i > 0 && is_word(src, all[i - 1], ["is"]) || i > 1 && before is '?' | '!' && is_word(src, all[i - 2], ["as"])
+        if next == '(' || is_asked || is_tested { out.push((std.text.from_utf8_lossy(src[t.from..t.to]), t.from)) }
+    }
+    out
+}
+
+/// The same for one of Objective-C: it sends the class a message, `[LGTrip shared]`, or asks it for a property.
+priv fn needs_in_objc(src: [u8], names: Set<str>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let all = tokens_of(src, .C)
+    let past: u64 = 0
+    for i in 0..all.len() {
+        let t = all[i]
+        if t.mark == '#' && t.fresh { past = parsers.outline.end_of_directive(src, t.from) }
+        if t.from < past || t.kind != .Word || i == 0 || i + 2 >= all.len() || !names.contains_bytes(src[t.from..t.to]) { continue }
+        let is_asked: bool = all[i + 1].mark == '.' && all[i + 1].from == t.to && all[i + 2].kind == .Word && std.text.is_ascii_lower(src[all[i + 2].from])
+        if all[i - 1].mark == '[' && all[i + 1].kind == .Word || is_asked && !(all[i - 1].mark is '.' | '>') { out.push((std.text.from_utf8_lossy(src[t.from..t.to]), t.from)) }
+    }
+    out
+}
+
+/// The classes among `names` that the source with the index `file` cannot be linked without because of what it declares: the superclass of one of its own, by `above` for one of Objective-C, and one to which it adds something
+/// that Objective-C can ask for.
+priv fn needs_by_kind(c: Code, file: u64, names: Set<str>, above: Map<str, str>) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    let o = outline_of(c, file)
+    for x in o.parts {
+        if x.kind == .Implementation && above.lookup_str(x.name) is .Some(s) && names.contains(s) { out.push((s, x.from)) }
+        if x.kind == .Category && x.traits.defined && names.contains(x.name) { out.push((x.name.clone(), x.from)) }
+        if x.kind == .Class && x.supers.len() > 0 && names.contains(last_name(x.supers[0])) { out.push((last_name(x.supers[0]), x.from)) }
+        // `extension LGTrip { @objc func show() {} }`
+        if x.outer != parsers.outline.TOP && o.parts[x.outer].kind == .Extension && names.contains(o.parts[x.outer].name) && (x.attributes.contains("objc") || o.parts[x.outer].attributes.contains("objc")) { out.push((o.parts[x.outer].name.clone(), x.from)) }
+    }
+    out
+}
+
+/// Those of `found` in the file with the index `file` that some build has and that a linker gets, with the file: see [[is_linked_there]].
+priv fn those_linked(c: Code, alive: [bool], file: u64, how: Linking, found: [(str, u64)]) -> Vec<(str, u64, u64)> needs { ir.ProjectSource } {
+    let gone = left_out_in(c, file)
+    [(name.clone(), file, at) for (name, at) in found if !is_within(gone, at) && is_linked_there(c, alive, file, at, how)]
+}
+
+/// What something in use needs the code of, and nobody has that: each with the file that needs it, and where. `alive` says which nodes are in use.
+priv fn unlinked(c: Code, p: Input, theirs: Theirs, alive: [bool]) -> Vec<(str, u64, u64)> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let classes = classes_without_code(c)
+    if classes.len() == 0 && c.bodiless.is_empty() || p.sdks.is_empty() || has_hidden_code(c, p, theirs) { return [] }
+    let how = linking_of_files(c, p)
+    let out: Vec<(str, u64, u64)> = []
+    let above: Map<str, str> = Map.new()
+    if classes.len() > 0 { for s in c.sources { for x in s.outline.parts { if x.kind == .Interface && x.supers.len() > 0 { above.insert(x.name.clone(), last_name(x.supers[0])) } } } }
+    for i in 0..c.files.len() {
+        if classes.len() == 0 || i >= c.heads.len() || how[i] == .Elsewhere || !(c.roles[i] is .Open | .Closed) || is_header(c.files[i]) { continue }
+        let is_swift: bool = c.files[i].ends_with(".swift")
+        let found = needs_by_kind(c, i, classes, above)
+        // Which sources say one of them at all, is known already.
+        let said: [(str, u64)] = if is_swift { c.heads[i].taken.view_of() } else { c.in_c[i].called.view_of() }
+        if said.any({ x => classes.contains(x.0) }) {
+            let src = text_at(c.files[i])
+            found.append_move(if is_swift { needs_in_swift(src, classes) } else { needs_in_objc(src, classes) })
+        }
+        if found.is_empty() { continue }
+        out.append_move(those_linked(c, alive, i, how[i], found))
+    }
+    out.append_move(needs_of_functions(c, alive, how))
+    if out.is_empty() { return out }
+    let names: Set<str> = Set.new()
+    for x in out { let _ = names.insert(x.0.clone()) }
+    let known = made_anywhere(c, p, theirs, names)
+    out.retain { x => !known.contains(x.0) }
+    first_of_each(c, out)
+}
+
+/// The same for the functions and constants that nobody has: see [[without_body]].
+priv fn needs_of_functions(c: Code, alive: [bool], how: [Linking]) -> Vec<(str, u64, u64)> needs { ir.ProjectSource } {
+    let out: Vec<(str, u64, u64)> = []
+    if c.bodiless.is_empty() { return out }
+    let wanted: Map<u64, str> = Map.new()
+    for name in c.bodiless { if c.words.find(name) is .Some(w) { wanted.insert(w, name.clone()) } }
+    // By file, the names that something in use says there.
+    let said: Map<u64, Set<str>> = Map.new()
+    for n in 0..c.nodes.len() { for (w, place) in c.says[n] {
+        if place & (IN_SWIFT | IN_OBJC) == 0 || place & (IN_QUOTES | AT_FRONT) != 0 { continue }
+        let name = wanted.get_cloned(w) ?? continue
+        for f in files_of_node(c, n) { let k = said.ensure(f, Set.new()) ; said.with_value_mut(k) { mut all => let _ = all.insert(name.clone()) } }
+    } }
+    for (w, name) in wanted.entries() { for (n, file, _) in c.first_said[w] { if n == NOWHERE_ELSE { let k = said.ensure(file, Set.new()) ; said.with_value_mut(k) { mut all => let _ = all.insert(name.clone()) } } } }
+    for (i, names) in said.entries() {
+        if code_language(c.files[i]).is_none() || is_header(c.files[i]) || i >= c.uses.len() || how[i] == .Elsewhere || !(c.roles[i] is .Open | .Closed) { continue }
+        let src = text_at(c.files[i])
+        let found = if c.files[i].ends_with(".swift") { meant_in_swift(c, i, src, names) } else { meant_in_objc(c, i, src, names) }
+        if found.len() > 0 { out.append_move(those_linked(c, alive, i, how[i], found)) }
+    }
+    out
+}
+
+/// Where the source `src` of Swift with the index `i` says one of `names` and can only mean something from elsewhere: a value in a function, an argument or a closure can be called the same.
+priv fn meant_in_swift(c: Code, i: u64, src: [u8], names: Set<str>) -> Vec<(str, u64)> {
+    let u = c.uses[i]
+    // One with a capital was taken for a type, and any other one for a function or a value.
+    let (given, plain): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    for name in c.heads[i].given { let _ = given.insert(mark_of(name)) }
+    for mark in u.plain { let _ = plain.insert(mark) }
+    let meant: Set<str> = Set.new()
+    for (name, _) in c.heads[i].taken { if std.text.is_ascii_upper(name.byte(0)) && names.contains(name) && !given.contains(mark_of(name)) { let _ = meant.insert(name.clone()) } }
+    for all in [u.called.view_of(), u.valued.view_of()] { for (name, _) in all { if !std.text.is_ascii_upper(name.byte(0)) && names.contains(name) && !plain.contains(mark_of(name)) { let _ = meant.insert(name.clone()) } } }
+    if meant.len() == 0 { return [] }
+    let all = tokens_through(src, 0, src.len(), DEEP_TEXTS)
+    [(std.text.from_utf8_lossy(src[all[k].from..all[k].to]), all[k].from) for k in 1..all.len() if all[k].kind == .Word && meant.contains_bytes(src[all[k].from..all[k].to]) && !(all[k - 1].mark is '.' | '\\')]
+}
+
+/// The same for one of Objective-C, where whatever stands behind a type or a `*` can be declared there, and so can what gets a value.
+priv fn meant_in_objc(c: Code, i: u64, src: [u8], names: Set<str>) -> Vec<(str, u64)> {
+    let (out, own): (Vec<(str, u64)>, Set<str>) = ([], Set.new())
+    for name in names.items_view() { if std.text.is_ascii_upper(name.byte(0)) && c.in_c[i].loose.contains(mark_of(name)) { let _ = own.insert(name.clone()) } }
+    let all = tokens_of(src, .C)
+    let past: u64 = 0
+    for k in 0..all.len() {
+        let t = all[k]
+        if t.mark == '#' && t.fresh { past = parsers.outline.end_of_directive(src, t.from) }
+        if t.from < past || t.kind != .Word || k == 0 || !names.contains_bytes(src[t.from..t.to]) { continue }
+        let name = std.text.from_utf8_lossy(src[t.from..t.to])
+        let (before, next) = (all[k - 1], if k + 1 < all.len() { all[k + 1] } else { t })
+        // `shop.lg_count` and `shop->lg_count`
+        if before.mark == '.' || before.mark == '>' && k > 1 && all[k - 2].mark == '-' { continue }
+        let is_set: bool = next.mark == '=' && !(next.to < src.len() && src[next.to] == '=')
+        if before.kind == .Word && !is_word(src, before, ["return", "else", "do", "case", "in"]) || before.mark is '*' | '^' | ')' | '>' | '&' || is_set || before.mark == ',' && next.mark == ';' { let _ = own.insert(name) } else { out.push((name, t.from)) }
+    }
+    out.retain { x => !own.contains(x.0) }
+    out
+}
+
+/// Sources that nobody here can read, and that can have the code of something under its name.
+priv const OTHER_CODE: [str; 14] = [".s", ".S", ".asm", ".y", ".l", ".ym", ".lm", ".mig", ".defs", ".metal", ".inc", ".def", ".inl", ".tpp"]
+
+/// Those of `names` of which something says that they are made somewhere all the same: a macro that is given the name, or pastes it together, Swift, `@_cdecl("LGCount")`, a source in another language, or a library of iOS. A private
+/// class or function of iOS has a header in the project and its code on the phone.
+priv fn made_anywhere(c: Code, p: Input, theirs: Theirs, names: Set<str>) -> Set<str> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out: Set<str> = Set.new()
+    for name in names.items_view() { if c.words.find(name) is .Some(w) && c.put_by_macros.contains(w) || c.pasted.view_of().any({ x => parsers.refs.can_be(x.0, name) }) { let _ = out.insert(name.clone()) } }
+    for s in c.sources { if s.language == .Swift { note_made_in_swift(s.outline, names, mut out) } }
+    for (f, o) in c.closed { if c.files[f].ends_with(".swift") { note_made_in_swift(o, names, mut out) } }
+    let places: Vec<(str, bool)> = [(c.files[i].clone(), true) for i in 0..c.files.len() if code_language(c.files[i]).is_some() || is_c(c.files[i]) || is_part(c, c.files[i]) || parsers.paths.has_ending(c.files[i], OTHER_CODE) || i < c.makers_of.len() && c.makers_of[i].len() > 0]
+    for f in theirs.files { places.push((f.clone(), false)) }
+    let found = std.tasks.par_map_dynamic(places, 8) { x => { let mine: Set<str> = Set.new() ; note_made_there(x.0, x.1, names, mut mine) ; mine.items_view().to_vec() } }
+    for all in found { for name in all { let _ = out.insert(name.clone()) } }
+    // All that the project is built with, also for a system that only some of its targets are for.
+    let sdks = p.sdks.clone()
+    for (_, sdk) in p.late_sdks { if !sdks.contains(sdk) { sdks.push(sdk.clone()) } }
+    for name in linked_there(sdks, names).items_view() { let _ = out.insert(name.clone()) }
+    out
+}
+
+/// Adds those of `names` that a source of Swift with the outline `o` declares, in either language.
+priv fn note_made_in_swift(o: parsers.outline.Outline, names: Set<str>, mut into: Set<str>) {
+    for x in o.parts {
+        if x.kind == .Extension { continue }
+        let all: Vec<str> = [x.name.clone()]
+        all.append_cloned(x.also)
+        all.append_cloned(x.declares)
+        for name in all { if names.contains(name) { let _ = into.insert(name.clone()) } }
+    }
+}
+
+/// Of as many names, most files say none, and a search for each of them takes less than reading a file word by word.
+priv const FEW_NAMES: u64 = 8
+
+/// Adds those of `names` that the file at `path` can make. In a source of C of the project, that is one outside of all brackets, or in a line for the preprocessor. A header only announces them, and whatever a source of others says
+/// can be its own.
+priv fn note_made_there(path: str, is_own: bool, names: Set<str>, mut into: Set<str>) needs { ir.ProjectSource } {
+    let data = text_at(path)
+    let src = data.view_of()
+    if names.len() <= FEW_NAMES && !names.items_view().any({ n => has_text(src, n) }) { return }
+    if path.ends_with(".swift") && is_own {
+        let all = tokens_of(src, .Swift)
+        // `@_cdecl("LGCount")`, and `@c(LGCount)`
+        for i in 0..all.len() { if all[i].kind == .Text && !all[i].computed || i > 2 && all[i - 1].mark == '(' && is_word(src, all[i - 2], ["c", "cdecl"]) && all[i - 3].mark == '@' { if names.contains_bytes(src[all[i].from..all[i].to]) { let _ = into.insert(std.text.from_utf8_lossy(src[all[i].from..all[i].to])) } } }
+        return
+    }
+    if code_language(path).is_none() && !is_c(path) || !is_own && !is_header(path) { return note_linked_names(src, names, true, mut into) }
+    let l = parsers.lexer.lexer(src, 0, .C)
+    let (deep, past): (u64, u64) = (0, 0)
+    // Which of the brackets only say how what is in them is linked: `extern "C" {`, and `namespace shop {`.
+    let plain: Vec<bool> = []
+    let none = parsers.lexer.Token { kind: .End, from: 0, to: 0 }
+    let (before, earlier) = (none, none)
+    // Between `@class` and the end of its list, and between `@interface` and its `@end`, where no code can be: `LG_SHARED(LGTrip)` only announces a method there.
+    let (on_list, in_class): (bool, bool) = (false, false)
+    let t = l.next()
+    while t.kind != .End {
+        let next = l.next()
+        if t.mark == '#' && t.fresh { past = parsers.outline.end_of_directive(src, t.from) }
+        // `asm(".globl _LGCount")`
+        if t.kind == .Text && has_text(src[t.from..t.to], "_") { note_linked_names(src[t.from..t.to], names, false, mut into) }
+        if t.mark == '{' {
+            let is_plain: bool = before.kind == .Text || is_word(src, before, ["namespace"]) || is_word(src, earlier, ["namespace"])
+            plain.push(is_plain)
+            if !is_plain { deep += 1 }
+        } else if t.mark == '}' { if (try plain.pop()).ok() is .Some(x) && !x { deep -= 1 } }
+        if before.mark == '@' && t.kind == .Word {
+            on_list = is_word(src, t, ["class", "protocol"])
+            in_class = is_word(src, t, ["interface"]) || in_class && !is_word(src, t, ["end", "implementation"])
+        } else if t.mark == ';' { on_list = false }
+        // `- (void)show:(LGTrip *)trip`, `@implementation LGTrip (Sum)` and `@interface LGTour : LGTrip` only need the class.
+        let is_type: bool = on_list || in_class || next.mark is '*' | '<' | '>' || before.mark == ':' || earlier.mark == '@' && before.kind == .Word
+        let is_there: bool = t.kind == .Word && names.contains_bytes(src[t.from..t.to])
+        if is_there && (t.from < past || deep == 0 && !is_type && (!is_header(path) || before.mark is '(' | ',' || is_loud_name(src[before.from..before.to]) && next.mark == '=')) { let _ = into.insert(std.text.from_utf8_lossy(src[t.from..t.to])) }
+        earlier = before
+        before = t
+        t = next
+    }
+}
+
+/// Adds those of `names` that `src` has as the name of something for a linker, with a `_` in front, `_LGCount` and `_OBJC_CLASS_$$_LGTrip`, and with `alone` also those that it says without one.
+priv fn note_linked_names(src: [u8], names: Set<str>, alone: bool, mut into: Set<str>) {
+    let i: u64 = 0
+    while i < src.len() {
+        let from = i
+        while i < src.len() && in_name(src[i]) { i += 1 }
+        if i > from { for at in [from, from + 1] { if (at == from && alone || at > from && src[from] == '_' && at < i) && names.contains_bytes(src[at..i]) { let _ = into.insert(std.text.from_utf8_lossy(src[at..i])) } } }
+        i += 1
+    }
+}
+
+/// The folders of an SDK in which the libraries of a system lie, and how deep one of these is. That of the Mac has those that no app of its store can use as well.
+priv const LIBRARIES: [str; 4] = ["System/Library/Frameworks", "System/Library/SubFrameworks", "System/Library/PrivateFrameworks", "usr/lib"]
+priv const LEVELS_OF_LIBRARIES: u64 = 3
+
+/// Those of `names` that a library in the SDKs at `sdks` has. Each lies there as a list of all that the linker finds in it, also of what no header says.
+priv fn linked_there(sdks: [str], names: Set<str>) -> Set<str> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let (lists, level): (Vec<str>, Vec<str>) = ([], [])
+    for sdk in sdks { for x in LIBRARIES { level.push(parsers.tree.join(sdk, x)) } }
+    for _ in 0..LEVELS_OF_LIBRARIES {
+        let items = std.tasks.par_map_dynamic(level, 8) { f => ir.ProjectSource.list(f) ?? [] }
+        let next: Vec<str> = []
+        for i in 0..level.len() { for x in items[i] { if x.name.ends_with(".tbd") { lists.push(parsers.tree.join(level[i], x.name)) } else if x.kind == .Folder && (x.name.ends_with(".framework") || x.name is "Frameworks" | "swift" | "system") { next.push(parsers.tree.join(level[i], x.name)) } } }
+        level = next
+    }
+    let found = std.tasks.par_map_dynamic(lists, 8) { path => { let mine: Set<str> = Set.new() ; note_linked_names(text_at(path), names, true, mut mine) ; mine.items_view().to_vec() } }
+    let out: Set<str> = Set.new()
+    for all in found { for name in all { let _ = out.insert(name.clone()) } }
+    out
+}

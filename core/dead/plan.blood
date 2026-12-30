@@ -1,0 +1,1012 @@
+/// What has to change so that some of the dead code is gone, and the project is as good as before.
+namespace dead
+
+/// What taking some of it out comes to.
+@derive(Eq, Show)
+pub struct Plan {
+    /// By path.
+    pub edits: Vec<Edit>,
+    /// The ids of what goes: what was asked for, and `along`.
+    pub goes: Vec<str>,
+    /// The ids of what stays although it was asked for, each with the reason.
+    pub stays: Vec<(str, str)>,
+    /// The ids of what goes although nobody asked for it, each with the reason: what a file of C has for itself, once nothing in there uses it
+    /// anymore, since compilers complain about that. A preview has no id, so that of what it shows stands for it.
+    pub along: Vec<(str, str)> = [],
+    /// The previews among these, with one of the things in use that each of them shows as well, or nothing.
+    pub previews: Vec<(str, str)> = [],
+    /// The files that declare nothing anymore and stay all the same, by path, each with the reason.
+    pub emptied: Vec<(str, str)> = [],
+}
+
+/// So many ids are named of those that would have to go as well, so that somebody can ask for all of them at once.
+priv const MOST_NAMED: u64 = 40
+
+/// All places of the node `n`: its own, and those of what is in it that lie outside of its lines. That is an extension of a type in it,
+/// `extension Screen.Row`, and the line in a header that announces a function between the methods of a class.
+priv fn all_spots(c: Code, inside: [Vec<u64>], n: u64) -> Vec<Spot> {
+    let out = c.nodes[n].spots.clone()
+    for x in within(c, inside, n) {
+        for s in c.nodes[x].spots {
+            let o = c.sources[s.source].outline
+            let at = s.part
+            let is_in: bool = false
+            loop {
+                is_in = is_in || out.view_of().any({ y => y.source == s.source && y.part == at })
+                if is_in || o.parts[at].outer == parsers.outline.TOP { break }
+                at = o.parts[at].outer
+            }
+            if !is_in { out.push(s) }
+        }
+    }
+    out
+}
+
+/// What is cut out of each source, by its index: parts of its outline. These are the ones of `nodes`.
+priv fn cuts_of(c: Code, inside: [Vec<u64>], nodes: [u64]) -> Map<u64, Set<u64>> needs { ir.ProjectSource } {
+    let out: Map<u64, Set<u64>> = Map.new()
+    for n in nodes {
+        for s in all_spots(c, inside, n) {
+            let i = out.ensure(s.source, Set.new())
+            out.with_value_mut(i) { mut parts => { let _ = parts.insert(s.part) } }
+        }
+    }
+    collapse(c, mut out)
+    out
+}
+
+/// The text of the source `s`, and the lines that go from it with the parts `gone`.
+priv struct Rest {
+    src: Vec<u8>,
+    gone: Vec<Change>,
+}
+
+priv fn rest_of_source(c: Code, s: u64, gone: Set<u64>) -> Rest needs { ir.ProjectSource } {
+    let o = c.sources[s].outline
+    let src = text_at(c.files[c.sources[s].file])
+    let ranges: Vec<(u64, u64)> = []
+    for i in gone.items_view() {
+        if o.parts[i].to > src.len() || o.parts[i].outer != parsers.outline.TOP && is_gone(o, gone, o.parts[i].outer) { continue }
+        ranges.push(lines_of(src, o.parts[i]) ?? continue)
+    }
+    let lines = [Change { from: r.0, to: r.1 } for r in joined(src, c.sources[s].language, ranges, [], names_beside(o, gone))]
+    Rest { src, gone: lines }
+}
+
+/// Why somebody can miss what is left there between `from` and `to`, when no declaration is anymore: see [[note_left]].
+priv fn Rest.why_missed(r: Rest, language: parsers.lexer.Language, from: u64, to: u64) -> str {
+    let end = std.num.min(to, r.src.len())
+    let first = r.gone.view_of().partition_point { x => x.from < from }
+    let last = r.gone.view_of().partition_point { x => x.from < end }
+    note_left(without_lines(r.src, std.num.min(from, end), end, r.gone.view_of()[first..last]), language, from == 0)
+}
+
+/// An extension or a category that adds nothing anymore goes too, unless it makes the type conform to something, or somebody has put code away in it.
+priv fn collapse(c: Code, mut cuts: Map<u64, Set<u64>>) needs { ir.ProjectSource } {
+    // A category has a part that announces it and one that has it. Either both go or none.
+    let full: Set<str> = Set.new()
+    let bare: Vec<(u64, u64, str)> = []
+    for s in 0..c.sources.len() {
+        let o = c.sources[s].outline
+        let mine = cuts.get_cloned(s) ?? Set.new()
+        let rest: Option<Rest> = .None
+        for i in 0..o.parts.len() {
+            let p = o.parts[i]
+            if !(p.kind is .Extension | .Category) || is_gone(o, mine, i) { continue }
+            let key = if p.kind == .Category { "${p.name}+${p.category}" } else { "$s $i" }
+            let inside = parts_in(o, i)
+            let is_bare: bool = p.supers.is_empty() && inside.len() > 0 && inside.view_of().all({ k => mine.contains(k) }) && !o.macros.view_of().any({ m => m.part == i })
+            if is_bare && rest.is_none() { rest = .Some(rest_of_source(c, s, mine)) }
+            if is_bare && rest is .Some(left) { is_bare = left.why_missed(c.sources[s].language, std.num.max(p.body, p.from), p.to).is_empty() }
+            if is_bare { bare.push((s, i, key)) } else { let _ = full.insert(key) }
+        }
+    }
+    for (s, i, key) in bare {
+        if full.contains(key) { continue }
+        let at = cuts.ensure(s, Set.new())
+        cuts.with_value_mut(at) { mut parts => { let _ = parts.insert(i) } }
+    }
+}
+
+/// The names of the types among `nodes` that can be announced with `@class` or `@protocol`.
+priv fn announced(c: Code, nodes: [u64]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for n in nodes {
+        if !(c.nodes[n].sort is .Type | .Protocol) || c.nodes[n].outer != NOWHERE_ELSE { continue }
+        let _ = out.insert(c.nodes[n].short.clone())
+        // `@objc(LGBanner) class Banner` is announced by its other name.
+        if c.nodes[n].spots.view_of().any({ s => c.sources[s.source].language == .Swift }) { for a in also_called(c, n) { let _ = out.insert(a.clone()) } }
+    }
+    out
+}
+
+/// The name of the macro that keeps the header `src` from being read twice, or nothing: `LGOld_h` of `#ifndef LGOld_h` and `#define LGOld_h`.
+priv fn guard_of(src: [u8]) -> str {
+    let l = parsers.lexer.lexer(src, 0, .C)
+    let words: Vec<str> = []
+    for _ in 0..6 {
+        let t = l.next()
+        words.push(if t.kind == .Word { std.text.from_utf8_lossy(src[t.from..t.to]) } else if t.mark == '#' { "#" } else { "" })
+    }
+    if words[0] == "#" && words[1] == "ifndef" && words[3] == "#" && words[4] == "define" && words[2] == words[5] { words[2].clone() } else { "" }
+}
+
+/// Which of the `files` have their names said somewhere other than where they are imported: in a module map, a manifest, a script, or
+/// between the brackets of `__has_include`. Whoever says it would look for the file. So does whoever asks for the guard of a header, or has the
+/// same one.
+priv fn named_elsewhere(c: Code, files: [u64]) -> Set<u64> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out: Set<u64> = Set.new()
+    if files.is_empty() { return out }
+    let words = parsers.mentions.Words.new()
+    let meant: Map<u64, Vec<u64>> = Map.new()
+    for f in files { meant.push_entry(words.add(parsers.paths.base_name(c.files[f])), f) }
+    let guards: Map<u64, u64> = Map.new()
+    for f in files {
+        if !c.files[f].ends_with(".h") { continue }
+        let guard = guard_of(text_at(c.files[f]))
+        if guard.len() > 3 {
+            let w = words.add(guard)
+            if guards.get_cloned(w) is .Some(first) {
+                let _ = out.insert(f)
+                let _ = out.insert(first)
+            } else { guards.insert(w, f) }
+        }
+    }
+    let needles = words.needles()
+    // The Xcode project of another folder in the repository can have a file of this one, and nobody takes it out there.
+    let places = [i for i in 0..c.files.len() if code_language(c.files[i]).is_some() || is_c(c.files[i]) || c.roles[i] is .Text | .Interface || may_use(c.files[i]) || parsers.tree.is_outside(c.files[i]) && c.files[i].ends_with(".pbxproj")]
+    let hits = std.tasks.par_map_dynamic(places, 8) { i =>
+        let data = std.bytes.Bytes.new()
+        let found: Vec<u64> = []
+        if (try ir.ProjectSource.read(c.files[i], MAX_CLOSER_BYTES, mut data)).is_ok() {
+            found = parsers.mentions.in_binary(data, needles, words)
+            // In code, only what is no import and no comment counts.
+            if found.len() > 0 && (code_language(c.files[i]).is_some() || is_c(c.files[i])) { found.retain { w => if guards.get_cloned(w) is .Some(home) { home != i && has_word(data, words.text(w)) } else { says_file(data, c.imports[i], if c.files[i].ends_with(".swift") { .Swift } else { .C }, words.text(w)) } } }
+        }
+        found
+    }
+    for h in hits { for w in h { if guards.get_cloned(w) is .Some(f) { let _ = out.insert(f) } } }
+    for h in hits { for w in h { for f in meant.get_cloned(w) ?? [] { let _ = out.insert(f) } } }
+    out
+}
+
+/// Whether the code `src` says the name of the file `name` outside of its imports.
+priv fn says_file(src: [u8], imports: [parsers.outline.Import], language: parsers.lexer.Language, name: str) -> bool {
+    let l = parsers.lexer.lexer(src, 0, language)
+    let stem = parsers.paths.stem(name)
+    loop {
+        let t = l.next()
+        if t.kind == .End { return false }
+        if t.kind == .Mark || imports.any({ x => x.from <= t.from && t.from < x.to }) { continue }
+        let text = src[t.from..t.to]
+        if t.kind == .Text { if std.bytes.find(text, 0, text.len(), name) < text.len() { return true } } else if text.eq(stem) && src[t.to..].starts_with(name[stem.len()..]) { return true }
+    }
+}
+
+/// Why the file with the index `file` has to stay when nothing but its imports is left in it, or nothing: something means the file itself.
+/// `named` are those that something names.
+priv fn why_it_stays(c: Code, p: Input, file: u64, named: Set<u64>) -> str {
+    let path = c.files[file]
+    let name = parsers.paths.base_name(path)
+    if named.contains(file) { return "Something says $name, and not to import it" }
+    if c.imports[file].view_of().any({ x => x.exported }) { return "It hands an import on to others" }
+    // A link of the project would lead nowhere, or to a folder that is not there anymore.
+    if p.linked.contains(name) { return "A link leads to it" }
+    // `#import "LGOld.m"`, or a script that is given the file.
+    if !path.ends_with(".h") && c.included.contains(name) { return "Another file takes it in" }
+    if p.build.inputs.view_of().any({ x => parsers.paths.base_name(x) == name }) { return "A build phase takes it" }
+    // `@import Kit.Banner;` takes the header `Banner.h` out of a module.
+    if path.ends_with(".h") && (is_told_apart(c, p, path) || c.imports.view_of().any({ all => all.view_of().any({ x => x.member == parsers.paths.stem(path) }) })) { return "A module or a setting is made of it" }
+    ""
+}
+
+/// Which of the sources go as a whole, of those that `cuts` leaves empty. By index of the file. Whatever could notice that a file is gone
+/// keeps it, with its imports and nothing else in it: that never changes anything. `shells` gets these, each with the reason.
+priv fn files_that_go(c: Code, p: Input, by: Takers, cuts: Map<u64, Set<u64>>, keep: [str], mut shells: Map<u64, str>) -> Set<u64> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out: Set<u64> = Set.new()
+    let empty = [c.sources[cuts.keys_view()[k]].file for k in 0..cuts.len() if is_left_empty(c.sources[cuts.keys_view()[k]], cuts.values_view()[k])]
+    let missed = std.tasks.par_map_dynamic(empty, 4) { f => rest_of_source(c, c.source_of[f], cuts.get_cloned(c.source_of[f]) ?? Set.new()).why_missed(c.sources[c.source_of[f]].language, 0, std.u64.MAX) }
+    for i in 0..empty.len() { shells.insert(empty[i], if missed[i].is_empty() { "An Xcode project has it in a way that only Xcode should change" } else { missed[i].clone() }) }
+    empty = [empty[i] for i in 0..empty.len() if missed[i].is_empty()]
+    empty.retain { f => !keep.any({ x => x == c.files[f] }) && f < p.tree.files.len() }
+    if empty.is_empty() { return out }
+    empty.sort()
+    let named = named_elsewhere(c, empty)
+    // How many files of each target stay, how many of those are in Swift, and how many import each module, in every build.
+    let left: Map<u64, u64> = Map.new()
+    let swift: Map<u64, u64> = Map.new()
+    let cpp: Map<u64, u64> = Map.new()
+    let importers: Map<str, u64> = Map.new()
+    // Files of Swift see what other files of Swift import, and only what brings all of a module: `import CoreImage` has nothing of
+    // `CoreImage.CIFilterBuiltins`, and an `#import` in Objective-C says nothing here.
+    let shared: Map<str, u64> = Map.new()
+    for m in p.build.compiled {
+        if p.sometimes.contains(m.file) { continue }
+        one_more(mut left, m.target)
+        if c.files[m.file].ends_with(".swift") { one_more(mut swift, m.target) }
+        if is_cpp(c.files[m.file]) { one_more(mut cpp, m.target) }
+        for x in with_theirs(modules_for_all(c, m.file)) { one_more_of(mut importers, "${m.target} $x") }
+        for x in shared_by(c, m.file) {
+            let k = shared.ensure("${m.target} $x", 0)
+            shared.with_value_mut(k) { mut n => n += 1 }
+        }
+    }
+    let could: Set<u64> = Set.new()
+    for f in empty { let _ = could.insert(f) }
+    // By target, what headers bring to the files that stay whatever happens here. Hardly any target is asked for that.
+    let by_headers: Map<u64, Set<str>> = Map.new()
+    for file in empty {
+        let path = c.files[file]
+        let stays = why_it_stays(c, p, file, named)
+        shells.insert(file, stays.clone())
+        if !stays.is_empty() { continue }
+        if path.ends_with(".h") {
+            shells.insert(file, "Whoever imports it can need what it imports itself")
+            // Whoever imports it has to be changed as well, and it has to be clear that it is this one that they mean.
+            let name = parsers.paths.base_name(path)
+            let low = low_name(path)
+            if (by.named.lookup_str(low) ?? []).len() > 1 { continue }
+            let who = importers_of(c, by, file)
+            // Nobody can say whether one of these is meant.
+            if who.view_of().any({ i => c.imports[i].view_of().any({ x => x.is_file && low_name(x.what) == low && can_mean(c, x.what, path) == .Perhaps }) }) { continue }
+            // One with imports that nobody imports has them for whoever gets it in another way: by an option of the compiler, or by a module.
+            if who.is_empty() && !c.imports[file].is_empty() { continue }
+            // A package has a module of all that is in its folder, in which the next header can live on what this one imports.
+            let is_of_package: bool = p.build.targets.view_of().any({ t => t.defined_in.ends_with("Package.swift") && parsers.tree.is_in(path, std.path.parent(t.defined_in) ?? "") })
+            if is_of_package && !c.imports[file].is_empty() && who.view_of().all({ i => empty.contains(i) }) { continue }
+            if holds_orders(text_at(path)) { continue }
+            let known: bool = who.view_of().all { i => i < p.tree.own() && (is_c(c.files[i]) || c.roles[i] is .Open | .Test | .Orphan | .Silent) && c.imports[i].view_of().all({ x => !x.is_file || low_name(x.what) != low || can_mean(c, x.what, path) == .No || parsers.paths.base_name(x.what) == name }) }
+            // With one of these headers, what this one imports goes on to whoever imports that.
+            if known && can_be_carried(c, p, by, file, receivers(c, by, who, could)) {
+                let _ = out.insert(file)
+                let _ = shells.remove(file)
+            }
+            continue
+        }
+        // Other files of a module can see what an import brings, although they do not have it themselves. And it is the import that
+        // links a framework: without it, an interface file with a map in it cannot be loaded anymore.
+        let members = [m.target for m in parsers.build.targets_of(p.build.compiled, file)]
+        let modules = modules_for_all(c, file)
+        let mine = with_theirs(modules.clone())
+        modules.append_move(modules_through(c, by, [file], true).items_view().to_vec())
+        modules = tidy(modules)
+        // An import below an `#if` counts for nobody else, but it may be the one that another file lives on.
+        let perhaps = tidy([y.clone() for x in c.imports[file] if x.conditional && linked_by(x) is .Some(y) && !modules.contains(y)])
+        // Xcode links a target with the libraries of Swift, or of C++, as long as one of its sources is in that language, and only then
+        // there is a header for the Swift code.
+        let in_swift = path.ends_with(".swift")
+        let in_cpp = is_cpp(path)
+        let shared_here = shared_by(c, file)
+        for t in members {
+            let target = p.build.targets[t].name
+            let last = if (left.get_cloned(t) ?? 0) <= 1 { "the last source" } else if in_swift && (swift.get_cloned(t) ?? 0) <= 1 { "the last source in Swift" } else if in_cpp && (cpp.get_cloned(t) ?? 0) <= 1 { "the last source in C++" } else { "" }
+            // What it imports itself was counted with it.
+            let brought = [m.clone() for m in modules if (importers.lookup_str("$t $m") ?? 0) <= (if mine.contains(m) { 1 } else { 0 })]
+            if brought.len() > 0 {
+                if !by_headers.contains(t) { by_headers.insert(t, modules_through(c, by, [m.file for m in p.build.compiled if m.target == t && !could.contains(m.file) && !p.sometimes.contains(m.file)], false)) }
+                if by_headers.get_cloned(t) is .Some(theirs) {
+                    let all = with_theirs(theirs.items_view().to_vec())
+                    brought.retain { m => !all.contains(m) }
+                }
+                // A prefix header is in every source that is in no Swift.
+                if (left.get_cloned(t) ?? 0) > (swift.get_cloned(t) ?? 0) + (if in_swift { 0 } else { 1 }) {
+                    let all = with_theirs(modules_of_prefix(c, p, by, t))
+                    brought.retain { m => !all.contains(m) }
+                }
+            }
+            // Xcode links what stands in a phase of the target, or in its flags, whatever anybody imports.
+            brought.retain { m => !is_linked_anyway(p.build.targets[t], m, in_swift) }
+            // Whoever imports UIKit hands on what every app loads.
+            let has_ui: bool = ["UIKit", "SwiftUI", "AppKit"][..].any({ u => (shared.lookup_str("$t $u") ?? 0) > (if shared_here.contains(u.clone()) { 1 } else { 0 }) })
+            let handed = [m.clone() for m in shared_here if (shared.lookup_str("$t $m") ?? 0) <= 1 && !(has_ui && LOADED[..].any({ x => x == m }))]
+            brought.append_move([m.clone() for m in perhaps if (importers.lookup_str("$t $m") ?? 0) == 0])
+            stays = if !last.is_empty() { "It is $last of $target" } else if brought.len() > 0 { "Nothing else in $target imports ${brought[0]}, and that links it" } else if handed.len() > 0 { "Nothing else in $target imports ${handed[0]}, and another source can live on that" } else { "" }
+            brought.append_move(handed)
+            // It keeps these for all others, which can go then.
+            for m in brought { if !mine.contains(m) { one_more_of(mut importers, "$t $m") } }
+            if !stays.is_empty() { break }
+        }
+        shells.insert(file, stays.clone())
+        if !stays.is_empty() { continue }
+        // One that some build leaves out was not counted.
+        for t in if p.sometimes.contains(file) { [] } else { members } {
+            for m in mine {
+                let k = importers.ensure("$t $m", 1)
+                importers.with_value_mut(k) { mut n => n = std.u64.saturating_sub(n, 1) }
+            }
+            for m in shared_here {
+                let k = shared.ensure("$t $m", 1)
+                shared.with_value_mut(k) { mut n => n -= 1 }
+            }
+            let i = left.ensure(t, 1)
+            left.with_value_mut(i) { mut n => n -= 1 }
+            if in_swift {
+                let j = swift.ensure(t, 1)
+                swift.with_value_mut(j) { mut n => n -= 1 }
+            }
+            if in_cpp {
+                let j = cpp.ensure(t, 1)
+                cpp.with_value_mut(j) { mut n => n -= 1 }
+            }
+        }
+        let _ = out.insert(file)
+        let _ = shells.remove(file)
+    }
+    out
+}
+
+/// The modules that the header brings which the target `t` has in front of each of its sources: `App.pch`.
+priv fn modules_of_prefix(c: Code, p: Input, by: Takers, t: u64) -> Vec<str> needs { ir.ProjectSource } {
+    let name = low_name(p.build.targets[t].setting("GCC_PREFIX_HEADER", ""))
+    if name.is_empty() { return [] }
+    let all = by.named.lookup_str(name) ?? []
+    if all.len() != 1 { return [] }
+    let src = text_at(c.files[all[0]])
+    let out = modules_through(c, by, all.clone(), false).items_view().to_vec()
+    // `#ifdef __OBJC__` is in front of all of it, so that no source in C trips over that.
+    for x in c.imports[all[0]] { if linked_by(x) is .Some(m) && parsers.conditions.is_always(conditions_at(src, x.from, .C)) { out.push(m) } }
+    tidy(out)
+}
+
+/// What every app loads by itself.
+priv const LOADED: [str; 6] = ["UIKit", "Foundation", "CoreFoundation", "CoreGraphics", "QuartzCore", "ObjectiveC"]
+
+/// Whether the target `t` is linked with the framework `module` without anybody who imports that: it says so itself, or an import links nothing there. In Swift,
+/// one always does.
+priv fn is_linked_anyway(t: parsers.build.Target, module: str, in_swift: bool) -> bool {
+    if LOADED[..].any({ m => m == module }) { return true }
+    if t.links.contains(module) || t.flagged().view_of().any({ f => f.is_framework && f.name == module }) { return true }
+    !in_swift && (t.setting("CLANG_ENABLE_MODULES", "YES") == "NO" || t.setting("CLANG_MODULES_AUTOLINK", "YES") == "NO")
+}
+
+/// What the header at `path` is called without that which people put behind the name of a module: `Kit` for `Kit-umbrella.h`.
+priv fn called_like(path: str) -> str {
+    let stem = parsers.paths.stem(path)
+    for end in ["-umbrella", "_Private", "-Private", "Private", "-Bridging-Header", "-Prefix", "_Prefix"] { stem = std.text.strip_suffix(stem, end) ?? stem }
+    stem
+}
+
+/// Whether Xcode finds the header at `path` without an import: a setting names it, with settings in that or without, or it is called like a
+/// target or a module, and so has all that others see of that: `Kit.h`, `Kit-umbrella.h`, `App-Bridging-Header.h`.
+priv fn is_told_apart(c: Code, p: Input, path: str) -> bool {
+    let name = parsers.paths.base_name(path)
+    if c.modules.contains(module_word(called_like(path))) { return true }
+    p.build.texts.view_of().any { t =>
+        t.contains(name) || t.contains(".h") && t.contains("$$") && std.text.split_whitespace(t).view_of().any({ w => parsers.refs.can_be(filled(parsers.paths.base_name(w)), name) })
+    }
+}
+
+/// `text` with `*` in place of every setting in it, and without quotes around it.
+priv fn filled(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let src: [u8] = text
+    let at: u64 = 0
+    while at < src.len() {
+        let end = if src[at] == '$' && at + 1 < src.len() && src[at + 1] is '(' | '{' { src.find_byte(at, src.len(), if src[at + 1] == '(' { ')' } else { '}' }) } else { src.len() }
+        if end < src.len() { out.push_byte('*') } else if src[at] != '"' { out.push_byte(src[at]) }
+        at = if end < src.len() { end + 1 } else { at + 1 }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A folder that would be gone with its last file, although something looks for it.
+priv struct Hollow {
+    /// The index of a file in it that has to stay, with nothing in it, or [[NOWHERE_ELSE]] when that cannot be.
+    keep: u64,
+    /// What would go from there, and why it cannot.
+    files: Vec<u64>,
+    reason: str,
+}
+
+/// The files that say which folders a project is made of: those of the tools that make one, of scripts, and of packages.
+priv fn says_folders(path: str) -> bool {
+    let name = parsers.paths.base_name(path)
+    name != "Contents.json" && (is_recipe(path) || is_script(path) || name is "Package.swift" | "Project.swift" | "Podfile" || parsers.paths.has_ending(name, [".podspec", ".xcconfig", ".xcfilelist"]))
+}
+
+/// Whether `text` says `name` as a word of its own: `Preview Content` in `"App/Preview Content"`.
+priv fn says_name(text: [u8], name: str) -> bool {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(text, at, text.len(), name)
+        if at >= text.len() { return false }
+        let end = at + name.len()
+        if (at == 0 || !(in_name(text[at - 1]) || text[at - 1] == '-')) && (end == text.len() || !(in_name(text[end]) || text[end] == '-')) { return true }
+        at += 1
+    }
+}
+
+/// Whether `text` says the folder `name` as a part of a path, `App/Error`, or as a text or a line by itself. A folder can have the name of an ordinary word. A text
+/// with nothing in it but the names of `folders` is a list of them, `DIRS="Shared Legacy"`.
+priv fn says_folder(text: [u8], name: str, folders: Set<str>) -> bool {
+    let at: u64 = 0
+    // The line that the place is on, from where it begins to where it ends, and how far it was read. The quote that is open there, and where the last one of each kind
+    // stands on it. Whether a comment has begun. All of that is found out once for a line, however long it is.
+    let (from, end_of, seen): (u64, u64, u64) = (0, 0, 0)
+    let quote: u8 = 0
+    let (last_double, last_single, is_remark): (u64, u64, bool) = (0, 0, false)
+    loop {
+        at = std.bytes.find(text, at, text.len(), name)
+        if at >= text.len() { return false }
+        let end = at + name.len()
+        let before: u8 = if at > 0 { text[at - 1] } else { '\n' }
+        let after: u8 = if end < text.len() { text[end] } else { '\n' }
+        if !in_name(before) && before != '-' && !in_name(after) && after != '-' {
+            if before == '/' || after == '/' || before is '"' | '\'' && after == before { return true }
+            // `sources: [App, Legacy]`, `for folder in App Legacy; do`, and `path: Legacy`. In a text with more words, or behind a `#`, it is an ordinary one.
+            if at >= end_of {
+                from = end_of + parsers.outline.line_start(text[end_of..], at - end_of)
+                end_of = text.find_byte(at, text.len(), '\n')
+                seen = from
+                quote = 0
+                last_double = last_of(text[from..end_of], '"') + from
+                last_single = last_of(text[from..end_of], '\'') + from
+                let first = std.bytes.trim_ascii(text[from..std.num.min(from + 80, at)])
+                is_remark = first.starts_with(b"#") || first.starts_with(b"//")
+            }
+            for i in seen..at {
+                // An apostrophe in a text with other quotes, `"Don't stop"`, opens nothing.
+                if text[i] is '"' | '\'' { if quote == 0 { quote = text[i] } else if quote == text[i] { quote = 0 } }
+                is_remark = is_remark || text[i] == '#' && i > from && text[i - 1] == ' ' && i + 1 < text.len() && text[i + 1] == ' '
+            }
+            seen = at
+            let in_text: bool = quote == '"' && last_double > at || quote == '\'' && last_single > at
+            let is_word: bool = before is ' ' | '\t' | '\n' | '\r' | '[' | '(' | '{' | '`' | ',' | ':' | '=' && after is ' ' | '\t' | '\n' | '\r' | ']' | ')' | '}' | '`' | ',' | ';' | '#' | '\\' | '|' | '&'
+            if is_word && !(in_text || is_remark) { return true }
+            if is_in_list(text, at, folders) { return true }
+        }
+        at += 1
+    }
+}
+
+/// Where the last `b` in `text` stands, or 0.
+priv fn last_of(text: [u8], b: u8) -> u64 {
+    let i = text.len()
+    while i > 0 { if text[i - 1] == b { return i - 1 } else { i -= 1 } }
+    0
+}
+
+/// How far the quotes around a list of folders can be from one of them.
+priv const LONGEST_LIST: u64 = 2_000
+
+/// Whether the word at `at` stands in a text that has nothing in it but the names of `folders`, and maybe a variable: `DIRS="Shared Legacy $EXTRA"`, also over several
+/// lines, or `"Shared,Legacy"`.
+priv fn is_in_list(text: [u8], at: u64, folders: Set<str>) -> bool {
+    let quotes: [u8; 2] = ['"', '\'']
+    for quote in quotes {
+        let from = at
+        while from > 0 && at - from < LONGEST_LIST && text[from - 1] != quote { from -= 1 }
+        let end = text.find_byte(at, std.num.min(at + LONGEST_LIST, text.len()), quote)
+        if from == 0 || text[from - 1] != quote || end >= text.len() || text[end] != quote { continue }
+        let words = std.text.split_whitespace(std.text.from_utf8_lossy(text[from..end]).replace(",", " ").replace("\\", " ").replace(";", " ").replace(":", " ").replace("{", " ").replace("}", " "))
+        if words.view_of().all({ w => w.starts_with("$") || folders.contains(parsers.paths.base_name(std.text.trim_matches(w, "/"))) }) { return true }
+    }
+    false
+}
+
+/// The folders that would not be there anymore without the files `gone`, as Git keeps none that is empty, and that something looks for: a
+/// setting, a script, the file that makes the Xcode project, or a package, which has its headers in `include`. A package also needs one
+/// resource for its `Bundle.module`.
+priv fn hollow_folders(c: Code, p: Input, gone: Set<u64>, cuts: Map<u64, Set<u64>>) -> Vec<Hollow> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out: Vec<Hollow> = []
+    let folders: Set<str> = Set.new()
+    for f in gone.items_view() {
+        if f >= p.tree.own() { continue }
+        let at = std.path.parent(c.files[f]) ?? ""
+        while !at.is_empty() && !folders.contains(at) {
+            let (from, to) = p.tree.below(at)
+            let left: bool = false
+            for i in from..to { left = left || !gone.contains(i) }
+            if left { break }
+            let _ = folders.insert(at.clone())
+            at = std.path.parent(at) ?? ""
+        }
+    }
+    let kept: Set<u64> = Set.new()
+    if !folders.is_empty() {
+        let places = [f.clone() for f in c.files if says_folders(f)]
+        let names = tidy([parsers.paths.base_name(f) for f in folders.items_view()])
+        let around: Set<str> = Set.new()
+        for f in c.files { for part in (std.path.parent(f) ?? "").split("/") { let _ = around.insert(part.clone()) } }
+        let said = std.tasks.par_map_dynamic(places, 8) { path =>
+            let text = if (try ir.ProjectSource.size(path)).ok() is .Some(size) && size > MAX_SCRIPT_BYTES { [] } else { bytes_at(path) }
+            [i for i in 0..names.len() if says_folder(text, names[i], around)]
+        }
+        let wanted: Set<str> = Set.new()
+        for all in said { for i in all { let _ = wanted.insert(names[i].clone()) } }
+        for i in 0..names.len() { if p.build.texts.view_of().any({ t => says_folder(std.bytes.of_str(t), names[i], around) }) { let _ = wanted.insert(names[i].clone()) } }
+        // The innermost comes first: with a file left in it, all around it are there too.
+        let all = folders.items_view().to_vec()
+        all.sort_by { a, b => b.len().cmp(a.len()).then(a.cmp(b)) }
+        for folder in all {
+            let name = parsers.paths.base_name(folder)
+            if !(wanted.contains(name) || name == "include" || p.build.whole.view_of().any({ w => w.path == folder })) { continue }
+            let (from, to) = p.tree.below(folder)
+            let files = [i for i in from..to]
+            if files.view_of().any({ i => kept.contains(i) }) { continue }
+            let reason = "$folder would be empty without it, and something looks for that folder"
+            // Whatever is made of parts can stay without them.
+            let shells = [i for i in files if c.source_of[i] != NOWHERE_ELSE && cuts.contains(c.source_of[i])]
+            if shells.is_empty() {
+                out.push(Hollow { keep: NOWHERE_ELSE, files, reason })
+                for i in from..to { let _ = kept.insert(i) }
+            } else {
+                let _ = kept.insert(shells[0])
+                out.push(Hollow { keep: shells[0], files: [], reason })
+            }
+        }
+    }
+    for t in 0..p.build.targets.len() {
+        if !p.build.targets[t].defined_in.ends_with("Package.swift") || p.build.catalogs.view_of().any({ x => x.target == t }) { continue }
+        let mine = [m.file for m in p.build.copied if m.target == t]
+        if mine.is_empty() || !mine.view_of().all({ f => gone.contains(f) && !kept.contains(f) }) { continue }
+        out.push(Hollow { keep: NOWHERE_ELSE, files: mine, reason: "It is the last resource of ${p.build.targets[t].name}, and a package without one has no Bundle.module" })
+    }
+    out
+}
+
+/// Whether the source at `path` makes Xcode link its target as one in C++.
+priv fn is_cpp(path: str) -> bool { parsers.paths.has_ending(path, [".mm", ".cpp", ".cc", ".cxx", ".M", ".C"]) }
+
+priv fn one_more_of(mut m: Map<str, u64>, name: str) {
+    let i = m.ensure(name.clone(), 0)
+    m.with_value_mut(i) { mut k => k += 1 }
+}
+
+priv fn one_more(mut m: Map<u64, u64>, t: u64) {
+    let i = m.ensure(t, 0)
+    m.with_value_mut(i) { mut k => k += 1 }
+}
+
+/// What the source of Swift with the index `file` imports for the other files of its module too: `UIKit`, and `CoreImage.CIFilterBuiltins`.
+priv fn shared_by(c: Code, file: u64) -> Vec<str> {
+    if !c.files[file].ends_with(".swift") { return [] }
+    tidy([if x.member.is_empty() { x.what.clone() } else { "${x.what}.${x.member}" } for x in c.imports[file] if !x.conditional && !x.narrow])
+}
+
+/// What the file at `path` says, or nothing, as it is.
+priv fn bytes_at(path: str) -> Vec<u8> needs { ir.ProjectSource } {
+    let data = std.bytes.Bytes.new()
+    if (try ir.ProjectSource.read(path, MAX_SOURCE_BYTES, mut data)).is_err() { return [] }
+    data.into_vec()
+}
+
+/// The same with an end for every line, whatever the file has for one.
+priv fn text_at(path: str) -> Vec<u8> needs { ir.ProjectSource } {
+    let data = bytes_at(path)
+    let _ = mend(mut data)
+    data
+}
+
+/// Whether some lines were not where they should be, and what they mean, when they are about one thing: the index of a header that is imported there,
+/// or names that are announced.
+priv struct Odd {
+    reason: str,
+    header: u64 = NOWHERE_ELSE,
+    names: Vec<str> = [],
+}
+
+/// What stands behind a statement on its line when that is nothing but a comment, or nothing at all.
+priv fn comment_behind(line: [u8]) -> Option<str> {
+    let rest = std.bytes.trim_ascii(line)
+    while rest.starts_with(b";") { rest = std.bytes.trim_ascii(rest[1..]) }
+    if rest.is_empty() || rest.starts_with(b"//") || (rest.starts_with(b"/*") && std.bytes.find(rest, 2, rest.len(), "*/") == rest.len() - 2) { .Some(std.text.from_utf8_lossy(rest)) } else { .None }
+}
+
+/// Whether the file with the index `file`, whose text is `src`, has `what` from an import below the place `from`, before anything could need it: a
+/// declaration, or another header of the project. One of `circle` brings nothing, since this file is taken in by that.
+priv fn comes_below(c: Code, headers: Map<str, u64>, gone: Set<u64>, circle: Set<u64>, told: Announced, file: u64, src: [u8], from: u64, what: str) -> bool {
+    let at = from
+    for x in c.imports[file] {
+        if x.from < from { continue }
+        if x.conditional || !tokens_of(src[std.num.min(at, x.from)..x.from], .C).is_empty() { return false }
+        if brings(x.what, what) || what.starts_with("@") && comes_along(c, headers, gone, circle, told, [x.what.clone()], what) { return true }
+        if is_ours(headers, x) { return false }
+        at = x.to
+    }
+    false
+}
+
+/// Whether a place that has `above` and `near` above it has `what` from these. One of `circle` brings nothing.
+priv fn is_above(c: Code, headers: Map<str, u64>, gone: Set<u64>, circle: Set<u64>, told: Announced, above: [str], near: [str], what: str) -> bool {
+    above.any({ x => brings(x, what) }) || near.any({ x => brings(x, what) }) || comes_along(c, headers, gone, circle, told, above, what)
+}
+
+/// Whether the file with the index `file`, whose text is `src`, can need `@class name` where an import ends at `from`. A source needs it when it says that
+/// name itself, or a header does that it takes in below, which has `below`. Whoever takes in a header can need it as well, and a prefix header is taken in by all.
+priv fn needs_announcement(c: Code, headers: Map<str, u64>, file: u64, src: [u8], from: u64, name: str, below: Set<str>) -> bool {
+    let s = c.source_of[file]
+    if s != NOWHERE_ELSE {
+        for x in c.sources[s].outline.parts {
+            // It declares that itself, and nobody asks for it before.
+            if x.kind is .Interface | .ObjcProtocol && x.name == name && x.from > from && !has_word(src[from..x.from], name) && !c.imports[file].view_of().any({ y => is_ours(headers, y) && y.from >= from && y.from < x.from }) { return false }
+        }
+    }
+    parsers.paths.has_ending(c.files[file], [".h", ".pch"]) || below.contains(name) || has_word(src[from..], name) || takes_in_by_macro(src[from..])
+}
+
+/// Whether `src` takes in a header whose name only a macro says, `#import LG_ROW`: nobody here knows what that needs.
+priv fn takes_in_by_macro(src: [u8]) -> bool {
+    let at = src.find_byte(0, src.len(), '#')
+    while at < src.len() {
+        let i = at + 1
+        while i < src.len() && src[i] is ' ' | '\t' { i += 1 }
+        let end = parsers.lexer.word_end(src, i)
+        if src[i..end].eq(b"import") || src[i..end].eq(b"include") {
+            while end < src.len() && src[end] is ' ' | '\t' { end += 1 }
+            if end < src.len() && in_name(src[end]) { return true }
+        }
+        at = src.find_byte(at + 1, src.len(), '#')
+    }
+    false
+}
+
+/// The text of `src` between `from` and `to` without what `changes` take out of it.
+priv fn without_lines(src: [u8], from: u64, to: u64, changes: [Change]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at = from
+    for x in changes {
+        if x.from < at || x.to > to { continue }
+        out.push_bytes(src[at..x.from])
+        at = x.to
+    }
+    out.push_bytes(src[at..to])
+    out
+}
+
+/// `changes` in order, without a second empty line where one goes that stood between two of them, and nothing comes instead.
+priv fn without_room(src: [u8], move changes: Vec<Change>) -> Vec<Change> {
+    changes.sort_by { a, b => a.from.cmp(b.from) }
+    let i: u64 = 0
+    while i < changes.len() {
+        let last = i
+        while last + 1 < changes.len() && changes[last + 1].from == changes[last].to { last += 1 }
+        let is_nothing: bool = changes.view_of()[i..last + 1].all({ x => x.text.is_empty() })
+        let to = changes[last].to
+        let is_open: bool = if line_before(src, changes[i].from) is .Some(start) { is_blank(src[start..changes[i].from]) } else { true }
+        if is_nothing && is_open && to < src.len() && is_blank(src[to..line_end(src, to)]) && !(last + 1 < changes.len() && changes[last + 1].from < line_end(src, to)) { changes[last].to = line_end(src, to) }
+        i = last + 1
+    }
+    changes
+}
+
+/// Whether a line of `src` begins, ends or changes what is only there for some builds: `#if`, `#elif`, `#else` or `#endif`.
+priv fn branches(src: [u8]) -> bool {
+    for line in std.text.from_utf8_lossy(src).lines() {
+        let text = line.trim()
+        if !text.starts_with("#") { continue }
+        let word = text[1..].trim()
+        if word.starts_with("if") || word.starts_with("el") || word.starts_with("endif") { return true }
+    }
+    false
+}
+
+/// Whether `src`, what the file with the index `file` has in it now, no longer says what it did when the scan read it.
+priv fn is_changed(c: Code, file: u64, src: [u8]) -> bool {
+    let o = parsers.outline.read(src, if c.files[file].ends_with(".swift") { .Swift } else { .C })
+    let s = c.source_of[file]
+    s != NOWHERE_ELSE && c.roles[file] == .Open && (o.parts != c.sources[s].outline.parts || o.forwards != c.sources[s].outline.forwards) || [(x.from, x.to) for x in o.imports] != [(x.from, x.to) for x in c.imports[file]]
+}
+
+/// What happens to the file with the index `file`, of which `cuts` goes, when the files `gone` and the types `names` do.
+priv fn edit_of(c: Code, file: u64, cuts: Option<Set<u64>>, gone: Set<u64>, names: Set<str>, headers: Map<str, u64>, told: Announced, by: Takers) -> Option<Edit> needs { ir.ProjectSource } fails { Odd } {
+    let path = c.files[file]
+    let s = c.source_of[file]
+    let imports = [x.clone() for x in c.imports[file] if x.is_file && header_of(c, x.what, gone).is_some()]
+    let forwards = if s == NOWHERE_ELSE || c.roles[file] != .Open { [] } else { [f.clone() for f in c.sources[s].outline.forwards if f.names.view_of().any({ n => names.contains(n) })] }
+    if cuts.is_none() && imports.is_empty() && forwards.is_empty() { return .None }
+    let before = bytes_at(path)
+    if !text_at(path).view_of().eq(before) { fail Odd { reason: "${parsers.paths.base_name(path)} has line ends of the old Mac OS" } }
+    let src = before.view_of()
+    let base = parsers.paths.base_name(path)
+    if is_changed(c, file, src) { fail Odd { reason: "$base has changed since it was looked at" } }
+    let ranges: Vec<(u64, u64)> = []
+    if cuts is .Some(parts) {
+        let o = c.sources[s].outline
+        for i in parts.items_view() {
+            if o.parts[i].outer != parsers.outline.TOP && is_gone(o, parts, o.parts[i].outer) { continue }
+            let .Some(r) = lines_of(src, o.parts[i]) else { fail Odd { reason: "$base:${parsers.outline.line_of(src, o.parts[i].from)} has something else on its lines, or ends where nobody expects it" } }
+            ranges.push(r)
+        }
+    }
+    let changes: Vec<Change> = []
+    let end: Vec<u8> = if src.find_byte(0, src.len(), '\r') < src.len() { b"\r\n" } else { b"\n" }
+    // What is imported above a line is there already. What is only imported below it is not. Between an `#if` and its end, that counts for the
+    // lines up to the next `#else` or `#endif`.
+    let above: Vec<str> = []
+    let near: Vec<str> = []
+    let last: u64 = 0
+    let circle = if imports.is_empty() { Set.new() } else { leading_to(c, by, file) }
+    for x in c.imports[file] {
+        let meant = if x.is_file { header_of(c, x.what, gone) } else { Option<u64>.None }
+        if last > x.from || branches(src[last..x.from]) { near.clear() }
+        last = x.to
+        let .Some(header) = meant else {
+            if x.conditional { near.push(x.what.clone()) } else { above.push(x.what.clone()) }
+            continue
+        }
+        let (from, to) = (parsers.outline.line_start(src, x.from), line_end(src, x.to))
+        if !is_blank(src[from..x.from]) || comment_behind(src[x.to..to]).is_none() { fail Odd { reason: "$base:${parsers.outline.line_of(src, x.from)} has more on its line than an import", header } }
+        let text: Vec<u8> = []
+        let seen: Set<u64> = Set.new()
+        let below: Option<Set<str>> = .None
+        let all = carried_by(c, headers, header, gone, names, mut seen)
+        // What the file has by itself right below that line is there in time, unless a header comes along that stood behind it.
+        let still: Vec<bool> = []
+        let later: Vec<str> = []
+        for k in 0..all.len() {
+            let more = all[all.len() - 1 - k]
+            // In a circle, the header that goes can take in this very file.
+            let is_open: bool = !is_above(c, headers, gone, circle, told, above, near, more.what) && headers.lookup_str(parsers.paths.base_name(more.what)) != .Some(file) && (!later.is_empty() || !comes_below(c, headers, gone, circle, told, file, src, x.to, more.what))
+            if is_open && more.ours { later.push(more.what.clone()) }
+            still.push(is_open)
+        }
+        still.reverse()
+        for k in 0..all.len() {
+            let more = all[k]
+            if !still[k] || is_above(c, headers, gone, circle, told, above, near, more.what) { continue }
+            let announced = std.text.strip_prefix(more.what, "@class ") ?? std.text.strip_prefix(more.what, "@protocol ") ?? ""
+            if !announced.is_empty() {
+                if below.is_none() { below = .Some(announced_in(c, by, gone, told, [y.what.clone() for y in c.imports[file] if y.is_file && y.from >= x.to])) }
+                let is_needed: bool = if below is .Some(said) { needs_announcement(c, headers, file, src, x.to, announced, said) } else { true }
+                if !is_needed && !announced_in(c, by, gone, told, [all[i].what.clone() for i in k + 1..all.len() if still[i] && all[i].ours]).contains(announced) { continue }
+            }
+            if x.conditional { near.push(more.what.clone()) } else { above.push(more.what.clone()) }
+            text.push_bytes(src[from..x.from])
+            text.push_bytes(more.line)
+            text.push_bytes(end)
+        }
+        changes.push(Change { from, to, text })
+    }
+    let done: u64 = 0
+    for f in forwards {
+        // `@class LGOld; @class LGTheme;` is one line.
+        if f.from < done { continue }
+        let (from, to) = (parsers.outline.line_start(src, f.from), line_end(src, f.to))
+        done = to
+        let here = [x.clone() for x in c.sources[s].outline.forwards if x.from >= from && x.to <= to]
+        let at = from
+        let (kept, meant): (Vec<str>, Vec<str>) = ([], [])
+        let is_alone: bool = true
+        for x in here {
+            is_alone = is_alone && is_blank(src[at..x.from])
+            at = x.to
+            let still = [x.said.get_cloned(i) ?? x.names[i].clone() for i in 0..x.names.len() if !names.contains(x.names[i])]
+            for n in x.names { if names.contains(n) { meant.push(n.clone()) } }
+            if !still.is_empty() { kept.push("${if src[x.from..x.to].starts_with(b"@protocol") { "@protocol" } else { "@class" }} ${std.text.join(still, ", ")};") }
+        }
+        let rest = comment_behind(src[at..to])
+        if !is_alone || rest.is_none() { fail Odd { reason: "$base:${parsers.outline.line_of(src, f.from)} has more on its line than an announcement", names: meant } }
+        let text: Vec<u8> = []
+        if !kept.is_empty() {
+            text.push_bytes(src[from..here[0].from])
+            text.push_bytes(std.text.join(kept, " "))
+            if rest is .Some(more) && !more.is_empty() { text.push_bytes(" $more") }
+            text.push_bytes(end)
+        }
+        changes.push(Change { from, to, text })
+    }
+    changes = without_room(src, move changes)
+    let lines = joined(src, if path.ends_with(".swift") { .Swift } else { .C }, ranges, [(x.from, x.to) for x in changes if x.text.is_empty()], if s == NOWHERE_ELSE || cuts.is_none() { Beside {} } else { names_beside(c.sources[s].outline, cuts ?? Set.new()) })
+    // An `#if` around an import that goes has that in it.
+    let within = [x.clone() for x in changes if lines.view_of().any({ r => r.0 <= x.from && x.to <= r.1 })]
+    changes.retain { x => !lines.view_of().any({ r => r.0 <= x.from && x.to <= r.1 }) }
+    for r in lines { changes.push(Change { from: r.0, to: r.1 }) }
+    changes.sort_by { a, b => a.from.cmp(b.from) }
+    for i in 1..changes.len() { if changes[i].from < changes[i - 1].to { fail Odd { reason: "$base has two things that go on one line" } } }
+    let e = Edit { path: path.clone(), before, changes }
+    let after = e.after()
+    for (from, to) in lines { if takes_more(without_lines(e.before, from, to, within), after, path.ends_with(".h")) is .Some(what) { fail Odd { reason: "$base:${parsers.outline.line_of(e.before, from)} has $what in it, which counts for more than this" } } }
+    let language: parsers.lexer.Language = if path.ends_with(".swift") { .Swift } else { .C }
+    if !is_rest(e.before, after, e.changes, language) { fail Odd { reason: "$base would not be the same around it" } }
+    if s != NOWHERE_ELSE && !declares_rest(e.before, after, language, c.sources[s].outline, cuts ?? Set.new()) { fail Odd { reason: "$base would not declare the same without it" } }
+    .Some(e)
+}
+
+/// Works out what has to change so that what the ids `wanted` stand for is gone, and nothing else. What could only go together with something
+/// that nobody asked for stays, and so does whatever cannot be taken out neatly, with all that it needs. Files at the paths `keep` stay, and
+/// only their content goes.
+pub fn Found.plan(f: Found, p: Input, wanted: [str], keep: [str]) -> Plan needs { ir.ProjectSource, std.tasks.Tasks } {
+    let c = f.code
+    let inside = insides(c)
+    let out = Plan { edits: [], goes: [], stays: [] }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..f.all.len() { at.insert(f.all[i].id.clone(), i) }
+    let rows: Set<u64> = Set.new()
+    for id in wanted {
+        let .Some(i) = at.lookup_str(id) else {
+            out.stays.push((id.clone(), "Nothing dead has this id"))
+            continue
+        }
+        let _ = rows.insert(i)
+    }
+    let asked = rows.clone()
+    let headers = headers_by_name(c)
+    let by = takers(c)
+    // Somebody decides about every entry by itself, so none goes behind their back.
+    for i in 0..f.all.len() {
+        if !asked.contains(i) { continue }
+        let others: Vec<u64> = []
+        for n in f.all[i].needs { if at.lookup_str(n) is .Some(k) && !asked.contains(k) { others.push(k) } }
+        if others.len() > 0 { out.stays.push((f.all[i].id.clone(), "${f.all[others[0]].name}${if others.len() == 1 { "" } else { " and ${others.len() - 1} more" }} would have to go with it, and nobody asked for that: ${std.text.join([f.all[k].id.clone() for k in others.view_of()[0..std.num.min(MOST_NAMED, others.len())]], ", ")}${if others.len() > MOST_NAMED { ", ..." } else { "" }}")) }
+    }
+    for (id, _) in out.stays { if at.lookup_str(id) is .Some(i) { let _ = rows.remove(i) } }
+    // What cannot be cut by its lines stays from the beginning, and so does all that it mentions.
+    let stuck = [if f.stuck[i].is_empty() && c.nodes[f.nodes[i]].files.view_of().any({ x => keep.any({ k => k == c.files[x] }) }) { "An Xcode project has it in a way that only Xcode should change" } else { f.stuck[i].clone() } for i in 0..f.all.len()]
+    for i in 0..f.all.len() {
+        if !rows.contains(i) { continue }
+        let why = stuck[i].clone()
+        if why.is_empty() { for n in f.all[i].needs { if at.lookup_str(n) is .Some(k) && !stuck[k].is_empty() { why = "${f.all[k].name} needs it, and stays" } } }
+        if !why.is_empty() { out.stays.push((f.all[i].id.clone(), why)) }
+    }
+    for (id, _) in out.stays { if at.lookup_str(id) is .Some(i) { let _ = rows.remove(i) } }
+    // What is `static` in C goes with the last one that uses it: compilers complain about one that nobody uses. What is not certain about that one is
+    // for whoever asked for it to know. Without one that a macro of a library reads, nothing would build, so what speaks for it itself keeps it.
+    loop {
+        let more = [i for i in 0..f.all.len() if !rows.contains(i) && stuck[i].is_empty() && f.quiet[i] && is_own_somewhere(c, f.nodes[i]) && f.all[i].needs.len() > 0 && f.all[i].needs.view_of().all({ n => at.lookup_str(n) is .Some(k) && rows.contains(k) })]
+        if more.is_empty() { break }
+        for i in more { let _ = rows.insert(i) }
+    }
+    loop {
+        let nodes: Vec<u64> = []
+        for i in rows.items_view() {
+            nodes.push(f.nodes[i])
+            for x in f.shown_by[i] { if !nodes.contains(x) { nodes.push(x) } }
+        }
+        let cuts = cuts_of(c, inside, nodes)
+        let shells: Map<u64, str> = Map.new()
+        let gone = files_that_go(c, p, by, cuts, keep, mut shells)
+        for n in nodes { for file in c.nodes[n].files { let _ = gone.insert(file) } }
+        let hollow = hollow_folders(c, p, gone, cuts)
+        for h in hollow { if h.keep != NOWHERE_ELSE && gone.remove(h.keep) { shells.insert(h.keep, h.reason.clone()) } }
+        let names = announced(c, nodes)
+        let told = announcements(c, gone)
+        let places: Vec<u64> = [i for i in 0..p.tree.own() if !gone.contains(i)]
+        let edits = std.tasks.par_map_dynamic(places, 16) { i => try edit_of(c, i, if c.source_of[i] == NOWHERE_ELSE { .None } else { cuts.get_cloned(c.source_of[i]) }, gone, names, headers, told, by) }
+        // Whatever is in a file that cannot be changed stays, and so does what it mentions.
+        let bad: Map<u64, str> = Map.new()
+        for h in hollow { for i in rows.items_view() { if c.nodes[f.nodes[i]].files.view_of().any({ x => h.files.contains(x) }) { bad.insert(i, h.reason.clone()) } } }
+        for k in 0..places.len() {
+            let .Err(e) = edits[k] else { continue }
+            let hit: bool = false
+            for i in rows.items_view() { if touches(c, inside, f.nodes[i], places[k]) || f.shown_by[i].view_of().any({ x => touches(c, inside, x, places[k]) }) {
+                bad.insert(i, e.reason.clone())
+                hit = true
+            } }
+            // It was only to lose an import, or an announcement. Then the header of that has to stay, or whatever has that name.
+            for only in [true, false] {
+                if hit { break }
+                for i in rows.items_view() {
+                    let node = c.nodes[f.nodes[i]]
+                    let is_meant: bool = if only { node.spots.view_of().any({ s => c.sources[s.source].file == e.header }) || e.names.contains(node.short) || also_called(c, f.nodes[i]).view_of().any({ a => e.names.contains(a) }) } else { node.spots.view_of().any({ s => gone.contains(c.sources[s.source].file) && c.files[c.sources[s.source].file].ends_with(".h") }) }
+                    if !is_meant { continue }
+                    bad.insert(i, e.reason.clone())
+                    hit = true
+                }
+            }
+        }
+        if bad.is_empty() {
+            // Nothing that stays may ask for something that goes, whether it is in use or not.
+            let still = asked_by_rest(c, inside, nodes, f.alive)
+            for e in edits { if e is .Ok(.Some(x)) { still.append_move(left_behind(c, inside, nodes, x)) } }
+            for i in still { for k in rows.items_view() { if f.nodes[k] == i { bad.insert(k, "Something that stays asks for it") } } }
+        }
+        if bad.is_empty() {
+            for file in gone.items_view() { out.edits.push(Edit { path: c.files[file].clone(), before: bytes_at(c.files[file]), goes: true }) }
+            for e in edits { if e is .Ok(.Some(x)) { out.edits.push(x.clone()) } }
+            for k in 0..shells.len() { if !gone.contains(shells.keys_view()[k]) { out.emptied.push((c.files[shells.keys_view()[k]].clone(), shells.values_view()[k].clone())) } }
+            break
+        }
+        for i in 0..f.all.len() {
+            if !rows.contains(i) { continue }
+            if bad.get_cloned(i) is .Some(why) {
+                out.stays.push((f.all[i].id.clone(), why.clone()))
+            } else {
+                for k in 0..bad.len() { if f.all[i].needs.contains(f.all[bad.keys_view()[k]].id) {
+                    out.stays.push((f.all[i].id.clone(), "${f.all[bad.keys_view()[k]].name} needs it, and stays"))
+                    break
+                } }
+            }
+        }
+        for (id, _) in out.stays { if at.lookup_str(id) is .Some(i) { let _ = rows.remove(i) } }
+        if rows.is_empty() { break }
+    }
+    for i in 0..f.all.len() {
+        if !rows.contains(i) { continue }
+        out.goes.push(f.all[i].id.clone())
+        if !asked.contains(i) { out.along.push((f.all[i].id.clone(), "${f.all[i].name} is static, and only what goes uses it")) }
+        for x in f.shown_by[i] {
+            // `NewCard_Previews` can show something in use beside what goes.
+            let others: Vec<str> = []
+            let parts = within(c, inside, x)
+            parts.push(x)
+            for y in parts { for (word, place) in c.says[y] { if place & (IN_SWIFT | IN_QUOTES) == IN_SWIFT { for z in c.asked[word] { if f.alive[z] && c.nodes[z].sort == .Type { others.push(c.nodes[z].short.clone()) } } } } }
+            let (name, beside): (str, str) = (if c.nodes[x].name.is_empty() { "A #Preview" } else { c.nodes[x].name.clone() }, if others.is_empty() { "" } else { tidy(others)[0].clone() })
+            out.along.push((f.all[i].id.clone(), "$name goes along, which shows it${if beside.is_empty() { "" } else { " beside $beside" }}"))
+            out.previews.push((name, beside))
+        }
+    }
+    out.edits.sort_by { a, b => a.path.cmp(b.path) }
+    out.emptied.sort()
+    out
+}
+
+/// Whether a part of the node `n` is in the file with the index `file`.
+priv fn touches(c: Code, inside: [Vec<u64>], n: u64, file: u64) -> bool { c.nodes[n].files.contains(file) || all_spots(c, inside, n).view_of().any({ s => c.sources[s.source].file == file }) }
+
+/// Which of `nodes` are asked for by what is left without them, tests and dead code included: themselves, or a function or a statement of C in
+/// their lines. What dead code says in quotes keeps nothing from building.
+priv fn asked_by_rest(c: Code, inside: [Vec<u64>], nodes: [u64], alive: [bool]) -> Vec<u64> {
+    let gone: Vec<bool> = [false for _ in c.nodes]
+    for n in nodes { gone[n] = true }
+    // What is in something that goes, goes. The one around comes first.
+    for n in 0..c.nodes.len() { if !gone[n] && c.nodes[n].outer != NOWHERE_ELSE { gone[n] = is_within_gone(c, gone, n) } }
+    let of_file = loose_words(c, loose_files(c))
+    let heard: Vec<u8> = [0 for _ in 0..c.words.len()]
+    for (word, place) in c.aloud { heard[word] = heard[word] | place }
+    for (word, place) in c.tested { heard[word] = heard[word] | place }
+    // The same without what a file means that has one of that name itself.
+    let meant = heard.clone()
+    for n in 0..c.nodes.len() {
+        if gone[n] || c.says[n].is_empty() { continue }
+        let mine = files_of_node(c, n)
+        for (word, place) in c.says[n] {
+            if !alive[n] && place & IN_QUOTES != 0 { continue }
+            heard[word] = heard[word] | place
+            if mine.is_empty() || !mine.view_of().all({ f => of_file.contains((f << 32) | word) }) { meant[word] = meant[word] | place }
+        }
+    }
+    let out = [n for n in nodes if c.nodes[n].asks.len() > 0 && c.nodes[n].sort != .Preview && is_asked_for(c.nodes[n], heard)]
+    for n in nodes {
+        for x in within(c, inside, n) {
+            if !c.nodes[x].is_loose || c.nodes[x].asks.is_empty() || !is_asked_for(c.nodes[x], if is_own(c, x) { heard } else { meant }) { continue }
+            out.push(n)
+            break
+        }
+    }
+    out
+}
+
+/// Which of `nodes` have a function or a statement of C in their lines whose name is still said in the file that `e` changes, when they are gone:
+/// `static NSString *title(void)`, and `enum { kRowName }`.
+priv fn left_behind(c: Code, inside: [Vec<u64>], nodes: [u64], e: Edit) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if e.goes || e.path.ends_with(".swift") { return out }
+    let names: Map<str, u64> = Map.new()
+    for n in nodes {
+        for x in within(c, inside, n) {
+            if !c.nodes[x].is_loose { continue }
+            for s in c.nodes[x].spots {
+                if c.files[c.sources[s.source].file] != e.path { continue }
+                names.insert(c.nodes[x].short.clone(), n)
+                for d in c.sources[s.source].outline.parts[s.part].declares { names.insert(d.clone(), n) }
+            }
+        }
+    }
+    if names.is_empty() { return out }
+    let after = e.after()
+    let l = parsers.lexer.lexer(after, 0, .C)
+    let before = parsers.lexer.Token { kind: .End, from: 0, to: 0 }
+    let t = l.next()
+    while t.kind != .End {
+        let next = l.next()
+        if t.kind == .Word && names.get_view_str(std.text.from_utf8_lossy(after.view_of()[t.from..t.to])) is .Some(n) {
+            // `x.title`, `[x title]` and `title:` are something else.
+            let is_case: bool = before.kind == .Word && (after.view_of()[before.from..before.to].eq(b"case") || after.view_of()[before.from..before.to].eq(b"return"))
+            let is_part: bool = before.mark is '.' | '>' || !is_case && next.mark is ']' | ':' && (before.kind == .Word || before.mark is ']' | ')')
+            if !is_part && !out.contains(n) { out.push(n.to_owned()) }
+        }
+        before = t
+        t = next
+    }
+    out
+}
+
+priv fn is_within_gone(c: Code, gone: [bool], n: u64) -> bool {
+    let at = c.nodes[n].outer
+    while at != NOWHERE_ELSE {
+        if gone[at] { return true }
+        at = c.nodes[at].outer
+    }
+    false
+}

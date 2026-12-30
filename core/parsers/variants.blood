@@ -1,0 +1,491 @@
+/// What the code of a target is compiled with in each configuration of its project, as far as a condition can ask for it: its flags, the version of
+/// Swift that it is written in, and the oldest iOS that it is for. And what other code imports it as. The settings are read as Xcode reads them. Of several in one place
+/// the last one counts, and `$(inherited)` is the one above it, or that of the next place. What only a build knows is never taken for nothing: see [[UNKNOWN]].
+namespace parsers.variants
+
+/// The settings that say which flags the code is compiled with, each with whether a flag needs no `-D` there, and whether it is for Swift. In the order in which a
+/// compiler gets them, since the last one counts for C.
+pub const KEYS: [(str, bool, bool); 12] = [
+    ("SWIFT_ACTIVE_COMPILATION_CONDITIONS", true, true), ("OTHER_SWIFT_FLAGS", false, true), ("GCC_PREPROCESSOR_DEFINITIONS", true, false), ("PER_ARCH_CFLAGS", false, false), ("WARNING_CFLAGS", false, false), ("OPTIMIZATION_CFLAGS", false, false), ("GLOBAL_CFLAGS", false, false),
+    ("OTHER_CFLAGS", false, false), ("OTHER_CPLUSPLUSFLAGS", false, false), ("PER_VARIANT_CFLAGS", false, false), ("GCC_PREPROCESSOR_DEFINITIONS_NOT_USED_IN_PRECOMPS", true, false), ("GCC_OTHER_CFLAGS_NOT_USED_IN_PRECOMPS", false, false),
+]
+
+/// In place of a text that nobody here knows: a variable that a job of CI sets, `$(LG_FLAGS_OF_CI)`, or one that says something about the Mac or the Xcode of whoever builds.
+priv const UNKNOWN: str = "\u{E000}"
+
+/// One way to build an app: with a configuration, `Release`, for a phone or for the simulator, or for another system, and for one of the chips of that.
+priv struct Way {
+    config: str,
+    sdk: str,
+    /// What Xcode calls the SDK with its version, `iphoneos27.3`, as far as a setting asks for one.
+    exact: str,
+    chip: str,
+    system: str,
+}
+
+/// The systems of Apple with the SDKs for them, in the way Xcode calls these: one for the devices, and one for the simulator. Then what it calls both together, the chips of
+/// the devices, and the first version of such an SDK with which somebody can still hand in an app.
+priv const SYSTEMS: [(str, str, str, str, str, u64); 5] = [
+    ("", "iphoneos", "iphonesimulator", "iOS", "arm64", 18), ("macOS", "macosx", "", "macOS", "arm64 x86_64", 15), ("watchOS", "watchos", "watchsimulator", "watchOS", "arm64 arm64_32", 11), ("tvOS", "appletvos", "appletvsimulator", "tvOS", "arm64", 18), ("visionOS", "xros", "xrsimulator", "xrOS", "arm64", 2),
+]
+
+/// The chips for which an app is built that runs on a Mac, by itself or in a simulator.
+priv const CHIPS_OF_A_MAC: str = "arm64 x86_64"
+
+priv fn is_simulator(way: Way) -> bool { way.sdk.ends_with("simulator") }
+
+/// Whether a setting with the condition `when` holds for the target `name` when that is built that `way`: `[sdk=iphoneos*][config=Release]`. Xcode knows no comma in there, and
+/// every letter counts.
+priv fn holds_in(when: str, name: str, way: Way) -> bool {
+    for one in when.split("]") {
+        let text = std.text.trim_matches(one, "[")
+        if text.is_empty() { continue }
+        let at = text.find("=") ?? (return false)
+        let value: str = text[at + 1..].clone()
+        let holds: bool = value == "*" || match text[0..at] {
+            // The version always stands behind the name of an SDK, so `iphoneos` alone is none.
+            "sdk" => parsers.refs.can_be(value, way.exact),
+            "arch" => parsers.refs.can_be(value, way.chip),
+            "config" => parsers.refs.can_be(value, way.config),
+            "variant" => parsers.refs.can_be(value, "normal"),
+            "target" => parsers.refs.can_be(value, name),
+            _ => false,
+        }
+        if !holds { return false }
+    }
+    true
+}
+
+/// How many variables are put in for one build of a target, how long what comes of them can be in all, and how many can lead from one to the next.
+priv const MOST_VARIABLES: u64 = 4_096
+priv const LONGEST_VALUES: u64 = 262_144
+priv const DEEPEST: u64 = 32
+
+/// What a target is built with that `way`, while its settings are read.
+priv struct Reader {
+    /// The values of each setting, the strongest first.
+    all: Map<str, Vec<str>> = Map.new(),
+    /// Some of the settings are not here. They can say anything that nobody says above them.
+    is_torn: bool = false,
+    /// What the project sets somewhere, and maybe not in this build.
+    elsewhere: Set<str> = Set.new(),
+    name: str,
+    project: str,
+    way: Way,
+    /// The settings that are being read, the innermost last, each with which of its values that is.
+    busy: Vec<(str, u64)> = [],
+    variables: u64 = 0,
+    letters: u64 = 0,
+}
+
+/// Starts with what `levels` set for the target `name` of the project `project` when it is built that `way`.
+priv fn reader(levels: [parsers.build.Level], name: str, project: str, way: Way) -> Reader {
+    let out = Reader { name: name.clone(), project: project.clone(), way: way.clone() }
+    for l in levels {
+        for k in 0..l.settings.len() {
+            let s = l.settings[l.settings.len() - 1 - k]
+            // `embedded` is every SDK but that of the Mac, unless something else names one. Nobody here follows that.
+            let is_vague: bool = way.sdk != "macosx" && s.when.contains("[sdk=embedded")
+            if s.conditional && !is_vague && !holds_in(s.when, name, way) { continue }
+            if out.is_torn && !out.all.contains(s.key) { out.all.push_entry(s.key.clone(), UNKNOWN.clone()) }
+            out.all.push_entry(s.key.clone(), if is_vague { UNKNOWN.clone() } else { s.value.clone() })
+        }
+        // What the settings for the pods say is known without them.
+        if !l.incomplete || parsers.paths.base_name(l.place).starts_with("Pods-") { continue }
+        out.is_torn = true
+        for k in 0..out.all.len() { out.all.push_at(k, UNKNOWN.clone()) }
+    }
+    out
+}
+
+/// What the setting `key` is where nobody here sets it, in the words of others: what Xcode has for it, or nothing here when only a build knows that. Of a path it is enough that it is
+/// one, since a flag never is.
+priv fn given(r: Reader, key: str) -> Option<str> {
+    let said: str = match key {
+        "" => "",
+        "TARGET_NAME" | "TARGETNAME" => r.name.clone(),
+        "PROJECT_NAME" | "PROJECT" => r.project.clone(),
+        "CONFIGURATION" | "BUILD_STYLE" => r.way.config.clone(),
+        "PLATFORM_NAME" => r.way.sdk.clone(),
+        "PLATFORM_FAMILY_NAME" => [s.3.clone() for s in SYSTEMS if s.1 == r.way.sdk || s.2 == r.way.sdk].get_cloned(0) ?? "",
+        "EFFECTIVE_PLATFORM_NAME" => match r.way.system { "macOS" => "", "macCatalyst" => "-maccatalyst", _ => "-${r.way.sdk}" },
+        "CURRENT_ARCH" | "arch" => r.way.chip.clone(),
+        "CURRENT_VARIANT" | "variant" => "normal",
+        _ => {
+            if r.is_torn { return .None }
+            match key {
+                // Without a name nothing can be built, so that of the target is as good as any.
+                "PRODUCT_NAME" => "$$(TARGET_NAME)",
+                "PRODUCT_MODULE_NAME" => "$$(PRODUCT_NAME:c99extidentifier)",
+                "SWIFT_MODULE_NAME" => "$$(PRODUCT_MODULE_NAME)",
+                "EXECUTABLE_NAME" => "$$(PRODUCT_NAME)",
+                "OTHER_CPLUSPLUSFLAGS" => "$$(OTHER_CFLAGS)",
+                "PER_ARCH_CFLAGS" => "$$(PER_ARCH_CFLAGS_$$(CURRENT_ARCH))",
+                "PER_VARIANT_CFLAGS" => "$$(OTHER_CFLAGS_$$(CURRENT_VARIANT))",
+                _ => if KEYS[..].any({ k => k.0 == key }) || key.starts_with("PER_ARCH_CFLAGS_") || key.starts_with("OTHER_CFLAGS_") { "" } else if ["ROOT", "DIR", "DIRS", "PATH", "PATHS"][..].any({ e => key.ends_with(e) }) { "/$UNKNOWN" } else { return .None },
+            }
+        },
+    }
+    .Some(said)
+}
+
+/// What the setting `key` comes to, from its value with the number `from` on. Behind the last one stands what Xcode has for it.
+priv fn value_of(mut r: Reader, key: str, from: u64) -> str {
+    let mine = r.all.get_cloned(key) ?? []
+    if from > mine.len() { return "" }
+    // Of so many, nobody here follows the rest.
+    if r.variables >= MOST_VARIABLES || r.letters >= LONGEST_VALUES || r.busy.len() >= DEEPEST { return UNKNOWN.clone() }
+    // Whoever hands one to Xcode sets it above all of these, so there is nothing below them.
+    let raw = if from < mine.len() { mine[from].clone() } else { given(r, key) ?? (if from > 0 { "" } else { return UNKNOWN.clone() }) }
+    r.variables += 1
+    r.busy.push((key.clone(), from))
+    let out = put_in(raw, mut r)
+    r.busy.truncate(r.busy.len() - 1)
+    r.letters += out.len()
+    out
+}
+
+/// `text` with what its variables stand for in place of them, the innermost first: `$(LG_FLAGS_$(CONFIGURATION))`, `${LG_FLAGS}` and `$LG_FLAGS`.
+priv fn put_in(text: str, mut r: Reader) -> str {
+    if !text.contains("$$") { return text.clone() }
+    let src: [u8] = text
+    // What is there so far, and what stands in each variable that is open: with the bracket that closes it, how many others are open in it, whether another variable
+    // is a part of its name, and where it begins.
+    let parts: Vec<Vec<u8>> = [[]]
+    let ends: Vec<(u8, u64, bool, u64)> = [(0, 0, false, 0)]
+    let i: u64 = 0
+    while i < src.len() {
+        let top = parts.len() - 1
+        let b = src[i]
+        if b == '$' && i + 1 < src.len() && src[i + 1] is '(' | '{' | '[' {
+            parts.push([])
+            ends.push((match src[i + 1] { '(' => ')', '{' => '}', _ => ']' }, 0, false, i))
+            i += 2
+            continue
+        }
+        if b == '$' && i + 1 < src.len() && (std.text.is_ascii_alpha(src[i + 1]) || src[i + 1] == '_') {
+            let end = i + 1
+            while end < src.len() && (std.text.is_ascii_alnum(src[end]) || src[end] == '_') { end += 1 }
+            // `$LG_$(CONFIGURATION)` is one name, and `$LG.a` is none.
+            let is_odd: bool = end < src.len() && (src[end] == '.' || src[end] == '$' && end + 1 < src.len() && src[end + 1] is '(' | '{' | '[')
+            parts[top].push_bytes(std.bytes.of_str(if is_odd { UNKNOWN.clone() } else { stands_for(std.text.from_utf8_lossy(src[i + 1..end]), false, top == 0 && is_word(src, i, end), mut r) }))
+            ends[top].2 = true
+            i = end
+            continue
+        }
+        if top > 0 && b == ends[top].0 && ends[top].1 == 0 {
+            let (inside, is_made, from) = (std.text.from_utf8_lossy(parts[top]), ends[top].2, ends[top].3)
+            parts.truncate(top)
+            ends.truncate(top)
+            ends[top - 1].2 = true
+            parts[top - 1].push_bytes(std.bytes.of_str(stands_for(inside, is_made, top == 1 && is_word(src, from, i + 1), mut r)))
+        } else {
+            if b is '(' | '{' | '[' { ends[top].1 += 1 } else if b is ')' | '}' | ']' { ends[top].1 = std.u64.saturating_sub(ends[top].1, 1) }
+            parts[top].push(b)
+        }
+        i += 1
+    }
+    // What stands in a bracket that nobody closes is nothing.
+    std.text.from_utf8_lossy(parts[0])
+}
+
+/// Whether nothing but blanks and quotes is around `src[from..to]`.
+priv fn is_word(src: [u8], from: u64, to: u64) -> bool { (from == 0 || src[from - 1] is ' ' | '\t' | '"' | '\'') && (to == src.len() || src[to] is ' ' | '\t' | '"' | '\'') }
+
+/// How the variables begin that Xcode has itself.
+priv const OF_XCODE: [str; 21] = ["PRODUCT_", "TARGET_", "PLATFORM_", "SDK", "CONFIGURATION", "ARCH", "CURRENT_", "PROJECT", "SRCROOT", "SOURCE_ROOT", "BUILD", "BUILT_", "OBJECT", "DERIVED_", "DEVELOPER_", "TOOLCHAIN", "DT_", "EFFECTIVE_", "EXECUTABLE_", "MARKETING_", "PODS_"]
+
+/// Whether Xcode or CocoaPods sets the variable `name` for every project, so that nobody has to look for whoever does.
+pub fn is_of_xcode(name: str) -> bool { name is "inherited" | "SWIFT_VERSION" || OF_XCODE[..].any({ x => name.starts_with(x) }) }
+
+/// What the variable `inside` stands for, `LG_FLAGS` or `LG_FLAGS:lower`. One whose name is made of another, `LG_FLAGS_Debug`, is nothing when nobody sets it, since there need not
+/// be one for each. And neither is one that the project only sets elsewhere, for its tests or for the simulator, where it `is_alone`, `$(inherited) $(LG_FLAGS_OF_TESTS)`: it is for more flags. In
+/// a name it can be a setting for which Xcode has a value of its own, `$(LG_FLAGS_$(ENABLE_TESTABILITY))`. A setting in its own value is the one that it inherits.
+priv fn stands_for(inside: str, is_made: bool, is_alone: bool, mut r: Reader) -> str {
+    let end = inside.find(":") ?? inside.len()
+    let (key, how): (str, str) = (inside[0..end].clone(), inside[end..].clone())
+    // Any of those that begin like `LG_FLAGS_`.
+    if key.contains(UNKNOWN) { return UNKNOWN.clone() }
+    // Whatever it is set to, the path of the SDK stands there.
+    if key == "SDKROOT" { return "/$UNKNOWN" }
+    let known: Option<(str, u64)> = .None
+    if key == "inherited" { known = r.busy.get_cloned(std.u64.saturating_sub(r.busy.len(), 1)) } else { for (name, n) in r.busy { if name == key { known = .Some((name.clone(), n)) } } }
+    let is_nothing: bool = known.is_none() && !r.is_torn && !r.all.contains(key) && given(r, key).is_none() && (is_made || how.contains(":default=") || is_alone && r.elsewhere.contains(key))
+    changed_by(how, if is_nothing { "" } else if known is .Some(x) { value_of(mut r, x.0, x.1 + 1) } else { value_of(mut r, key, 0) }) ?? UNKNOWN.clone()
+}
+
+/// `text` after what stands behind the name of a variable, one after the other: `:lower`, or `:default=Kit:upper`. What Xcode does not know there changes nothing, and what
+/// nobody needs for a flag or a name is not known here: `:suffix=.a`.
+pub fn changed_by(how: str, text: str) -> Option<str> {
+    let out = text.clone()
+    for one in how.split(":") {
+        // `Kit.framework` of `Vendor/Kit.framework`
+        let cut: u64 = if (try out.rfind("/")).ok() is .Some(at) { at + 1 } else { 0 }
+        let last: str = out[cut..].clone()
+        let dot = last.rfind(".") ?? last.len()
+        out = match one {
+            "upper" => std.text.upper(out),
+            "lower" => std.text.lower(out),
+            "c99extidentifier" => parsers.xcode.module_name(out),
+            "identifier" => as_name(out, '_'),
+            "rfc1034identifier" => as_name(out, '-'),
+            "quote" => out.replace("\\", "\\\\").replace(" ", "\\ ").replace("\"", "\\\"").replace("'", "\\'"),
+            "dir" => if out.is_empty() { "" } else if cut == 0 { "./" } else { out[0..cut].clone() },
+            "file" => last,
+            "base" | "suffix" => if last.contains(UNKNOWN) { UNKNOWN.clone() } else if one == "base" { last[0..dot].clone() } else { last[dot..].clone() },
+            x if x.starts_with("default=") => if out.is_empty() { x["default=".len()..].clone() } else { out.clone() },
+            x if x.contains("=") || x is "not" | "stripslash" | "standardizepath" => return .None,
+            _ => out.clone(),
+        }
+    }
+    .Some(out)
+}
+
+/// `text` with `sign` in place of every other sign, and of a digit at its beginning.
+priv fn as_name(text: str, sign: u8) -> str {
+    let parts: Vec<str> = []
+    for part in text.split(UNKNOWN) {
+        let out = std.bytes.Bytes.new()
+        for b in std.bytes.of_str(part) {
+            let is_first: bool = parts.is_empty() && out.len() == 0
+            // `é` has two bytes, and only the first one of them stands for it.
+            if std.text.is_ascii_alnum(b) && !(is_first && std.text.is_ascii_digit(b)) { out.push_byte(b) } else if b < 0x80 || b >= 0xC0 { out.push_byte(sign) }
+        }
+        parts.push(std.text.from_utf8_lossy(out))
+    }
+    std.text.join(parts, UNKNOWN)
+}
+
+/// Adds what `words` say to the compiler of `language` to `into`: flags, `SHOP` and `LG_REGION=2`, each as it is when they are `plain`, or else behind a `-D`. And what else they
+/// say about the code. For Swift that is the version of it, and the modules that all sources have without an import. For C, what else a condition can ask for stands among the
+/// flags as it is, in the order in which Clang gets them, with a blank in front of what belongs to it: `-ULG_REGION`, `-include App/LGFlags.h`, `-fno-objc-arc`, `-std=gnu99`,
+/// `-x objective-c++`.
+pub fn hear(words: [str], plain: bool, language: parsers.lexer.Language, mut into: parsers.build.Variant) {
+    let in_swift: bool = language == .Swift
+    // What stands behind this one is an option like any other.
+    let all = [w.clone() for w in words if w != "-Xfrontend"]
+    let i: u64 = 0
+    while i < all.len() {
+        let word = all[i].clone()
+        let next = all.get_cloned(i + 1) ?? ""
+        i += if word is "-D" | "-U" | "-Xcc" | "-swift-version" | "-language-mode" | "-import-module" || !in_swift && word is "-include" | "-imacros" | "-x" { 2 } else { 1 }
+        if in_swift && word is "-swift-version" | "-language-mode" { into.version = version_of(next) }
+        if in_swift && word == "-import-module" { into.imports.push(next.clone()) }
+        let more: str = if in_swift || plain { "" } else { match word {
+            "-U" => if next.is_empty() { "" } else { "-U$next" },
+            "-include" | "-imacros" => "-include ${part_of_path(next)}",
+            "-x" => "-x $next",
+            "-fobjc-arc" | "-fno-objc-arc" | "-fmodules" | "-fno-modules" | "-fcxx-modules" => word.clone(),
+            _ => if word.starts_with("-U") || word.starts_with("-std=") { word.clone() } else { "" },
+        } }
+        if !more.is_empty() {
+            // Nobody here knows which one that is.
+            if more.contains(UNKNOWN) { into.open_in_c = true } else { into.c.push(more) }
+            continue
+        }
+        let said: str = if word == "-D" { next } else { std.text.strip_prefix(word, "-D") ?? (if plain { word.clone() } else { "" }) }
+        let name: str = said[0..said.find("=") ?? said.len()].clone()
+        // Nobody here knows which flag that is, or what stands in a file with more of them: `@Config/flags.txt`.
+        if name.contains(UNKNOWN) && !(name.byte(0) is '/' | '-') || said.is_empty() && (word.starts_with("@") || word.starts_with(UNKNOWN) && !word.contains("/")) { if in_swift { into.open_in_swift = true } else { into.open_in_c = true } }
+        // One with a value is no flag for Swift: `-DSHOP=1` does not set `SHOP`.
+        if name.is_empty() || name.contains(UNKNOWN) || name.byte(0) is '$' | '-' | '/' || in_swift && name.len() < said.len() { continue }
+        if in_swift { into.swift.push(said) } else { into.c.push(if said.contains(UNKNOWN) { "$name=?" } else { said }) }
+    }
+}
+
+/// The path `said` with `*` for whatever nobody here knows of it. What is known is the end of one that begins with a folder of Xcode: `/App/App.pch` for `$$(SRCROOT)/App/App.pch`.
+priv fn part_of_path(said: str) -> str { if said == UNKNOWN { "" } else { (std.text.strip_prefix(said, "/$UNKNOWN") ?? said).replace(UNKNOWN, "*") } }
+
+/// The flags for one source alone, `said` in the way of [[hear]].
+pub fn flags_of_c(said: str) -> Vec<str> {
+    let out = parsers.build.Variant { name: "" }
+    hear(parsers.xcode.words(said), false, .C, mut out)
+    out.c
+}
+
+/// The version at the beginning of `text`, 130400 for `13.4`.
+priv fn version_of(text: str) -> u64 {
+    let parts = text.trim().clone().split(".")
+    let out: u64 = 0
+    for i in 0..3 { out = out * 100 + (if i < parts.len() { (try std.num.parse_u64(parts[i])).ok() ?? 0 } else { 0 }) % 100 }
+    out
+}
+
+/// The kind of the SDK `said`, `macosx` for `macosx15.2` and for the path of a `MacOSX15.2.sdk`.
+priv fn kind_of_sdk(said: str) -> str {
+    let name = parsers.paths.base_name(said)
+    let end: u64 = 0
+    while end < name.len() && std.text.is_ascii_alpha(name.byte(end)) { end += 1 }
+    let kind: str = name[0..end].clone()
+    std.text.ascii_lower_str(kind)
+}
+
+/// How many ways to build a target are told apart for one configuration. With more of them, nobody here knows its flags.
+priv const MOST_WAYS: u64 = 64
+
+/// The ways to build the target `name` with the configuration `config`: for a phone and for the simulator, and for every other system that the settings `levels` name. Where one of them is for some chips
+/// only, or for an SDK with a version, `[sdk=iphoneos27*]`, there is one with that and one without it.
+priv fn ways_of(levels: [parsers.build.Level], name: str, project: str, config: str) -> Vec<Way> {
+    let phone = Way { config: config.clone(), sdk: "iphoneos", exact: "iphoneos$UNKNOWN", chip: "arm64", system: "" }
+    let r = reader(levels, name, project, phone)
+    let said = if r.all.contains("SUPPORTED_PLATFORMS") { value_of(mut r, "SUPPORTED_PLATFORMS", 0) } else { "" }
+    if said.trim().is_empty() { said = if r.all.contains("SDKROOT") || r.is_torn { value_of(mut r, "SDKROOT", 0) } else { "" } }
+    // Xcode builds for the Mac when nobody says anything else.
+    let kinds = [kind_of_sdk(x) for x in std.text.split_whitespace(if said.trim().is_empty() { "macosx" } else { said })]
+    let all = [s.clone() for s in SYSTEMS if kinds.contains(s.1) || !s.2.is_empty() && kinds.contains(s.2)]
+    // Nobody here knows what it is for, or it is for something that is no system of Apple.
+    if all.is_empty() { all.push(SYSTEMS[0].clone()) }
+    let builds: Vec<(str, str, str, u64)> = []
+    for (system, device, simulator, _, chips, since) in all {
+        builds.push((system.clone(), device.clone(), chips.clone(), since))
+        if !simulator.is_empty() { builds.push((system.clone(), simulator.clone(), CHIPS_OF_A_MAC.clone(), since)) }
+    }
+    if builds[0].0.is_empty() && value_of(mut r, "SUPPORTS_MACCATALYST", 0) == "YES" { builds.push(("macCatalyst", "macosx", CHIPS_OF_A_MAC.clone(), SYSTEMS[1].5)) }
+    let asks_for_chip: bool = levels.any({ l => l.settings.view_of().any({ s => s.when.contains("[arch=") || s.key.starts_with("PER_ARCH_CFLAGS") || s.value.contains("CURRENT_ARCH") || s.value.contains("(arch") }) })
+    let out: Vec<Way> = []
+    for (system, sdk, chips, since) in builds {
+        let mine = std.text.split_whitespace(chips)
+        if !asks_for_chip { mine.truncate(1) }
+        for exact in exact_sdks(levels, sdk, since) { for chip in mine { if out.len() < MOST_WAYS { out.push(Way { config: config.clone(), sdk: sdk.clone(), exact: exact.clone(), chip: chip.clone(), system: system.clone() }) } } }
+    }
+    out
+}
+
+/// What Xcode can call the SDK of the kind `sdk`, as far as the settings `levels` tell versions of it apart, from the version `since` on. No more of them than ways to build something.
+priv fn exact_sdks(levels: [parsers.build.Level], sdk: str, since: u64) -> Vec<str> {
+    let out: Vec<str> = ["$sdk$UNKNOWN"]
+    for l in levels { for s in l.settings { for one in s.when.split("]") {
+        let rest = std.text.strip_prefix(one, "[sdk=$sdk") ?? continue
+        let end: u64 = 0
+        while end < rest.len() && std.text.is_ascii_digit(rest.byte(end)) { end += 1 }
+        let exact = "$sdk${rest.replace("*", UNKNOWN)}"
+        if (try std.num.parse_u64(rest[0..end])).ok() is .Some(n) && n >= since && out.len() < MOST_WAYS && !out.contains(exact) { out.push(exact) }
+    } } }
+    out
+}
+
+/// What the code of the target `name` of the project `project` is compiled with when it is built with the configuration `config`, whose settings come from `levels`: once for
+/// each way in which somebody can do that.
+pub fn of(levels: [parsers.build.Level], name: str, project: str, config: str) -> Vec<parsers.build.Variant> { of_one_among(levels, Set.new(), name, project, config) }
+
+/// The same for a target of a project that sets the settings `known`, each for some of its targets, configurations or SDKs.
+pub fn of_one_among(levels: [parsers.build.Level], known: Set<str>, name: str, project: str, config: str) -> Vec<parsers.build.Variant> {
+    let ways = ways_of(levels, name, project, config)
+    // Only what stands in one of these values matters.
+    let elsewhere: Set<str> = Set.new()
+    for l in levels { for s in l.settings { for part in s.value.split("$$").view_of()[1..] {
+        let from: u64 = if !part.is_empty() && part.byte(0) is '(' | '{' | '[' { 1 } else { 0 }
+        let to = from
+        while to < part.len() && (std.text.is_ascii_alnum(part.byte(to)) || part.byte(to) == '_') { to += 1 }
+        let key: str = part[from..to].clone()
+        if known.contains(key) { let _ = elsewhere.insert(key) }
+    } } }
+    let out: Vec<parsers.build.Variant> = []
+    for w in ways {
+        let r = reader(levels, name, project, w)
+        r.elsewhere = elsewhere.clone()
+        out.push(built(r))
+    }
+    if ways.len() == MOST_WAYS { for v in mut out {
+        v.open_in_swift = true
+        v.open_in_c = true
+        v.open_in_cpp = true
+    } }
+    out
+}
+
+priv fn yes_or_no(said: str) -> Option<bool> { match said { "YES" => .Some(true), "NO" => .Some(false), _ => .None } }
+
+priv fn built(move r: Reader) -> parsers.build.Variant {
+    let out = parsers.build.Variant { name: r.way.config.clone(), in_simulator: is_simulator(r.way), system: r.way.system.clone(), version: version_of(value_of(mut r, "SWIFT_VERSION", 0)) }
+    // For code in C++ there is a setting in place of that for C. All others are for both.
+    let in_cpp = parsers.build.Variant { name: "" }
+    let headers = parsers.build.Variant { name: "" }
+    // An app without assertions has this one from Xcode.
+    if value_of(mut r, "ENABLE_NS_ASSERTIONS", 0) == "NO" {
+        out.c.push("NS_BLOCK_ASSERTIONS")
+        in_cpp.c.push("NS_BLOCK_ASSERTIONS")
+    }
+    for (key, plain, in_swift) in KEYS {
+        let words = parsers.xcode.words(value_of(mut r, key, 0))
+        if in_swift { hear(words, plain, .Swift, mut out) } else {
+            if key != "OTHER_CPLUSPLUSFLAGS" { hear(words, plain, .C, mut out) }
+            if key != "OTHER_CFLAGS" { hear(words, plain, .C, mut in_cpp) }
+        }
+        for_headers(key, words, mut headers)
+    }
+    if headers.open_in_c { headers.c.push("?") }
+    if headers.c != out.c || headers.open_in_c != out.open_in_c { out.in_headers = .Some(headers.c) }
+    if in_cpp.c != out.c || in_cpp.open_in_c != out.open_in_c {
+        out.cpp = .Some(in_cpp.c)
+        out.open_in_cpp = in_cpp.open_in_c
+    }
+    out.oldest = version_of(value_of(mut r, "IPHONEOS_DEPLOYMENT_TARGET", 0))
+    out.arc = yes_or_no(value_of(mut r, "CLANG_ENABLE_OBJC_ARC", 0))
+    out.modules = yes_or_no(value_of(mut r, "CLANG_ENABLE_MODULES", 0))
+    let dialect = value_of(mut r, "GCC_C_LANGUAGE_STANDARD", 0)
+    out.dialect = if dialect.contains(UNKNOWN) { "" } else { dialect }
+    out.prefix = part_of_path(value_of(mut r, "GCC_PREFIX_HEADER", 0))
+    out.bridge = part_of_path(value_of(mut r, "SWIFT_OBJC_BRIDGING_HEADER", 0))
+    out.module = value_of(mut r, "PRODUCT_MODULE_NAME", 0).replace(UNKNOWN, "*")
+    out.without = patterns_of("EXCLUDED_SOURCE_FILE_NAMES", mut r) ?? []
+    // Where nobody here knows what it has all the same, that can be any.
+    if !out.without.is_empty() { if patterns_of("INCLUDED_SOURCE_FILE_NAMES", mut r) is .Some(all) { out.again = all } else { out.without.clear() } }
+    out
+}
+
+/// Adds to `into` what the setting `key` with these `words` says about the headers in C that Swift reads: it hands their compiler the macros of one setting, and what its own flags have for that, `-Xcc -DSHOP`. What
+/// stands in `OTHER_CFLAGS` it never hears of.
+priv fn for_headers(key: str, words: [str], mut into: parsers.build.Variant) {
+    if key == "GCC_PREPROCESSOR_DEFINITIONS" { hear(words, true, .C, mut into) }
+    if key == "OTHER_SWIFT_FLAGS" { hear([words[i + 1].clone() for i in 0..std.u64.saturating_sub(words.len(), 1) if words[i] == "-Xcc"], false, .C, mut into) }
+}
+
+/// How many patterns for sources one build can have.
+priv const MOST_PATTERNS: u64 = 256
+
+/// The patterns in the setting `key`, or nothing when nobody here knows all of them.
+priv fn patterns_of(key: str, mut r: Reader) -> Option<Vec<str>> {
+    if !r.all.contains(key) { return if r.is_torn { .None } else { .Some([]) } }
+    let all = parsers.xcode.words(value_of(mut r, key, 0))
+    if all.len() > MOST_PATTERNS || all.view_of().any({ x => x.contains(UNKNOWN) && !is_from_home(x) }) { .None } else { .Some(all) }
+}
+
+/// Whether the pattern `x` begins with a folder of Xcode, `$$(SRCROOT)/App/Old.swift`, and has nothing else in it that nobody here knows.
+priv fn is_from_home(x: str) -> bool { x.starts_with("/$UNKNOWN/") && !x["/$UNKNOWN/".len()..].contains(UNKNOWN) }
+
+/// Whether the build `v` does not have the source at `path`, of a project in the folder `home`. Xcode compares a pattern with as many of the last parts of a path as it has itself: `Legacy/*` is for every
+/// file right in such a folder, and for none in one below that.
+pub fn leaves_out(v: parsers.build.Variant, path: str, home: str) -> bool { v.without.view_of().any({ x => is_meant(x, path, home) }) && !v.again.view_of().any({ x => is_meant(x, path, home) }) }
+
+priv fn is_meant(pattern: str, path: str, home: str) -> bool {
+    let is_whole: bool = is_from_home(pattern)
+    // For Xcode, `**` is what `*` is.
+    if pattern.contains("**") { return is_meant(pattern.replace("**", "*"), path, home) }
+    if is_whole && !home.is_empty() && !parsers.tree.is_in(path, home) { return false }
+    let text: str = if is_whole { pattern["/$UNKNOWN/".len()..].clone() } else { pattern.clone() }
+    let first: u64 = if is_whole && !home.is_empty() { home.len() + 1 } else { 0 }
+    // Back over as many parts of the path as there are in the pattern.
+    let (from, left) = (path.len(), text.split("/").len())
+    while from > first {
+        if path.byte(from - 1) == '/' {
+            if left == 1 { break }
+            left -= 1
+        }
+        from -= 1
+    }
+    left == 1 && !(is_whole && from > first) && parsers.glob.Pattern { text, negated: false, folders_only: false, anchored: true }.matches(path[from..], false)
+}
+
+/// What each setting of `keys` comes to in the first of these builds, or nothing for one of which only a build knows all.
+pub fn spelled_out(levels: [parsers.build.Level], keys: [str], name: str, project: str, config: str) -> Vec<str> {
+    let r = reader(levels, name, project, ways_of(levels, name, project, config)[0])
+    let out: Vec<str> = []
+    for key in keys {
+        r.variables = 0
+        r.letters = 0
+        let value = value_of(mut r, key, 0)
+        out.push(if value.contains(UNKNOWN) { "" } else { value })
+    }
+    out
+}

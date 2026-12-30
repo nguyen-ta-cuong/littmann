@@ -1,0 +1,607 @@
+/// What is found of Xcode's folders, on a disk that only has what each test puts there.
+namespace host.macos
+
+priv fn put(path: str, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.write_text(path, text)?
+}
+
+priv fn plist(pairs: [(str, str)]) -> str { std.text.from_utf8_lossy(harness.xml_plist(pairs)) }
+
+priv fn archive(day: str, name: str, version: str, build: str, minutes: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/home/Library/Developer/Xcode/Archives/$day/$name.xcarchive"
+    put("$path/Info.plist", plist([("SchemeName", "$name Release"), ("Name", name.clone())]))?
+    put("$path/Products/Applications/$name.app/Info.plist", plist([("CFBundleShortVersionString", version.clone()), ("CFBundleVersion", build.clone())]))?
+    put_time("$path/Products/Applications/$name.app", minutes)?
+    path
+}
+
+test "the newest archives come first, with the version of the app in them" {
+    provide { std.sys.MemFs } {
+        assert recent_archives("/home", 5) == []
+        let old = archive("2026-11-02", "Tides", "2.1", "88", 10)?
+        let first = archive("2026-12-25", "Nimbus", "7.4.0", "4119", 20)?
+        let second = archive("2026-12-25", "Nimbus 2", "7.4.0", "4120", 30)?
+        // Neither a stray file nor an archive without an app is an offer.
+        put("/home/Library/Developer/Xcode/Archives/2026-12-25/.DS_Store", "x")?
+        put("/home/Library/Developer/Xcode/Archives/2026-12-24/Kit.xcarchive/Info.plist", plist([("Name", "Kit")]))?
+        let all = recent_archives("/home", 5)
+        assert [a.path.clone() for a in all] == [second.clone(), first.clone(), old]
+        assert all[0].name == "Nimbus 2" && all[0].build.text() == "7.4.0 (4120)" && all[2].build.text() == "2.1 (88)"
+        assert [a.path.clone() for a in recent_archives("/home", 1)] == [second.clone()]
+        // The older one of two is uploaded, and Xcode notes that in the archive. It is no later for it.
+        put_time(first, 9_000)?
+        assert [a.path.clone() for a in recent_archives("/home", 2)] == [second, first] && all[1].made.ns == 20 * 60_000_000_000
+    }
+}
+
+test "the size of an app is that of all its files, in every kind of artifact" {
+    provide { std.sys.MemFs } {
+        let files: Vec<(str, Vec<u8>)> = [("Info.plist", harness.bplist([("CFBundleExecutable", "Nimbus")])), ("Nimbus", harness.Macho {}.bytes()), ("a/b/c.bin", harness.filler(70_000, 1)), ("empty.txt", [])]
+        let total: u64 = 0
+        std.sys.Fs.make_dir_all("/d/N.xcarchive/dSYMs")?
+        std.sys.Fs.write("/d/N.xcarchive/dSYMs/large.bin", harness.filler(500_000, 2))?
+        for f in files {
+            let at = "/d/N.xcarchive/Products/Applications/Nimbus.app/${f.0}"
+            std.sys.Fs.make_dir_all(std.path.parent(at) ?? "/")?
+            std.sys.Fs.write(at, f.1)?
+            total += f.1.len()
+        }
+        // Debug symbols are in the archive and not in the app.
+        assert install_bytes("/d/N.xcarchive") == .Some(total) && install_bytes("/d/N.xcarchive/Products/Applications/Nimbus.app/") == .Some(total)
+        std.sys.Fs.write("/d/broken.ipa", b"PK")?
+        for path in ["/d/broken.ipa", "/d/none.xcarchive", "/d/notes.txt"] { assert install_bytes(path).is_none() }
+    }
+}
+
+/// An archive of the app `id`, whose app is called Nimbus.
+priv fn nimbus(day: str, id: str, version: str, number: str, minutes: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/home/Library/Developer/Xcode/Archives/$day/Nimbus $number.xcarchive"
+    put("$path/Products/Applications/Nimbus.app/Info.plist", plist([("CFBundleIdentifier", id.clone()), ("CFBundleShortVersionString", version.clone()), ("CFBundleVersion", number.clone())]))?
+    put_time("$path/Products/Applications/Nimbus.app", minutes)?
+    path
+}
+
+test "the archives of an app are those with its id, the newest first" {
+    provide { std.sys.MemFs } {
+        let id = "com.example.nimbus"
+        let mine = nimbus("2026-12-25", id, "7.4.0", "4120", 90)?
+        let before = nimbus("2026-12-25", id, "7.4.0", "4119", 80)?
+        let release = nimbus("2026-12-18", id, "7.3.2", "4087", 60)?
+        // The same name, and another app.
+        let _ = nimbus("2026-12-17", "com.example.nimbus.lite", "1.0", "9", 45)?
+        let older = nimbus("2026-11-30", id, "7.3.1", "4060", 40)?
+        let _ = archive("2026-12-20", "Tides", "2.1", "88", 65)?
+        assert [a.path.clone() for a in archives_of("/home", "Nimbus", build_at(release), 9)] == [mine.clone(), before, release, older]
+        assert [a.build.text() for a in archives_of("/home", "Nimbus", build_at(mine), 2)] == ["7.4.0 (4120)", "7.4.0 (4119)"]
+        assert is_from_xcode("/home", mine) && !is_from_xcode("/home", "/home/Downloads/Nimbus.xcarchive")
+        // An app that does not say its id is known by its name.
+        assert archives_of("/home", "Tides", Build {}, 5).len() == 1
+        assert archives_of("/home", "Nimbus", Build { bundle_id: .Some("com.example.other") }, 5) == []
+    }
+}
+
+test "every kind of artifact says which build it is, and the later one is known by that" {
+    provide { std.sys.MemFs } {
+        let info = harness.bplist([("CFBundleIdentifier", "com.example.a"), ("CFBundleShortVersionString", "7.10"), ("CFBundleVersion", "9")])
+        std.sys.Fs.make_dir_all("/d")?
+        std.sys.Fs.write("/d/A.ipa", harness.ipa("A.app", [("Info.plist", info)], harness.ZipStyle {}))?
+        assert build_at("/d/A.ipa") == Build { bundle_id: .Some("com.example.a"), version: .Some("7.10"), number: .Some("9") }
+        let made = nimbus("2026-12-25", "com.example.nimbus", "7.9.5", "4120", 5)?
+        assert build_at(made).text() == "7.9.5 (4120)" && build_at("$made/Products/Applications/Nimbus.app/") == build_at(made)
+        // 10 comes after 9, whatever a list of names says.
+        assert latest_first(["/d/A.ipa", made.clone()]) == ["/d/A.ipa", made.clone()] && latest_first([made.clone(), "/d/A.ipa"]) == ["/d/A.ipa", made.clone()]
+        std.sys.Fs.write("/d/broken.ipa", b"PK")?
+        assert build_at("/d/broken.ipa") == Build {} && build_at("/d/none.app") == Build {} && build_at("/d/notes.txt") == Build {}
+        assert latest_first(["/d/broken.ipa", made.clone()]) == [made, "/d/broken.ipa"]
+        // Two builds with one version, as for an experiment: the time of the file decides.
+        let (first, second) = (nimbus("2026-12-20", "x", "1.0", "1", 10)?, nimbus("2026-12-21", "x", "1.0", "2", 20)?)
+        for path in [first.clone(), second.clone()] { put("$path/Products/Applications/Nimbus.app/Info.plist", plist([("CFBundleShortVersionString", "1.0")]))? }
+        let (hour, day) = (std.time.Timestamp { ns: 3_600_000_000_000 }, std.time.Timestamp { ns: 86_400_000_000_000 })
+        std.sys.Fs.set_times("$first/Products/Applications/Nimbus.app", .Omit, .At { value: hour })?
+        std.sys.Fs.set_times("$second/Products/Applications/Nimbus.app", .Omit, .At { value: std.time.Timestamp { ns: 2 * hour.ns } })?
+        assert latest_first([first.clone(), second.clone()]) == [second.clone(), first.clone()]
+        // The older one is uploaded, and Xcode notes that in the archive.
+        std.sys.Fs.set_times(first, .Omit, .At { value: day })?
+        assert built(first) == hour && changed(first) == day && built("$first/") == hour && latest_first([first.clone(), second.clone()]) == [second, first]
+        assert version_order("1.0", "1") == .Equal && version_order("1.2.10", "1.2.9") == .Greater && version_order("", "0.1") == .Less
+    }
+}
+
+priv const DERIVED: str = "/home/Library/Developer/Xcode/DerivedData"
+
+/// The folder with the sources of the app at `path`, when Xcode knows it and no workspace has to help.
+priv fn project_of(home: str, path: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(s) = sources_of(home, path) else { return .None }
+    assert s.workspace.is_none()
+    .Some(s.folder.clone())
+}
+
+test "an app leads to its project folder" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        for place in ["/work/nimbus/Nimbus.xcworkspace", "/work/shiny", "/work/copy/Nimbus.xcworkspace"] { std.sys.Fs.make_dir_all(place)? }
+        put("$DERIVED/Nimbus-aaaa/info.plist", plist([("WorkspacePath", "/work/nimbus/Nimbus.xcworkspace")]))?
+        put("$DERIVED/NimbusKit-bbbb/info.plist", plist([("WorkspacePath", "/work/kit/NimbusKit.xcodeproj")]))?
+        for path in ["/downloads/Nimbus.ipa", "/downloads/nimbus.app/", "$DERIVED/Nimbus-aaaa/Build/Products/Release-iphoneos/Other Name.app"] { assert project_of("/home", path) == .Some("/work/nimbus") }
+        // Its project is gone, and so is the offer.
+        assert project_of("/home", "/downloads/NimbusKit.ipa").is_none() && project_of("/home", "/downloads/Tides.ipa").is_none()
+        // An archive is found by its scheme too, and an `.ipa` by the app in it.
+        put("$DERIVED/Shiny_Release-cccc/info.plist", plist([("WorkspacePath", "/work/shiny")]))?
+        assert project_of("/home", archive("2026-12-25", "Shiny", "1", "1", 5)?) == .Some("/work/shiny")
+        put_ipa("/downloads/build 4120.ipa", [("Nimbus", 500)])?
+        assert project_of("/home", "/downloads/build 4120.ipa") == .Some("/work/nimbus")
+        // Of two copies of the sources, the one that was used last.
+        put("$DERIVED/Nimbus-dddd/info.plist", plist([("WorkspacePath", "/work/copy/Nimbus.xcworkspace")]))?
+        put_time("$DERIVED/Nimbus-aaaa/info.plist", 5)?
+        put_time("$DERIVED/Nimbus-dddd/info.plist", 9)?
+        assert project_of("/home", "/downloads/Nimbus.ipa") == .Some("/work/copy")
+    }
+}
+
+/// Writes the project of an app that uses a package at `kit`, seen from the folder of the project.
+priv fn put_project(folder: str, kit: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = harness.XcodeTarget { name: "Nimbus", folders: [("App", [])], packages: [("Kit", kit.clone())] }
+    put("$folder/Nimbus.xcodeproj/project.pbxproj", std.text.from_utf8_lossy(harness.XcodeProject { targets: [target] }.bytes()))?
+}
+
+test "the packages of a project are where Xcode checked them out, in the build folder used last" {
+    provide { std.sys.MemFs } {
+        for place in ["/work/nimbus/ios", "/work/nimbusTwo"] { std.sys.Fs.make_dir_all(place)? }
+        put("$DERIVED/Nimbus-aaaa/info.plist", plist([("WorkspacePath", "/work/nimbus/ios/Nimbus.xcodeproj")]))?
+        put("$DERIVED/Nimbus-bbbb/info.plist", plist([("WorkspacePath", "/work/nimbus/Nimbus.xcworkspace")]))?
+        put("$DERIVED/Other-cccc/info.plist", plist([("WorkspacePath", "/work/nimbusTwo/Other.xcodeproj")]))?
+        // Without any packages there is nothing to give.
+        assert packages_of("/home", "/work/nimbus").is_empty()
+        for name in ["Nimbus-aaaa", "Nimbus-bbbb", "Other-cccc"] { std.sys.Fs.make_dir_all("$DERIVED/$name/SourcePackages/checkouts/Kit")? }
+        std.sys.Fs.set_times("$DERIVED/Nimbus-aaaa/info.plist", .Omit, .At { value: std.time.Timestamp { ns: 2_000_000_000 } })?
+        std.sys.Fs.set_times("$DERIVED/Nimbus-bbbb/info.plist", .Omit, .At { value: std.time.Timestamp { ns: 1_000_000_000 } })?
+        assert packages_of("/home", "/work/nimbus/") == ["$DERIVED/Nimbus-aaaa/SourcePackages/checkouts"]
+        assert packages_of("/home", "/work/nimbusTwo") == ["$DERIVED/Other-cccc/SourcePackages/checkouts"] && packages_of("/home", "/work/elsewhere").is_empty()
+    }
+}
+
+test "the project that is offered is the one with everything, as long as that is one repository" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
+        put_project("/work/nimbus/apps/ios", "../../packages/Kit")?
+        put("$DERIVED/Nimbus-aaaa/info.plist", plist([("WorkspacePath", "/work/nimbus/apps/ios/Nimbus.xcodeproj")]))?
+        // Nobody knows whether the folder around both is theirs alone.
+        assert above_in_repository("/work/nimbus/apps/ios").is_none() && project_of("/home", "/downloads/Nimbus.ipa") == .Some("/work/nimbus/apps/ios")
+        put("/work/nimbus/.git/HEAD", "ref: refs/heads/main")?
+        assert above_in_repository("/work/nimbus/apps/ios/") == .Some(2) && above_in_repository("/work/nimbus") == .Some(0) && above_in_repository("/work").is_none()
+        assert project_of("/home", "/downloads/Nimbus.ipa") == .Some("/work/nimbus")
+        // The package is in a repository of its own, beside this one.
+        put("/work/nimbus/apps/ios/.git", "gitdir: /elsewhere")?
+        assert above_in_repository("/work/nimbus/apps/ios") == .Some(0) && project_of("/home", "/downloads/Nimbus.ipa") == .Some("/work/nimbus/apps/ios")
+        // A project that is whole stays as it is, and one that nobody knows is none.
+        std.sys.Fs.remove("/work/nimbus/apps/ios/.git")?
+        put_project("/work/nimbus/apps/ios", "Kit")?
+        put("/work/nimbus/apps/ios/Kit/Package.swift", "let package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\", path: \"S\")])")?
+        assert project_of("/home", "/downloads/Nimbus.ipa") == .Some("/work/nimbus/apps/ios") && project_of("/home", "/downloads/Tides.ipa").is_none()
+    }
+}
+
+priv fn put_time(path: str, minutes: i64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = std.sys.FileTime.At { value: std.time.Timestamp { ns: minutes * 60_000_000_000 } }
+    std.sys.Fs.set_times(path, at, at)?
+}
+
+/// The files of the app Nimbus with these binaries, each with the size of its code.
+priv fn nimbus_files(binaries: [(str, u64)]) -> Vec<(str, Vec<u8>)> {
+    let files: Vec<(str, Vec<u8>)> = [("Info.plist", harness.bplist([("CFBundleExecutable", "Nimbus")]))]
+    for b in binaries { files.push((b.0.clone(), harness.Macho { sections: [("__text", b.1)] }.bytes())) }
+    files
+}
+
+priv fn put_ipa(path: str, binaries: [(str, u64)]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    std.sys.Fs.write(path, harness.ipa("Nimbus.app", nimbus_files(binaries), harness.ZipStyle {}))?
+}
+
+/// What the linker leaves in the folder `built` for the binary `name` with this much code, a while
+/// after 1970. `more` object files are named in it.
+priv fn put_map(built: str, name: str, code: u64, minutes: i64, more: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "$built/$name.build/$name-LinkMap-normal-arm64.txt"
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+    let objects = ["/work/$name.build/Objects-normal/arm64/File$i.o" for i in 0..1 + more]
+    std.sys.Fs.write(path, harness.LinkMap { path: "/products/$name", objects, symbols: [("__text", 1, code, "_main")] }.bytes())?
+    put_time(path, minutes)?
+    path
+}
+
+test "the LinkMaps of an app are those of its own build, and not the latest" {
+    provide { std.sys.MemFs } {
+        put("$DERIVED/Nimbus-aaaa/info.plist", plist([]))?
+        put("$DERIVED/Nimbus-bbbb/info.plist", plist([]))?
+        let archived = "$DERIVED/Nimbus-aaaa/Build/Intermediates.noindex/ArchiveIntermediates/Nimbus Release/IntermediateBuildFilesPath/Nimbus.build/Release-iphoneos"
+        let debug = "$DERIVED/Nimbus-aaaa/Build/Intermediates.noindex/Nimbus.build/Debug-iphoneos"
+        let app = "/downloads/Nimbus-7.4.ipa"
+        put_ipa(app, [("Nimbus", 500), ("PlugIns/Widget.appex/Widget", 70), ("Frameworks/Kit.framework/Kit", 30), ("Frameworks/Ads.framework/Ads", 11)])?
+        assert linkmaps_for("/home", app, []) == []
+        // One whose list of object files is longer than the first look.
+        let main = put_map(archived, "Nimbus", 500, 10, 200)?
+        let widget = put_map(archived, "Widget", 70, 11, 0)?
+        // Built later, with other code. Nothing about Ads was written by a linker of this Mac.
+        for (name, code) in [("Nimbus", 900u64), ("Widget", 71), ("Kit", 31)] { let _ = put_map(debug, name, code, 30, 0)? }
+        // A simulator build says nothing about what ships, and this one was cut short.
+        let _ = put_map("$DERIVED/Nimbus-aaaa/Build/Intermediates.noindex/Nimbus.build/Debug-iphonesimulator", "Kit", 30, 40, 0)?
+        put("$debug/Late.build/Nimbus-LinkMap-normal-arm64.txt", "# Path: /products/Nimbus\n# Arch: arm64\n# Sections:\n0x1\t0x1F4\t__TEXT\t__text\n")?
+        assert linkmaps_for("/home", app, []) == [widget.clone(), main.clone()]
+        // Another copy of the sources, which made the framework.
+        let kit = put_map("$DERIVED/Nimbus-bbbb/Build/Intermediates.noindex/Kit.build/Release-iphoneos", "Kit", 30, 5, 0)?
+        assert linkmaps_for("/home", app, []) == [widget.clone(), main.clone(), kit.clone()]
+        // What the user gave counts, if it is of this build.
+        let mine = put_map("/mine", "Nimbus", 500, 50, 0)?
+        let old = put_map("/old", "Widget", 69, 50, 0)?
+        assert linkmaps_for("/home", app, [mine, old, "/gone.txt"]) == [widget.clone(), kit.clone()]
+        // The next archive takes the place of the one before, and nothing else fits.
+        assert has_linkmap("/home", app)
+        let _ = put_map(archived, "Nimbus", 504, 60, 0)?
+        assert linkmaps_for("/home", app, []) == [widget, kit] && !has_linkmap("/home", app)
+        put_ipa("/downloads/Nimbus-7.5.ipa", [("Nimbus", 504)])?
+        assert linkmaps_for("/home", "/downloads/Nimbus-7.5.ipa", []) == [main]
+        // Neither another app nor what is no app has any.
+        put_ipa("/downloads/Tides.ipa", [("Tides", 500)])?
+        for path in ["/downloads/None.ipa", "/work/nimbus", "/notes.txt"] { assert linkmaps_for("/home", path, []) == [] }
+        assert linkmaps_for("/home", "/downloads/Tides.ipa", []) == []
+    }
+}
+
+test "an app that lies where it was built has only the LinkMaps from there" {
+    provide { std.sys.MemFs } {
+        put("$DERIVED/Nimbus-aaaa/info.plist", plist([]))?
+        let made = put_map("$DERIVED/Nimbus-aaaa/Build/Intermediates.noindex/Nimbus.build/Release-iphoneos", "Nimbus", 500, 10, 0)?
+        let own = put_map("/work/build/Build/Intermediates.noindex/Nimbus.build/Release-iphoneos", "Nimbus", 500, 5, 0)?
+        for (folder, map) in [("$DERIVED/Nimbus-aaaa", made), ("/work/build", own)] {
+            let app = "$folder/Build/Products/Release-iphoneos/Nimbus.app"
+            for f in nimbus_files([("Nimbus", 500)]) {
+                std.sys.Fs.make_dir_all(app)?
+                std.sys.Fs.write("$app/${f.0}", f.1)?
+            }
+            assert linkmaps_for("/home", app, []) == [map.clone()] && linkmaps_for("/home", "$app/", []) == [map.clone()]
+        }
+    }
+}
+
+/// Puts the files of an archive into it, in this order.
+priv fn put_archive(path: str, parts: [str], code: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    for part in parts {
+        if part == "Info.plist" { put("$path/Info.plist", plist([("SchemeName", "Nimbus")]))? }
+        if part == "App" {
+            std.sys.Fs.make_dir_all("$path/Products/Applications/Nimbus.app")?
+            let info = harness.bplist([("CFBundleExecutable", "Nimbus"), ("CFBundleIdentifier", "com.example.nimbus")])
+            std.sys.Fs.write("$path/Products/Applications/Nimbus.app/Info.plist", info)?
+            std.sys.Fs.write("$path/Products/Applications/Nimbus.app/Nimbus", harness.Macho { sections: [("__text", code)] }.bytes())?
+        }
+    }
+}
+
+test "an archive is new once, and only when it is complete" {
+    provide { std.sys.MemFs } {
+        let all = "/home/Library/Developer/Xcode/Archives"
+        // On a Mac without a single archive.
+        let w = Watch.new("/home", .None)
+        assert w.look("/home") == [] && !w.is_coming()
+        // As Xcode does it: the app comes first, and the last file says that everything is there.
+        let one = "$all/2026-12-26/Nimbus 1.xcarchive"
+        put_archive(one, ["App"], 500)?
+        assert w.look("/home") == [] && w.look("/home") == [] && w.is_coming()
+        put_archive(one, ["Info.plist"], 500)?
+        assert w.look("/home") == [] && w.look("/home") == [one.clone()] && !w.is_coming() && w.look("/home") == []
+        // Somebody copies one there, and the app comes last and in pieces.
+        let two = "$all/2026-12-26/Copy.xcarchive"
+        put_archive(two, ["Info.plist"], 0)?
+        for _ in 0..3 { assert w.look("/home") == [] }
+        put_archive(two, ["App"], 600)?
+        assert w.look("/home") == []
+        std.sys.Fs.write("$two/Products/Applications/Nimbus.app/late.bin", harness.filler(900, 1))?
+        assert w.look("/home") == [] && w.look("/home") == [two.clone()]
+        // One that is thrown away before it is complete is forgotten, and one with the same name new.
+        let three = "$all/2026-12-26/Nimbus 3.xcarchive"
+        put_archive(three, ["App", "Info.plist"], 700)?
+        assert w.look("/home") == []
+        for file in ["Info.plist", "Products/Applications/Nimbus.app/Info.plist", "Products/Applications/Nimbus.app/Nimbus"] { std.sys.Fs.remove("$three/$file")? }
+        assert w.look("/home") == []
+        put_archive(three, ["App", "Info.plist"], 700)?
+        assert w.look("/home") == [] && w.look("/home") == [three]
+        // What is no archive of an iOS app is never one.
+        put("$all/2026-12-26/.DS_Store", "x")?
+        put("$all/2026-12-26/Kit.xcarchive/Info.plist", plist([("Name", "Kit")]))?
+        put("$all/2026-12-26/Mac.xcarchive/Info.plist", plist([("Name", "Mac")]))?
+        put("$all/2026-12-26/Mac.xcarchive/Products/Applications/Mac.app/Contents/Info.plist", plist([("CFBundleIdentifier", "com.example.mac")]))?
+        for _ in 0..3 { assert w.look("/home") == [] }
+        // Tomorrow has a folder of its own.
+        let next = "$all/2026-12-27/Nimbus 1.xcarchive"
+        put_archive(next, ["App", "Info.plist"], 500)?
+        assert w.look("/home") == [] && w.look("/home") == [next]
+    }
+}
+
+test "archives that were there before are never new, also when later folders go" {
+    provide { std.sys.MemFs } {
+        let all = "/home/Library/Developer/Xcode/Archives"
+        for day in 10..20 { put_archive("$all/2026-12-$day/Nimbus.xcarchive", ["App", "Info.plist"], 500 + day)? }
+        let w = Watch.new("/home", .None)
+        for _ in 0..3 { assert w.look("/home") == [] }
+        // The latest days are deleted, and the days before them come into view.
+        for day in 14..20 {
+            for file in ["Info.plist", "Products/Applications/Nimbus.app/Info.plist", "Products/Applications/Nimbus.app/Nimbus"] { std.sys.Fs.remove("$all/2026-12-$day/Nimbus.xcarchive/$file")? }
+        }
+        for _ in 0..3 { assert w.look("/home") == [] }
+    }
+}
+
+/// An archive of `app` as it was made some minutes after 1970, complete or not.
+priv fn put_made(name: str, app: str, whole: bool, minutes: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = "/home/Library/Developer/Xcode/Archives/$name.xcarchive"
+    std.sys.Fs.make_dir_all("$path/Products/Applications/$app.app")?
+    std.sys.Fs.write("$path/Products/Applications/$app.app/Info.plist", harness.bplist([("CFBundleExecutable", app.clone()), ("CFBundleIdentifier", "com.example.$app")]))?
+    std.sys.Fs.write("$path/Products/Applications/$app.app/$app", harness.Macho {}.bytes())?
+    if whole { put("$path/Info.plist", plist([("SchemeName", app.clone())]))? }
+    // Xcode writes into an archive again when it is uploaded, and not into the app in it.
+    put_time("$path/Products/Applications/$app.app", minutes)?
+    put_time(path, 9_000)?
+    path
+}
+
+test "archives that were made while nobody was looking come with the first look, the newest first" {
+    provide { std.sys.MemFs } {
+        // One from before the last time, and three from after it, also in folders of other days.
+        let _ = put_made("2026-12-20/Nimbus 1", "Nimbus", true, 100)?
+        let tides = put_made("2026-12-19/Tides", "Tides", true, 210)?
+        let nimbus = put_made("2026-12-21/Nimbus 2", "Nimbus", true, 201)?
+        let latest = put_made("2026-12-26/Nimbus 3", "Nimbus", true, 230)?
+        // Neither is an archive of an iOS app.
+        put("/home/Library/Developer/Xcode/Archives/2026-12-26/Kit.xcarchive/Info.plist", plist([("Name", "Kit")]))?
+        put("/home/Library/Developer/Xcode/Archives/2026-12-26/Mac.xcarchive/Info.plist", plist([("Name", "Mac")]))?
+        put("/home/Library/Developer/Xcode/Archives/2026-12-26/Mac.xcarchive/Products/Applications/Mac.app/Contents/Info.plist", plist([("CFBundleIdentifier", "com.example.mac")]))?
+        // Xcode is at work on this one when the first look is prepared.
+        let late = put_made("2026-12-26/Nimbus 4", "Nimbus", false, 240)?
+        let at = std.time.Timestamp { ns: 200 * 60_000_000_000 }
+        let w = Watch.new("/home", .Some(at))
+        assert w.look("/home") == [latest.clone(), tides.clone(), nimbus.clone()] && w.look("/home") == [] && w.is_coming()
+        put("$late/Info.plist", plist([("SchemeName", "Nimbus")]))?
+        assert w.look("/home") == [] && w.look("/home") == [late.clone()] && w.look("/home") == [] && !w.is_coming()
+        // Nothing was missed since then, or nobody wants to know.
+        for since in [Option<std.time.Timestamp>.Some(std.time.Timestamp { ns: 240 * 60_000_000_000 }), .None] {
+            let again = Watch.new("/home", since)
+            for _ in 0..3 { assert again.look("/home") == [] }
+        }
+        // A new one is new as ever, and is named once.
+        let more = Watch.new("/home", .Some(at))
+        let next = put_made("2026-12-27/Nimbus 5", "Nimbus", true, 300)?
+        assert more.look("/home") == [late, latest, tides, nimbus] && more.look("/home") == [next] && more.look("/home") == []
+    }
+}
+
+test "an archive that somebody gave up halfway is no reason to hurry" {
+    provide { std.sys.MemFs } {
+        let w = Watch.new("/home", .None)
+        let half = put_made("2026-12-26/Nimbus", "Nimbus", false, 5)?
+        put("/home/Library/Developer/Xcode/Archives/2026-12-26/Kit.xcarchive/Info.plist", plist([("Name", "Kit")]))?
+        assert w.look("/home") == [] && w.is_coming()
+        for _ in 0..PATIENCE { assert w.look("/home") == [] }
+        assert !w.is_coming()
+        // It is not forgotten: when it is finished after all, it is new.
+        put("$half/Info.plist", plist([("SchemeName", "Nimbus")]))?
+        assert w.look("/home") == [] && w.is_coming() && w.look("/home") == [half] && !w.is_coming()
+    }
+}
+
+test "the id of a build is the same before and after its analysis" {
+    provide { std.sys.MemFs } {
+        put_ipa("/d/Nimbus.ipa", [("Nimbus", 500), ("Frameworks/Kit.framework/Kit", 30)])?
+        put_ipa("/d/Copy.ipa", [("Nimbus", 500), ("Frameworks/Kit.framework/Kit", 30)])?
+        put_ipa("/d/Next.ipa", [("Nimbus", 504), ("Frameworks/Kit.framework/Kit", 30), ("PlugIns/W.appex/W", 7)])?
+        let id = build_id("/d/Nimbus.ipa")
+        assert id.is_some() && build_id("/d/Copy.ipa") == id && build_id("/d/Next.ipa") != id && build_id("/d/Next.ipa").is_some()
+        put_archive("/d/Nimbus.xcarchive", ["App", "Info.plist"], 500)?
+        assert build_id("/d/Nimbus.xcarchive").is_some() && build_id("/d/Nimbus.xcarchive/") == build_id("/d/Nimbus.xcarchive/Products/Applications/Nimbus.app")
+        std.sys.Fs.write("/d/broken.ipa", b"PK")?
+        for path in ["/d/broken.ipa", "/d/none.ipa", "/d/none.xcarchive", "/d/notes.txt"] { assert build_id(path).is_none() }
+    }
+}
+
+test "a universal binary has a LinkMap for each CPU" {
+    provide { std.sys.MemFs } {
+        put("$DERIVED/Nimbus-aaaa/info.plist", plist([]))?
+        let both = harness.universal([(harness.CPU_ARM64, harness.Macho { sections: [("__text", 500)] }.bytes()), (harness.CPU_ARM64E, harness.Macho { cpu: harness.CPU_ARM64E, sections: [("__text", 520)] }.bytes())], false)
+        std.sys.Fs.make_dir_all("/downloads")?
+        std.sys.Fs.write("/downloads/Nimbus.ipa", harness.ipa("Nimbus.app", [("Nimbus", both)], harness.ZipStyle {}))?
+        let folder = "$DERIVED/Nimbus-aaaa/Build/Intermediates.noindex/Nimbus.build/Release-iphoneos/Nimbus.build"
+        std.sys.Fs.make_dir_all(folder)?
+        for (arch, code) in [("arm64", 500u64), ("arm64e", 520)] {
+            std.sys.Fs.write("$folder/Nimbus-LinkMap-normal-$arch.txt", harness.LinkMap { path: "/products/Nimbus", arch: arch.clone(), objects: ["a.o"], symbols: [("__text", 1, code, "_main")] }.bytes())?
+        }
+        assert linkmaps_for("/home", "/downloads/Nimbus.ipa", []).len() == 2
+        assert linkmaps_for("/home", "/downloads/Nimbus.ipa", ["$folder/Nimbus-LinkMap-normal-arm64.txt"]) == ["$folder/Nimbus-LinkMap-normal-arm64e.txt"]
+    }
+}
+
+test "a path in an app is a place on this Mac, except in an .ipa" {
+    provide { std.sys.MemFs } {
+        let made = archive("2026-12-25", "Nimbus", "1", "1", 5)?
+        put("$made/Products/Applications/Nimbus.app/Assets.car", "x")?
+        assert place_in(made, "Assets.car") == "$made/Products/Applications/Nimbus.app/Assets.car"
+        assert place_in("$made/Products/Applications/Nimbus.app/", "Assets.car") == "$made/Products/Applications/Nimbus.app/Assets.car"
+        assert place_in(made, "gone.txt") == "$made/Products/Applications/Nimbus.app"
+        assert place_in("/downloads/Nimbus.ipa", "Assets.car") == "/downloads/Nimbus.ipa"
+    }
+}
+
+/// The project `name` in the folder `folder`, whose app has the id `id` and uses these packages, each from a server or
+/// nothing says where.
+priv fn put_app(folder: str, name: str, id: str, packages: [(str, str)]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target = harness.XcodeTarget { name: name.clone(), folders: [("App", [])], packages: packages.to_vec(), settings: [("PRODUCT_BUNDLE_IDENTIFIER", id.clone())] }
+    put("$folder/$name.xcodeproj/project.pbxproj", std.text.from_utf8_lossy(harness.XcodeProject { targets: [target] }.bytes()))?
+}
+
+/// The package `name` in the folder `folder`.
+priv fn put_package(folder: str, name: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    put("$folder/Package.swift", "let package = Package(name: \"$name\", products: [.library(name: \"$name\", targets: [\"$name\"])], targets: [.target(name: \"$name\")])")?
+    put("$folder/Sources/$name/a.swift", "import UIKit")?
+}
+
+priv fn put_workspace(path: str, places: [str]) -> () needs { std.sys.Fs } fails { std.sys.IoError } { put("$path/contents.xcworkspacedata", "<Workspace version = \"1.0\">${std.text.join(["<FileRef location = \"group:$p\"></FileRef>" for p in places], "")}</Workspace>")? }
+
+/// The archive of Nimbus, made from the workspace at `workspace` in the build folder `build`.
+priv fn archived(build: str, workspace: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let archive = nimbus("2026-12-26", "com.acme.nimbus", "7.4.0", "4120", 5)?
+    put("$archive/Info.plist", plist([("SchemeName", "Nimbus Release")]))?
+    put("$DERIVED/$build/info.plist", plist([("WorkspacePath", workspace.clone())]))?
+    put("$DERIVED/$build/Build/Intermediates.noindex/ArchiveIntermediates/Nimbus Release/x", "")?
+    archive
+}
+
+test "of a workspace above several repositories, the app's own is offered" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // The workspace has another name than the app, and the projects of others.
+        put_app("/work/nimbus", "Nimbus", "com.acme.nimbus", [("Kit", "")])?
+        put_app("/work/ferry", "Ferry", "com.acme.ferry", [("Kit", "")])?
+        put_package("/work/Kit", "Kit")?
+        for repository in ["nimbus", "ferry", "Kit"] { put("/work/$repository/.git/HEAD", "ref: x")? }
+        put_workspace("/work/All.xcworkspace", ["ferry/Ferry.xcodeproj", "nimbus/Nimbus.xcodeproj", "Kit"])?
+        let archive = archived("All-aaaa", "/work/All.xcworkspace")?
+        let all = Option<str>.Some("/work/All.xcworkspace")
+        assert sources_of("/home", archive) == .Some(Sources { folder: "/work/nimbus", workspace: all.clone() })
+        // A build folder with the name of the app is of no use when it is about another one.
+        put("$DERIVED/Nimbus-bbbb/info.plist", plist([("WorkspacePath", "/work/ferry/Ferry.xcodeproj")]))?
+        put_time("$DERIVED/All-aaaa/info.plist", 1)?
+        assert sources_of("/home", archive) == .Some(Sources { folder: "/work/nimbus", workspace: all.clone() })
+        // Whoever has the folder around all of them, from an earlier offer, gets the better one. For the app's
+        // own, or one with it, the workspace is what helps, and for another folder nothing does.
+        assert better_sources("/home", archive, "/work/") == (.Some("/work/nimbus"), all.clone())
+        assert better_sources("/home", archive, "/work/nimbus") == (.None, all.clone())
+        for other in ["/work/ferry", "/work/Kit", "/work/nimbus/App"] { assert better_sources("/home", archive, other) == (.None, .None) }
+        // With a project that says itself where the package is, nobody needs the workspace.
+        put_app("/work/nimbus", "Nimbus", "com.acme.nimbus", [("Kit", "../Kit")])?
+        assert sources_of("/home", archive) == .Some(Sources { folder: "/work/nimbus" }) && better_sources("/home", archive, "/work/nimbus") == (.None, .None)
+        // The same goes for a package from a server, and not when the workspace has a copy of it that Xcode builds.
+        put_app("/work/nimbus", "Nimbus", "com.acme.nimbus", [("Lottie", "https://x.test/lottie-ios")])?
+        assert sources_of("/home", archive) == .Some(Sources { folder: "/work/nimbus" })
+        put_app("/work/nimbus", "Nimbus", "com.acme.nimbus", [("Kit", "https://x.test/Kit.git")])?
+        assert sources_of("/home", archive) == .Some(Sources { folder: "/work/nimbus", workspace: all })
+    }
+}
+
+test "a workspace in the folder that somebody has is no offer" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // It says already where the package beside that folder is, which Xcode builds in place of the one from a server.
+        put_app("/work/both/nimbus", "Nimbus", "com.acme.nimbus", [("Kit", "https://x.test/Kit.git")])?
+        put("/work/both/nimbus/.git/HEAD", "ref: x")?
+        put_package("/work/Kit", "Kit")?
+        let all = "/work/both/all/All.xcworkspace"
+        put_workspace(all, ["../nimbus/Nimbus.xcodeproj", "../../Kit"])?
+        let archive = archived("All-aaaa", all)?
+        assert better_sources("/home", archive, "/work/both/nimbus") == (.None, .Some(all))
+        assert better_sources("/home", archive, "/work/both") == (.None, .None)
+    }
+}
+
+test "the project is the one that makes this very app, and the one from which it was archived" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Two apps of the same name, as with a rewrite, and only the id tells them apart.
+        put_app("/work/old", "Nimbus", "com.acme.nimbus.classic", [])?
+        put_app("/work/new", "Nimbus", "com.acme.nimbus", [])?
+        for repository in ["old", "new"] { put("/work/$repository/.git/HEAD", "ref: x")? }
+        put_workspace("/work/All.xcworkspace", ["old/Nimbus.xcodeproj", "new/Nimbus.xcodeproj"])?
+        let archive = archived("All-aaaa", "/work/All.xcworkspace")?
+        put_time("$DERIVED/All-aaaa/info.plist", 1)?
+        assert project_of("/home", archive) == .Some("/work/new")
+        // When neither has the id, it is the first with that name.
+        assert sources_at("/work/All.xcworkspace", .Some(nimbus("2026-12-26", "com.acme.nimbus.beta", "7.4.0", "4121", 5)?)).folder == "/work/old"
+        // A build for testers can have an id of its own, and the project knows it.
+        let testers = harness.XcodeTarget { name: "Nimbus", folders: [("App", [])], settings: [("PRODUCT_BUNDLE_IDENTIFIER", "com.acme.nimbus.classic")], beta: [("PRODUCT_BUNDLE_IDENTIFIER", "com.acme.nimbus.testers")] }
+        put("/work/old/Nimbus.xcodeproj/project.pbxproj", std.text.from_utf8_lossy(harness.XcodeProject { targets: [testers] }.bytes()))?
+        assert sources_at("/work/All.xcworkspace", .Some(nimbus("2026-12-26", "com.acme.nimbus.testers", "7.4.0", "4122", 5)?)).folder == "/work/old"
+        // A copy of the sources that was used later, and never for an archive.
+        put_app("/copy/nimbus", "Nimbus", "com.acme.nimbus", [])?
+        put("$DERIVED/Nimbus-bbbb/info.plist", plist([("WorkspacePath", "/copy/nimbus/Nimbus.xcodeproj")]))?
+        put_time("$DERIVED/Nimbus-bbbb/info.plist", 5)?
+        assert project_of("/home", archive) == .Some("/work/new")
+        // Another app was archived later, by a scheme with the same name.
+        put_app("/tides", "Tides", "com.acme.tides", [])?
+        put("$DERIVED/Tides-cccc/info.plist", plist([("WorkspacePath", "/tides/Tides.xcodeproj")]))?
+        put("$DERIVED/Tides-cccc/Build/Intermediates.noindex/ArchiveIntermediates/Nimbus Release/x", "")?
+        put_time("$DERIVED/Tides-cccc/info.plist", 9)?
+        assert project_of("/home", archive) == .Some("/work/new")
+        // Archived from the copy as well, that is the one that was used last.
+        put("$DERIVED/Nimbus-bbbb/Build/Intermediates.noindex/ArchiveIntermediates/Nimbus Release/x", "")?
+        assert project_of("/home", archive) == .Some("/copy/nimbus")
+    }
+}
+
+test "the folder that is offered has all that the app needs from its own repository" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Core is in the same repository, and Kit is not. Only the workspace says where either is.
+        put_app("/work/mono/apps/ios", "Nimbus", "com.acme.nimbus", [("Core", ""), ("Kit", "")])?
+        put_package("/work/mono/packages/Core", "Core")?
+        put_package("/work/Kit", "Kit")?
+        put("/work/mono/.git/HEAD", "ref: x")?
+        put_workspace("/work/All.xcworkspace", ["mono/apps/ios/Nimbus.xcodeproj", "mono/packages/Core", "Kit"])?
+        let archive = archived("All-aaaa", "/work/All.xcworkspace")?
+        assert sources_of("/home", archive) == .Some(Sources { folder: "/work/mono", workspace: .Some("/work/All.xcworkspace") })
+        // Without Kit, the repository has everything, and the workspace says nothing that it does not show itself.
+        put_app("/work/mono/apps/ios", "Nimbus", "com.acme.nimbus", [("Core", "")])?
+        assert sources_of("/home", archive) == .Some(Sources { folder: "/work/mono" })
+    }
+}
+
+test "a workspace that belongs to the app's repository keeps its folder" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let cases: Vec<(Vec<(str, str)>, str, str)> = [
+            // No repository at all, one around everything, and one that puts others together as parts of itself.
+            ([], "/work/All.xcworkspace", "/work"), ([("/work/.git/HEAD", "ref: x")], "/work/All.xcworkspace", "/work"),
+            ([("/work/.git/HEAD", "ref: x"), ("/work/nimbus/.git", "gitdir: ../.git/modules/nimbus"), ("/work/Kit/.git", "gitdir: ../.git/modules/Kit")], "/work/All.xcworkspace", "/work"),
+            ([("/work/nimbus/.git/HEAD", "ref: x")], "/work/nimbus/All.xcworkspace", "/work/nimbus"),
+        ]
+        for (repositories, workspace, expected) in cases {
+            std.sys.Fs.remove_tree("/work") ?? ()
+            put_app("/work/nimbus", "Nimbus", "com.acme.nimbus", [])?
+            put_package("/work/Kit", "Kit")?
+            for (path, said) in repositories { put(path, said)? }
+            put_workspace(workspace, if workspace.starts_with("/work/nimbus/") { ["Nimbus.xcodeproj", "../Kit"] } else { ["nimbus/Nimbus.xcodeproj", "Kit"] })?
+            let archive = archived("All-aaaa", workspace)?
+            assert project_of("/home", archive) == .Some(expected.clone()) && better_sources("/home", archive, expected) == (.None, .None)
+        }
+    }
+}
+
+test "repositories inside of another one that knows nothing of them, and a workspace in one of its own" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_app("/work/nimbus", "Nimbus", "com.acme.nimbus", [("Kit", "")])?
+        put_package("/work/Kit", "Kit")?
+        put("/work/nimbus/.git/HEAD", "ref: x")?
+        // Some keep the settings of their home folder in git.
+        put("/work/.git/HEAD", "ref: x")?
+        put_workspace("/work/All.xcworkspace", ["nimbus/Nimbus.xcodeproj", "Kit"])?
+        assert sources_of("/home", archived("All-aaaa", "/work/All.xcworkspace")?) == .Some(Sources { folder: "/work/nimbus", workspace: .Some("/work/All.xcworkspace") })
+        std.sys.Fs.remove_tree("/work/.git")?
+        put("/work/setup/.git/HEAD", "ref: x")?
+        put_workspace("/work/setup/All.xcworkspace", ["../nimbus/Nimbus.xcodeproj", "../Kit"])?
+        assert sources_of("/home", archived("All-aaaa", "/work/setup/All.xcworkspace")?) == .Some(Sources { folder: "/work/nimbus", workspace: .Some("/work/setup/All.xcworkspace") })
+        // Without any repository, a project beside the folder of the workspace is still not in it.
+        std.sys.Fs.remove_tree("/work/setup/.git")?
+        std.sys.Fs.remove_tree("/work/nimbus/.git")?
+        assert sources_of("/home", archived("All-aaaa", "/work/setup/All.xcworkspace")?) == .Some(Sources { folder: "/work/nimbus", workspace: .Some("/work/setup/All.xcworkspace") })
+    }
+}
+
+test "a workspace that somebody gives leads to the sources of the app on screen" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put_app("/work/nimbus", "Nimbus", "com.acme.nimbus", [("Kit", "")])?
+        put_app("/work/ferry", "Ferry", "com.acme.ferry", [])?
+        put_package("/work/Kit", "Kit")?
+        for repository in ["nimbus", "ferry", "Kit"] { put("/work/$repository/.git/HEAD", "ref: x")? }
+        put_workspace("/work/All.xcworkspace", ["ferry/Ferry.xcodeproj", "nimbus/Nimbus.xcodeproj", "Kit"])?
+        let archive = nimbus("2026-12-26", "com.acme.nimbus", "7.4.0", "4120", 5)?
+        let own = Sources { folder: "/work/nimbus", workspace: .Some("/work/All.xcworkspace") }
+        assert sources_at("/work/All.xcworkspace/", .Some(archive.clone())) == own
+        // The id changes from build to build, and the name says enough.
+        assert sources_at("/work/All.xcworkspace", .Some(nimbus("2026-12-26", "com.acme.nimbus.beta", "7.4.0", "4121", 5)?)) == own
+        // Of two apps, nobody can say which one is meant, and of one that is in neither, neither is.
+        assert sources_at("/work/All.xcworkspace", .None) == Sources { folder: "/work" } && sources_at("/work/All.xcworkspace", .Some("/downloads/Tides.app")) == Sources { folder: "/work" }
+        put_workspace("/work/All.xcworkspace", ["nimbus/Nimbus.xcodeproj", "Kit"])?
+        assert sources_at("/work/All.xcworkspace", .None) == own
+        assert sources_at("/work/nimbus/Nimbus.xcodeproj", .None) == Sources { folder: "/work/nimbus" } && sources_at("/work/Kit", .None) == Sources { folder: "/work/Kit" }
+    }
+}

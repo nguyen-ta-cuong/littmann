@@ -1,0 +1,178 @@
+/// Malformed input never traps. Each case damages a small valid file at places a
+/// tape chooses, then runs every parser that would see it. A failure shrinks to the fewest edits.
+///
+/// `blood test core/parsers -k fuzz` runs the default cases; `--fuzz 20000` searches further.
+namespace parsers.fuzz
+
+/// Applies up to 8 edits: overwrite a byte, a boundary value over a field, or cut the end off.
+priv fn damage(mut t: std.Tape, bytes: Vec<u8>) -> Vec<u8> {
+    let out = bytes.clone()
+    let edges: [u64; 8] = [0, 1, 0x7f, 0xff, 0x7fff_ffff, 0xffff_ffff, 0x7fff_ffff_ffff_ffff, std.u64.MAX]
+    for _ in 0..1 + t.pick(8) {
+        if out.len() < 9 { break }
+        let at = t.pick(out.len() - 8)
+        match t.pick(4) {
+            0 | 1 => out[at] = t.pick(256).to_u8(),
+            2 => {
+                let v = edges[t.pick(edges.len())]
+                let width = [1u64, 2, 4, 8][t.pick(4)]
+                for i in 0..width { out[at + i] = (v >> (8 * i)).to_u8() }
+            },
+            _ => out.truncate(at + 8),
+        }
+    }
+    out
+}
+
+/// A small app with one of everything the parsers look at.
+priv fn tiny(style: u64) -> Vec<u8> {
+    let copy = harness.filler(70, 5)
+    let slice = harness.Macho { sections: [("__swift5_types", 9)], text_bytes: 700, data_bytes: 64, linkedit_bytes: 32 }
+    let files = [
+        ("Info.plist", harness.bplist(harness.sample_info())),
+        ("Sample", slice.bytes()),
+        ("a.json", copy.clone()),
+        ("PlugIns/S.appex/a.json", copy),
+        ("PlugIns/S.appex/S", harness.macho32(harness.CPU_ARMV7, 60)),
+    ]
+    harness.ipa("Sample.app", files, harness.ZipStyle { zip64: style & 1 == 1, descriptors: style & 2 == 2 })
+}
+
+/// Whether a refusal says what is wrong.
+priv fn explains(message: str) -> bool { message.len() > 10 }
+
+/// Opens `bytes` and reads it the way an analysis does. It answers whether it got to the end or
+/// was refused with a typed failure that explains itself.
+priv fn read_everything(move bytes: Vec<u8>) -> bool {
+    let size = bytes.len()
+    provide { ir.ArtifactSource.Memory(move bytes) } {
+        try {
+            let b = parsers.bundle.open(.Ipa, "x.ipa", parsers.bundle.Limits {})?
+            let compressed: u64 = 0
+            for m in b.members { compressed += m.download_bytes ?? 0 }
+            // Entries cannot overlap, so together they fit in the archive.
+            assert compressed <= size
+            for m in b.members {
+                if m.path == "Info.plist" {
+                    let data = m.windows([parsers.zip.Window { at: 0, len: 4_096 }])?
+                    let _ = try parsers.plist.strings(data[0], ["CFBundleExecutable"])
+                }
+            }
+            for g in parsers.dedupe.groups(b.members, 1)? { assert g.paths.len() > 1 }
+            for m in b.members {
+                if parsers.classify.may_be_binary(m.path, "Sample") { let _ = parsers.macho.inspect(m)? }
+            }
+            true
+        } catch {
+            ir.SourceError { reason, .. } => explains(reason),
+            parsers.bundle.Error.NoApp { place } => explains(parsers.bundle.Error.NoApp { place }.message()),
+            parsers.bundle.Error.SeveralApps { first, second } => explains(parsers.bundle.Error.SeveralApps { first, second }.message()),
+            parsers.bundle.Error.TooManyFiles { limit } => explains(parsers.bundle.Error.TooManyFiles { limit }.message()),
+            parsers.bundle.Error.TooLarge { limit } => explains(parsers.bundle.Error.TooLarge { limit }.message()),
+            parsers.macho.Error.Truncated => explains(parsers.macho.Error.Truncated.message()),
+            parsers.macho.Error.BadSlices => explains(parsers.macho.Error.BadSlices.message()),
+            parsers.macho.Error.BadCommand { index } => explains(parsers.macho.Error.BadCommand { index }.message()),
+            parsers.macho.Error.CommandsTooLarge { .. } => true,
+            e => explains(e.message()),
+        }
+    }
+}
+
+test "fuzz: a damaged archive never traps" (seed: u64, mut t: std.Tape) {
+    let whole = tiny(t.pick(4))
+    assert read_everything(damage(mut t, whole))
+}
+
+test "fuzz: damaged directory records never trap" (seed: u64, mut t: std.Tape) {
+    // Aim every edit at the directory and end records, where the offsets and lengths are.
+    let whole = tiny(t.pick(4))
+    let from = whole.len() - std.num.min(whole.len(), 700)
+    let tail = damage(mut t, whole.view_of()[from..].to_vec())
+    let out = whole.view_of()[0..from].to_vec()
+    out.push_bytes(tail)
+    assert read_everything(out)
+}
+
+test "fuzz: a damaged binary never traps" (seed: u64, mut t: std.Tape) {
+    let device = harness.Macho { sections: [("__swift5_types", 9), ("__objc_const", 3)], text_bytes: 900, data_bytes: 64, linkedit_bytes: 32, symbols: ["_$$s1A1BC", "_main"], local_symbols: 1 }
+    let table = harness.universal([(harness.CPU_ARM64, device.bytes()), (harness.CPU_ARMV7, if t.bool() { device.bytes32() } else { harness.macho32(harness.CPU_ARMV7, 64) })], t.bool())
+    let bytes = if t.bool() { damage(mut t, device.bytes()) } else { damage(mut t, table) }
+    for n in parsers.macho.names_in(bytes) ?? [] { assert n.from <= n.to && n.to <= bytes.len() }
+    let z = harness.Zip.new(harness.ZipStyle {})
+    z.file("Payload/A.app/A", bytes, .Stored)
+    assert read_binary(harness.Zip.finish(move z))
+}
+
+/// The same for the one binary in `archive`.
+priv fn read_binary(move archive: Vec<u8>) -> bool {
+    provide { ir.ArtifactSource.Memory(move archive) } {
+        try {
+            let b = parsers.bundle.open(.Ipa, "A.ipa", parsers.bundle.Limits {})?
+            let size = b.members[0].install_bytes
+            if parsers.macho.inspect(b.members[0])? is .Some(found) {
+                let total: u64 = 0
+                for s in found.slices { total += s.bytes }
+                // Slices cannot overlap, so together they fit in the file.
+                assert total <= size
+            }
+            true
+        } catch {
+            ir.SourceError { reason, .. } => explains(reason),
+            parsers.bundle.Error.NoApp { .. } | parsers.bundle.Error.SeveralApps { .. } | parsers.bundle.Error.TooManyFiles { .. } | parsers.bundle.Error.TooLarge { .. } => false,
+            parsers.macho.Error.Truncated => explains(parsers.macho.Error.Truncated.message()),
+            parsers.macho.Error.BadSlices => explains(parsers.macho.Error.BadSlices.message()),
+            parsers.macho.Error.BadCommand { index } => explains(parsers.macho.Error.BadCommand { index }.message()),
+            parsers.macho.Error.CommandsTooLarge { .. } => true,
+            e => explains(e.message()),
+        }
+    }
+}
+
+test "fuzz: a damaged property list never traps" (seed: u64, mut t: std.Tape) {
+    let whole = if t.bool() { harness.bplist(harness.sample_info()) } else { harness.xml_plist(harness.sample_info()) }
+    let answers = match try parsers.plist.strings(damage(mut t, whole), ["CFBundleIdentifier", "MinimumOSVersion"]) {
+        .Ok(values) => values.len() == 2,
+        .Err(e) => explains(e.message()),
+    }
+    assert answers
+    // A list that is a scene hands out all of its strings, and never one that is too long.
+    let long: u64 = 0
+    parsers.plist.each_text(damage(mut t, whole), 24) { text => long = std.num.max(long, text.len()) }
+    assert long <= 24 * 4
+}
+
+test "fuzz: arbitrary bytes never trap" (seed: u64, mut t: std.Tape) {
+    let bytes = t.bytes(400)
+    assert read_everything(bytes.clone())
+    let _ = try parsers.plist.strings(bytes, ["x"])
+    let forced: Vec<u8> = b"bplist00"
+    forced.push_bytes(bytes)
+    let _ = try parsers.plist.strings(forced, ["x"])
+    parsers.plist.each_text(forced, 512) { text => let _ = text.len() }
+    let one = parsers.forms.one(bytes)
+    assert parsers.forms.one(one) == one
+}
+
+test "fuzz: a damaged index of git never traps" (seed: u64, mut t: std.Tape) {
+    let whole = harness.git_index(2 + (seed % 3).to_u8(), [("App/Shop.swift", 0o100644), ("App/Shops.swift", 0o100755), ("Vendor/Kit", 0o160000)])
+    // Whatever comes of it has a name.
+    assert (parsers.gitindex.read(damage(mut t, whole)) ?? []).view_of().all({ x => !x.path.is_empty() && !x.path.starts_with("/") })
+}
+
+test "fuzz: a damaged symbol file never traps" (seed: u64, mut t: std.Tape) {
+    let whole = harness.SymbolFile {
+        sections: [("__TEXT,__text", true), ("__DATA,__bss", false)],
+        objects: [("/b/Home.o", "A", 0, .None), ("libP.a(x.o)", "P", 0, .Some("@core"))],
+        symbols: [harness.Symbol { bytes: 300 + i, object: (i % 2).to_u32(), section: (i % 2).to_u32(), name: "_symbol_$i" } for i in 0u64..6],
+    }
+    let data = damage(mut t, whole.bytes())
+    match try parsers.symbols.open(data) {
+        .Ok(table) => for i in 0..table.rows {
+            assert table.object(data, i) < table.directory.objects.len()
+            let _ = table.install_bytes(data, i)
+            let _ = table.section(data, i)
+            assert table.name(data, i).len() <= data.len()
+        },
+        .Err(e) => { assert explains(e.message()) },
+    }
+}

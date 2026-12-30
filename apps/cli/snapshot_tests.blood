@@ -1,0 +1,304 @@
+/// Snapshots through the command line: written by `summary`, read by `query` and `diff`, and the
+/// loop of an agent from the first look to the last check. `run` and `error_of` are the
+/// helpers in `run_tests.blood`, and `lay_project` is in `project_summary_tests.blood`.
+namespace littmann
+
+/// The app that `small` builds, with a LinkMap and pictures of `banner` bytes in it. The banner is
+/// there twice when `shared` is off.
+priv fn build(name: str, note: bool) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let app: Vec<(str, Vec<u8>)> = [("A", harness.Macho {}.bytes()), ("Info.plist", harness.bplist([("CFBundleExecutable", "A"), ("CFBundleIdentifier", "com.acme.a")]))]
+    app.push(("clip.mp4", harness.filler(60_000, 8)))
+    if note {
+        app.push(("NOTES.md", harness.filler(700, 3)))
+        app.push(("PlugIns/W.appex/clip.mp4", harness.filler(60_000, 8)))
+    }
+    std.sys.Fs.write("$name.ipa", harness.ipa("A.app", app, harness.ZipStyle {}))?
+    let map = harness.LinkMap { path: "/b/A.app/A", objects: ["/b/Core.o", "libP.a(x.o)"], symbols: [("__text", 1, 4_000, "_core"), ("__text", 2, 900, "_p")] }
+    std.sys.Fs.write("$name.txt", map.bytes())?
+}
+
+/// What `line` prints, after checking that it succeeded.
+priv fn printed<T: std.Json>(line: str) -> T needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad } {
+    let r = run(line)
+    assert r.code == 0
+    std.json.decode<T>(r.out)?
+}
+
+test "an agent can go through the whole loop: look, ask, change, rebuild, compare" {
+    provide { TestHost } {
+        lay_project("Src", small())?
+        build("base", true)?
+        let first = printed<ir.AnalysisReport>("summary base.ipa --project Src --linkmap base.txt --save-snapshot base.json")?
+        assert first.snapshot_path == .Some("base.json") && first.findings_total >= 3
+        // Each finding comes with the command that shows the whole of it.
+        let .Some(command) = first.findings[0].drilldown_cmd else { assert false }
+        assert command == "littmann query base.json --kind finding --search ${first.findings[0].id}"
+        let whole = printed<ir.QueryReport>(std.text.strip_prefix(command, "littmann ") ?? "")?
+        assert whole.rows_total == 1 && whole.rows.contains(first.findings[0].id)
+
+        let safe = printed<ir.QueryReport>("query base.json --kind source_redundancy --confidence high --limit 15")?
+        let todo = [f.source_paths.clone() for f in std.json.decode<Vec<ir.Finding>>(safe.rows)?]
+        assert todo.any({ paths => paths == ["App/NOTES.md"] }) && todo.any({ paths => paths == ["App/M.xcassets/old_banner.imageset"] })
+        for paths in todo { for path in paths { std.sys.Fs.remove_tree("Src/$path")? } }
+
+        build("head", false)?
+        let second = printed<ir.AnalysisReport>("summary head.ipa --project Src --linkmap head.txt --save-snapshot head.json")?
+        assert second.findings_total < first.findings_total
+        let d = printed<ir.DiffReport>("diff base.json head.json --budget-install-delta 0 --fail-on-new-duplicate-bytes 1")?
+        assert d.install_delta == .Some(-60_700) && d.resolved_duplicate_bytes == 60_000 && d.budget_violations.len() == 0 && d.warnings.len() == 0
+        assert ["${b.budget} ${b.kept}" for b in d.budgets] == ["--budget-install-delta true", "--fail-on-new-duplicate-bytes true"]
+        let resolved = [ir.wire_name(f.rule) for f in d.resolved_findings]
+        assert resolved.contains("unused_xcasset") && resolved.contains("non_app_file_in_bundle_phase") && resolved.contains("duplicate_bundle_files") && d.new_findings_total == 0
+    }
+}
+
+test "a snapshot inside the project changes nothing about the next run" {
+    provide { TestHost } {
+        lay_project("Src", small())?
+        build("base", true)?
+        let line = "summary base.ipa --project Src --linkmap base.txt --save-snapshot Src/base.json"
+        let first = run(line)
+        let text = std.sys.Fs.read_text("Src/base.json")?
+        let again = run(line)
+        assert first.code == 0 && again.out == first.out && std.sys.Fs.read_text("Src/base.json")? == text
+    }
+}
+
+test "a snapshot is two files when there are symbols, and one when there are not" {
+    provide { TestHost } {
+        build("base", true)?
+        std.sys.Fs.make_dir_all("out")?
+        let _ = printed<ir.AnalysisReport>("summary base.ipa --linkmap base.txt --save-snapshot out/s.json")?
+        let names = [e.name.clone() for e in std.sys.Fs.list("out")?]
+        names.sort()
+        assert names == ["s.json", "s.json.symbols"]
+        let text = std.sys.Fs.read_text("out/s.json")?
+        assert text.starts_with("{\"schema_version\":\"1.0\",\"tool_version\":\"$TOOL_VERSION\",\"symbols\":{\"file\":\"s.json.symbols\",\"blake3_hex\":\"") && text.ends_with("}\n")
+        assert text.contains(engine.hex_of(std.hash.blake3(std.sys.Fs.read("out/s.json.symbols")?)))
+        // The same inputs give the same files.
+        let symbols = std.sys.Fs.read("out/s.json.symbols")?
+        let _ = printed<ir.AnalysisReport>("summary base.ipa --linkmap base.txt --save-snapshot out/s.json")?
+        assert std.sys.Fs.read_text("out/s.json")? == text && std.sys.Fs.read("out/s.json.symbols")? == symbols
+        // Without a LinkMap, the symbols of the old snapshot go with it.
+        let _ = printed<ir.AnalysisReport>("summary base.ipa --save-snapshot out/s.json")?
+        assert [e.name.clone() for e in std.sys.Fs.list("out")?] == ["s.json"]
+        assert std.sys.Fs.read_text("out/s.json")?.contains("\"symbols\":null,")
+    }
+}
+
+test "--save-snapshot replaces snapshots and empty files, and nothing else" {
+    provide { TestHost } {
+        build("base", true)?
+        std.sys.write_text("notes.txt", "mine")?
+        std.sys.write_text("t.json", "")?
+        std.sys.write_text("u.json.symbols", "mine too")?
+        std.sys.Fs.make_dir_all("dir")?
+        assert run("summary base.ipa --save-snapshot t.json").code == 0 && run("summary base.ipa --save-snapshot t.json").code == 0
+        // What another version of this tool wrote is replaced as well.
+        std.sys.write_text("v.json", "{\"schema_version\":\"0.9\",\"tool_version\":\"0.1.1\",\"symbols\":null}")?
+        std.sys.Fs.write("v.json.symbols", b"ipasyms\x09 of another layout")?
+        assert run("summary base.ipa --linkmap base.txt --save-snapshot v.json").code == 0 && run("query v.json --kind symbol").code == 0
+        // A report of this tool is none, and neither is what others wrote, even with a version of its schema.
+        std.sys.write_text("report.json", run("summary base.ipa").out)?
+        std.sys.write_text("theirs.json", "{\"schema_version\":\"1.0\",\"packages\":[]}")?
+        let cases = [
+            ("report.json", "'report.json' exists and is not a snapshot, so it was left alone"), ("theirs.json", "'theirs.json' exists and is not a snapshot, so it was left alone"),
+            ("notes.txt", "'notes.txt' exists and is not a snapshot, so it was left alone"), ("base.ipa", "'base.ipa' exists and is not a snapshot, so it was left alone"),
+            ("u.json", "'u.json.symbols' exists and is not a snapshot, so it was left alone"), ("dir", "'dir' is not a file"), ("gone/s.json", "there is no folder 'gone'"),
+            ("notes.txt/s.json", "'notes.txt' is not a folder"),
+        ]
+        for c in cases {
+            let r = run("summary base.ipa --save-snapshot ${c.0}")
+            assert r.code == 2 && error_of(r)?.code == "E_INVALID_ARGS" && error_of(r)?.message == "--save-snapshot: ${c.1}"
+        }
+        assert run("summary base.ipa --save-snapshot dir/").code == 2 && std.sys.Fs.read_text("notes.txt")? == "mine" && std.sys.Fs.read_text("u.json.symbols")? == "mine too" && std.sys.Fs.read_text("theirs.json")?.ends_with("\"packages\":[]}")
+    }
+}
+
+test "a run that fails leaves the snapshot that was there" {
+    provide { TestHost } {
+        build("base", true)?
+        assert run("summary base.ipa --save-snapshot s.json").code == 0
+        let text = std.sys.Fs.read_text("s.json")?
+        std.sys.write_text("broken.ipa", "PK")?
+        assert run("summary broken.ipa --save-snapshot s.json").code == 2
+        assert std.sys.Fs.read_text("s.json")? == text
+    }
+}
+
+test "symbols are found beside the snapshot, also after both files were renamed" {
+    provide { TestHost } {
+        build("base", true)?
+        std.sys.Fs.make_dir_all("kept")?
+        assert run("summary base.ipa --linkmap base.txt --save-snapshot s.json").code == 0
+        let line = "query s.json --kind symbol --module P"
+        let rows = printed<ir.QueryReport>(line)?.rows
+        assert rows == "[{\"name\":\"_p\",\"install_bytes\":900,\"module\":\"P\",\"binary\":\"A\",\"section\":\"__TEXT,__text\",\"object_path\":\"libP.a(x.o)\",\"owner\":null}]"
+        std.sys.Fs.rename("s.json", "kept/t.json")?
+        // Every other kind does without the symbol file.
+        assert run("query kept/t.json --kind module").code == 0
+        let gone = run("query kept/t.json --kind symbol")
+        assert gone.code == 2 && error_of(gone)?.code == "E_FILE_NOT_FOUND" && error_of(gone)?.message == "symbol file of kept/t.json not found: kept/t.json.symbols"
+        std.sys.Fs.rename("s.json.symbols", "kept/t.json.symbols")?
+        assert printed<ir.QueryReport>("query kept/t.json --kind symbol --module P")?.rows == rows
+        // A symbol file from another run is not mixed in.
+        let other = std.sys.Fs.read("kept/t.json.symbols")?
+        other.push(0)
+        std.sys.Fs.write("kept/t.json.symbols", other)?
+        let mixed = run("query kept/t.json --kind symbol")
+        assert mixed.code == 2 && error_of(mixed)?.code == "E_SNAPSHOT_SCHEMA_MISMATCH" && error_of(mixed)?.message == "kept/t.json.symbols: it does not belong to kept/t.json: save the snapshot again"
+    }
+}
+
+test "what is no snapshot is refused by query and diff" {
+    provide { TestHost } {
+        build("base", true)?
+        std.sys.write_text("report.json", run("summary base.ipa").out)?
+        std.sys.write_text("later.json", "{\"schema_version\":\"9.1\"}")?
+        std.sys.Fs.write("bytes.json", [0xff, 0xfe])?
+        for name in ["report.json", "later.json", "bytes.json"] {
+            for line in ["query $name --kind file", "diff $name base.ipa", "diff base.ipa $name"] {
+                let r = run(line)
+                assert r.code == 2 && error_of(r)?.code == "E_SNAPSHOT_SCHEMA_MISMATCH" && error_of(r)?.message.starts_with("$name: ")
+            }
+        }
+        assert error_of(run("query later.json --kind file"))?.message == "later.json: its schema_version is 9.1, and this build reads 1.0"
+        assert error_of(run("query report.json --kind file"))?.message == "report.json: it is not a snapshot, which is what summary --save-snapshot PATH writes"
+        let artifact = run("query base.ipa --kind file")
+        assert artifact.code == 2 && error_of(artifact)?.code == "E_INVALID_ARGS" && error_of(artifact)?.message.contains("--save-snapshot PATH")
+    }
+}
+
+test "query pages through its rows with the cursor it gave" {
+    provide { TestHost } {
+        build("base", true)?
+        assert run("summary base.ipa --save-snapshot s.json").code == 0
+        let first = printed<ir.QueryReport>("query s.json --kind file --limit 4")?
+        let .Some(cursor) = first.next_cursor else { assert false }
+        let second = printed<ir.QueryReport>("query s.json --kind file --limit 4 --cursor $cursor")?
+        assert first.rows_total == 6 && second.next_cursor.is_none() && first.kind == .File && first.sort == .InstallBytes
+        assert std.json.decode<Vec<ir.FileNode>>(first.rows)?.len() + std.json.decode<Vec<ir.FileNode>>(second.rows)?.len() == 6
+        let stale = run("query s.json --kind file --limit 4 --sort name --cursor $cursor")
+        assert stale.code == 2 && error_of(stale)?.message.starts_with("--cursor is not from this query")
+        let missing = run("query s.json --kind owner")
+        assert missing.code == 2 && error_of(missing)?.code == "E_INVALID_ARGS"
+    }
+}
+
+test "diff takes artifacts as they are, beside snapshots" {
+    provide { TestHost } {
+        build("base", true)?
+        build("head", false)?
+        assert run("summary base.ipa --save-snapshot base.json").code == 0
+        let r = run("diff base.json head.ipa")
+        assert r.code == 0 && r.err.starts_with("littmann: HEAD: ")
+        let d = std.json.decode<ir.DiffReport>(r.out)?
+        assert d.base.source == "base.json" && d.head.source == "head.ipa" && d.install_delta == .Some(-60_700) && d.download_delta.is_some()
+        let both = run("diff base.ipa head.ipa --quiet")
+        assert both.err == "" && std.json.decode<ir.DiffReport>(both.out)?.files == d.files
+        assert error_of(run("diff base.json gone.json"))?.message == "HEAD not found: gone.json"
+    }
+}
+
+test "a broken budget is exit 1 with the whole report" {
+    provide { TestHost } {
+        build("base", false)?
+        build("head", true)?
+        let r = run("diff base.ipa head.ipa --budget-install-delta 60000 --fail-on-new-duplicate-bytes 60000 --quiet")
+        assert r.code == 1
+        assert r.err == "littmann: error[E_BUDGET_EXCEEDED]: install_bytes changed by 60700, and the budget is 60000 at most; new duplicates waste 60000 bytes, and the build fails from 60000 on"
+        let d = std.json.decode<ir.DiffReport>(r.out)?
+        assert [v.budget.clone() for v in d.budget_violations] == ["--budget-install-delta", "--fail-on-new-duplicate-bytes"] && d.budget_violations[0].actual == 60_700
+        assert run("diff base.ipa head.ipa --budget-install-delta 60700 --budget-total-install 1000000").code == 0
+        let worse = run("diff base.ipa head.ipa --fail-on-new-findings high --quiet")
+        assert worse.code == 1 && worse.err == "littmann: error[E_BUDGET_EXCEEDED]: 1 new finding of high confidence, and the build allows none"
+        assert run("diff head.ipa base.ipa --fail-on-new-findings low").code == 0 && run("diff base.ipa head.ipa --fail-on-new-findings sure").code == 2
+        let unknown = run("diff base.ipa head.ipa --budget-download-delta -5 --format markdown")
+        assert unknown.code == 1 && unknown.out.contains("## Budgets\n\n| Budget | Limit | Actual | |\n| :--- | ---: | ---: | :--- |\n| `--budget-download-delta` | -5 | +") && unknown.out.contains(" | **broken** |\n")
+        lay_project("Src", small())?
+        assert run("summary --project Src --save-snapshot p.json").code == 0
+        let nothing = run("diff p.json p.json --budget-install-delta 0")
+        assert nothing.code == 2 && error_of(nothing)?.message == "--budget-install-delta needs an app on both sides"
+    }
+}
+
+test "query and diff print Markdown for people" {
+    provide { TestHost } {
+        build("base", true)?
+        build("head", false)?
+        assert run("summary base.ipa --linkmap base.txt --save-snapshot base.json --format markdown").out.ends_with("\nSaved to `base.json`. `littmann query` shows the rest of it, and `littmann diff` compares it.\n")
+        assert run("query base.json --kind module --format markdown").out == "# module\n\n2 rows match, ordered by install_bytes.\n\n| name | binary | install_bytes | symbols | dead_stripped_bytes | runs_at_load | package | owner |\n| :--- | :--- | ---: | ---: | ---: | :--- | :--- | :--- |\n| Core | A | 4,000 | 1 | 0 | no |  |  |\n| P | A | 900 | 1 | 0 | no |  |  |\n"
+        let page = run("query base.json --kind file --limit 1 --format markdown").out
+        assert page.contains("| PlugIns/W.appex/clip.mp4 | app_extension | 60,000 |") && page.contains("\nNext page: `--cursor 1.")
+        let macho = run("query base.json --kind macho --format markdown").out
+        assert macho == "# macho\n\n1 row matches, ordered by install_bytes.\n\n| path | install_bytes | slices |\n| :--- | ---: | :--- |\n| A | 33,792 | arm64 |\n"
+        let d = run("diff base.json head.ipa --format markdown").out
+        assert d.starts_with("# base.json to head.ipa\n\n| | Base | Head | Change |\n")
+        for part in ["| Version | unknown (unknown) | unknown (unknown) | |\n", "| -60,700 |", "## Files\n", "| PlugIns/W.appex/clip.mp4 | 60,000 |  | -60,000 |", "## Resolved duplicates\n\n1, 60,000 bytes together.", "- 60,000 bytes: 1 copy less of a file with 60,000 bytes, before at\n", "## Warnings\n\n- `W_DIFF_CAPABILITY_MISMATCH`: modules not compared"] { assert d.contains(part) }
+        // The app has no asset catalog, so nothing is said about assets.
+        assert !d.contains("## Assets")
+    }
+}
+
+test "a path that a shell would take apart is quoted in the commands" {
+    assert engine.shell_word("out/base-1.json") == "out/base-1.json"
+    assert engine.shell_word("My App/it's.json") == "'My App/it'\\''s.json'"
+    assert engine.shell_word("-x.json") == "./-x.json" && engine.shell_word("") == "''"
+}
+
+/// The names of the members of the object at `c`, or of the first one when it is a list.
+priv fn members(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    if c.kind()? is .Array { return members(c.index(0)?)? }
+    let object = c
+    let out: Vec<str> = []
+    while object.next_field()? is .Some(f) { out.push(f.key_str()?) }
+    out
+}
+
+/// The part of the guide under `heading`, up to the next one.
+priv fn section(guide: str, heading: str) -> str {
+    let from = (guide.find("\n$heading") ?? guide.len()) + 1
+    let rest: view str = guide[std.num.min(from, guide.len())..]
+    let end = rest.find("\n\n") ?? rest.len()
+    rest[0..end].clone()
+}
+
+/// What the guide says about the rows of `kind`: its line, and the lines that belong to it.
+priv fn row_entry(rows: str, kind: str) -> str {
+    let out = ""
+    for line in rows.lines() {
+        if line.starts_with("    $kind ") {
+            out = line.clone()
+        } else if !out.is_empty() {
+            if !line.starts_with("          ") { return out }
+            out.push(line)
+        }
+    }
+    out
+}
+
+test "agent-guide names every member that query and diff print" {
+    provide { TestHost } {
+        lay_project("Src", small())?
+        build("base", true)?
+        build("head", false)?
+        std.sys.write_text("owners.json", "{\"rules\":[{\"module\":\"P\",\"owner\":\"@core\"}]}")?
+        for name in ["base", "head"] { assert run("summary $name.ipa --project Src --linkmap $name.txt --owners owners.json --save-snapshot $name.json").code == 0 }
+        let guide = run("agent-guide").out
+        let rows = section(guide, "QUERY REPORT")
+        for kind in [ir.Kind.File, ir.Kind.Module, ir.Kind.Symbol, ir.Kind.Duplicate, ir.Kind.Macho, ir.Kind.Owner, ir.Kind.Finding] {
+            let doc = run("query base.json --kind ${kind.name()}").out
+            let c = std.json.Cursor.new(doc)
+            for name in members(c)? { assert rows.contains(name) }
+            // Findings have the members that summary gives them.
+            let entry = if kind == .Finding { section(guide, "REPORT FIELDS") } else { row_entry(rows, kind.name()) }
+            for name in members(c.field("rows")?)? { assert entry.contains(name) }
+        }
+        let doc = run("diff base.json head.json --budget-install-delta -999999999").out
+        let d = std.json.Cursor.new(doc)
+        let described = section(guide, "DIFF REPORT")
+        for name in members(d)? { assert described.contains(name) || name is "schema_version" | "tool_version" }
+        for name in ["base", "budget_violations", "files", "resolved_duplicates"] { for member in members(d.field(name)?)? { assert described.contains(member) } }
+        for member in members(d.field("files")?.field("rows")?)? { assert described.contains(member) }
+    }
+}

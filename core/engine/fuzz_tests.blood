@@ -1,0 +1,175 @@
+/// A snapshot is a file that anybody can write, so reading one never traps, whatever it says.
+/// Each case changes values of a real snapshot at places a tape chooses, and asks for
+/// everything from what can still be read.
+///
+/// `blood test core/engine -k fuzz` runs the default cases; `--fuzz 30s` searches further.
+namespace engine
+
+/// Where a value of the JSON text ends that starts at `from`: a number, a string, or a list.
+priv fn value_end(text: [u8], from: u64) -> u64 {
+    let i = from
+    if text[i] == '"' {
+        i += 1
+        while i < text.len() && text[i] != '"' { i += if text[i] == '\\' { 2 } else { 1 } }
+        return std.num.min(i + 1, text.len())
+    }
+    if text[i] == '[' {
+        let depth: u64 = 0
+        while i < text.len() {
+            if text[i] == '[' { depth += 1 }
+            if text[i] == ']' {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+            i += 1
+        }
+        return i
+    }
+    while i < text.len() && !(text[i] is ',' | '}' | ']') { i += 1 }
+    i
+}
+
+/// `text` with up to 6 values replaced by others that fit in their place, and now and then a byte
+/// that does not.
+priv fn altered(mut t: std.Tape, text: str) -> str {
+    let out = std.bytes.of_str(text)
+    let numbers = ["0", "1", "50", "18446744073709551615", "9223372036854775807", "9223372036854775808", "-1", "1e9"]
+    let strings = ["\"\"", "\"Assets.car\"", "\"finding\"", "\"A\"", "\"\\u0000é\"", "\"main_executable\"", "\"unused_xcasset\""]
+    let lists = ["[]", "[\"A\"]", "[\"A\",\"A\"]", "[{}]"]
+    for _ in 0..1 + t.pick(6) {
+        // The nearest value after a random place.
+        let at = t.pick(out.len())
+        while at < out.len() && !(out[at] is ':' | '[' | ',') { at += 1 }
+        if at + 1 >= out.len() { continue }
+        at += 1
+        let first = out[at]
+        let end = value_end(out, at)
+        let next: str = if t.pick(40) == 0 { "x" } else if first == '"' { strings[t.pick(strings.len())].clone() } else if first == '[' { lists[t.pick(lists.len())].clone() } else if std.text.is_ascii_digit(first) { numbers[t.pick(numbers.len())].clone() } else { "null" }
+        let changed = out.view_of()[0..at].to_vec()
+        changed.push_bytes(next)
+        changed.push_bytes(out.view_of()[end..])
+        out = changed
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// A small analysis with a row of every kind in it.
+priv fn one_of_each() -> ir.Analysis {
+    let a = plain_app([file("A", .MainExecutable, 9_000), file("Assets.car", .AssetCatalog, 5_000), file("PlugIns/W.appex/a.json", .AppExtension, 2_000), file("a.json", .OtherResource, 2_000)])
+    let image = ir.Image { platform: .Device, encrypted: true, uuid: .Some("U"), file_bytes: 9_000, vm_bytes: 9_500, text_bytes: 8_000, linkedit_bytes: 700, local_symbols: 12, sections: [ir.SectionSize { name: "__swift5_types", bytes: 40 }] }
+    a.mode = .Combined
+    a.project = .Some(ir.Project { root_path: "./A", scanned_source_files: 3, scanned_xcassets: 1, dynamic_reference_warnings: 0 })
+    a.capabilities = ir.Capabilities { bundle_zip: .Ok, macho: .Ok, linkmap: .Partial, assets_car: .Ok, project_scan: .Ok, package_resolved: .Ok, ownership: .Ok }
+    a.binaries = [ir.Binary { path: "A", slices: [ir.Slice { arch: .Arm64, bytes: 9_000, image: .Some(image) }] }]
+    a.duplicates = [copies_of(["PlugIns/W.appex/a.json", "a.json"], "D1", 2_000)]
+    a.modules = [ir.Module { name: "A", binary: "A", install_bytes: 4_000, symbols: 2, dead_stripped_bytes: 10, runs_at_load: true, package: .Some("p"), owner: .Some("@a") }]
+    a.assets = [ir.Asset { name: "old", catalog: "Assets.car", asset_type: "Image", install_bytes: 4_500, renditions: 2, compression: "hevc", source_paths: ["App/M.xcassets/old.imageset"], owner: .Some("@a") }]
+    a.packages = [ir.Package { identity: "p", location: "https://x.test/p", version: .None }]
+    a.owners = [ir.OwnerTotal { owner: "@a", install_bytes: 9_000, download_bytes: .Some(4_000), reclaimable_install_bytes: 4_500, module_count: 1, file_count: 1 }]
+    a.findings = [
+        made(Draft { rule: .UnusedXcasset, severity: .High, confidence: .High, bytes: 4_500, subject: ["old"], bundle_paths: ["Assets.car"], source_paths: ["App/M.xcassets/old.imageset"], summary: "'old' is unused", remediation: "Delete old.imageset" }),
+        made(Draft { rule: .DuplicateBundleFiles, severity: .Low, confidence: .High, bytes: 2_000, subject: ["a.json"], bundle_paths: ["PlugIns/W.appex/a.json", "a.json"], summary: "2 copies", remediation: "Keep one" }),
+        made(Draft { rule: .SuboptimalReleaseBuildSetting, severity: .Low, confidence: .High, subject: ["K", "V"], source_paths: ["A.xcodeproj/project.pbxproj"], summary: "K = V", remediation: "Set K" }),
+        made(Draft { rule: .OtherAppResource, severity: .Medium, confidence: .Medium, bytes: 3_000, subject: ["A", "a.json"], bundle_paths: ["Assets.car", "a.json"], parts: [("A", 2_000), ("a.json", 1_000)], summary: "1 image and 1 file are in the app", remediation: "Do not delete them" }),
+    ]
+    a.warnings = [ir.Warning { code: ir.W_LINKMAP_UNMATCHED, message: "m.txt: from another build" }]
+    let dead = ir.DeadCode { id: "dead_code:1", kind: .Class, name: "LegacyBanner", confidence: .High, places: [ir.CodePlace { path: "App/LegacyBanner.swift", line: 3, end_line: 9 }], lines: 7, reason: "Nothing refers to it", check: "", doubts: [], needs: [], owner: .Some("@a") }
+    let doubt = ir.CodeDoubt { id: "doubt:1", kind: .ClassLookup, path: "App/Find.swift", line: 2, text: "NSClassFromString(name)", touches: 1 }
+    a.dead_code = .Some(ir.DeadCodeScan { sdk: .Some("iPhoneOS27.3"), read_files: 3, skipped_files: 0, all: [dead.clone(), ir.DeadCode { id: "dead_code:2", confidence: .Medium, check: "Look at it", doubts: ["doubt:1"], needs: ["dead_code:1"], ..dead.clone() }], doubts: [doubt] })
+    a
+}
+
+/// A size that arithmetic may stumble over, or an ordinary one.
+priv fn some_size(mut t: std.Tape) -> u64 {
+    [0u64, 1, 49, 5_000, 1_048_576, 0x7fff_ffff_ffff_ffff, 0x8000_0000_0000_0000, std.u64.MAX - 1, std.u64.MAX][t.pick(9)]
+}
+
+/// A name out of few, so that rows meet each other.
+priv fn some_name(mut t: std.Tape) -> str { ["", "A", "a.json", "Assets.car", "PlugIns/W.appex/a.json", "é\n|`", "@a"][t.pick(7)].clone() }
+
+priv fn some_names(mut t: std.Tape) -> Vec<str> { [some_name(mut t) for _ in 0..t.pick(4)] }
+
+/// `one_of_each` with up to three rows of every kind, and in them whatever the types allow.
+priv fn strange(mut t: std.Tape) -> ir.Analysis {
+    let a = one_of_each()
+    for _ in 0..t.pick(4) { a.files.push(ir.FileNode { path: some_name(mut t), category: ir.CATEGORIES[t.pick(10)], install_bytes: some_size(mut t), download_bytes: if t.bool() { .Some(some_size(mut t)) } else { .None }, owner: .Some(some_name(mut t)) }) }
+    for _ in 0..t.pick(4) { a.duplicates.push(ir.DuplicateGroup { blake3_hex: some_name(mut t), unit_install_bytes: some_size(mut t), paths: some_names(mut t), owner: .None }) }
+    for _ in 0..t.pick(4) { a.modules.push(ir.Module { name: some_name(mut t), binary: some_name(mut t), install_bytes: some_size(mut t), ..a.modules[0].clone() }) }
+    for _ in 0..t.pick(4) { a.assets.push(ir.Asset { name: some_name(mut t), catalog: some_name(mut t), install_bytes: some_size(mut t), source_paths: some_names(mut t), ..a.assets[0].clone() }) }
+    for _ in 0..t.pick(4) { a.owners.push(ir.OwnerTotal { owner: some_name(mut t), install_bytes: some_size(mut t), download_bytes: .Some(some_size(mut t)), reclaimable_install_bytes: some_size(mut t), module_count: some_size(mut t), file_count: some_size(mut t) }) }
+    for _ in 0..t.pick(4) { a.findings.push(ir.Finding { id: some_name(mut t), rule: a.findings[t.pick(4)].rule, reclaimable_install_bytes: some_size(mut t), bundle_paths: some_names(mut t), source_paths: some_names(mut t), source_paths_install_bytes: [some_size(mut t) for _ in 0..t.pick(4)], ..a.findings[0].clone() }) }
+    if a.dead_code is .Some(scan) {
+        let more = scan.clone()
+        for _ in 0..t.pick(4) { more.all.push(ir.DeadCode { id: some_name(mut t), name: some_name(mut t), confidence: [ir.Confidence.High, ir.Confidence.Medium, ir.Confidence.Low][t.pick(3)], places: [ir.CodePlace { path: some_name(mut t), line: some_size(mut t), end_line: some_size(mut t) } for _ in 0..t.pick(3)], lines: some_size(mut t), needs: some_names(mut t), ..scan.all[0].clone() }) }
+        a.dead_code = if t.pick(4) == 0 { .None } else { .Some(more) }
+    }
+    a.min_dup_bytes = some_size(mut t)
+    if a.artifact is .Some(x) {
+        a.artifact = if t.pick(6) == 0 { .None } else { .Some(ir.Artifact { install_bytes: some_size(mut t), download_bytes: if t.bool() { .Some(some_size(mut t)) } else { .None }, ..x.clone() }) }
+    }
+    a.capabilities.assets_car = [ir.Capability.Ok, ir.Capability.Unavailable, ir.Capability.NotApplicable][t.pick(3)]
+    if t.pick(4) == 0 { a.mode = .Artifact }
+    if a.project is .Some(p) { a.project = if t.pick(4) == 0 { .None } else { .Some(ir.Project { also_scanned: some_names(mut t), also_scanned_total: some_size(mut t), other_apps: some_names(mut t), other_apps_total: some_size(mut t), ..p.clone() }) } }
+    a
+}
+
+/// Asks `s` for everything, in every order.
+priv fn ask_everything(s: Saved, symbols: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let rows: u64 = 0
+    for kind in ir.ALL_KINDS {
+        for sort in kind.sort_keys() {
+            for q in [Query { sort, ..about(kind) }, Query { sort, search: .Some("A"), min_bytes: 1, limit: 1, ..about(kind) }] {
+                let answered = try { answer(s, symbols, q, "0.1.0")?.rows_total } catch {
+                    parsers.symbols.Error.NotASymbolFile | parsers.symbols.Error.Damaged => 0,
+                    QueryError.Cursor | QueryError.Missing { .. } => 0,
+                }
+                rows = std.u64.saturating_add(rows, answered)
+            }
+        }
+    }
+    rows
+}
+
+test "fuzz: a snapshot that says anything never traps" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let symbols = harness.SymbolFile { sections: [("__TEXT,__text", true)], objects: [("/b/A.o", "A", 0, .Some("@a"))], symbols: [harness.Symbol { bytes: 4_000, name: "_A" }, harness.Symbol { bytes: 1, name: "_b" }] }.bytes()
+        let text = write_snapshot(ir.Snapshot { schema_version: ir.SCHEMA_VERSION, tool_version: "0.1.0", symbols: .Some(ir.SymbolsRef { file: "s.json.symbols", blake3_hex: "", rows: 2 }), analysis: one_of_each() })
+        match try read_snapshot(altered(mut t, text)) {
+            .Err(e) => { assert e.message().len() > 10 },
+            .Ok(s) => use_everything(s, symbols, one_of_each()),
+        }
+    }
+}
+
+/// Everything the commands do with a snapshot: queries, a summary, and diffs with `other`.
+priv fn use_everything(s: Saved, symbols: [u8], other: ir.Analysis) needs { std.tasks.Tasks } {
+    let _ = ask_everything(s, symbols)
+    let mine = s.snapshot.analysis
+    let _ = weigh(mine)
+    let _ = std.json.encode(summarize(mine, "0.1.0", Page {}, .Some("s.json")))
+    for (base, head) in [(mine.clone(), other.clone()), (other.clone(), mine.clone()), (mine.clone(), mine.clone())] {
+        match try between(base, head, Budgets { install_delta: .Some(0), total_install: .Some(1), new_duplicate_bytes: .Some(1), download_delta: .Some(-1) }) {
+            .Ok(d) => { let _ = std.json.encode(d) },
+            .Err(e) => { assert e.reason.starts_with("--") },
+        }
+    }
+}
+
+test "fuzz: a snapshot with any numbers and names never traps" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let a = strange(mut t)
+        let s = saved(a)?
+        assert s.snapshot.analysis == a
+        use_everything(s, [], strange(mut t))
+    }
+}
+
+test "a snapshot with a row of every kind answers every question" {
+    provide { std.tasks.PoolTasks } {
+        let symbols = harness.SymbolFile { sections: [("__TEXT,__text", true)], objects: [("/b/A.o", "A", 0, .Some("@a"))], symbols: [harness.Symbol { bytes: 4_000, name: "_A" }] }.bytes()
+        let s = saved(one_of_each())?
+        s.snapshot.symbols = .Some(ir.SymbolsRef { file: "s.json.symbols", blake3_hex: "", rows: 1 })
+        // The fuzz test above proves little unless its questions have answers before the damage.
+        for kind in ir.ALL_KINDS { assert answer(s, symbols, about(kind), "0.1.0")?.rows_total > 0 }
+    }
+}

@@ -1,0 +1,111 @@
+/// Taking what nothing uses out of a project. The engine writes nothing and deletes nothing. It says which
+/// files go, and what the Xcode projects that have them by name look like without them, and a host does that when the user
+/// asks for it.
+namespace engine
+
+/// Whether the files that `f` is about can go: nothing names them, and all of them are in the project itself, where no
+/// other app has a claim to them. A finding of high confidence needs no other look. One of medium confidence is for somebody
+/// who has done what it asks for, and only when the scan saw the `whole` project: code that is missing may well name them.
+pub fn is_removable(f: ir.Finding, whole: bool) -> bool {
+    f.rule is .UnusedXcasset | .UnusedLooseResource && (f.confidence == .High || (f.confidence == .Medium && whole)) && f.source_paths.len() > 0 && !f.source_paths.view_of().any({ p => parsers.tree.is_outside(p) })
+}
+
+/// Whether `a` is about all of the project.
+pub fn has_whole_project(a: ir.Analysis) -> bool { a.capabilities.project_scan == .Ok }
+
+/// A file of the project that changes when others go. Its path is as seen from the project folder.
+@derive(Eq, Show)
+pub struct Rewrite {
+    pub path: str,
+    pub before: str,
+    pub after: str,
+    /// What is in `before` and not in `after`.
+    pub cut: parsers.pbxproj.Cut = parsers.pbxproj.Cut {},
+}
+
+/// `w` for the case that its file says `now` by the time that it is its turn, or `.None` when that cannot be told.
+pub fn Rewrite.of(w: Rewrite, now: str) -> Option<Rewrite> {
+    if now == w.before { return .Some(w.clone()) }
+    let after = if w.cut.objects.is_empty() && w.cut.entries.is_empty() { Option<str>.Some(now.clone()) } else { parsers.pbxproj.without(now, w.cut.objects, w.cut.entries) }
+    if after is .Some(left) { .Some(Rewrite { path: w.path.clone(), before: now.clone(), after: left.clone(), cut: w.cut.clone() }) } else { .None }
+}
+
+/// All that has to happen for one finding.
+@derive(Eq, Show)
+pub struct Removal {
+    /// The files, or the folder of a set, as seen from the project folder.
+    pub paths: Vec<str>,
+    /// Each one follows on those of the findings before.
+    pub rewrites: Vec<Rewrite>,
+}
+
+/// Why nothing can happen for a finding.
+@derive(Eq, Show)
+pub enum Obstacle {
+    /// The project is another one by now: something may use the files, or they are not there anymore.
+    Changed,
+    /// The project file at `path` has a file by its name, and only Xcode should change that.
+    Tangled { path: str },
+    /// It is the last resource of the target `target` of a package, whose code would not have a `Bundle.module` anymore.
+    Last { target: str },
+}
+
+/// The largest project file that is rewritten, as the largest that is read.
+priv const MAX_REWRITE: u64 = 67_108_864
+
+/// What has to happen for each of the findings with the ids `wanted`, in this order, so that what they are about is gone
+/// from the project. The analysis that they are from may be old, so the project is read again: whatever is less sure than
+/// it was then, which comes with each id, stays.
+pub fn plan_removals(request: Request, options: Options, wanted: [(str, ir.Confidence)]) -> Vec<(str, Result<Removal, Obstacle>)> needs { ir.ArtifactSource, ir.ProjectSource, parsers.assetutil.AssetCatalogTool, std.tasks.Tasks } fails { Error } {
+    let (run, project) = work_out(request, options)?
+    let out: Vec<(str, Result<Removal, Obstacle>)> = []
+    // What the project files say once the findings before are done.
+    let texts: Map<str, str> = Map.new()
+    // All files that go with these.
+    let going: Set<str> = Set.new()
+    let whole = has_whole_project(run.analysis)
+    for (id, sure) in wanted {
+        let at = run.analysis.findings.view_of().find_index({ f => f.id == id && is_removable(f, whole) && (f.confidence == .High || sure == .Medium) })
+        let plan: Result<Removal, Obstacle> = if at is .Some(i) && project is .Some(p) { removal_of(p, run.analysis.findings[i].source_paths, mut texts, mut going) } else { .Err(.Changed) }
+        out.push((id.clone(), plan))
+    }
+    out
+}
+
+/// The target of a package whose last resource is among `paths`, when all in `going` go as well.
+priv fn emptied_by(p: Project, paths: [str], going: Set<str>) -> Option<str> {
+    for t in 0..p.build.targets.len() {
+        if !p.build.targets[t].defined_in.ends_with("Package.swift") || p.build.catalogs.view_of().any({ x => x.target == t }) { continue }
+        let mine = [p.tree.files[m.file].clone() for m in p.build.copied if m.target == t]
+        if mine.view_of().any({ f => paths.any({ x => parsers.tree.is_in(f, x) }) }) && mine.view_of().all({ f => going.contains(f) || paths.any({ x => parsers.tree.is_in(f, x) }) }) { return .Some(p.build.targets[t].name.clone()) }
+    }
+    .None
+}
+
+priv fn removal_of(p: Project, paths: [str], mut texts: Map<str, str>, mut going: Set<str>) -> Result<Removal, Obstacle> needs { ir.ProjectSource } {
+    if emptied_by(p, paths, going) is .Some(target) { return .Err(.Last { target }) }
+    // The files in question, by the project that has them by name. The set of a catalog is in none.
+    let lists: Map<str, Vec<str>> = Map.new()
+    for path in paths {
+        let .Some(file) = p.tree.index_of(path) else { continue }
+        for place in p.build.lists_of(file) { lists.push_entry(place.clone(), path.clone()) }
+    }
+    let rewrites: Vec<Rewrite> = []
+    for i in 0..lists.len() {
+        let place = lists.keys_view()[i].clone()
+        let before = texts.lookup(place) ?? project_text(place) ?? ""
+        let after = if parsers.tree.is_outside(place) { Option<(str, parsers.pbxproj.Cut)>.None } else { parsers.xcode.without(place, before, p.tree, lists.values_view()[i]) }
+        let .Some(left) = after else { return .Err(.Tangled { path: place }) }
+        rewrites.push(Rewrite { path: place, before, after: left.0.clone(), cut: left.1.clone() })
+    }
+    // Only now, because one that cannot be changed leaves all of them alone.
+    for r in rewrites { texts.insert(r.path.clone(), r.after.clone()) }
+    for x in paths { let _ = going.insert(x.clone()) }
+    .Ok(Removal { paths: paths.to_vec(), rewrites })
+}
+
+priv fn project_text(path: str) -> Option<str> needs { ir.ProjectSource } {
+    let data = std.bytes.Bytes.new()
+    if (try ir.ProjectSource.read(path, MAX_REWRITE, mut data)).is_err() { return .None }
+    (try data.to_str()).ok()
+}

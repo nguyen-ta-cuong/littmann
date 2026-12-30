@@ -1,0 +1,392 @@
+/// `query`: one page of rows out of a snapshot. Every order is
+/// total, so the same question always has the same pages.
+namespace engine
+
+/// One question to a snapshot. The caller has checked that its filters and its sort key are among
+/// those that [[ir.Kind.filters]] and [[ir.Kind.sort_keys]] give the kind.
+@derive(std.Json)
+pub struct Query {
+    pub kind: ir.Kind,
+    pub owner: Option<str> = Option<str>.None,
+    pub module: Option<str> = Option<str>.None,
+    pub category: Option<ir.Category> = Option<ir.Category>.None,
+    pub confidence: Option<ir.Confidence> = Option<ir.Confidence>.None,
+    pub path_prefix: Option<str> = Option<str>.None,
+    /// Compared with the first of the kind's sort keys.
+    pub min_bytes: u64 = 0,
+    pub search: Option<str> = Option<str>.None,
+    pub sort: ir.SortKey,
+    pub limit: u64 = 25,
+    pub cursor: Option<str> = Option<str>.None,
+}
+
+/// Why a question has no answer.
+@derive(Eq, Show)
+pub enum QueryError {
+    /// The cursor is from another question, or from another snapshot.
+    Cursor,
+    /// The run behind the snapshot did not have what the rows are made from. An empty page would
+    /// say that there are none.
+    Missing { reason: str },
+}
+
+/// `e` in words.
+pub fn QueryError.message(e: QueryError) -> str {
+    match e {
+        .Cursor => "--cursor is not from this query: pass the next_cursor of the page before, with the same snapshot, filters and --sort",
+        .Missing { reason } => reason.clone(),
+    }
+}
+
+/// The page that `q` asks for. `symbols` is the symbol file of the snapshot, which only
+/// `--kind symbol` reads.
+pub fn answer(saved: Saved, symbols: [u8], q: Query, tool_version: str) -> ir.QueryReport needs { std.tasks.Tasks } fails { QueryError, parsers.symbols.Error } {
+    let a = saved.snapshot.analysis
+    if lacking(saved.snapshot, q) is .Some(reason) { fail QueryError.Missing { reason } }
+    let key = cursor_key(q, saved.digest)
+    let from = first_row(q.cursor, key)?
+    let found = match q.kind {
+        .File => page(a.files, q, from),
+        .Module => page(a.modules, q, from),
+        .Symbol => symbol_page(symbols, q, from)?,
+        .Asset => page(a.assets, q, from),
+        .Duplicate => page(duplicate_rows(a), q, from),
+        .Macho => page(binary_rows(a), q, from),
+        .Owner => page(owner_rows(a), q, from),
+        .Finding | .SourceRedundancy | .BuildSetting => page(a.findings, q, from),
+        .DeadCode => page(if a.dead_code is .Some(scan) { scan.all.view_of() } else { [] }, q, from),
+    }
+    let next = std.u64.saturating_add(from, found.shown)
+    ir.QueryReport {
+        schema_version: ir.SCHEMA_VERSION,
+        tool_version: tool_version.clone(),
+        kind: q.kind,
+        sort: q.sort,
+        rows_total: found.total,
+        next_cursor: if found.shown > 0 && next < found.total { .Some("$next.$key") } else { .None },
+        rows: found.rows,
+        warnings: caveats(a, q.kind),
+    }
+}
+
+/// How many warnings a page repeats at most.
+priv const MAX_CAVEATS: u64 = 10
+
+/// The warnings of the run that say why rows of `kind` may be missing, or be less certain.
+priv fn caveats(a: ir.Analysis, kind: ir.Kind) -> Vec<ir.Warning> {
+    let catalogs: Vec<str> = [ir.W_ASSETUTIL_FAILED, ir.W_ASSETUTIL_TIMEOUT]
+    let maps: Vec<str> = [ir.W_LINKMAP_UNMATCHED, ir.W_LINKMAP_ARCH_MISMATCH, ir.W_LINKMAP_MALFORMED]
+    let sources: Vec<str> = [ir.W_PROJECT_PARTIAL, ir.W_PBXPROJ_PARSE_PARTIAL, ir.W_PROJECT_LIBRARIES_MISSING, ir.W_PROJECT_DYNAMIC_REFS]
+    let out: Vec<ir.Warning> = []
+    for w in by_weight(a.warnings) {
+        let fits = match kind {
+            .Module | .Symbol => maps.contains(w.code),
+            .Asset => catalogs.contains(w.code),
+            .Macho => w.code == ir.W_MACHO_MALFORMED,
+            .Finding => catalogs.contains(w.code) || maps.contains(w.code) || sources.contains(w.code) || w.code == ir.W_MACHO_MALFORMED || w.code == ir.W_BUILD_SETTING_UNRESOLVED,
+            .SourceRedundancy | .DeadCode => sources.contains(w.code),
+            .BuildSetting => w.code == ir.W_PBXPROJ_PARSE_PARTIAL || w.code == ir.W_BUILD_SETTING_UNRESOLVED,
+            .File | .Duplicate | .Owner => false,
+        }
+        if fits && out.len() < MAX_CAVEATS { out.push(w.clone()) }
+    }
+    out
+}
+
+/// The first warning of `a` with one of `codes`, as the end of a sentence.
+priv fn because(a: ir.Analysis, codes: [str]) -> str {
+    for w in a.warnings { if codes.any({ c => c == w.code }) { return " (${w.message})" } }
+    ""
+}
+
+/// What the run behind `s` would have needed for `q`, if it did not have it.
+priv fn lacking(s: ir.Snapshot, q: Query) -> Option<str> {
+    let a = s.analysis
+    let asked = "--kind ${q.kind.name()}"
+    if q.kind is .File | .Asset | .Duplicate | .Macho && a.artifact.is_none() {
+        return .Some("$asked lists parts of an app, and this snapshot is of a project alone")
+    }
+    if q.kind is .Module | .Symbol && a.modules.len() == 0 {
+        let why = because(a, [ir.W_LINKMAP_UNMATCHED, ir.W_LINKMAP_ARCH_MISMATCH])
+        return .Some(if why.is_empty() { "$asked comes from LinkMaps: save the snapshot with --linkmap PATH" } else { "$asked comes from LinkMaps, and the one given was left out$why" })
+    }
+    if q.kind == .Symbol && s.symbols.is_none() { return .Some("the LinkMaps of this snapshot list no symbol that is in the app") }
+    if q.kind == .Asset && a.capabilities.assets_car == .Unavailable {
+        return .Some("$asked comes from the asset catalogs, and they could not be read${because(a, [ir.W_ASSETUTIL_FAILED, ir.W_ASSETUTIL_TIMEOUT])}")
+    }
+    if q.kind == .DeadCode && a.dead_code.is_none() && a.project.is_some() { 
+        let why = because(a, [ir.W_COMPANION_SKIPPED])
+        return .Some(if why.is_empty() { "$asked is not in snapshots of versions before 0.2.0: save it again" } else { "nobody looked for $asked in this run$why" })
+    }
+    if q.kind is .SourceRedundancy | .BuildSetting | .DeadCode && a.project.is_none() {
+        return .Some("$asked comes from the sources: save the snapshot with --project PATH")
+    }
+    if (q.kind == .Owner || q.owner.is_some()) && a.capabilities.ownership == .NotProvided {
+        return .Some("this snapshot has no owners: save it with --owners PATH, or with a --project that has a CODEOWNERS file")
+    }
+    if q.sort == .DownloadBytes && (a.artifact is .Some(x) && x.download_bytes.is_none()) {
+        return .Some("this snapshot has no download_bytes: save it from an .ipa, or with --estimate-deflate")
+    }
+    .None
+}
+
+/// What ties a cursor to its question: the first 8 hex digits of BLAKE3 over the snapshot's digest
+/// and everything `q` asks but the size of the page.
+priv fn cursor_key(q: Query, digest: str) -> str {
+    let question = Query { limit: 0, cursor: .None, ..q.clone() }
+    let whole = hex_of(std.hash.blake3("$digest ${std.json.encode(question)}"))
+    whole[0..8].clone()
+}
+
+/// The row a page starts at: 0 without a cursor.
+priv fn first_row(cursor: Option<str>, key: str) -> u64 fails { QueryError } {
+    let .Some(c) = cursor else { return 0 }
+    let parts = c.split(".")
+    if parts.len() != 2 || parts[1] != key { fail .Cursor }
+    std.num.parse_u64(parts[0]) ?? (fail .Cursor)
+}
+
+/// One page of rows, and how many there are on all of them.
+priv struct Found {
+    total: u64,
+    shown: u64,
+    /// The rows as a JSON list.
+    rows: str,
+}
+
+/// What a row tells a query. Symbols are not rows like these: they stay in their file.
+priv trait Row {
+    /// The order of `--sort name`, which also decides between rows of the same size.
+    fn by_name(a: Self, b: Self) -> std.Ordering;
+    /// The number in the column `key`.
+    fn measure(r: Self, key: ir.SortKey) -> u64;
+    /// Whether it passes the filters of `q` other than `--min-bytes`.
+    fn passes(r: Self, q: Query) -> bool;
+}
+
+/// The page of `all` that starts at the matching row `from`.
+priv fn page<T: Row + std.Json + std.Clone>(all: [T], q: Query, from: u64) -> Found {
+    let column = q.kind.sort_keys()[0]
+    let matching = [i for i in 0..all.len() if (q.min_bytes == 0 || all[i].measure(column) >= q.min_bytes) && all[i].passes(q)]
+    let total = matching.len()
+    let chosen = pick(move matching, from, q.limit) { x, y =>
+        let bytes: std.Ordering = if q.sort == .Name { .Equal } else { all[y].measure(q.sort).cmp(all[x].measure(q.sort)) }
+        if bytes is .Equal { all[x].by_name(all[y]).then(x.cmp(y)) } else { bytes }
+    }
+    Found { total, shown: chosen.len(), rows: std.json.encode([all[i].clone() for i in chosen]) }
+}
+
+/// How many of the best rows are worth keeping in order one by one. Past that, sorting all of
+/// them is quicker.
+priv const SHALLOW: u64 = 1_000
+
+/// The rows from the position `from` on, `limit` at most, of `matching` in the order `cmp`.
+priv fn pick(move matching: Vec<u64>, from: u64, limit: u64, cmp: (u64, u64) -> std.Ordering) -> Vec<u64> {
+    let end = std.num.min(std.u64.saturating_add(from, limit), matching.len())
+    if from >= end { return [] }
+    if end > SHALLOW {
+        matching.sort_unstable_by { x, y => cmp(x, y) }
+        return matching.slice(from, end)
+    }
+    let best: Vec<u64> = []
+    for i in matching { best.insert_top_k(i, end) { x, y => cmp(x, y) is .Less } }
+    best.slice(from, end)
+}
+
+priv fn is_owner(q: Query, owner: Option<str>) -> bool { q.owner.is_none() || q.owner == owner }
+
+/// Whether one of `paths` starts as `q` asks, if it asks.
+priv fn under(q: Query, paths: [str]) -> bool {
+    let .Some(prefix) = q.path_prefix else { return true }
+    paths.any { p => p.starts_with(prefix) }
+}
+
+/// Whether one of `texts` holds what `q` looks for, if it looks for something.
+priv fn mentions(q: Query, texts: [str]) -> bool {
+    let .Some(wanted) = q.search else { return true }
+    texts.any { t => t.contains(wanted) }
+}
+
+/// Whether `text` alone holds what `q` looks for.
+priv fn says(q: Query, text: str) -> bool {
+    if q.search is .Some(wanted) { text.contains(wanted) } else { true }
+}
+
+priv fn starts(q: Query, path: str) -> bool {
+    if q.path_prefix is .Some(prefix) { path.starts_with(prefix) } else { true }
+}
+
+impl Row for ir.FileNode {
+    fn by_name(a: Self, b: Self) -> std.Ordering { a.path.cmp(b.path) }
+    fn measure(r: Self, key: ir.SortKey) -> u64 { if key == .DownloadBytes { r.download_bytes ?? 0 } else { r.install_bytes } }
+    fn passes(r: Self, q: Query) -> bool {
+        is_owner(q, r.owner) && (q.category.is_none() || q.category == .Some(r.category)) && starts(q, r.path) && says(q, r.path)
+    }
+}
+
+impl Row for ir.Module {
+    fn by_name(a: Self, b: Self) -> std.Ordering { a.name.cmp(b.name).then(a.binary.cmp(b.binary)) }
+    fn measure(r: Self, _key: ir.SortKey) -> u64 { r.install_bytes }
+    fn passes(r: Self, q: Query) -> bool { is_owner(q, r.owner) && (says(q, r.name) || says(q, r.binary) || says(q, r.package ?? "")) }
+}
+
+impl Row for ir.Asset {
+    fn by_name(a: Self, b: Self) -> std.Ordering { a.name.cmp(b.name).then(a.catalog.cmp(b.catalog)) }
+    fn measure(r: Self, _key: ir.SortKey) -> u64 { r.install_bytes }
+    fn passes(r: Self, q: Query) -> bool {
+        is_owner(q, r.owner) && (starts(q, r.catalog) || under(q, r.source_paths)) && (says(q, r.name) || says(q, r.catalog) || mentions(q, r.source_paths))
+    }
+}
+
+impl Row for ir.DuplicateRow {
+    fn by_name(a: Self, b: Self) -> std.Ordering { std.slice.cmp(a.paths, b.paths) }
+    fn measure(r: Self, key: ir.SortKey) -> u64 { if key == .InstallBytes { r.unit_install_bytes } else { r.waste_install_bytes } }
+    fn passes(r: Self, q: Query) -> bool {
+        let fits = if q.category is .Some(c) { r.categories.contains(c) } else { true }
+        is_owner(q, r.owner) && fits && under(q, r.paths) && mentions(q, r.paths)
+    }
+}
+
+impl Row for ir.BinaryRow {
+    fn by_name(a: Self, b: Self) -> std.Ordering { a.path.cmp(b.path) }
+    fn measure(r: Self, _key: ir.SortKey) -> u64 { r.install_bytes }
+    fn passes(r: Self, q: Query) -> bool { starts(q, r.path) && says(q, r.path) }
+}
+
+impl Row for ir.OwnerRow {
+    fn by_name(a: Self, b: Self) -> std.Ordering { a.owner.cmp(b.owner) }
+    fn measure(r: Self, key: ir.SortKey) -> u64 {
+        match key {
+            .DownloadBytes => r.download_bytes ?? 0,
+            .ReclaimableBytes => r.reclaimable_install_bytes,
+            _ => r.install_bytes,
+        }
+    }
+    fn passes(r: Self, q: Query) -> bool { says(q, r.owner) }
+}
+
+impl Row for ir.Finding {
+    /// Findings of one rule stay together, in the order of their summaries.
+    fn by_name(a: Self, b: Self) -> std.Ordering {
+        ir.wire_name(a.rule).cmp(ir.wire_name(b.rule)).then(a.summary.cmp(b.summary)).then(a.id.cmp(b.id))
+    }
+    fn measure(r: Self, _key: ir.SortKey) -> u64 { r.reclaimable_install_bytes }
+    fn passes(r: Self, q: Query) -> bool {
+        let fits = match q.kind {
+            .SourceRedundancy => r.is_source_redundancy(),
+            .BuildSetting => r.is_build_setting(),
+            _ => true,
+        }
+        fits && is_owner(q, r.owner) && (q.confidence.is_none() || q.confidence == .Some(r.confidence)) && (under(q, r.bundle_paths) || under(q, r.source_paths)) && (says(q, r.id) || says(q, r.summary) || mentions(q, r.bundle_paths) || mentions(q, r.source_paths))
+    }
+}
+
+/// More lines than anything has.
+priv const LINES: u64 = 1_099_511_627_776
+
+impl Row for ir.DeadCode {
+    fn by_name(a: Self, b: Self) -> std.Ordering { a.name.cmp(b.name).then(a.id.cmp(b.id)) }
+    /// How sure it is counts more than whether anything speaks for it, and that more than any number of lines, as in the list itself: [[ir.DeadCode.cmp_rank]].
+    fn measure(r: Self, _key: ir.SortKey) -> u64 { std.num.min(r.lines, LINES - 1) + LINES * ((match r.confidence { .High => 4, .Medium => 2, .Low => 0 }) + (if r.clear { 1 } else { 0 })) }
+    fn passes(r: Self, q: Query) -> bool {
+        let paths = [p.path.clone() for p in r.places]
+        is_owner(q, r.owner) && (q.confidence.is_none() || q.confidence == .Some(r.confidence)) && under(q, paths) && (says(q, r.id) || says(q, r.name) || mentions(q, r.also_called) || mentions(q, paths))
+    }
+}
+
+priv fn duplicate_rows(a: ir.Analysis) -> Vec<ir.DuplicateRow> {
+    let categories: Map<str, ir.Category> = Map.new()
+    for f in a.files { categories.insert(f.path.clone(), f.category) }
+    let out: Vec<ir.DuplicateRow> = []
+    for g in a.duplicates {
+        let kinds: Vec<ir.Category> = []
+        for path in g.paths {
+            if categories.lookup_str(path) is .Some(c) && !kinds.contains(c) { kinds.push(c) }
+        }
+        out.push(ir.DuplicateRow {
+            paths: g.paths.clone(),
+            count: g.paths.len(),
+            unit_install_bytes: g.unit_install_bytes,
+            waste_install_bytes: g.waste_install_bytes(),
+            categories: kinds,
+            blake3_hex: g.blake3_hex.clone(),
+            owner: g.owner.clone(),
+        })
+    }
+    out
+}
+
+priv fn binary_rows(a: ir.Analysis) -> Vec<ir.BinaryRow> {
+    let sizes: Map<str, u64> = Map.new()
+    for f in a.files { sizes.insert(f.path.clone(), f.install_bytes) }
+    [ir.BinaryRow { path: b.path.clone(), install_bytes: sizes.lookup_str(b.path) ?? 0, slices: b.slices.clone() } for b in a.binaries]
+}
+
+priv fn owner_rows(a: ir.Analysis) -> Vec<ir.OwnerRow> {
+    let whole = if a.artifact is .Some(x) { x.install_bytes } else { 0 }
+    [ir.OwnerRow {
+        owner: o.owner.clone(),
+        install_bytes: o.install_bytes,
+        download_bytes: o.download_bytes,
+        reclaimable_install_bytes: o.reclaimable_install_bytes,
+        share_pct: ir.share_pct(o.install_bytes, whole),
+        module_count: o.module_count,
+        file_count: o.file_count,
+    } for o in a.owners]
+}
+
+/// The rows of a symbol file that one worker looks at.
+priv const SYMBOLS_PER_PART: u64 = 32_768
+
+/// What a query decides once for every object file, instead of for each of its symbols.
+@derive(Copy)
+priv struct Verdict {
+    /// Its symbols are of the module and the owner asked for.
+    fits: bool,
+    /// Its path holds what `--search` looks for.
+    found: bool,
+}
+
+priv fn symbol_page(data: [u8], q: Query, from: u64) -> Found needs { std.tasks.Tasks } fails { parsers.symbols.Error } {
+    let t = parsers.symbols.open(data)?
+    let verdicts = [Verdict { fits: is_owner(q, o.owner) && (q.module.is_none() || q.module == .Some(o.module.clone())), found: says(q, o.path) } for o in t.directory.objects]
+    let starts = [i * SYMBOLS_PER_PART for i in 0..(t.rows + SYMBOLS_PER_PART - 1) / SYMBOLS_PER_PART]
+    let parts = std.tasks.par_map_dynamic(starts, 1) { at => matching_symbols(t, data, q, verdicts, at) }
+    let matching: Vec<u64> = []
+    for part in move parts { matching.append_move(part) }
+    let total = matching.len()
+    let chosen = pick(move matching, from, q.limit) { x, y =>
+        let bytes: std.Ordering = if q.sort == .Name { .Equal } else { t.install_bytes(data, y).cmp(t.install_bytes(data, x)) }
+        if bytes is .Equal { std.bytes.cmp(t.name(data, x), t.name(data, y)).then(x.cmp(y)) } else { bytes }
+    }
+    let rows: Vec<ir.SymbolHit> = []
+    for i in chosen {
+        let object = t.directory.objects[t.object(data, i)]
+        rows.push(ir.SymbolHit {
+            name: std.text.from_utf8_lossy(t.name(data, i)),
+            install_bytes: t.install_bytes(data, i),
+            module: object.module.clone(),
+            binary: t.directory.binaries[object.binary].clone(),
+            section: t.section(data, i),
+            object_path: object.path.clone(),
+            owner: object.owner.clone(),
+        })
+    }
+    Found { total, shown: rows.len(), rows: std.json.encode(rows) }
+}
+
+/// The rows from `at` on that pass the filters of `q`, out of one worker's share.
+priv fn matching_symbols(t: parsers.symbols.Table, data: [u8], q: Query, verdicts: [Verdict], at: u64) -> Vec<u64> {
+    let wanted = std.bytes.of_str(q.search ?? "")
+    let out: Vec<u64> = []
+    for i in at..std.num.min(at + SYMBOLS_PER_PART, t.rows) {
+        let v = verdicts[t.object(data, i)]
+        if !v.fits || (q.min_bytes > 0 && t.install_bytes(data, i) < q.min_bytes) { continue }
+        if !v.found {
+            let name = t.name(data, i)
+            if std.bytes.find(name, 0, name.len(), wanted) == name.len() { continue }
+        }
+        out.push(i)
+    }
+    out
+}

@@ -1,0 +1,516 @@
+/// Where the files of a project mention the names of its declarations. A word that is one of these names counts
+/// wherever it stands: in code, in a string, in an interface file or in a script. Whoever looks for what nobody uses must not
+/// guess what a word means.
+namespace parsers.mentions
+
+/// The words to look for. Each has a number, given in the order in which they were added.
+pub struct Words {
+    priv all: Map<str, u64> = Map.new(),
+    /// By number of bytes, whether one of them has so many.
+    priv sizes: Vec<bool> = [],
+}
+
+/// No words yet.
+pub fn Words.new() -> Words { Words {} }
+
+/// The number of `word`, which is one of these from now on.
+pub fn Words.add(mut w: Words, word: view str) -> u64 {
+    let next = w.all.len()
+    let i = w.all.ensure_str(word, next)
+    while w.sizes.len() <= word.len() { w.sizes.push(false) }
+    w.sizes[word.len()] = true
+    w.all.values_view()[i]
+}
+
+/// The number of `word`, if it is one of these. A picture that somebody has put into the code can be one word of a million letters, and whoever asks for each of its
+/// beginnings would read all of it as many times. So only what is as long as one of these is read at all.
+@inline
+pub fn Words.find(w: Words, word: [u8]) -> Option<u64> { if word.len() < w.sizes.len() && w.sizes[word.len()] { w.all.lookup_bytes(word) } else { .None } }
+
+/// How many there are.
+pub fn Words.len(w: Words) -> u64 { w.all.len() }
+
+/// How many bytes the longest one has.
+pub fn Words.longest(w: Words) -> u64 { std.u64.saturating_sub(w.sizes.len(), 1) }
+
+/// The word with the number `n`.
+pub fn Words.text(w: Words, n: u64) -> str { w.all.keys_view()[n].clone() }
+
+/// One word in one file.
+@derive(Eq, Show, Copy)
+pub struct Mention {
+    /// Its number.
+    pub word: u32,
+    /// The innermost part of the file around it, or [[NO_PART]].
+    pub part: u32,
+    /// Where it stands.
+    pub at: u32,
+    /// Only the beginning of what stands there is the word: `fetch` of the selector `fetchWithUser:`. Objective-C has such names for
+    /// what Swift calls `fetch(user:)`, and there are many ways in which the rest can look.
+    pub begins: bool = false,
+    /// It stands in a string.
+    pub quoted: bool = false,
+}
+
+/// In place of a part, for a word outside of all declarations.
+pub const NO_PART: u32 = 0xffff_ffff
+
+/// Files longer than this are no source code. The places in one fit into 32 bits.
+pub const MAX_BYTES: u64 = 0xffff_fff0
+
+/// Expressions inside of strings, further than this, are read as words.
+priv const MAX_NESTING: u64 = 8
+
+/// Notes the word at `from`, if it is one of these. One that begins with `_` stands for the one without as well: `_banner` is where
+/// `@State var banner` keeps its value, and how the linker calls the function `banner`.
+@inline
+priv fn note(src: [u8], from: u64, to: u64, part: u32, words: Words, mut out: Vec<Mention>) {
+    if words.find(src[from..to]) is .Some(n) { out.push(Mention { word: n.to_u32(), part, at: from.to_u32() }) }
+    // `$$s4Case7refreshyyF`, the name of a function of Swift for the linker.
+    if src[from] == 's' && from > 0 && src[from - 1] == '$' && to - from > 4 { note_mangled(src, from + 1, to, part, words, mut out) }
+    if src[from] != '_' { return }
+    let i = from
+    while i < to && src[i] == '_' { i += 1 }
+    if i < to && words.find(src[i..to]) is .Some(n) { out.push(Mention { word: n.to_u32(), part, at: from.to_u32() }) }
+    // `_TtC6Nimbus12LegacyBanner`, the name of a class of Swift for the runtime, as older files of Interface Builder have it.
+    if to - from > 4 && src[from + 1] == 'T' && src[from + 2] == 't' { note_mangled(src, from + 3, to, part, words, mut out) }
+}
+
+/// Notes the words that the one at `from` begins with, up to each capital letter in it.
+priv fn note_beginnings(src: [u8], from: u64, to: u64, part: u32, words: Words, mut out: Vec<Mention>) {
+    for i in from + 1..to {
+        if !std.text.is_ascii_upper(src[i]) { continue }
+        if words.find(src[from..i]) is .Some(n) { out.push(Mention { word: n.to_u32(), part, at: from.to_u32(), begins: true }) }
+    }
+}
+
+/// Calls `each` with the names in the mangled one of Swift between `from` and `to`, `4Case5OrderV7timeoutyyF`, in their order, and with where each begins. Its length stands in front. A word that was there before is
+/// only a letter: in `4Case0A7Plugins`, the second name is `CasePlugins`. A `0` behind such a letter ends the name: `04loadB04from` is `loadImage` and `from`. Of a name longer than `longest`, only
+/// the beginning is there.
+pub fn each_name(src: [u8], from: u64, to: u64, longest: u64, each: |u64, [u8]| -> ()) {
+    let i = from
+    let known: Vec<(u64, u64)> = []
+    while i < to {
+        if !std.text.is_ascii_digit(src[i]) {
+            i += 1
+            continue
+        }
+        // With `00` in front it is in Punycode, and none of its words can come again as a letter.
+        if i + 1 < to && src[i] == '0' && src[i + 1] == '0' {
+            let (at, len): (u64, u64) = (i, 0)
+            while i < to && std.text.is_ascii_digit(src[i]) && len < 1_000 {
+                len = len * 10 + (src[i] - '0').to_u64()
+                i += 1
+            }
+            if i < to && src[i] == '_' { i += 1 }
+            let end = std.num.min(i + len, to)
+            if from_punycode(src[i..end]) is .Some(name) && name.len() > 0 { each(at, name) }
+            i = end
+            continue
+        }
+        let (at, name): (u64, Vec<u8>) = (i, [])
+        let has_letters: bool = src[i] == '0'
+        let shortened = has_letters
+        if shortened { i += 1 }
+        loop {
+            // A small letter stands for a word with more behind it, and a capital for the last one that is shortened.
+            while shortened && i < to && std.text.is_ascii_alpha(src[i]) {
+                let is_last: bool = std.text.is_ascii_upper(src[i])
+                let k = (src[i] - (if is_last { 'A' } else { 'a' })).to_u64()
+                i += 1
+                // Each letter can stand for ten thousand others.
+                if k < known.len() && name.len() < longest { name.push_bytes(src[known[k].0..known[k].1]) }
+                if is_last { shortened = false }
+            }
+            if has_letters && i < to && src[i] == '0' {
+                i += 1
+                break
+            }
+            let len: u64 = 0
+            while i < to && std.text.is_ascii_digit(src[i]) && len < 1_000 {
+                len = len * 10 + (src[i] - '0').to_u64()
+                i += 1
+            }
+            let end = std.num.min(i + len, to)
+            note_parts(src, i, end, mut known)
+            name.push_bytes(src[i..end])
+            i = end
+            if !shortened || len == 0 { break }
+        }
+        if name.len() > 0 { each(at, name) }
+    }
+}
+
+/// Nobody writes a longer name in Punycode, where each letter moves all that are behind it.
+priv const MAX_PUNYCODE: u64 = 1_024
+
+/// The name that Swift writes as `text`, which has letters that are not ASCII: `Gre_GkaIi` is `Größe`. That is Punycode (RFC 3492) with a `_` behind what is ASCII, with `A` to `J` as digits, and with
+/// `0xD800` added to a sign that is no letter. A name with spaces has its backticks there, and nowhere else, and a space is one that ends no line. Nothing when it is none.
+priv fn from_punycode(text: [u8]) -> Option<Vec<u8>> {
+    if text.len() > MAX_PUNYCODE { return .None }
+    let at: u64 = 0
+    for i in 0..text.len() { if text[i] == '_' { at = i + 1 } }
+    let letters: Vec<u32> = [text[i].to_u32() for i in 0..std.u64.saturating_sub(at, 1)]
+    let (letter, place, bias): (u64, u64, u64) = (128, 0, 72)
+    while at < text.len() {
+        // A number of digits of different worth, the last of which is a small one.
+        let (before, worth, k): (u64, u64, u64) = (place, 1, 36)
+        loop {
+            if at == text.len() || worth > 0xffff_ffff { return .None }
+            let c = text[at]
+            at += 1
+            let digit: u64 = if std.text.is_ascii_lower(c) { (c - 'a').to_u64() } else if c >= 'A' && c <= 'J' { (c - 'A').to_u64() + 26 } else { return .None }
+            place += digit * worth
+            let least = std.num.clamp(std.u64.saturating_sub(k, bias), 1, 26)
+            if digit < least { break }
+            worth = worth * (36 - least)
+            k += 36
+        }
+        let count = letters.len() + 1
+        let step = (place - before) / (if before == 0 { 700 } else { 2 })
+        step += step / count
+        bias = 0
+        while step > 455 {
+            step = step / 35
+            bias += 36
+        }
+        bias += 36 * step / (step + 38)
+        letter += place / count
+        place = place % count
+        if letter > 0x10_ffff { return .None }
+        letters.insert(place, letter.to_u32()) ?? (return .None)
+        place += 1
+    }
+    let out = ""
+    for l in letters {
+        if l >= 0xd880 && l < 0xe000 { return .None }
+        let c: u32 = if l >= 0xd800 && l < 0xd880 { l - 0xd800 } else { l }
+        if c != '`' { out.push_scalar(if c == 0xa0 { ' ' } else { c }) }
+    }
+    .Some(std.bytes.of_str(out))
+}
+
+/// Notes the names in a mangled one: see [[each_name]]. What is longer than all of the words is none of them.
+priv fn note_mangled(src: [u8], from: u64, to: u64, part: u32, words: Words, mut out: Vec<Mention>) {
+    each_name(src, from, to, words.sizes.len()) { _, name => if words.find(name) is .Some(n) { out.push(Mention { word: n.to_u32(), part, at: from.to_u32() }) } }
+}
+
+/// Adds the words of the name between `from` and `to` to those that a later one can have as a letter: `Case` and `Plugins` of `CasePlugins`.
+priv fn note_parts(src: [u8], from: u64, to: u64, mut known: Vec<(u64, u64)>) {
+    let begins: Option<u64> = .None
+    for i in from..to + 1 {
+        let c = if i < to { src[i] } else { 0 }
+        if begins is .Some(b) && (c is 0 | '_' || std.text.is_ascii_upper(c) && !std.text.is_ascii_upper(src[i - 1])) {
+            if i - b >= 2 && known.len() < 26 { known.push((b, i)) }
+            begins = .None
+        }
+        if begins.is_none() && c != 0 && c != '_' && !std.text.is_ascii_digit(c) { begins = .Some(i) }
+    }
+}
+
+/// Whether a name can begin with `c`.
+priv fn begins_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c >= 0x80 }
+
+/// The longest name with a `$$` in it that anybody writes into a text.
+priv const MAX_WITH_DOLLARS: u64 = 4_096
+
+/// Notes all words between `from` and `to`, whatever is between them.
+priv fn note_all(src: [u8], from: u64, to: u64, part: u32, words: Words, mut out: Vec<Mention>) {
+    let i = from
+    // Where the words end that have nothing but a `$$` between them, which is the same place for each of these.
+    let far: u64 = 0
+    while i < to {
+        if !begins_word(src[i]) {
+            i += 1
+            continue
+        }
+        let room = parsers.lexer.room_end(src, i)
+        if room > i {
+            i = room
+            continue
+        }
+        let end = std.num.min(parsers.lexer.word_end(src, i), to)
+        note(src, i, end, part, words, mut out)
+        // Swift has names like `pay_at_$$merchant`.
+        if far <= i {
+            far = end
+            while far + 1 < to && src[far] == '$' && begins_word(src[far + 1]) { far = std.num.min(parsers.lexer.word_end(src, far + 1), to) }
+        }
+        if far > end && far - i <= MAX_WITH_DOLLARS { note(src, i, far, part, words, mut out) }
+        // The scripts of a page say `openShop_withColor_` for `openShop:withColor:`.
+        if end > i && src[end - 1] == '_' {
+            let k = i
+            while k < end {
+                let stop = std.num.min(src.find_byte(k, end, '_'), end)
+                if stop > k && stop - k < end - i { note(src, k, stop, part, words, mut out) }
+                k = stop + 1
+            }
+        }
+        // A text can hold a selector.
+        note_beginnings(src, i, end, part, words, mut out)
+        i = end
+    }
+}
+
+/// The words in the names of Swift that the machine code `data` has for the linker, `$$s4Core13ReleaseNumberV`, each once.
+pub fn in_symbols(data: [u8], words: Words) -> Vec<u32> {
+    let out: Vec<Mention> = []
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(data, at, data.len(), "$$s")
+        if at >= data.len() { break }
+        let end = at + 2
+        while end < data.len() && (std.text.is_ascii_alnum(data[end]) || data[end] == '_') { end += 1 }
+        note_mangled(data, at + 2, end, NO_PART, words, mut out)
+        at = end
+    }
+    let all = [m.word for m in out]
+    all.sort()
+    all.dedup()
+    all
+}
+
+/// Which parts a place in a file is in, going from its beginning to its end.
+priv struct Inside {
+    open: Vec<u64> = [],
+    next: u64 = 0,
+}
+
+priv fn move_to(mut s: Inside, o: parsers.outline.Outline, at: u64) -> u32 {
+    while s.next < o.parts.len() && o.parts[s.next].from <= at {
+        s.open.push(s.next)
+        s.next += 1
+    }
+    while s.open.len() > 0 && o.parts[s.open[s.open.len() - 1]].to <= at { s.open.truncate(s.open.len() - 1) }
+    if s.open.is_empty() { NO_PART } else { s.open[s.open.len() - 1].to_u32() }
+}
+
+/// The words of the source file `data`, whose outline is `o`: each once for each part, in the order in which they stand there. A
+/// name where something is declared, extended, announced or imported mentions nothing, unless it is a single thing that is imported.
+pub fn in_code(data: [u8], language: parsers.lexer.Language, o: parsers.outline.Outline, words: Words) -> Vec<Mention> {
+    if data.len() > MAX_BYTES { return [] }
+    let out: Vec<Mention> = []
+    if language == .C || o.slashes != .Operator { read_code(data, parsers.lexer.lexer(data, 0, language), language, o, words, mut out) }
+    if language == .Swift && o.slashes != .Regex {
+        read_code(data, parsers.lexer.lexer_of_signs(data), language, o, words, mut out)
+        // Whatever one of the two readings has counts.
+        if o.slashes == .Either { out.sort_by { a, b => a.at.cmp(b.at) } }
+    }
+    once(out)
+}
+
+priv fn read_code(data: [u8], move l: parsers.lexer.Lexer, language: parsers.lexer.Language, o: parsers.outline.Outline, words: Words, mut out: Vec<Mention>) {
+    let inside = Inside {}
+    let (silent, import): (u64, u64) = (0, 0)
+    // The bracket of a list has just opened.
+    let opens: bool = false
+    loop {
+        let t = l.next()
+        if t.kind == .End { break }
+        let is_first: bool = opens
+        opens = t.mark == '['
+        if t.kind == .Mark { continue }
+        while silent < o.silent.len() && o.silent[silent] < t.from { silent += 1 }
+        if silent < o.silent.len() && o.silent[silent] == t.from { continue }
+        while import < o.imports.len() && o.imports[import].to <= t.from { import += 1 }
+        if import < o.imports.len() && o.imports[import].from <= t.from && (o.imports[import].member.is_empty() || t.kind != .Word || !data[t.from..t.to].eq(o.imports[import].member)) { continue }
+        let part = move_to(mut inside, o, t.from)
+        if t.kind == .Word {
+            note(data, t.from, t.to, part, words, mut out)
+            if language == .C {
+                note_beginnings(data, t.from, t.to, part, words, mut out)
+                if t.to < data.len() && data[t.to] == '\\' && whole_word(data, t.from, t.to) is .Some(word) {
+                    let first = out.len()
+                    note(word, 0, word.len(), part, words, mut out)
+                    for i in first..out.len() { out[i].at = t.from.to_u32() }
+                }
+            }
+            continue
+        }
+        let first = out.len()
+        note_string(data, t, language, part, words, 0, mut out)
+        if joined(data, t, l, language) is .Some(text) { note_quoted(text, 0, text.len(), part, words, mut out) }
+        if is_first && language == .Swift && joined_list(data, t, l) is .Some(text) { note_quoted(text, 0, text.len(), part, words, mut out) }
+        for i in first..out.len() { if out[i].at < t.from.to_u32() { out[i].at = t.from.to_u32() } }
+    }
+}
+
+/// The word of C between `from` and `to` with what it goes on with in the next line, when a backslash cuts it there. Nothing when it ends before that.
+priv fn whole_word(src: [u8], from: u64, to: u64) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    out.push_bytes(src[from..to])
+    let at = to
+    while at < src.len() && src[at] == '\\' && out.len() < MAX_NAME {
+        let next = at + 1
+        if next < src.len() && src[next] == '\r' { next += 1 }
+        if next >= src.len() || src[next] != '\n' { break }
+        let end = next + 1
+        while end < src.len() && (std.text.is_ascii_alnum(src[end]) || src[end] is '_' | '$' || src[end] >= 0x80) { end += 1 }
+        if end == next + 1 { break }
+        out.push_bytes(src[next + 1..end])
+        at = end
+    }
+    if at == to { .None } else { .Some(out) }
+}
+
+/// The longest name that somebody writes in pieces.
+priv const MAX_NAME: u64 = 400
+
+/// What the string `t` comes to with those that follow it, when somebody wrote one name in several pieces: `@"Legacy" @"Banner"`, or
+/// `"Legacy" + "Banner"`. `rest` is behind `t`.
+priv fn joined(src: [u8], t: parsers.lexer.Token, rest: parsers.lexer.Lexer, language: parsers.lexer.Language) -> Option<Vec<u8>> {
+    if t.computed { return .None }
+    let l = rest
+    let all: Vec<u8> = []
+    // No name is longer than this, nor is it in more pieces, and what follows after that has its own turn.
+    for _ in 0..MAX_NAME {
+        let next = l.next()
+        if next.mark == (if language == .Swift { '+' } else { '@' }) { next = l.next() } else if language == .Swift { break }
+        if next.kind != .Text || next.computed || all.len() > MAX_NAME { break }
+        if all.is_empty() { all.push_bytes(src[t.from..t.to]) }
+        all.push_bytes(src[next.from..next.to])
+    }
+    if all.is_empty() { .None } else { .Some(all) }
+}
+
+/// The longest list of texts that somebody joins to one name.
+priv const MAX_LIST: u64 = 32
+
+/// What the list whose first text is `t` comes to, when it is joined there: `["app", "Journal"].joined()`. `rest` is behind `t`.
+priv fn joined_list(src: [u8], t: parsers.lexer.Token, rest: parsers.lexer.Lexer) -> Option<Vec<u8>> {
+    if t.computed { return .None }
+    let l = rest
+    let all: Vec<parsers.lexer.Token> = [t]
+    loop {
+        let next = l.next()
+        if next.mark == ',' { next = l.next() } else if next.mark != ']' { return .None }
+        if next.mark == ']' { break }
+        if next.kind != .Text || next.computed || all.len() > MAX_LIST { return .None }
+        all.push(next)
+    }
+    if all.len() < 2 || l.next().mark != '.' { return .None }
+    let word = l.next()
+    if word.kind != .Word || !src[word.from..word.to].eq(b"joined") || l.next().mark != '(' { return .None }
+    // `separator: "-"`
+    let between = l.next()
+    if between.kind == .Word {
+        if l.next().mark != ':' { return .None }
+        between = l.next()
+        if between.kind != .Text || between.computed { return .None }
+    }
+    let out: Vec<u8> = []
+    for i in 0..all.len() {
+        if i > 0 && between.kind == .Text { out.push_bytes(src[between.from..between.to]) }
+        out.push_bytes(src[all[i].from..all[i].to])
+        if out.len() > MAX_NAME * 2 { return .None }
+    }
+    .Some(out)
+}
+
+/// Notes all words between `from` and `to`, which stand in quotes.
+priv fn note_quoted(src: [u8], from: u64, to: u64, part: u32, words: Words, mut out: Vec<Mention>) {
+    let first = out.len()
+    note_all(src, from, to, part, words, mut out)
+    for i in first..out.len() { out[i].quoted = true }
+}
+
+/// Notes the words of the string `t`, and of the expressions in it. Those are code like any other: without `Price`, `"\(Price().euros)"` does
+/// not build.
+priv fn note_string(src: [u8], t: parsers.lexer.Token, language: parsers.lexer.Language, part: u32, words: Words, depth: u64, mut out: Vec<Mention>) {
+    if !t.computed || depth >= MAX_NESTING { return note_quoted(src, t.from, t.to, part, words, mut out) }
+    for p in parsers.lexer.pieces(src, t) {
+        if !p.computed {
+            note_quoted(src, p.from, p.to, part, words, mut out)
+            continue
+        }
+        let l = parsers.lexer.lexer(src[..p.to], p.from, language)
+        loop {
+            let inner = l.next()
+            if inner.kind == .End { break }
+            if inner.kind == .Word { note(src, inner.from, inner.to, part, words, mut out) }
+            if inner.kind == .Text { note_string(src[..p.to], inner, language, part, words, depth + 1, mut out) }
+        }
+    }
+}
+
+/// A word in full comes before one that something only begins with.
+priv fn rank_of(m: Mention) -> u64 { (if m.begins { 2 } else { 0 }) + (if m.quoted { 1 } else { 0 }) }
+
+/// `all` with every word once for each part, where it comes first.
+priv fn once(move all: Vec<Mention>) -> Vec<Mention> {
+    all.sort_by { a, b => a.part.cmp(b.part).then(a.word.cmp(b.word)).then(rank_of(a).cmp(rank_of(b))).then(a.at.cmp(b.at)) }
+    let out: Vec<Mention> = Vec.with_capacity(all.len())
+    for m in all {
+        let last = out.len()
+        // One in a string counts beside one in code: nobody can use a class of somebody else by its name but with a string.
+        if last > 0 && out[last - 1].part == m.part && out[last - 1].word == m.word && rank_of(out[last - 1]) == rank_of(m) { continue }
+        out.push(m)
+    }
+    out.sort_by { a, b => a.at.cmp(b.at).then(a.word.cmp(b.word)).then(rank_of(a).cmp(rank_of(b))) }
+    out
+}
+
+/// The same words for a search in files that are no text, where nobody knows what is a letter and what is not.
+pub struct Needles {
+    /// One bit for each of the beginnings that a word can have, by a hash of its first four bytes.
+    priv filter: Vec<u64>,
+    /// The words that begin with the same four bytes.
+    priv by_start: Map<u32, Vec<u64>> = Map.new(),
+    /// Those that are too short for this. Any large file has them somewhere.
+    priv short: Vec<u64> = [],
+}
+
+@inline
+@overflow(wrap)
+priv fn bit_of(start: u32) -> u64 { ((start * 2_654_435_761) >> 16).to_u64() }
+
+/// What it takes to look for `w` in such a file.
+pub fn Words.needles(w: Words) -> Needles {
+    let out = Needles { filter: [0 for _ in 0..1_024] }
+    for n in 0..w.len() {
+        let text = std.bytes.of_str(w.text(n))
+        if text.len() < 4 {
+            out.short.push(n)
+            continue
+        }
+        let start = std.bytes.load_u32_le(text, 0)
+        let bit = bit_of(start)
+        out.filter[bit >> 6] = out.filter[bit >> 6] | (1u64 << (bit & 63))
+        out.by_start.push_entry(start, n)
+    }
+    out
+}
+
+/// Which of the words are anywhere in `data`, whatever is around them.
+pub fn in_binary(data: [u8], needles: Needles, words: Words) -> Vec<u64> {
+    let out = needles.short.clone()
+    if data.len() < 4 { return out }
+    let seen: Vec<bool> = [false for _ in 0..words.len()]
+    for i in 0..data.len() - 3 {
+        let start = std.bytes.load_u32_le(data, i)
+        let bit = bit_of(start)
+        if needles.filter[bit >> 6] & (1u64 << (bit & 63)) == 0 { continue }
+        let .Some(all) = needles.by_start.get_view(start) else { continue }
+        for n in all.view_of() {
+            if seen[n] || !data[i..].starts_with(words.all.keys_view()[n]) { continue }
+            seen[n] = true
+            out.push(n)
+        }
+    }
+    out.sort()
+    out
+}
+
+/// The words of any other file, each once. A binary property list has its texts one after the other, with their lengths in
+/// between, which could be taken for letters.
+pub fn in_text(data: [u8], words: Words) -> Vec<Mention> {
+    let out: Vec<Mention> = []
+    if data.len() > MAX_BYTES { return out }
+    if data.starts_with(b"bplist") {
+        parsers.plist.each_text(data, data.len()) { text => note_all(text, 0, text.len(), NO_PART, words, mut out) }
+        return once(out)
+    }
+    if parsers.refs.decoded(data) is .Some(text) { return in_text(text, words) }
+    note_all(data, 0, data.len(), NO_PART, words, mut out)
+    once(out)
+}

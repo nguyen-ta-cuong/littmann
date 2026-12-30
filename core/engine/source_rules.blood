@@ -1,0 +1,791 @@
+/// The rules that the project answers. With an app beside it, the app says how many
+/// bytes a problem costs, and it overrules what the project only suggests.
+namespace engine
+
+/// A resource that takes this much makes its finding severe.
+priv const BIG_RESOURCE: u64 = 200 * ir.KB
+
+/// A PNG this long is worth a look at how it is packed.
+priv const MIN_BIG_SOURCE: u64 = 150 * ir.KB
+
+/// What lossy compression saves of the length of such a PNG, nine times out of ten. The tenth
+/// time it saves less, or costs something.
+priv const LOSSY_SAVES_SOURCE_PCT: u64 = 15
+
+/// No device that runs iOS 12 or later has a screen for `@1x` pictures.
+priv const LAST_1X_IOS: u64 = 12
+
+/// A stripped binary keeps next to no local symbols.
+priv const STRIPPED_SYMBOLS: u64 = 100
+
+/// Findings about the project.
+priv fn project_rules(p: Project, facts: Facts, mut out: Vec<ir.Finding>, mut warnings: Vec<ir.Warning>) {
+    let first = out.len()
+    for r in p.resources { unused_resource(p, r, facts.app, mut out) }
+    resources_of_others(p, facts.app, mut out)
+    same_files(p, mut out)
+    shared_targets(p, mut out)
+    old_scales(p, facts.app, mut out)
+    if facts.app is .None { big_sources(p, mut out) }
+    unused_packages(p, facts, mut out)
+    build_settings(p, facts, mut out, mut warnings)
+    for i in first..out.len() { mind_others(p, mut out[i]) }
+}
+
+/// Makes `f` a finding to check first when what has to change is outside of the project, where other apps
+/// may use it as well. Of copies, one there is enough: somebody has to choose which one goes.
+priv fn mind_others(p: Project, mut f: ir.Finding) {
+    // These have it in their condition.
+    if f.rule is .UnusedXcasset | .UnusedLooseResource | .OtherAppResource { return }
+    let away = [s.clone() for s in f.source_paths if parsers.tree.is_outside(s)]
+    if away.is_empty() || (away.len() < f.source_paths.len() && f.rule != .DuplicateSourceResource) { return }
+    if f.confidence == .High { f.confidence = .Medium }
+    f.remediation = cut("Other apps may use ${name_of_place(p.tree, away[0])} too. ${f.remediation}", MAX_TEXT)
+}
+
+/// Bytes measured in the app, and where.
+priv struct Measured {
+    bytes: u64 = 0,
+    paths: Vec<str> = [],
+}
+
+/// What the asset `name` takes in the app's catalogs, in all of its sizes.
+priv fn measure_asset(app: Option<App>, name: str) -> Measured {
+    let out = Measured {}
+    let .Some(a) = app else { return out }
+    let .Some(found) = a.by_name.get_view_str(parsers.forms.one(name)) else { return out }
+    for i in found.view_of() {
+        let r = a.renditions[i]
+        out.bytes = std.u64.saturating_add(out.bytes, r.bytes)
+        if !out.paths.contains(r.catalog) { out.paths.push(r.catalog.clone()) }
+    }
+    out
+}
+
+/// What the files at `paths` in the project take in the app. A model is compiled to a folder.
+priv fn measure_files(app: Option<App>, paths: [str]) -> Measured {
+    let out = Measured {}
+    let .Some(a) = app else { return out }
+    for path in paths {
+        let name = std.path.file_name(path) ?? path.clone()
+        let model = if name.ends_with(".mlmodel") { "${name}c/" } else { "" }
+        for f in a.files {
+            let here = f.path == name || f.path.ends_with("/$name") || (!model.is_empty() && (f.path.starts_with(model) || f.path.contains("/$model")))
+            if here && !out.paths.contains(f.path) {
+                out.bytes += f.install_bytes
+                out.paths.push(f.path.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Which lookups by variable could be asking for `r`.
+priv fn blind_lookups(p: Project, r: Resource) -> u64 { lookups_for(r, if p.said_by_all is .Some(all) && r.shared { all.blind } else { p.said.blind }) }
+
+/// How many of the lookups `blind` are of the kind of `r`.
+priv fn lookups_for(r: Resource, blind: [u64; 4]) -> u64 {
+    // Of the last ones, nobody knows the kind.
+    blind[3] + match r.kind {
+        .Image => blind[0],
+        .Data => blind[1],
+        .File | .Stray => if is_picture(r.name) { blind[0] + blind[2] } else { blind[2] },
+    }
+}
+
+/// Whether code builds all of the name of `r` but its extension.
+priv fn is_vague(p: Project, r: Resource) -> bool {
+    let ending = extension(r.name)
+    if p.said_by_all is .Some(all) && r.shared { all.vague.contains(ending) } else { p.said.vague.contains(ending) }
+}
+
+/// Whether `r` is a sound that a push notification can play by its name.
+priv fn is_sound(r: Resource) -> bool { has_ending(r.name, [".wav", ".mp3", ".caf", ".aif", ".aiff"]) }
+
+/// Whether all of the code was read that can ask for `r`: that of the opened app, and that of the others which have it too.
+priv fn is_all_read(p: Project, r: Resource) -> bool { is_whole(p) && !(r.shared && p.theirs_lost) }
+
+/// How sure it is that nothing uses `r`.
+priv fn confidence_of(p: Project, r: Resource) -> ir.Confidence {
+    if is_doubtful(r.state) { return .Low }
+    if r.state is .Mentioned { .. } { return .Medium }
+    // A push notification can play a sound that no code mentions, another app may use a shared package, and a library reads its settings, or a picture that takes
+    // the place of its own, from the app that it is in.
+    if !is_all_read(p, r) || parsers.tree.is_outside(r.paths[0]) || blind_lookups(p, r) > 0 || is_sound(r) || is_vague(p, r) || p.unseen.len() > 0 { return .Medium }
+    .High
+}
+
+/// The library that could ask for something and whose code is not here, as a part of a sentence, or nothing.
+priv fn unseen_asker(p: Project) -> str {
+    if p.unseen.is_empty() { return "" }
+    let name = cut(p.unseen[0], 40)
+    if p.unseen.len() == 1 { "$name, whose code is not here," } else { "$name or another library whose code is not here" }
+}
+
+/// The Xcode projects that have a file of `r` by its name, as people call them: `Nimbus.xcodeproj`.
+priv fn listed_in(p: Project, r: Resource) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in r.files { for place in p.build.lists_of(f) { out.push(base_name(std.path.parent(place) ?? "")) } }
+    tidy(out)
+}
+
+/// What it takes to delete `folder`, which is that of `r` and which nothing refers to as far as the scan can
+/// see. Whoever reads only the end of a sentence must not go wrong.
+priv fn remedy_for(p: Project, r: Resource, folder: str, sure: ir.Confidence) -> str {
+    let shared = parsers.tree.is_outside(r.paths[0])
+    // Without this, a build would look for the file.
+    let lists = listed_in(p, r)
+    let and_there = if lists.is_empty() { "" } else { " and take it out of ${if lists.len() > 2 { "${lists.len()} Xcode projects" } else { std.text.join(lists, " and ") }}" }
+    if r.state is .Mentioned { place, .. } { return "Check whether $place asks for it, then delete $folder$and_there" }
+    let all_read = is_all_read(p, r)
+    if all_read && !shared {
+        // Everything that somebody has to look at first.
+        let checks: Vec<str> = []
+        if blind_lookups(p, r) > 0 || is_vague(p, r) { checks.push(if blind_lookups(p, r) > 0 && lookups_for(r, p.said.blind) == 0 { "the lookups by variable in the other apps that have it" } else { "the lookups that take their name from a variable" }) }
+        if is_sound(r) { checks.push("that no push notification plays it") }
+        // A warning names the libraries, so here they only stand when nothing else has to be checked.
+        if p.unseen.len() > 0 && checks.is_empty() { checks.push("whether ${unseen_asker(p)} asks for it") }
+        return match sure {
+            .High => "Delete $folder$and_there",
+            .Medium => "Check ${std.text.join(checks, " and ")}, then delete $folder$and_there",
+            .Low => "Check whether the code that builds the name can ask for it, and delete $folder if not",
+        }
+    }
+    let who: Vec<str> = []
+    if sure == .Low { who.push("the code that builds the name") } else if blind_lookups(p, r) > 0 { who.push("a lookup by variable") }
+    if !all_read { who.push("the code that was not scanned") }
+    if p.unseen.len() > 0 && who.is_empty() { who.push(if p.unseen.len() == 1 { cut(p.unseen[0], 40) } else { "a library whose code is not here" }) }
+    let conditions: Vec<str> = []
+    if who.len() > 1 { conditions.push("neither ${std.text.join(who[0..who.len() - 1].to_vec(), ", ")} nor ${who[who.len() - 1]} asks for it") } else if who.len() == 1 { conditions.push("${who[0]} does not ${if all_read { "ask for" } else { "name" }} it") }
+    if shared { conditions.push("no other app that uses ${name_of_place(p.tree, r.paths[0])} needs it") }
+    "Delete $folder only if ${std.text.join(conditions, ", and ")}"
+}
+
+/// How many names the ends of two paths have in common.
+priv fn same_end(a: str, b: str) -> u64 {
+    let (x, y) = (a.split("/"), b.split("/"))
+    let n: u64 = 0
+    while n < x.len() && n < y.len() && x[x.len() - 1 - n] == y[y.len() - 1 - n] { n += 1 }
+    n
+}
+
+/// The files of `r`, and what each of them takes: of the bytes `found` in the app, or of its own when it is not there. A
+/// picture has a file for each scale, and a text one for each language, whose folder is in the app as well.
+priv fn file_sizes(r: Resource, app: Option<App>, found: Measured) -> Vec<(str, u64)> {
+    if found.paths.is_empty() { return [(r.paths[i].clone(), r.lengths[i]) for i in 0..r.paths.len()] }
+    let out = [(p.clone(), 0u64) for p in r.paths]
+    if out.len() == 1 { out[0].1 = found.bytes }
+    if out.len() == 1 || found.bytes == 0 { return out }
+    let .Some(a) = app else { return out }
+    for f in a.files {
+        if !found.paths.contains(f.path) { continue }
+        let best: u64 = 0
+        for i in 1..r.paths.len() { if same_end(r.paths[i], f.path) > same_end(r.paths[best], f.path) { best = i } }
+        out[best].1 = std.u64.saturating_add(out[best].1, f.install_bytes)
+    }
+    out
+}
+
+/// `unused_xcasset`, `unused_loose_resource` and `non_app_file_in_bundle_phase`.
+priv fn unused_resource(p: Project, r: Resource, app: Option<App>, mut out: Vec<ir.Finding>) {
+    if r.state is .Used || r.needed_by.len() > 0 { return }
+    let found = if r.set.is_some() { measure_asset(app, r.name) } else { measure_files(app, r.paths) }
+    let measured = found.paths.len() > 0
+    let bytes = if measured { found.bytes } else { r.bytes }
+    let confidence = confidence_of(p, r)
+    if r.kind == .Stray {
+        // A name the code builds may well be this one, and then somebody means to read the file.
+        if is_doubtful(r.state) { return }
+        // No app opens a design, whatever its lookups are. An app that runs scripts has some of its own.
+        let tool: bool = !has_ending(r.name, [".txt", ".md", ".yml", ".yaml", ".py", ".rb", ".sh"])
+        out.push(made(Draft {
+            rule: .NonAppFileInBundlePhase,
+            severity: .Medium,
+            confidence: if tool { .High } else { confidence },
+            bytes,
+            basis: if measured { .Artifact } else { .Source },
+            subject: r.paths.clone(),
+            parts: file_sizes(r, app, found),
+            bundle_paths: found.paths,
+            summary: "${r.name} (${size_text(bytes)}) is copied into the app, and ${if tool || confidence == .High { "the app never opens it" } else { "nothing names it" }}",
+            remediation: if tool || confidence == .High { "Take it out of the target: drop it from Copy Bundle Resources, or in a synchronized folder add it to membershipExceptions" } else { "Check that nothing opens it by a name that is not written down, then take it out of the target, in a synchronized folder with membershipExceptions" },
+        }))
+        return
+    }
+    let place = if r.set.is_some() { "asset catalog" } else { "app" }
+    let folder = std.path.file_name(r.paths[0]) ?? r.name.clone()
+    out.push(made(Draft {
+        rule: if r.set.is_some() { .UnusedXcasset } else { .UnusedLooseResource },
+        severity: if bytes >= BIG_RESOURCE { .High } else { .Medium },
+        confidence,
+        bytes,
+        basis: if measured { .Artifact } else { .Source },
+        subject: r.paths.clone(),
+        parts: file_sizes(r, app, found),
+        bundle_paths: found.paths,
+        summary: match r.state {
+            .Built { pattern, place } => "'${r.name}' (${size_text(bytes)}) is named nowhere, but $place builds names like '$pattern'",
+            .Begun { stub, place } => "'${r.name}' (${size_text(bytes)}) is named nowhere, but $place uses '$stub', and code may add the rest",
+            .Mentioned { place, seen } => "'${r.name}' (${size_text(bytes)}) is in the ${if r.set.is_some() { "asset catalog" } else { "app" }}, and ${if seen { "only $place has its name in it" } else { "$place may ask for it by a name that cannot be read there" }}",
+            _ => "'${r.name}' (${size_text(bytes)}) is in the $place, and nothing refers to it",
+        },
+        remediation: remedy_for(p, r, folder, confidence),
+    }))
+}
+
+/// What one resource takes in the app.
+priv struct Weight {
+    /// Which one it is.
+    at: u64,
+    found: Measured,
+    /// Its files, with what each of them takes.
+    parts: Vec<(str, u64)>,
+    /// Whether that was measured in the app.
+    is_measured: bool,
+}
+
+/// What the resources `at` take in the app, for those that are in it. What several of them have there together, such as
+/// the images of two sets with one name, counts for the first of them, so that the sum is right.
+priv fn weights_of(p: Project, at: [u64], app: Option<App>) -> Vec<Weight> {
+    let counted: Set<str> = Set.new()
+    let out: Vec<Weight> = []
+    for i in at {
+        let r = p.resources[i]
+        let found = if r.set.is_some() { measure_asset(app, r.name) } else { measure_files(app, r.paths) }
+        if found.paths.is_empty() {
+            // While nobody can look into all of the catalogs, the length of its files has to do.
+            if app.is_none() || (r.set.is_some() && app is .Some(a) && a.assets_car != .Ok) {
+                out.push(Weight { at: i, parts: file_sizes(r, app, found), found: Measured { bytes: r.bytes }, is_measured: false })
+            }
+            continue
+        }
+        if !counted.insert(if r.set.is_some() { "\n${r.name}" } else { std.text.join(found.paths, "\n") }) { found.bytes = 0 }
+        out.push(Weight { at: i, parts: file_sizes(r, app, found), found, is_measured: true })
+    }
+    out
+}
+
+/// `other_app_resource`: what the opened app has and only other apps of the project need. There can be
+/// hundreds of these in a package that several apps share, and the same thing has to be done about all of them. So
+/// each of the other apps has one finding, and there is one for what several of them need.
+priv fn resources_of_others(p: Project, app: Option<App>, mut out: Vec<ir.Finding>) {
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for i in 0..p.resources.len() {
+        let r = p.resources[i]
+        // What has a name that code here may build is in use here, as far as anybody can tell.
+        if r.needed_by.len() > 0 && r.state is .Unused { groups.push_entry(if r.needed_by.len() == 1 { r.needed_by[0].clone() } else { "" }, i) }
+    }
+    for members in groups.values_view() {
+        let weights = weights_of(p, members, app)
+        if weights.is_empty() { continue }
+        let (images, data, files) = (0u64, 0u64, 0u64)
+        let apps: Vec<str> = []
+        let parts: Vec<(str, u64)> = []
+        let total = Measured {}
+        let measured: bool = true
+        // Code of the opened app that may ask for one of them.
+        let asked: bool = !is_whole(p)
+        for w in weights {
+            let r = p.resources[w.at]
+            match r.kind { .Image => { images += 1 }, .Data => { data += 1 }, .File | .Stray => { files += 1 } }
+            total.bytes = std.u64.saturating_add(total.bytes, w.found.bytes)
+            total.paths.append_cloned(w.found.paths)
+            measured = measured && w.is_measured
+            asked = asked || lookups_for(r, p.said.blind) > 0
+            apps.append_cloned(r.needed_by)
+            parts.append_cloned(w.parts)
+        }
+        apps = tidy(apps)
+        let kinds = [count_of(n, noun) for (n, noun) in [(images, "image"), (data, "data set"), (files, "file")] if n > 0]
+        let last = kinds.len() - 1
+        let what = if weights.len() == 1 { "'${p.resources[weights[0].at].name}'" } else if last == 0 { kinds[0].clone() } else { "${std.text.join(kinds[0..last].to_vec(), ", ")} and ${kinds[last]}" }
+        let (it, is) = if weights.len() == 1 { ("it", "is") } else { ("them", "are") }
+        let place = if files == 0 { "a catalog that is" } else if files == weights.len() { "a target that is" } else { "catalogs and targets that are" }
+        out.push(made(Draft {
+            rule: .OtherAppResource,
+            severity: if total.bytes >= BIG_RESOURCE { .High } else { .Medium },
+            confidence: .Medium,
+            bytes: total.bytes,
+            basis: if measured { .Artifact } else { .Source },
+            subject: [x.0.clone() for x in parts],
+            bundle_paths: total.paths,
+            parts,
+            summary: "$what (${size_text(total.bytes)}) $is in the app, and only ${with_verb(apps, "refer")} to $it",
+            remediation: "Do not delete $it: ${with_verb(apps, "need")} $it. ${if asked { "Before you move $it out of this app, check the code here that may ask for $it" } else { "Move $it to $place not part of this app" }}",
+        }))
+    }
+}
+
+/// Whether a finding already names two of `paths`, or the sets that hold them.
+priv fn is_reported(paths: [str], out: [ir.Finding]) -> bool {
+    for f in out {
+        if !(f.rule is .DuplicateBundleFiles | .DuplicateCarRenditions) { continue }
+        let hits: u64 = 0
+        for path in paths {
+            if f.source_paths.view_of().any({ s => path == s || path.starts_with("$s/") }) { hits += 1 }
+        }
+        if hits > 1 { return true }
+    }
+    false
+}
+
+/// Whether code builds the name of the resource that the file at `path` belongs to, so that every
+/// copy may be asked for by a name of its own.
+priv fn is_built(p: Project, path: str) -> bool {
+    p.resources.view_of().any({ r => is_doubtful(r.state) && r.paths.view_of().any({ x => x == path || path.starts_with("$x/") }) })
+}
+
+/// `duplicate_source_resource`: one file kept in several places, all of which ship.
+priv fn same_files(p: Project, mut out: Vec<ir.Finding>) {
+    for c in p.copies {
+        let waste = std.u64.saturating_mul(c.bytes, c.paths.len() - 1)
+        if waste < MIN_DUPLICATE_WASTE || is_reported(c.paths, out) { continue }
+        out.push(made(Draft {
+            rule: .DuplicateSourceResource,
+            severity: by_size(waste),
+            confidence: if c.paths.view_of().any({ path => is_built(p, path) }) { .Low } else { .High },
+            bytes: waste,
+            basis: .Source,
+            subject: c.paths.clone(),
+            source_paths: c.paths.clone(),
+            summary: "${c.paths.len()} identical copies of ${base_name(c.paths[0])} ship, ${size_text(c.bytes)} each",
+            remediation: "Keep one copy, in a catalog or a framework that everything using it can reach",
+        }))
+    }
+}
+
+/// The bundles that make up the app built by the target `app`: itself, its extensions and its
+/// frameworks. A Watch app or an App Clip inside it is installed on its own and cannot share.
+priv fn parts_of(b: parsers.build.Build, app: u64) -> Vec<u64> {
+    let seen = [false for _ in b.targets]
+    let pending: Vec<u64> = [app]
+    let out: Vec<u64> = []
+    while (try pending.pop()).ok() is .Some(i) {
+        let t = b.targets[i]
+        if seen[i] || (i != app && t.product == .App) || !t.ships { continue }
+        seen[i] = true
+        if t.levels.len() > 0 && t.product is .App | .Extension | .Framework { out.push(i) }
+        pending.append_copy(t.depends_on)
+    }
+    out.sort()
+    out
+}
+
+/// The targets of packages that `part` links, directly or through other packages. Xcode copies
+/// their resources into every bundle that links them.
+priv fn packages_in(b: parsers.build.Build, part: u64) -> Vec<bool> {
+    let out = [false for _ in b.targets]
+    let pending = [d for d in b.targets[part].depends_on if b.targets[d].levels.len() == 0]
+    while (try pending.pop()).ok() is .Some(i) {
+        if out[i] { continue }
+        out[i] = true
+        for d in b.targets[i].depends_on { if b.targets[d].levels.len() == 0 { pending.push(d) } }
+    }
+    out
+}
+
+/// A resource, and the targets that bring it along.
+priv struct Held {
+    paths: Vec<str> = [],
+    bytes: u64 = 0,
+    targets: Vec<u64> = [],
+}
+
+/// `multi_target_resource`: a resource that ends up in one app several times, because several of
+/// its bundles each get a copy. The translations of one file are one resource.
+priv fn shared_targets(p: Project, mut out: Vec<ir.Finding>) {
+    let b = p.build
+    let held: Map<str, Held> = Map.new()
+    for m in b.copied {
+        let path = p.tree.files[m.file]
+        if is_preview(b, path) { continue }
+        let at = held.ensure(parsers.tree.join(neutral_folder(path), std.path.file_name(path) ?? ""), Held {})
+        let bytes = p.sizes.lookup(m.file) ?? 0
+        held.with_value_mut(at) { mut h =>
+            if !h.paths.contains(path) {
+                h.paths.push(path.clone())
+                h.bytes += bytes
+            }
+            if !h.targets.contains(m.target) { h.targets.push(m.target) }
+        }
+    }
+    for c in b.catalogs {
+        if is_preview(b, c.catalog) { continue }
+        let bytes: u64 = 0
+        for s in p.sets { if s.catalog == c.catalog { bytes += s.bytes() } }
+        let at = held.ensure(c.catalog.clone(), Held { paths: [c.catalog.clone()], bytes })
+        held.with_value_mut(at) { mut h => if !h.targets.contains(c.target) { h.targets.push(c.target) } }
+    }
+    for app in 0..b.targets.len() {
+        if !b.targets[app].ships || b.targets[app].product != .App { continue }
+        let parts = parts_of(b, app)
+        let linked = [packages_in(b, i) for i in parts]
+        for i in 0..held.len() {
+            let h = held.values_view()[i]
+            let names: Vec<str> = []
+            for t in h.targets {
+                for k in 0..parts.len() { if parts[k] == t || linked[k][t] { names.push(b.targets[parts[k]].name.clone()) } }
+            }
+            if names.len() > 1 { report_shared(held.keys_view()[i], h, tidy(names), b.targets[app].name, mut out) }
+        }
+    }
+}
+
+priv fn report_shared(name: str, h: Held, parts: Vec<str>, app: str, mut out: Vec<ir.Finding>) {
+    let waste = std.u64.saturating_mul(h.bytes, parts.len() - 1)
+    if waste < MIN_DUPLICATE_WASTE { return }
+    let id = ir.finding_id(.MultiTargetResource, [name.clone()])
+    for f in mut out {
+        // Two apps of one project may each hold the copies. The one that holds more is reported.
+        if f.id == id {
+            if waste > f.reclaimable_install_bytes { f.reclaimable_install_bytes = waste }
+            return
+        }
+        // The app itself already shows the copies.
+        if f.rule is .DuplicateBundleFiles | .DuplicateCarRenditions && f.source_paths.view_of().any({ s => h.paths.view_of().any({ path => s == path || s.starts_with("$path/") }) }) { return }
+    }
+    let languages = if h.paths.len() > 1 { " in ${h.paths.len()} languages" } else { "" }
+    out.push(made(Draft {
+        rule: .MultiTargetResource,
+        severity: by_size(waste),
+        confidence: .High,
+        bytes: waste,
+        basis: .Source,
+        subject: [name.clone()],
+        source_paths: h.paths.clone(),
+        summary: "${base_name(name)}$languages (${size_text(h.bytes)}) is copied into ${parts.len()} bundles of $app: ${std.text.join(parts, ", ")}",
+        remediation: "Keep it in one framework that the app and its extensions embed, and load it from there",
+    }))
+}
+
+/// The lowest iOS version that the apps of the project run on, or `.None` when a build decides.
+priv fn oldest_ios(b: parsers.build.Build) -> Option<u64> {
+    let oldest: Option<u64> = .None
+    for t in b.targets {
+        if !t.ships || t.product != .App || t.levels.len() == 0 { continue }
+        match parsers.build.resolve(t.levels, "IPHONEOS_DEPLOYMENT_TARGET", t.name) {
+            .Set { value, .. } => {
+                let major = std.text.parse_u64(value[0..value.find(".") ?? value.len()]) ?? (return .None)
+                oldest = .Some(std.num.min(oldest ?? major, major))
+            },
+            // Xcode's default is its own newest version.
+            .Default => if oldest.is_none() { oldest = .Some(LAST_1X_IOS) },
+            .Unresolved => return .None,
+        }
+    }
+    oldest
+}
+
+/// `redundant_1x_asset`: pictures for screens that no supported device has. One finding for each
+/// catalog. A set with nothing but an `@1x` picture needs it, and so does an app for the Mac. A
+/// set that nothing uses goes as a whole.
+priv fn old_scales(p: Project, app: Option<App>, mut out: Vec<ir.Finding>) {
+    if oldest_ios(p.build) is .Some(version) && version >= LAST_1X_IOS {
+        let catalogs = tidy([s.catalog.clone() for s in p.sets])
+        let unused = [false for _ in p.sets]
+        for r in p.resources { if r.set is .Some(i) && r.state is .Unused && r.needed_by.is_empty() { unused[i] = true } }
+        for catalog in catalogs {
+            let holders = [c.target for c in p.build.catalogs if c.catalog == catalog && p.build.targets[c.target].ships]
+            if holders.len() == 0 || holders.view_of().any({ t => p.build.targets[t].other_platforms }) || is_preview(p.build, catalog) { continue }
+            // Its files with their own lengths, and with what they take in the app.
+            let (alone, there): (Vec<(str, u64)>, Vec<(str, u64)>) = ([], [])
+            let places: Vec<str> = []
+            for i in 0..p.sets.len() {
+                let s = p.sets[i]
+                if unused[i] || s.catalog != catalog || !s.files.view_of().any({ f => f.listed && f.scale > 1 }) { continue }
+                let from = alone.len()
+                for f in s.files {
+                    if f.listed && f.scale == 1 && is_bitmap(f.path) && f.idiom is "universal" | "iphone" | "ipad" { alone.push((f.path.clone(), f.bytes)) }
+                }
+                if alone.len() == from { continue }
+                for i in from..alone.len() { there.push((alone[i].0.clone(), 0)) }
+                // Each picture in the app says which file it was made from.
+                let .Some(a) = app else { continue }
+                let .Some(compiled) = a.by_name.get_view_str(parsers.forms.one(s.name)) else { continue }
+                for k in compiled.view_of() {
+                    let r = a.renditions[k]
+                    if r.scale != 1 { continue }
+                    let at = from
+                    for i in from..alone.len() { if base_name(alone[i].0) == r.rendition_name { at = i } }
+                    there[at].1 = std.u64.saturating_add(there[at].1, r.bytes)
+                    if !places.contains(r.catalog) { places.push(r.catalog.clone()) }
+                }
+            }
+            if alone.is_empty() { continue }
+            let measured = places.len() > 0
+            let parts = if measured { there } else { alone }
+            let cost: u64 = 0
+            for x in parts { cost = std.u64.saturating_add(cost, x.1) }
+            out.push(made(Draft {
+                rule: .Redundant1xAsset,
+                severity: if cost >= BIG_RESOURCE { .Medium } else { .Low },
+                confidence: .High,
+                bytes: cost,
+                basis: if measured { .Artifact } else { .Source },
+                subject: [catalog.clone()],
+                bundle_paths: places,
+                summary: "${count_of(parts.len(), "@1x picture")} (${size_text(cost)}) in ${base_name(catalog)}, and no device with iOS 12 or later uses them",
+                parts,
+                remediation: "Delete the @1x files and their entries in Contents.json. The @2x and @3x files stay",
+            }))
+        }
+    }
+}
+
+/// `uncompressed_xcasset`: big PNGs that nothing says to pack harder. Only a compiled catalog
+/// shows how big they end up, so with an app the rule about the app takes over.
+priv fn big_sources(p: Project, mut out: Vec<ir.Finding>) {
+    for r in p.resources {
+        let .Some(i) = r.set else { continue }
+        let s = p.sets[i]
+        if r.kind != .Image || r.state is .Unused || s.compression.starts_with("lossy") || s.compression.starts_with("gpu") { continue }
+        let bytes: u64 = 0
+        for f in s.files { if f.listed && f.bytes >= MIN_BIG_SOURCE && has_ending(f.path, [".png"]) { bytes += f.bytes } }
+        if bytes == 0 { continue }
+        out.push(made(Draft {
+            rule: .UncompressedXcasset,
+            severity: .Medium,
+            confidence: .Medium,
+            bytes: bytes / 100 * LOSSY_SAVES_SOURCE_PCT,
+            basis: .Source,
+            subject: [s.path.clone()],
+            source_paths: [s.path.clone()],
+            summary: "'${s.name}' holds ${size_text(bytes)} of large PNGs, and its catalog does not ask for lossy compression",
+            remediation: "Set Compression to Lossy for it (compression-type: lossy), and keep that if the compiled catalog gets smaller",
+        }))
+    }
+}
+
+/// Whether code that imports `module` may be using the product `product` of a package that is not
+/// in the project. Products and the modules in them often share only part of their name.
+priv fn may_provide(product: str, module: str) -> bool {
+    let a = parsers.swiftpm.plain(product)
+    let b = parsers.swiftpm.plain(module)
+    a == b || (b.len() >= 4 && a.contains(b)) || (a.len() >= 4 && b.contains(a))
+}
+
+/// What the manifests in the project say about one product.
+priv struct Offer {
+    /// Modules of its own targets.
+    modules: Vec<str> = [],
+    /// Products of other packages that come with it, and can be imported because of it.
+    brings: Vec<str> = [],
+    /// Files that define its targets.
+    homes: Vec<str> = [],
+    /// All of its code is Swift, which does nothing until it is called.
+    swift_only: bool = true,
+    /// Some of it was compiled elsewhere, so its modules are not known.
+    opaque: bool = false,
+}
+
+priv fn offer_of(p: Project, product: str) -> Offer {
+    let b = p.build
+    let out = Offer {}
+    for made in b.products {
+        if made.name != product { continue }
+        for t in made.targets {
+            out.modules.push(b.targets[t].module.clone())
+            out.homes.push(b.targets[t].defined_in.clone())
+        }
+        let inside = parsers.build.reach(b, made.targets.clone())
+        for i in 0..b.targets.len() {
+            if !inside[i] { continue }
+            out.opaque = out.opaque || b.targets[i].opaque
+            for u in b.targets[i].uses { out.brings.push(u.product.clone()) }
+        }
+        for m in b.compiled { if made.targets.contains(m.target) && !p.tree.files[m.file].ends_with(".swift") { out.swift_only = false } }
+    }
+    out
+}
+
+/// Whether the import `m` counts. With `apart`, one in code that is only part of other apps does not.
+priv fn is_heard(p: Project, m: Import, apart: bool) -> bool { !apart || p.whose[m.file] != .Others }
+
+/// Imports that come neither with the SDK, nor from the project, nor from a package whose name
+/// they share. Whichever package they are from, its products are in use.
+priv fn unexplained(p: Project, products: [str], apart: bool) -> Vec<str> {
+    let known = parsers.system.modules()
+    for t in p.build.targets { let _ = known.insert(t.module.clone()) }
+    let out: Vec<str> = []
+    for m in p.imports {
+        if known.contains(m.module) || out.contains(m.module) || !is_heard(p, m, apart) { continue }
+        if !products.any({ name => may_provide(name, m.module) }) { out.push(m.module.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Whether something outside the product's own package imports what it offers.
+priv fn is_imported(p: Project, product: str, offer: Offer, apart: bool) -> bool {
+    for m in p.imports {
+        if !is_heard(p, m, apart) { continue }
+        if offer.modules.len() == 0 {
+            if may_provide(product, m.module) { return true }
+            continue
+        }
+        if offer.modules.contains(m.module) || offer.brings.view_of().any({ name => may_provide(name, m.module) }) {
+            // What the package's own targets and tests import does not count.
+            let own = parsers.build.targets_of(p.build.compiled, m.file).any({ x => offer.homes.contains(p.build.targets[x.target].defined_in) })
+            if !own { return true }
+        }
+    }
+    false
+}
+
+/// Whether another app imports the product itself, and not only something that comes with it.
+priv fn is_imported_elsewhere(p: Project, product: str, offer: Offer) -> bool {
+    p.imports.view_of().any { m => !is_heard(p, m, true) && if offer.modules.is_empty() { may_provide(product, m.module) } else { offer.modules.contains(m.module) } }
+}
+
+/// What `product` takes in the app: its modules in the LinkMaps, its framework, and the bundles
+/// with its resources. The answer says too whether any of it runs when the app starts.
+priv fn measure_product(facts: Facts, product: str, modules: [str]) -> (Measured, bool) {
+    let out = Measured {}
+    let at_load: bool = false
+    for m in facts.links.modules {
+        if modules.any({ x => x == m.name }) || (modules.len() == 0 && parsers.swiftpm.plain(m.name) == parsers.swiftpm.plain(product)) {
+            out.bytes = std.u64.saturating_add(out.bytes, m.install_bytes)
+            at_load = at_load || m.runs_at_load
+            if !out.paths.contains(m.binary) { out.paths.push(m.binary.clone()) }
+        }
+    }
+    if facts.app is .Some(a) {
+        for f in a.files {
+            let inside = f.path.contains("/$product.framework/") || f.path.contains("_$product.bundle/") || modules.any({ m => f.path.contains("_$m.bundle/") })
+            if inside && !out.paths.contains(f.path) {
+                out.bytes = std.u64.saturating_add(out.bytes, f.install_bytes)
+                out.paths.push(f.path.clone())
+            }
+        }
+    }
+    (out, at_load)
+}
+
+/// `unused_spm_dependency`: a package product that a target asks for and nothing imports.
+priv fn unused_packages(p: Project, facts: Facts, mut out: Vec<ir.Finding>) {
+    let b = p.build
+    let products: Map<str, Vec<u64>> = Map.new()
+    let remote: Set<str> = Set.new()
+    for i in 0..b.targets.len() {
+        if !b.targets[i].ships { continue }
+        for u in b.targets[i].uses {
+            products.push_entry(u.product.clone(), i)
+            if u.package.contains("://") || u.package.contains("@") || b.targets[i].levels.len() == 0 { let _ = remote.insert(u.product.clone()) }
+        }
+    }
+    let strange = unexplained(p, products.keys_view(), false)
+    let strange_here = if p.whose.contains(.Others) { unexplained(p, products.keys_view(), true) } else { strange.clone() }
+    for i in 0..products.len() {
+        let product = products.keys_view()[i].clone()
+        let offer = offer_of(p, product)
+        // What only the opened app asks for, no code of another app can use. Through something that both have, it can.
+        let apart = !products.values_view()[i].view_of().any({ t => p.theirs[t] })
+        // Without a manifest to read, a package of the project's own may offer anything.
+        if offer.opaque || (offer.modules.len() == 0 && !remote.contains(product)) || is_imported(p, product, offer, apart) { continue }
+        let strangers = if apart { strange_here.view_of() } else { strange.view_of() }
+        let user = products.values_view()[i][0]
+        let (found, at_load) = measure_product(facts, product, offer.modules)
+        let measured = found.paths.len() > 0
+        let own = offer.modules.len() > 0
+        let doubt = !own && strangers.len() > 0
+        let name = b.targets[user].name.clone()
+        out.push(made(Draft {
+            rule: .UnusedSpmDependency,
+            severity: .High,
+            confidence: if at_load || doubt { .Low } else if own && offer.swift_only && is_whole(p) { .High } else { .Medium },
+            bytes: found.bytes,
+            basis: if measured { .Artifact } else { .Source },
+            subject: [product.clone()],
+            bundle_paths: found.paths,
+            source_paths: [b.targets[u].defined_in.clone() for u in products.values_view()[i].view_of()],
+            summary: "$name depends on the package product $product${if measured { " (${size_text(found.bytes)})" } else { "" }}, and ${if is_imported_elsewhere(p, product, offer) { "only other apps import" } else { "nothing imports" }} it",
+            remediation: if at_load {
+                "Parts of $product run when the app starts. If nothing relies on that, remove it from $name"
+            } else if doubt {
+                "Remove $product from $name if none of these imports needs it: ${std.text.join(strangers.to_vec(), ", ")}"
+            } else {
+                "Remove $product from the dependencies of $name, and build to confirm that nothing needs it"
+            },
+        }))
+    }
+}
+
+/// A value of a build setting that makes an app larger.
+priv struct Audit {
+    key: str,
+    value: str,
+    severity: ir.Severity,
+    why: str,
+    fix: str,
+}
+
+/// The settings worth a finding. `COPY_PHASE_STRIP = NO` is not one of them: every
+/// project Xcode makes has it, and archives are stripped by another setting.
+priv fn audits() -> Vec<Audit> {
+    let speed = "optimizes for speed, and -Osize usually makes smaller code"
+    [
+        Audit { key: "DEAD_CODE_STRIPPING", value: "NO", severity: .Medium, why: "keeps code that nothing calls", fix: "Set DEAD_CODE_STRIPPING = YES for Release" },
+        Audit { key: "STRIP_INSTALLED_PRODUCT", value: "NO", severity: .Medium, why: "leaves the symbols in the app", fix: "Set STRIP_INSTALLED_PRODUCT = YES for Release. Xcode strips when it archives, or with DEPLOYMENT_POSTPROCESSING = YES" },
+        Audit { key: "SWIFT_OPTIMIZATION_LEVEL", value: "-Onone", severity: .Medium, why: "ships unoptimized Swift code", fix: "Set SWIFT_OPTIMIZATION_LEVEL = -Osize for Release, or -O where speed matters more than size" },
+        Audit { key: "ENABLE_BITCODE", value: "YES", severity: .Low, why: "asks for bitcode, which Xcode 14 and later no longer use", fix: "Remove ENABLE_BITCODE" },
+        Audit { key: "SWIFT_OPTIMIZATION_LEVEL", value: "-O", severity: .Low, why: speed.clone(), fix: "Try SWIFT_OPTIMIZATION_LEVEL = -Osize, and measure speed before keeping it" },
+        Audit { key: "SWIFT_OPTIMIZATION_LEVEL", value: "-Owholemodule", severity: .Low, why: speed, fix: "Try SWIFT_OPTIMIZATION_LEVEL = -Osize with SWIFT_COMPILATION_MODE = wholemodule" },
+    ]
+}
+
+/// Whether what was built from the target at index `t` shows that `audit` does not hold.
+priv fn is_contradicted(audit: Audit, p: Project, t: u64, facts: Facts) -> bool {
+    let .Some(app) = facts.app else { return false }
+    let bundle = p.build.targets[t].bundle
+    for b in app.binaries {
+        let folder = std.path.file_name(std.path.parent(b.path) ?? "") ?? ""
+        let here = folder == bundle || (folder.is_empty() && bundle == "${app.name}.app")
+        if !here { continue }
+        if audit.key == "STRIP_INSTALLED_PRODUCT" {
+            return b.slices.view_of().all({ s => (match s.image { .Some(i) => i.local_symbols, .None => 0 }) < STRIPPED_SYMBOLS })
+        }
+        if audit.key == "DEAD_CODE_STRIPPING" {
+            return facts.links.modules.view_of().any({ m => m.binary == b.path && m.dead_stripped_bytes > 0 })
+        }
+    }
+    false
+}
+
+/// `suboptimal_release_build_setting`: what a file sets, and never what one leaves out.
+priv fn build_settings(p: Project, facts: Facts, mut out: Vec<ir.Finding>, mut warnings: Vec<ir.Warning>) {
+    let b = p.build
+    for a in audits() {
+        let targets: Vec<str> = []
+        let places: Vec<str> = []
+        let unresolved: Vec<str> = []
+        for i in 0..b.targets.len() {
+            let t = b.targets[i]
+            if !t.ships || t.levels.len() == 0 { continue }
+            match parsers.build.resolve(t.levels, a.key, t.name) {
+                .Set { value, place } => {
+                    if value == a.value && !is_contradicted(a, p, i, facts) {
+                        targets.push(t.name.clone())
+                        places.push(place.clone())
+                    }
+                },
+                .Unresolved => unresolved.push(t.name.clone()),
+                .Default => {},
+            }
+        }
+        // Each setting warns once, with the first of its values.
+        if unresolved.len() > 0 && a.value is "NO" | "YES" | "-Onone" {
+            warnings.push(warning(ir.W_BUILD_SETTING_UNRESOLVED, "${a.key} of ${std.text.join(unresolved, ", ")} depends on something only a build knows, so it was not checked"))
+        }
+        if targets.len() == 0 { continue }
+        out.push(made(Draft {
+            rule: .SuboptimalReleaseBuildSetting,
+            severity: a.severity,
+            confidence: .High,
+            basis: .Source,
+            subject: [a.key.clone(), a.value.clone()],
+            source_paths: places,
+            summary: "${a.key} = ${a.value} ${a.why} (${std.text.join(targets, ", ")})",
+            remediation: a.fix.clone(),
+        }))
+    }
+}

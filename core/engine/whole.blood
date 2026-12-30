@@ -1,0 +1,273 @@
+/// Whether the project folder holds everything the app is made of. That nothing refers to a
+/// file is a statement about all of the app, and a scan of a part of it cannot make it.
+namespace engine
+
+/// Fewer source files than this say nothing about the rest: tools make some of those that a module is built
+/// from.
+priv const MIN_SOURCES: u64 = 10
+
+/// Files without a source in the project, which Xcode and its build tools make for nearly every app.
+priv fn is_generated(stem: str) -> bool {
+    stem.ends_with("_vers") || stem.starts_with("Generated") || stem.starts_with("resource_bundle_accessor") || stem.contains("+CoreData") || stem.ends_with(".pb") || stem.ends_with(".generated")
+}
+
+/// A target that was compiled for the app, by the name Xcode has for it, and the names of its source files.
+priv struct Compiled {
+    target: str,
+    stems: Vec<str> = [],
+}
+
+/// What the LinkMap `m` says was compiled in the project itself. What comes from a package or a library is
+/// in there as one file, or as a part of one.
+priv fn compiled_for(m: MapTotals) -> Vec<Compiled> {
+    let out: Vec<Compiled> = []
+    let known: Map<str, u64> = Map.new()
+    let seen: Set<str> = Set.new()
+    for o in m.objects {
+        if !o.own { continue }
+        let at = known.lookup_str(o.module) ?? out.len()
+        if at == out.len() {
+            known.insert(o.module.clone(), at)
+            out.push(Compiled { target: o.module.clone() })
+        }
+        if !is_generated(o.stem) && seen.insert("${o.module}/${o.stem}") { out[at].stems.push(o.stem.clone()) }
+    }
+    out
+}
+
+/// The names of all source files that the scan could read, without their extensions.
+priv fn sources_of(p: Project) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for f in p.tree.files { if parsers.build.role(f) == .Source { let _ = out.insert(plain_name(base_name(f))) } }
+    for f in p.build.unlisted { if parsers.build.role(f.path) == .Source && !p.lost.contains(f.path) { let _ = out.insert(plain_name(base_name(f.path))) } }
+    out
+}
+
+/// A target of which the LinkMaps know many more source files than the scan.
+priv struct Torn {
+    target: str,
+    linked: u64,
+    seen: u64,
+}
+
+/// Compares the LinkMaps with the project: the targets that the project does not have, though the app was
+/// linked from them, and those of which it has less than half of the sources. Without the app, a LinkMap may
+/// be about anything.
+priv fn compare_links(p: Project, links: Links, with_app: bool) -> (Vec<str>, Vec<Torn>) {
+    let strange: Vec<str> = []
+    let torn: Vec<Torn> = []
+    if links.maps.is_empty() { return (strange, torn) }
+    let sources = sources_of(p)
+    for i in 0..links.maps.len() {
+        let .Some(binary) = links.binaries[i] else { continue }
+        let all = compiled_for(links.maps[i])
+        let here = [c.clone() for c in all if p.build.targets.view_of().any({ t => t.name == c.target })]
+        // The executable of an app or of an extension is always a target of some Xcode project.
+        if here.is_empty() && with_app && !binary.contains(".framework/") { for c in all { strange.push(c.target.clone()) } }
+        for c in here {
+            let seen: u64 = 0
+            for s in c.stems { if sources.contains(s) { seen += 1 } }
+            if c.stems.len() >= MIN_SOURCES && seen * 2 < c.stems.len() { torn.push(Torn { target: c.target.clone(), linked: c.stems.len(), seen }) }
+        }
+    }
+    strange.sort()
+    strange.dedup()
+    (strange, torn)
+}
+
+/// The source files of targets that ship which are nowhere, when they are too many to be generated ones
+/// that somebody has yet to make.
+priv fn lost_sources(p: Project) -> Vec<str> {
+    let out = [f.path.clone() for f in p.build.unlisted if p.lost.contains(f.path) && parsers.build.role(f.path) == .Source && p.build.targets[f.target].ships]
+    out.sort()
+    out.dedup()
+    let there: u64 = 0
+    for m in p.build.compiled { if p.build.targets[m.target].ships { there += 1 } }
+    if out.len() < MIN_SOURCES || out.len() * 10 < there { [] } else { out }
+}
+
+/// Folders in that of a user which hold everything they have, and no project.
+priv const SHELVES: [str; 6] = ["Desktop", "Developer", "Documents", "Downloads", "Library", "Projects"]
+
+/// Whether `folder` holds what belongs to somebody instead of to a project. Nobody wants all of that scanned.
+priv fn is_shelf(folder: str) -> bool {
+    let above = std.path.parent(folder) ?? ""
+    let name = std.path.file_name(folder) ?? ""
+    let homes = std.path.parent(above) ?? ""
+    folder is "/" | "/Users" | "/home" || above is "/Users" | "/home" || (homes is "/Users" | "/home" && SHELVES[..].any({ s => s == name }))
+}
+
+/// The folder so many `steps` above `root`, unless that is none to scan.
+priv fn folder_above(root: str, steps: u64) -> Option<str> {
+    if steps == 0 { return .None }
+    let folder = std.path.normalize("$root/${std.text.repeat("../", steps)}")
+    if is_shelf(folder) { .None } else { .Some(folder) }
+}
+
+/// The closest folder above `root` that holds all of `parts` too. A part that could be anywhere is most
+/// likely in the same repository, whose root is `above` folders up. What is read along makes no difference:
+/// no folder has it that is worth a scan.
+priv fn folder_of_all(root: str, parts: [parsers.gaps.Part], above: Option<u64>) -> Option<str> {
+    let up: u64 = 0
+    for p in parts { if p.placed && !is_apart(p.name, above) { up = std.num.max(up, steps_to(p.name)) } }
+    if parts.any({ p => !p.placed }) && above is .Some(n) { up = n }
+    if above is .Some(n) && up > n { .None } else { folder_above(root, up) }
+}
+
+/// A reason to doubt that the folder is the whole project.
+priv struct Doubt {
+    /// What is missing, what follows from that, and what to do about it.
+    what: str,
+    why: str,
+    hint: str = "",
+    /// The folder to scan instead.
+    folder: Option<str> = Option<str>.None,
+}
+
+/// `d` as a warning. Without the room for everything, the folder is worth more than what follows.
+priv fn doubt_text(d: Doubt) -> str {
+    let hint = if d.folder is .Some(folder) { ". Scan $folder instead" } else { d.hint.clone() }
+    for said in ["${d.what}${d.why}$hint", "${d.what}$hint"] { if said.len() <= MAX_TEXT { return said.clone() } }
+    "${d.what}${d.why}"
+}
+
+/// The scan did not see `parts`. With `ask`, a workspace may say where one is that has no place.
+priv fn missing_parts(parts: [parsers.gaps.Part], root: str, above: Option<u64>, ask: bool) -> Doubt {
+    let first = if parts[0].name.ends_with("..") { "the package in ${parts[0].name}" } else { parts[0].name.clone() }
+    let one = parts.len() == 1
+    // Where all of them belong it has looked, and nothing is there.
+    let gone = parts.all({ p => p.placed && (!parsers.tree.is_outside(p.name) || is_apart(p.name, above)) })
+    Doubt {
+        what: "the scan did not ${if gone { "find" } else { "see" }} $first${if one { ", a part" } else { " and ${count_of(parts.len() - 1, "more part")}" }} of the app",
+        why: if one { " that may use what looks unused" } else { ", which may use what looks unused" },
+        hint: if parts.any({ p => p.placed }) { "" } else if ask { ". Scan the folder that has all of it, or add its workspace" } else { ". Scan the folder that has all of it" },
+        folder: folder_of_all(root, parts, above),
+    }
+}
+
+/// What the files of the project in the folder `root` say about parts that are elsewhere, or that it is
+/// itself a part: the first of the reasons, which leads to the most of what is missing.
+priv fn doubt_of(b: parsers.build.Build, tree: parsers.tree.Tree, root: str, above: Option<u64>) -> Option<Doubt> {
+    let elsewhere = ", so code elsewhere may use what looks unused"
+    // Something is there that could not be read, and that has a warning of its own.
+    if b.partial.is_empty() {
+        let folder = folder_above(root, above ?? 0)
+        if b.targets.is_empty() { return .Some(Doubt { what: "no Xcode project in this folder says what the app is made of", why: elsewhere, hint: ". Scan the folder that has one, or generate it first", folder }) }
+        if !b.targets.view_of().any({ t => t.ships && t.product == .App }) { return .Some(Doubt { what: "nothing in this folder builds an iOS app", why: elsewhere, hint: ". Scan the folder that has all of the app", folder }) }
+    }
+    let parts = parsers.gaps.find(b, tree)
+    if parts.is_empty() { .None } else { .Some(missing_parts(parts, root, above, tree.workspace.is_empty())) }
+}
+
+/// The same for what the LinkMaps and the scan itself say.
+priv fn doubt_after(p: Project, strange: [str], torn: [Torn]) -> Option<Doubt> {
+    let lost = lost_sources(p)
+    if strange.len() > 0 { return .Some(missing_parts([parsers.gaps.Part { name: s.clone(), placed: false } for s in strange], p.root, p.above, false)) }
+    if torn.len() > 0 { return .Some(Doubt { what: "${torn[0].target} was linked from ${torn[0].linked} source files, and the scan saw ${torn[0].seen} of them", why: ". The others may use what looks unused", folder: folder_above(p.root, p.above ?? 0) }) }
+    if lost.len() > 0 { return .Some(Doubt { what: "${lost.len()} source files of the app are not there, such as ${lost[0]}", why: ". They may use what looks unused" }) }
+    .None
+}
+
+/// Whether `d` is about a part of the app that is not here and could ask for one of its images. Among resources, only a screen, a list and a scene name some, and
+/// settings name none. A package from a server knows nothing of these images. A pod can be one of the project's own, and so can a library that lies in it.
+priv fn is_lost_part(d: ir.CodeDoubt) -> bool {
+    if d.text.ends_with(AS_RESOURCE) { return has_ending(d.path, [".storyboard", ".xib", ".plist", ".json", ".scn"]) }
+    !d.path.ends_with(".xcconfig") && !d.text.ends_with(TESTS_GONE) && (d.kind == .MissingSource || d.kind == .MissingLibrary && (d.path == "Pods" || d.path.contains("/")))
+}
+
+/// Whether `d` is about a library from elsewhere that the code imports, by the name of its module, and whose own code is not here.
+priv fn is_library(d: ir.CodeDoubt) -> bool { d.kind == .MissingLibrary && !d.path.contains("/") && !d.text.ends_with(AS_RESOURCE) }
+
+/// Whether nobody imports `module` but the code of other apps than the opened one.
+priv fn only_others_import(p: Project, module: str) -> bool {
+    let by = [m.file for m in p.imports if m.module == module]
+    !by.is_empty() && by.view_of().all({ f => p.whose.get_cloned(f) == .Some(.Others) })
+}
+
+/// Whether `t` makes something that is in no app for a phone: tests, a tool, or an app of another system.
+priv fn is_in_no_app(t: parsers.build.Target) -> bool { t.is_tool || t.product is .Test | .Other || t.product is .App | .Extension && !t.ships }
+
+/// Whether the app can have the library that `x` is about. What only tests, tools and the rest of the repository import is in no app. When nobody knows the target of a file, it can be
+/// the app, and a library that nobody imports belongs to another one.
+priv fn can_be_in_app(p: Project, x: dead.Gone) -> bool {
+    if x.targets.is_empty() && x.askers.is_empty() { return true }
+    if x.targets.view_of().any({ t => t >= p.build.targets.len() || !is_in_no_app(p.build.targets[t]) }) { return true }
+    x.askers.view_of().any({ path =>
+        let holders = [f.target for f in p.build.unlisted if f.path == path]
+        let place = p.tree.index_of(path)
+        if place is .Some(i) { for m in parsers.build.targets_of(p.build.compiled, i) { holders.push(m.target) } }
+        if holders.is_empty() { place.is_some() } else { !holders.view_of().all({ t => is_in_no_app(p.build.targets[t]) }) }
+    })
+}
+
+/// The products of packages from a server that what ships is made of, but for those of which the workspace has a copy.
+priv fn from_servers(p: Project) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in p.build.targets { if t.ships { for u in t.uses { if !parsers.gaps.is_local(u) && !out.contains(u.product) && !p.build.products.view_of().any({ x => x.name == u.product }) { out.push(u.product.clone()) } } } }
+    out
+}
+
+/// Notes what the scan of the code says is not here: a source that only its users speak of, a submodule that nobody fetched, or a file that Git LFS left out. All of `gone`
+/// counts, also what somebody has answered: that is about the names of code, and says nothing about an image.
+priv fn heed_lost_code(mut p: Project, gone: [dead.Gone]) {
+    let lost: Vec<parsers.gaps.Part> = []
+    for x in gone {
+        let (d, by) = (x.doubt.clone(), x.targets.clone())
+        // Another app may need what it shares with the opened one.
+        let is_theirs: bool = !by.is_empty() && whose_is(p.build, by) == .Others
+        if !is_lost_part(d) {
+            if is_library(d) { if is_theirs || only_others_import(p, d.path) { p.theirs_lost = true } else if can_be_in_app(p, x) { p.unseen.push(d.path.clone()) } }
+            continue
+        }
+        if is_theirs { p.theirs_lost = true } else if by.is_empty() || !by.view_of().all({ t => is_in_no_app(p.build.targets[t]) }) { lost.push(parsers.gaps.Part { name: d.path.clone(), placed: true }) }
+    }
+    if p.doubt.is_none() && !lost.is_empty() { p.doubt = .Some(missing_parts(lost, p.root, p.above, false)) }
+}
+
+/// Notes why the scan did not see all that the app is made of, if something says so.
+priv fn judge_whole(mut p: Project, links: Links, with_app: bool) {
+    let (strange, torn) = compare_links(p, links, with_app)
+    let modules = [p.build.targets[w.target].module.clone() for w in p.build.away if w.own]
+    // An app of other targets is not made of what these ones have.
+    for t in p.build.targets { if strange.len() > 0 || torn.view_of().any({ x => x.target == t.name }) { modules.push(t.module.clone()) } }
+    p.torn = tidy(modules)
+    let first = doubt_of(p.build, p.tree, p.root, p.above)
+    p.doubt = if first.is_some() { first } else { doubt_after(p, strange, torn) }
+    // What only another app needs from elsewhere stays unread, and may ask for something that this app shares with it.
+    p.theirs_lost = parsers.gaps.others_lack(p.build)
+}
+
+/// More files than this take longer to look at than anybody waits for an offer.
+priv const QUICK_ITEMS: u64 = 200_000
+
+/// What there is to say about a project folder before anybody scans it.
+@derive(Eq, Show)
+pub struct Outlook {
+    /// The folder that holds all of the project, or `.None` when that is the folder itself or nothing says
+    /// which one it is.
+    pub folder: Option<str>,
+    /// Only the workspace says where something is that the project needs.
+    pub needs_workspace: bool,
+}
+
+/// Looks at the project in the folder `root`, and at what the one at `workspace` says about it. That reads only
+/// the files that say what the project is made of, and nothing outside of the folder but the workspace: what a
+/// scan reads along is no reason for another folder.
+pub fn look_ahead(root: str, above: Option<u64>, workspace: Option<str>) -> Outlook needs { ir.ProjectSource, std.tasks.Tasks } { look_among(root, above, workspace, QUICK_ITEMS) }
+
+/// The same in no more than so many files and folders. Of a part of them there is nothing to say.
+priv fn look_among(root: str, above: Option<u64>, workspace: Option<str>, max_items: u64) -> Outlook needs { ir.ProjectSource, std.tasks.Tasks } {
+    let tree = parsers.tree.walk(parsers.tree.Options { max_items })
+    if tree.truncated { return Outlook { folder: .None, needs_workspace: workspace.is_some() } }
+    tree.home = home_of(root, "")
+    let b = read_build(tree, .None)
+    let needs_workspace: bool = false
+    if workspace.is_some() {
+        let alone = parsers.gaps.find(b, tree)
+        tree.workspace = file_of(tree, workspace)
+        b = read_build(tree, .None)
+        let together = parsers.gaps.find(b, tree)
+        needs_workspace = parsers.gaps.stand_ins(b, tree).len() > 0 || alone.view_of().any({ p => !p.placed && !together.contains(p) })
+    }
+    Outlook { folder: if doubt_of(b, tree, root, above) is .Some(d) { d.folder.clone() } else { .None }, needs_workspace }
+}

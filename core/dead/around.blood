@@ -1,0 +1,168 @@
+/// What stands around the code and needs some of it without saying so in the code: scripts that compile files on their own,
+/// libraries that came as machine code, and definitions for scripting.
+namespace dead
+
+/// Files that say what is built, whatever is in them.
+priv fn is_recipe(path: str) -> bool {
+    let name = parsers.paths.base_name(path)
+    name is "CMakeLists.txt" | "BUILD" | "BUILD.bazel" | "BUCK" || parsers.paths.has_ending(name, [".cmake", ".gyp", ".gypi", ".gn", ".gni", ".bzl", ".ninja"])
+}
+
+/// Files that can run a compiler, among much else. What only lists something runs nothing, and the folders that it names are looked for by nobody.
+priv fn is_script(path: str) -> bool {
+    let name = parsers.paths.base_name(path)
+    if is_baseline(path) { return false }
+    (!name.contains(".") && !(name is "CODEOWNERS" | "LICENSE" | "NOTICE" | "README" | "AUTHORS" | "CHANGELOG")) || parsers.paths.has_ending(name, [".sh", ".zsh", ".bash", ".command", ".py", ".rb", ".pl", ".js", ".mjs", ".cjs", ".ts", ".toml", ".yml", ".yaml", ".json", ".tool", ".mk", ".mak", ".rake"])
+}
+
+/// What somebody writes who runs a compiler, or a tool that makes code of other code.
+priv const COMPILERS: [str; 17] = ["swiftc", "clang", "gcc", "g++", "libtool", "$$(CC)", "$${CC}", "$$CC ", "add_library", "sources:", "inputs:", "sourcery", "Sourcery", "mockolo", "swiftgen", "--sources", "genstrings"]
+
+/// What somebody writes who copies files to where a target takes them from: those of one customer, or of one country.
+priv const COPIERS: [str; 14] = ["cp ", "rsync ", "ditto ", "ln -s", "mv ", "install -", "FileUtils.", "File.symlink", "shutil.", "os.symlink", "copytree", "fs.cp", "fs.copy", "copyFile"]
+
+/// The words of a recipe that can be paths, or patterns of such, each without what is in front of its last variable.
+priv fn places_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && !(text.byte(i) is ' ' | '\t' | '\n' | '\r' | '"' | '\'' | ',' | ';' | '=' | '[' | ']' | '(' | ')' | '{' | '}' | '`' | '$' | ':' | '|') { continue }
+        if i > from {
+            let word = text[from..i].clone()
+            // `//github.com/...` is what an address on the web leaves behind.
+            if (word.contains("*") || word.contains("/")) && !word.starts_with("//") { out.push(word) }
+        }
+        from = i + 1
+    }
+    tidy(out)
+}
+
+/// The file that builds something and can mean the source file at `path`, with what it says, or nothing: `Native/*.m`, or the folder.
+priv fn who_builds(path: str, recipes: [(str, Vec<str>)]) -> Option<(str, str)> {
+    let name = parsers.paths.base_name(path)
+    let folders = [f.clone() for f in (std.path.parent(path) ?? "").split("/") if !f.is_empty()]
+    for (recipe, places) in recipes {
+        for place in places {
+            let trimmed = place.clone()
+            while trimmed.len() > 1 && trimmed.ends_with("/") { trimmed = trimmed[0..trimmed.len() - 1].clone() }
+            let last = parsers.paths.base_name(trimmed)
+            // `Native/*.m` and `Native/**/*.m` are about that folder, and `*.m` about any.
+            let around = std.path.parent(trimmed) ?? ""
+            while around.contains("*") && parsers.paths.base_name(around).contains("*") { around = std.path.parent(around) ?? "" }
+            let folder = parsers.paths.base_name(around)
+            let is_here: bool = folder.is_empty() || folder is "." | ".." || folders.view_of().any({ f => f == folder })
+            let hit: bool = if last.contains("*") { is_here && (last.contains(".") && parsers.refs.can_be(last, name) || last is "*" | "**" && trimmed.contains("/")) } else { folders.view_of().any({ f => f == last }) }
+            if hit { return .Some((recipe.clone(), place.clone())) }
+        }
+    }
+    .None
+}
+
+/// The files of the project that build something by themselves, each with what they say about places. Those of the build phases of Xcode
+/// are `phases`.
+priv fn recipes_of(c: Code, phases: [str]) -> Vec<(str, Vec<str>)> needs { ir.ProjectSource, std.tasks.Tasks } {
+    // A script can be written in Swift, and a scheme can have one that runs before the build.
+    let places = [c.files[i].clone() for i in 0..c.files.len() if is_recipe(c.files[i]) || is_script(c.files[i]) || c.files[i].ends_with(".xcscheme") || c.files[i].ends_with(".swift") && c.makers_of[i].is_empty()]
+    let found = std.tasks.par_map_dynamic(places, 8) { path =>
+        let text = std.text.from_utf8_lossy(text_at(path))
+        if is_recipe(path) || does_something(text) { places_in(text) } else { [] }
+    }
+    let out: Vec<(str, Vec<str>)> = []
+    for i in 0..places.len() { if found[i].len() > 0 { out.push((places[i].clone(), found[i].clone())) } }
+    for text in phases { if does_something(text) { out.push(("A build phase", places_in(text))) } }
+    out
+}
+
+/// Whether the script `text` compiles files, or copies some.
+priv fn does_something(text: str) -> bool { COMPILERS[..].any({ w => text.contains(w) }) || COPIERS[..].any({ w => text.contains(w) }) }
+
+/// The names that Cocoa Scripting makes for a term with blanks in it: `inkColour` for `ink colour`, `paperPages` for more than one
+/// `paper page`, and `valueInPaperPagesWithName` to ask for one of these.
+priv fn scripted_names(text: str) -> str {
+    let out: Vec<str> = []
+    // `<cocoa key="processes"/>` says it itself.
+    for key in ["name=\"", "type=\"", "plural=\"", "key=\""] {
+        let at: u64 = 0
+        loop {
+            let i = text.find_from(key, at) ?? break
+            let from = i + key.len()
+            let end = std.num.min(std.text.find_byte_in(text, from, text.len(), '"'), text.len())
+            at = end
+            let words = std.text.split_whitespace(text[from..end])
+            if words.is_empty() || words.len() > 8 { continue }
+            let name = small(words[0])
+            for w in words.view_of()[1..] { name.push(capital(w)) }
+            out.push(name.clone())
+            let many: Vec<str> = ["${name}s", "${name}es"]
+            if name.ends_with("y") { many.push("${name[0..name.len() - 1]}ies") }
+            many.push(name)
+            for m in many {
+                let big = capital(m)
+                out.append_move([m.clone(), "valueIn${big}WithName", "valueIn${big}WithUniqueID", "valueIn${big}AtIndex", "insertIn$big", "insertValueIn$big", "replaceIn$big", "removeFrom${big}AtIndex", "objectIn${big}AtIndex", "countOf$big"])
+            }
+        }
+    }
+    std.text.join(out, " ")
+}
+
+/// Methods that WebKit asks a delegate for, or whatever has them, although no class or protocol of iOS says so.
+priv const INFORMAL: [str; 5] = [
+    "webView:didCreateJavaScriptContext:forFrame:", "webView:addMessageToConsole:withSource:", "webView:addMessageToConsole:", "webView:didClearWindowObject:forFrame:", "webView:runJavaScriptAlertPanelWithMessage:initiatedByFrame:",
+]
+
+/// The names of what the static library `data` has to offer, one after the other with a 0 behind each, when it also has something in it that
+/// works without being named.
+/// The linker takes a part of a library only when somebody names something in that, and a call of a method in a category names nothing.
+priv fn offers(data: [u8]) -> [u8] {
+    let head: [u8] = b"!<arch>\n"
+    let at = std.bytes.find(data, 0, std.num.min(data.len(), 65_536), "!<arch>\n")
+    let from = at + head.len()
+    // A category, a class with `+load`, or a function that runs when the app starts: all of these do something without being named.
+    if from + 60 > data.len() || ["OBJC_$$_CATEGORY_", "__objc_nlclslist"][..].all({ w => std.bytes.find(data, from, data.len(), w) >= data.len() }) { return data[0..0] }
+    // The first part of an archive lists what is defined in all others. Its header has 60 bytes, with its length at 48.
+    let size = (try std.num.parse_u64(std.text.from_utf8_lossy(std.bytes.trim_ascii(data[from + 48..from + 58])))).ok() ?? 0
+    data[from + 60..std.num.min(std.u64.saturating_add(from + 60, size), data.len())]
+}
+
+/// Whether `list`, one name after the other, has the class or the function `name`.
+priv fn has_symbol(list: [u8], name: str) -> bool {
+    for whole in ["_OBJC_CLASS_$$_$name", "_$name"] {
+        let at = std.bytes.find(list, 0, list.len(), whole)
+        while at < list.len() {
+            let end = at + whole.len()
+            if (end == list.len() || list[end] == 0) && (at == 0 || list[at - 1] == 0) { return true }
+            at = std.bytes.find(list, at + 1, list.len(), whole)
+        }
+    }
+    false
+}
+
+/// For each of `rows` that names something of a static library that came without its code and has a category in it, that name and the
+/// library. When nothing else names it, the category is gone with it.
+priv fn pulled_in(c: Code, p: Input, theirs: Theirs, rows: [u64]) -> Vec<(u64, str, str)> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out: Vec<(u64, str, str)> = []
+    if p.build.texts.view_of().any({ t => t.contains("-ObjC") || t.contains("-all_load") || t.contains("-force_load") }) { return out }
+    let places = [f.clone() for f in theirs.files if code_language(f).is_none() && !is_c(f) && !f.ends_with(".swiftinterface")]
+    for f in c.files { if f.ends_with(".a") { places.push(f.clone()) } }
+    if places.is_empty() { return out }
+    let lists = std.tasks.par_map_dynamic(places, 1) { path => offers(bytes_at(path)).to_vec() }
+    if lists.view_of().all({ l => l.is_empty() }) { return out }
+    let known = std.tasks.par_map_dynamic(rows, 8) { n =>
+        let found: Option<(str, str)> = .None
+        for s in c.nodes[n].spots {
+            if found.is_some() { break }
+            let src = c.sources[s.source]
+            let text = text_at(c.files[src.file])
+            let part = src.outline.parts[s.part]
+            for t in tokens_of(text.view_of()[std.num.min(part.from, text.len())..std.num.min(part.to, text.len())], src.language) {
+                if t.kind != .Word || t.to - t.from < 3 { continue }
+                let at = std.num.min(part.from, text.len())
+                let word = std.text.from_utf8_lossy(text.view_of()[at + t.from..at + t.to])
+                for i in 0..lists.len() { if found.is_none() && lists[i].len() > 0 && has_symbol(lists[i], word) { found = .Some((word.clone(), parsers.paths.base_name(places[i]))) } }
+            }
+        }
+        found
+    }
+    for i in 0..rows.len() { if known[i] is .Some((name, library)) { out.push((rows[i], name.clone(), library.clone())) } }
+    out
+}

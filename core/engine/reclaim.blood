@@ -1,0 +1,156 @@
+/// Which parts of the app a finding is about, and how much of each can go. The map of the Mac app draws that as red blood
+/// cells. So all of it together is what the findings say, and no part has more of it than it takes.
+namespace engine
+
+/// A part of the app, by its position in the analysis.
+@derive(Eq, Show, Copy)
+pub enum Spot {
+    /// A file, or as much of it as no known module or asset accounts for.
+    File(u64),
+    Module(u64),
+    Asset(u64),
+}
+
+/// The parts of an app by what findings call them.
+pub struct Spots {
+    files: Map<str, u64>,
+    /// What no known part of each file accounts for.
+    own: Vec<u64>,
+    /// The modules and assets in each file.
+    parts: Map<str, Vec<Spot>>,
+    /// The assets that were made from each set in the project.
+    made: Map<str, Vec<u64>>,
+}
+
+/// Every part of the app that `a` is about.
+pub fn Spots.of(a: ir.Analysis) -> Spots {
+    let out = Spots { files: Map.new(), own: [f.install_bytes for f in a.files], parts: Map.new(), made: Map.new() }
+    for i in 0..a.files.len() { out.files.insert(a.files[i].path.clone(), i) }
+    for i in 0..a.modules.len() { out.put(a.modules[i].binary, .Module(i), a.modules[i].install_bytes) }
+    for i in 0..a.assets.len() {
+        out.put(a.assets[i].catalog, .Asset(i), a.assets[i].install_bytes)
+        for p in a.assets[i].source_paths { out.made.push_entry(p.clone(), i) }
+    }
+    out
+}
+
+priv fn Spots.put(mut s: Spots, file: str, spot: Spot, bytes: u64) {
+    s.parts.push_entry(file.clone(), spot)
+    if s.files.lookup_str(file) is .Some(i) { s.own[i] = std.u64.saturating_sub(s.own[i], bytes) }
+}
+
+/// What a part takes.
+priv fn Spots.bytes(s: Spots, a: ir.Analysis, spot: Spot) -> u64 { match spot { .File(i) => s.own[i], .Module(i) => a.modules[i].install_bytes, .Asset(i) => a.assets[i].install_bytes } }
+
+/// All of the file at `path`, part by part.
+priv fn Spots.whole(s: Spots, a: ir.Analysis, path: str) -> Vec<(Spot, u64)> {
+    let .Some(i) = s.files.lookup_str(path) else { return [] }
+    let out: Vec<(Spot, u64)> = [(Spot.File(i), s.own[i])]
+    if s.parts.get_view_str(path) is .Some(parts) { for x in parts.view_of() { out.push((x, s.bytes(a, x))) } }
+    out
+}
+
+/// The package product that the summary of a finding of `unused_spm_dependency` names, which is all that says which it is.
+priv fn named_product(summary: str) -> str {
+    let start = " depends on the package product "
+    let at = (summary.find(start) ?? (return "")) + start.len()
+    let end = std.num.min(summary[at..].find(" (") ?? summary.len(), summary[at..].find(", and ") ?? summary.len())
+    summary[at..std.num.min(at + end, summary.len())].clone()
+}
+
+/// The assets that `f` calls by their names, in the catalogs that it is about.
+priv fn Spots.named(s: Spots, a: ir.Analysis, f: ir.Finding) -> Vec<(Spot, u64)> {
+    let one = "Image '"
+    let names: Vec<str> = if f.summary.starts_with(one) { [f.summary[one.len()..f.summary.find("' takes ") ?? f.summary.len()].clone()] } else { named_assets(f.summary) }
+    let out: Vec<(Spot, u64)> = []
+    for path in f.bundle_paths {
+        let .Some(parts) = s.parts.get_view_str(path) else { continue }
+        for x in parts.view_of() { if x is .Asset(i) && names.contains(a.assets[i].name) { out.push((x, a.assets[i].install_bytes)) } }
+    }
+    out
+}
+
+/// The assets that were made from what `f` names in the project: from a set, or from a file in one.
+priv fn Spots.made_from(s: Spots, a: ir.Analysis, f: ir.Finding) -> Vec<(Spot, u64)> {
+    let catalogs: Set<str> = Set.new()
+    for p in f.bundle_paths { let _ = catalogs.insert(p.clone()) }
+    let out: Vec<(Spot, u64)> = []
+    for i in 0..f.source_paths.len() {
+        let path = f.source_paths[i]
+        let made = s.made.get_cloned_str(path) ?? s.made.get_cloned_str(std.path.parent(path) ?? "") ?? []
+        let here = [n for n in made if catalogs.contains(a.assets[n].catalog)]
+        let all: u64 = 0
+        for n in here { all = std.u64.saturating_add(all, a.assets[n].install_bytes) }
+        for n in here {
+            let bytes = a.assets[n].install_bytes
+            // What the finding says that this one adds, as far as it does.
+            out.push((Spot.Asset(n), if i < f.source_paths_install_bytes.len() { ir.part_of(f.source_paths_install_bytes[i], bytes, all) } else { bytes }))
+        }
+    }
+    out
+}
+
+/// The parts that `f` is about, each with its weight among them. A part can come more than once.
+pub fn Spots.about(s: Spots, a: ir.Analysis, f: ir.Finding) -> Vec<(Spot, u64)> {
+    let out: Vec<(Spot, u64)> = []
+    match f.rule {
+        // The symbol table, and code for another processor, are in no module of the LinkMap.
+        .ExcessiveLinkeditRatio | .StraySimulatorSlice => {
+            for path in f.bundle_paths { if s.files.lookup_str(path) is .Some(i) && s.own[i] > 0 { out.push((Spot.File(i), s.own[i])) } }
+        },
+        .UncompressedCarRenditions | .DuplicateCarRenditions => out = s.named(a, f),
+        .UnusedSpmDependency => {
+            let name = parsers.swiftpm.plain(named_product(f.summary))
+            for path in f.bundle_paths {
+                for x in s.whole(a, path) { if x.0 is .Module(i) && parsers.swiftpm.plain(a.modules[i].name) == name { out.push(x) } }
+            }
+        },
+        .DuplicateBundleFiles | .SwiftReflectionBloat => {},
+        _ => out = s.made_from(a, f),
+    }
+    // Everything else of it is files as a whole. Of one with known parts, the finding was about those.
+    let found = out.len() > 0
+    for path in f.bundle_paths {
+        if found && (f.rule is .ExcessiveLinkeditRatio | .StraySimulatorSlice || s.parts.contains_str(path)) { continue }
+        out.append_move(s.whole(a, path))
+    }
+    out
+}
+
+/// What the findings could free in each file, module and asset, by their positions in the analysis. Of a file with known
+/// parts, it is what lies in none of them.
+pub struct Reclaimable {
+    pub files: Vec<u64>,
+    pub modules: Vec<u64>,
+    pub assets: Vec<u64>,
+}
+
+priv fn Reclaimable.give(mut r: Reclaimable, spot: Spot, bytes: u64, most: u64) {
+    match spot {
+        // Two findings can be about the same bytes.
+        .File(i) => r.files[i] = std.num.min(std.u64.saturating_add(r.files[i], bytes), most),
+        .Module(i) => r.modules[i] = std.num.min(std.u64.saturating_add(r.modules[i], bytes), most),
+        .Asset(i) => r.assets[i] = std.num.min(std.u64.saturating_add(r.assets[i], bytes), most),
+    }
+}
+
+/// Lays the bytes of every finding into the parts that it is about, but for those that are `done`. Without any, that is
+/// all of them.
+pub fn Spots.reclaimable(s: Spots, a: ir.Analysis, done: [bool]) -> Reclaimable {
+    let out = Reclaimable { files: [0u64 for _ in a.files], modules: [0u64 for _ in a.modules], assets: [0u64 for _ in a.assets] }
+    for i in 0..a.findings.len() {
+        let f = a.findings[i]
+        if f.reclaimable_install_bytes == 0 || (i < done.len() && done[i]) { continue }
+        let spots = s.about(a, f)
+        let all: u64 = 0
+        for x in spots { all = std.u64.saturating_add(all, x.1) }
+        // The shares are the pieces between one part and the next, so together they are all of it.
+        let before: u64 = 0
+        for x in spots {
+            let next = std.u64.saturating_add(before, x.1)
+            out.give(x.0, ir.part_of(f.reclaimable_install_bytes, next, all) - ir.part_of(f.reclaimable_install_bytes, before, all), s.bytes(a, x.0))
+            before = next
+        }
+    }
+    out
+}

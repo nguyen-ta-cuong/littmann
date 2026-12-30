@@ -1,0 +1,212 @@
+/// The archive reader against archives written byte by byte: every layout it must accept, and
+/// every lie it must refuse.
+namespace parsers.zip
+
+/// A few files whose names, sizes and packing differ.
+priv fn contents() -> Vec<(str, Vec<u8>, harness.Pack)> {
+    [
+        ("Payload/A.app/plain.txt", b"hello hello hello", .Stored),
+        ("Payload/A.app/packed.bin", harness.filler(10_000, 1), .Deflated),
+        ("Payload/A.app/empty", [], .Stored),
+        ("Payload/A.app/empty-packed", [], .Deflated),
+        ("Payload/A.app/name with ünïcode.txt", b"x", .Deflated),
+        // More than two pieces, so streaming crosses their edges.
+        ("Payload/A.app/big.bin", harness.filler(2_500_000, 2), .Deflated),
+        ("Payload/A.app/big-stored.bin", harness.filler(1_500_000, 3), .Stored),
+    ]
+}
+
+priv fn archive(files: [(str, Vec<u8>, harness.Pack)], move style: harness.ZipStyle) -> Vec<u8> {
+    let z = harness.Zip.new(move style)
+    for f in files { z.file(f.0, f.1, f.2) }
+    harness.Zip.finish(move z)
+}
+
+/// The three small files every damaged-archive test starts from.
+priv fn small() -> Vec<u8> {
+    archive([("a.txt", b"first file", .Stored), ("b.bin", harness.filler(600, 4), .Deflated), ("c.txt", b"third", .Stored)], harness.ZipStyle {})
+}
+
+priv fn all_of(e: Entry) -> Vec<u8> needs { ir.ArtifactSource } fails { Error, ir.SourceError } {
+    let out: Vec<u8> = []
+    e.stream { piece =>
+        out.push_bytes(piece)
+        true
+    }?
+    out
+}
+
+/// What reading the directory and then every entry of `bytes` ends with.
+priv fn outcome(move bytes: Vec<u8>, limits: Limits) -> str {
+    provide { ir.ArtifactSource.Memory(move bytes) } {
+        try {
+            for e in read_directory(limits)? { let _ = all_of(e)? }
+            "ok"
+        } catch {
+            ir.SourceError { reason, .. } => reason.clone(),
+            e => e.message(),
+        }
+    }
+}
+
+/// Where the central directory of an archive without a comment starts.
+priv fn directory_of(bytes: [u8]) -> u64 { u32_at(bytes, bytes.len() - 6) }
+
+/// `bytes` with `patch` written at `at`.
+priv fn patched(bytes: Vec<u8>, at: u64, patch: [u8]) -> Vec<u8> {
+    let out = bytes.clone()
+    for i in 0..patch.len() { out[at + i] = patch[i] }
+    out
+}
+
+test "every layout lists the same entries and decodes to the same bytes" {
+    let files = contents()
+    let styles = [
+        harness.ZipStyle {},
+        harness.ZipStyle { zip64: true },
+        harness.ZipStyle { descriptors: true },
+        harness.ZipStyle { comment: "built by a test" },
+        harness.ZipStyle { zip64: true, descriptors: true, comment: "PK\x05\x06 is not a record here" },
+    ]
+    for style in move styles {
+        provide { ir.ArtifactSource.Memory(archive(files, move style)) } {
+            let entries = read_directory(Limits {})?
+            assert entries.len() == files.len()
+            for i in 0..files.len() {
+                assert entries[i].path == files[i].0
+                assert entries[i].kind == ir.ItemKind.File
+                assert entries[i].install_bytes == files[i].1.len()
+                assert entries[i].crc32 == std.hash.crc32(files[i].1)
+                assert all_of(entries[i])? == files[i].1
+            }
+        }
+    }
+}
+
+test "links and folders are told apart from files" {
+    let z = harness.Zip.new(harness.ZipStyle {})
+    z.folder("dir/")
+    z.file("dir/real", b"12345", .Stored)
+    z.link("dir/link", "real")
+    provide { ir.ArtifactSource.Memory(harness.Zip.finish(move z)) } {
+        let entries = read_directory(Limits {})?
+        let kinds = [e.kind for e in entries]
+        assert kinds == [ir.ItemKind.Folder, ir.ItemKind.File, ir.ItemKind.Link]
+        assert entries[2].install_bytes == 4
+    }
+}
+
+test "bytes after the archive do not hide its directory" {
+    let bytes = small()
+    bytes.push_bytes(b"trailing junk that no tool should write")
+    assert outcome(move bytes, Limits {}) == "ok"
+}
+
+test "windows match the decoded bytes, in place and through DEFLATE" {
+    let data = harness.filler(2_300_000, 5)
+    let n = data.len()
+    let wants = [
+        Window { at: 0, len: 10 },
+        Window { at: 10, len: 0 },
+        Window { at: 1_048_570, len: 12 },
+        Window { at: 2_000_000, len: 100_000 },
+        Window { at: n - 5, len: 50 },
+        Window { at: n + 100, len: 5 },
+    ]
+    for pack in [harness.Pack.Stored, harness.Pack.Deflated] {
+        provide { ir.ArtifactSource.Memory(archive([("f", data.clone(), pack)], harness.ZipStyle {})) } {
+            let e = read_directory(Limits {})?[0].clone()
+            let got = e.windows(wants)?
+            for i in 0..wants.len() {
+                let from = std.num.min(wants[i].at, n)
+                let to = std.num.min(wants[i].at + wants[i].len, n)
+                assert got[i].view_of().eq(data.view_of()[from..to])
+            }
+            assert e.windows([])?.len() == 0
+        }
+    }
+}
+
+test "a sink that has seen enough stops the read" {
+    provide { ir.ArtifactSource.Memory(archive([("f", harness.filler(3_000_000, 6), .Deflated)], harness.ZipStyle {})) } {
+        let seen: u64 = 0
+        read_directory(Limits {})?[0].stream { piece =>
+            seen += piece.len()
+            false
+        }?
+        assert seen > 0 && seen <= PIECE
+    }
+}
+
+test "every truncation of an archive is refused" {
+    let whole = small()
+    for len in 0..whole.len() {
+        let got = outcome(whole.view_of()[0..len].to_vec(), Limits {})
+        assert got == Error.NoDirectory.message()
+    }
+}
+
+test "damage to an entry's data is caught by its checksum" {
+    let bytes = small()
+    // Local header (30), name (5) and extra (9) come before the first entry's data.
+    let stored = patched(bytes, 44, b"F")
+    assert outcome(move stored, Limits {}) == "a.txt: its data does not match its size or checksum"
+    let second = 44 + 10 + 44
+    let deflated = patched(bytes, second + 100, [bytes[second + 100] ^ 0x55])
+    assert outcome(move deflated, Limits {}) == "b.bin: its data does not match its size or checksum"
+}
+
+test "directory records that lie are refused" {
+    let bytes = small()
+    let dir = directory_of(bytes)
+    let end = bytes.len() - 22
+    // (offset, patch, what the reader says)
+    let lies: Vec<(u64, Vec<u8>, str)> = [
+        (dir, b"XX", "the central directory is malformed at byte $dir"),
+        (dir + 8, b"\x01", "a.txt: it is password-protected"),
+        (dir + 10, b"\x63", "a.txt: compression method 99 is not supported"),
+        (dir + 20, b"\xff\xff\xff\x7f", "a.txt: its data lies outside the archive"),
+        (dir + 24, b"\x09", "a.txt: its data does not match its size or checksum"),
+        (dir + 28, b"\xff\xff", "the central directory is malformed at byte $dir"),
+        (dir + 42, b"\xff\xff\xff\x7f", "a.txt: its data lies outside the archive"),
+        (end + 10, b"\x02", "the central directory is malformed at byte $end"),
+        (end + 10, b"\x04", "the central directory is malformed at byte $dir"),
+        (end + 10, b"\xff\x7f", "the central directory is malformed at byte $dir"),
+        (end + 16, b"\xff\xff\xff\x7f", "the central directory is malformed at byte 2147483647"),
+        (0, b"XX", "a.txt: its data lies outside the archive"),
+    ]
+    for lie in lies {
+        assert outcome(patched(bytes, lie.0, lie.1), Limits {}) == lie.2
+    }
+}
+
+test "entries that share bytes are refused" {
+    let bytes = small()
+    let dir = directory_of(bytes)
+    // The third record claims the first entry's header.
+    let third = dir + 2 * (ENTRY_LEN + 5)
+    assert outcome(patched(bytes, third + 42, b"\x00\x00\x00\x00"), Limits {}) == "a.txt: its data overlaps another entry"
+}
+
+test "limits bound what an archive can make the reader hold" {
+    assert outcome(small(), Limits { max_entries: 2 }) == "the archive lists more than 2 entries"
+    assert outcome(small(), Limits { max_directory_bytes: 100 }) == "the central directory is 153 bytes, more than the limit of 100"
+}
+
+test "an archive of more than 65,535 entries is read in full without ZIP64" {
+    let z = harness.Zip.new(harness.ZipStyle {})
+    for i in 0..65_540 { z.file("f$i", b"", .Stored) }
+    let bytes = harness.Zip.finish(move z)
+    // The writer kept 16 bits of the count, as `ditto` does.
+    assert u16_at(bytes, bytes.len() - 12) == 4
+    provide { ir.ArtifactSource.Memory(bytes) } {
+        assert read_directory(Limits {})?.len() == 65_540
+    }
+}
+
+test "a ZIP64 locator that points nowhere is refused" {
+    let bytes = archive([("a", b"x", .Stored)], harness.ZipStyle { zip64: true })
+    let locator = bytes.len() - 22 - 20
+    assert outcome(patched(bytes, locator + 8, b"\xff\xff\xff\xff\xff\xff\xff\xff"), Limits {}) == "the central directory is malformed at byte 18446744073709551615"
+    assert outcome(patched(bytes, locator + 8, b"\x00\x00\x00\x00\x00\x00\x00\x00"), Limits {}) == "the central directory is malformed at byte 0"
+}

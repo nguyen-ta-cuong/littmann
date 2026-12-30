@@ -1,0 +1,118 @@
+/// What a worker hands to the window: the analysis, and what the window needs from it at once.
+namespace viewer
+
+/// The symbols of the app, in the file format of a snapshot, whose columns the
+/// table on screen reads where they lie.
+pub struct Symbols {
+    pub table: parsers.symbols.Table,
+    pub data: Vec<u8>,
+    /// Every row, the largest first.
+    pub by_size: Vec<u32>,
+}
+
+pub struct Report {
+    pub analysis: ir.Analysis,
+    pub tree: Tree,
+    pub symbols: Option<Symbols>,
+    /// Which parts of the app each finding is about.
+    pub spots: engine.Spots,
+    /// How much of each node of the tree can go: what the map draws as red blood cells.
+    pub spare: Vec<u64>,
+    /// The findings whose files are in the Trash by now, and how much the next build does not have because of that.
+    pub done: Vec<bool>,
+    pub saved: u64 = 0,
+    /// The version of `littmann` that made the analysis. A snapshot can be from another one.
+    pub made_by: str = ir.TOOL_VERSION,
+    /// The LinkMaps that the host added by itself, because the user wants that for this app.
+    pub linkmaps: Vec<str> = [],
+    /// The folders with the packages of others that it read, where Xcode has them for the project.
+    pub packages: Vec<str> = [],
+}
+
+/// Prepares `analysis` for the window. This takes a while for a large app, so workers do it.
+/// `symbols` is a symbol file, or empty when there are none.
+pub fn Report.of(move analysis: ir.Analysis, move symbols: Vec<u8>) -> Report fails { parsers.symbols.Error } {
+    let tree = grow(analysis)
+    let spots = engine.Spots.of(analysis)
+    let done = [false for _ in analysis.findings]
+    let spare = spare_in(analysis, tree, spots, done)
+    if symbols.len() == 0 { return Report { analysis, tree, symbols: .None, spots, spare, done } }
+    let table = parsers.symbols.open(symbols)?
+    let by_size = sorted_by_size(table, symbols)
+    Report { analysis, tree, symbols: .Some(Symbols { table, data: symbols, by_size }), spots, spare, done }
+}
+
+/// Whether `path` is one of `files`, or in one of them.
+priv fn is_among(path: str, files: [str]) -> bool { files.any({ x => path == x || (path.starts_with(x) && path.byte(x.len()) == '/') }) }
+
+/// Notes that what the findings with the ids `gone` are about is in the Trash. Everything else that was found about the
+/// same files has settled itself with that. The app on screen has them still, but nobody has to do anything about them.
+pub fn Report.settle(mut r: Report, gone: [str]) {
+    let files: Vec<str> = []
+    for f in r.analysis.findings { if gone.any({ id => id == f.id }) { files.append_cloned(f.source_paths) } }
+    let most = r.spare[0] + r.saved
+    r.done = [f.source_paths.len() > 0 && f.source_paths.view_of().all({ p => is_among(p, files) }) for f in r.analysis.findings]
+    r.spare = spare_in(r.analysis, r.tree, r.spots, r.done)
+    r.saved = std.u64.saturating_sub(most, r.spare[0])
+}
+
+/// Which part of what `node` takes can go, from 0 to 1.
+pub fn Report.spare_share(r: Report, node: u32) -> f32 { spare_share((r.spare[node.to_u64()], r.tree.nodes[node.to_u64()].install_bytes)) }
+
+/// How much of each node of `t` the findings of `a` could free that are not `done`.
+priv fn spare_in(a: ir.Analysis, t: Tree, spots: engine.Spots, done: [bool]) -> Vec<u64> {
+    let r = spots.reclaimable(a, done)
+    let out = [0u64 for _ in t.nodes]
+    // Whatever is in a node comes after it, so going backwards its sum is complete when it is passed on.
+    for step in 0..out.len() {
+        let i = out.len() - 1 - step
+        let n = t.nodes[i]
+        let own = match n.kind {
+            .Module => r.modules[n.item.to_u64()],
+            .Asset => r.assets[n.item.to_u64()],
+            .Rest => r.files[t.nodes[n.parent.to_u64()].item.to_u64()],
+            // What its parts do not have is one of them.
+            .File => if n.count == 0 { r.files[n.item.to_u64()] } else { 0 },
+            .Folder => 0,
+        }
+        out[i] = std.num.min(std.u64.saturating_add(out[i], own), n.install_bytes)
+        if n.parent != NOBODY { out[n.parent.to_u64()] = std.u64.saturating_add(out[n.parent.to_u64()], out[i]) }
+    }
+    out
+}
+
+/// Every row of `t`, the largest first, and rows of one size in the order of the file.
+priv fn sorted_by_size(t: parsers.symbols.Table, data: [u8]) -> Vec<u32> {
+    // A symbol is far below 4 GB, so size and row fit in one number, which sorts in linear time.
+    let keys = [((0xffff_ffff - std.num.min(t.install_bytes(data, i), 0xffff_ffff)) << 32) | i for i in 0..t.rows]
+    keys.sort_u64()
+    [(k & 0xffff_ffff).to_u32() for k in keys]
+}
+
+/// How the table of symbols is ordered.
+@derive(Eq, Show, Copy)
+pub enum SymbolSort { Size, Name, Module }
+
+/// The rows whose name, module or object file has `search` in it, in the order asked for.
+pub fn Symbols.rows(s: Symbols, search: str, sort: SymbolSort) -> Vec<u32> {
+    let t = s.table
+    let wanted = std.bytes.of_str(search)
+    let hits = [search.is_empty() || o.path.contains(search) || o.module.contains(search) for o in t.directory.objects]
+    let out: Vec<u32> = []
+    for row in s.by_size {
+        if !hits[t.object(s.data, row.to_u64())] {
+            let name = t.name(s.data, row.to_u64())
+            if std.bytes.find(name, 0, name.len(), wanted) == name.len() { continue }
+        }
+        out.push(row)
+    }
+    match sort {
+        .Size => {},
+        .Name => out.sort_by { a, b => std.bytes.cmp(t.name(s.data, a.to_u64()), t.name(s.data, b.to_u64())) },
+        // Stable, so the rows of one module stay largest first.
+        .Module => {
+            out.sort_by { a, b => t.directory.objects[t.object(s.data, a.to_u64())].module.cmp(t.directory.objects[t.object(s.data, b.to_u64())].module) }
+        },
+    }
+    out
+}

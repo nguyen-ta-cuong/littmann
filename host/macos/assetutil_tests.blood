@@ -1,0 +1,197 @@
+/// The layer that runs `assetutil`: what it hands over, what it makes of each answer, that it
+/// cleans up, and that it gives up in time. Time is virtual, so nothing waits.
+namespace host.macos
+
+/// An `xcrun` that reads the file it is given and answers with `out`. `$SIZE` in what it prints
+/// becomes the length of the file, and `$FILE` in what it complains about its path.
+priv layer FakeXcrun(move out: std.sys.Output): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.program != "/usr/bin/xcrun" || cmd.args.len() != 3 || cmd.args[0] != "assetutil" || cmd.args[1] != "--info" { fail std.sys.io(.Invalid, cmd.program) }
+        let bytes = std.sys.Fs.read(cmd.args[2])?.len()
+        std.sys.Output { stdout: out.stdout.replace("$$SIZE", "$bytes"), stderr: out.stderr.replace("$$FILE", cmd.args[2]), ..out.clone() }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// An `xcrun` that the system stops at its limit, and says so by a failure.
+priv layer LateXcrun: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io(.TimedOut, cmd.program) }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// An `xcrun` that takes `seconds` seconds to print an empty list, and that no signal stops.
+priv layer SlowXcrun(seconds: u64): std.sys.Process needs { std.tasks.Tasks } {
+    fn run_status(_cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let _ = try std.tasks.sleep(std.time.seconds(seconds.to_i64()))
+        prints("[]")
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// A machine without `xcrun`.
+priv layer NoXcrun: std.sys.Process {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { fail std.sys.io(.NotFound, cmd.program) }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) fails { std.os.Errno } {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv fn prints(stdout: str) -> std.sys.Output { std.sys.Output { status: .Code { code: 0 }, stdout: stdout.clone(), stderr: "" } }
+
+priv fn exits(code: u8, stderr: str) -> std.sys.Output { std.sys.Output { status: .Code { code }, stdout: "", stderr: stderr.clone() } }
+
+/// An app with a catalog of 5,000 bytes.
+priv fn app() -> Vec<u8> { harness.ipa("A.app", [("Assets.car", harness.filler(5_000, 1))], harness.ZipStyle {}) }
+
+/// What the tool answers about the catalog, and the files it leaves behind.
+priv fn asked(seconds: u64) -> (Result<str, parsers.assetutil.Error>, u64) needs { ir.ArtifactSource, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("scratch")?
+    let answer: Result<str, parsers.assetutil.Error> = try {
+        let b = parsers.bundle.open(.Ipa, "A.ipa", parsers.bundle.Limits {}) ?? (return (.Err(parsers.assetutil.Error.Failed { reason: "no app" }), 0))
+        let .Some(car) = b.member("Assets.car") else { return (.Err(parsers.assetutil.Error.Failed { reason: "no catalog" }), 0) }
+        std.text.from_utf8_lossy(inspect_copy(car, "scratch", seconds)?)
+    }
+    (answer, std.sys.Fs.list("scratch")?.len())
+}
+
+test "the tool gets a copy of the catalog, and the copy is removed" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ir.ArtifactSource.Memory(app()), FakeXcrun(prints("[$$SIZE]")) } {
+        let (answer, left) = asked(15)?
+        assert answer == .Ok("[5000]") && left == 0
+        let b = parsers.bundle.open(.Ipa, "A.ipa", parsers.bundle.Limits {})?
+        provide { XcrunAssetUtil("scratch", 15) } { assert parsers.assetutil.AssetCatalogTool.inspect(b.members[0])? == b"[5000]" }
+    }
+}
+
+// Tests that take a tape run on the virtual machine, which is where time is virtual.
+test "what a run has left that somebody stopped goes with the next one, and nothing else does" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let room = "$at/$ROOM"
+        std.sys.Fs.make_dir_all(room)?
+        for name in ["$room/.littmann-car-old", "$room/.littmann-car-new", "$room/littmann-notes.txt", "$room/.other-car-old", "$at/.littmann-car-old"] {
+            std.sys.write_text(name, "x")?
+            if name.ends_with("old") || name.ends_with("txt") { std.sys.Fs.set_times(name, .At(std.time.Timestamp { ns: 1_000 }), .At(std.time.Timestamp { ns: 1_000 }))? }
+        }
+        assert make_room(at) == room
+        let left = [e.name.clone() for e in std.sys.Fs.list(room)?]
+        left.sort()
+        assert left == [".littmann-car-new", ".other-car-old", "littmann-notes.txt"]
+        // Nobody looks through the folder that belongs to all programs.
+        assert std.sys.Fs.exists("$at/.littmann-car-old")?
+    }
+}
+
+test "copies go to a folder of their own, unless it is somebody else's" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        for (name, what) in [("plain", ""), ("file", "a file"), ("link", "a link")] {
+            let at = "${dir.path()}/$name"
+            std.sys.Fs.make_dir_all(at)?
+            if what == "a file" { std.sys.write_text("$at/$ROOM", "x")? }
+            if what == "a link" {
+                std.sys.Fs.make_dir_all("$at/elsewhere")?
+                std.sys.Fs.symlink("$at/elsewhere", "$at/$ROOM")?
+            }
+            assert "$name ${make_room(at) == at}" == "$name ${!what.is_empty()}"
+        }
+        // The next one finds it there.
+        assert make_room("${dir.path()}/plain") == "${dir.path()}/plain/$ROOM"
+    }
+}
+
+test "a tool that takes too long is given up" (seed: u64, mut t: std.Tape) {
+    let slow = 17 + t.pick(600)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, SlowXcrun(slow) } {
+        let before = std.sys.Clock.now()
+        assert (try ask_in_time("x.car", 15)) == .Err(parsers.assetutil.Error.TimedOut { seconds: 15 })
+        // One second more than the tool's own limit, however long it would have taken.
+        assert (std.sys.Clock.now() - before) / 1_000_000_000 == 16
+    }
+}
+
+test "a tool that ends in time is not too late" (seed: u64, mut t: std.Tape) {
+    let quick = t.pick(16)
+    provide { std.tasks.Tasks.Deterministic, std.tasks.SimClock, SlowXcrun(quick) } {
+        let before = std.sys.Clock.now()
+        assert ask_in_time("x.car", 15)? == b"[]"
+        assert (std.sys.Clock.now() - before) / 1_000_000_000 == quick
+    }
+}
+
+test "a tool that the system stops at its limit takes too long, however that is said" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ir.ArtifactSource.Memory(app()), LateXcrun } { assert asked(3)?.0 == .Err(parsers.assetutil.Error.TimedOut { seconds: 3 }) }
+}
+
+test "a tool the system stopped at its limit timed out" {
+    let killed = std.sys.Output { status: .Signal { number: 9 }, stdout: "", stderr: "", timed_out: true }
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ir.ArtifactSource.Memory(app()), FakeXcrun(move killed) } {
+        assert asked(3)?.0 == .Err(parsers.assetutil.Error.TimedOut { seconds: 3 })
+    }
+}
+
+test "a refusal keeps the tool's reason, and not the name of the copy" {
+    let refused = exits(1, "assetutil Error: Unable to read file\ncarutil: error:\n\t$$FILE is not a valid AssetCatalog\n")
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ir.ArtifactSource.Memory(app()), FakeXcrun(move refused) } {
+        let (answer, left) = asked(15)?
+        assert answer == .Err(parsers.assetutil.Error.Failed { reason: "the file is not a valid AssetCatalog" }) && left == 0
+    }
+}
+
+test "without Xcode the tool is unavailable" {
+    let missing = exits(72, "xcrun: error: unable to find utility \"assetutil\", not a developer tool or in PATH")
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ir.ArtifactSource.Memory(app()), FakeXcrun(move missing) } {
+        assert asked(15)?.0 == .Err(parsers.assetutil.Error.Unavailable)
+    }
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ir.ArtifactSource.Memory(app()), NoXcrun } {
+        let (answer, left) = asked(15)?
+        assert answer == .Err(parsers.assetutil.Error.Unavailable) && left == 0
+    }
+}
+
+test "a scratch folder that is not there is a failure that says so" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ir.ArtifactSource.Memory(app()), NoXcrun } {
+        let b = parsers.bundle.open(.Ipa, "A.ipa", parsers.bundle.Limits {})?
+        let .Some(car) = b.member("Assets.car") else { assert false }
+        provide { XcrunAssetUtil("gone/deeper", 15) } {
+            let .Err(e) = try parsers.assetutil.AssetCatalogTool.inspect(car) else { assert false }
+            assert e.message().starts_with("xcrun assetutil failed: no temporary file: ")
+        }
+    }
+}
+
+test "DiskProject lists and reads the project folder" {
+    provide { std.sys.MemFs } {
+        lay_out("App", [("a.swift", b"let a"), ("Sub/b.png", b"123")])?
+        std.sys.Fs.symlink("a.swift", "App/link")?
+        provide { DiskProject("App") } {
+            let items = [(i.name.clone(), i.kind) for i in ir.ProjectSource.list("")?]
+            items.sort_by { a, b => a.0.cmp(b.0) }
+            assert items == [("Sub", ir.ItemKind.Folder), ("a.swift", ir.ItemKind.File), ("link", ir.ItemKind.Link)]
+            assert ir.ProjectSource.size("Sub/b.png")? == 3
+            let data = std.bytes.Bytes.new()
+            ir.ProjectSource.read("a.swift", 100, mut data)?
+            assert data.view_of().eq(b"let a")
+            let .Err(e) = try ir.ProjectSource.read("a.swift", 4, mut data) else { assert false }
+            assert e == ir.SourceError { path: "App/a.swift", reason: "longer than 4 bytes" }
+            assert (try ir.ProjectSource.list("Gone")).is_err() && (try ir.ProjectSource.size("Gone")).is_err()
+        }
+    }
+}

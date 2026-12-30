@@ -1,0 +1,410 @@
+/// Newer versions of the app, with real files, real disk images and a real window. Only the website is a folder of the test,
+/// and so is what macOS says about signatures. What is signed by whom is for `update.m`, which asks macOS.
+namespace viewer.mac
+
+/// A website and a Mac in the folder `dir`. `latest.json` and `littmann.dmg` are what the website has, `sum` is what the
+/// second one adds up to, and everything that goes online leaves a file in `online`. `foreign` names what somebody else has
+/// signed: the `image`, the app in it, or the one at `home`.
+priv layer Shop(dir: str): Updates needs { std.sys.Fs } {
+    fn latest(turn: u64) -> Option<str> {
+        std.sys.write_text("$dir/online/ask-$turn", "") ?? ()
+        let text: Option<str> = try std.sys.Fs.read_text("$dir/latest.json")
+        text
+    }
+    fn load(turn: u64, url: str, path: str, _bytes: u64) -> Option<str> {
+        std.sys.write_text("$dir/online/load-$turn", url) ?? ()
+        // One that takes its time goes on until somebody stops it.
+        while std.sys.Fs.exists("$dir/slow") ?? false {
+            if (std.text.parse_u64(std.sys.Fs.read_text("$dir/stopped") ?? "0") ?? 0) >= turn { return .None }
+        }
+        if (try std.sys.Fs.copy_file("$dir/littmann.dmg", path)).is_err() { return .None }
+        .Some(std.sys.Fs.read_text("$dir/sum") ?? "")
+    }
+    fn loaded() -> u64 { std.text.parse_u64(std.sys.Fs.read_text("$dir/loaded") ?? "0") ?? 0 }
+    fn stop(turn: u64) { std.sys.write_text("$dir/stopped", "$turn") ?? () }
+    fn is_ours(path: str, id: str) -> bool {
+        let foreign = std.sys.Fs.read_text("$dir/foreign") ?? ""
+        let what = if id.is_empty() { "image" } else if path == "$dir/apps/Littmann.app" { "home" } else { "app" }
+        (std.sys.Fs.exists(path) ?? false) && !foreign.contains(what)
+    }
+    fn home() -> str { "$dir/apps/Littmann.app" }
+    fn may_replace(_path: str) -> bool { !(std.sys.Fs.exists("$dir/locked") ?? false) }
+    fn room(_path: str) -> Option<str> {
+        let room = "$dir/rooms/${std.perf.now_ns()}"
+        if (try std.sys.Fs.make_dir_all(room)).is_ok() { .Some(room) } else { .None }
+    }
+    fn system() -> u64 { 27_002 }
+    fn reopen(path: str, with: str) -> bool {
+        std.sys.write_text("$dir/reopened", "$path\n$with") ?? ()
+        !(std.sys.Fs.exists("$dir/stuck") ?? false)
+    }
+}
+
+/// A Mac app that has nothing but its version.
+priv fn write_app(path: str, version: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$path/Contents/MacOS")?
+    std.sys.Fs.write("$path/Contents/Info.plist", harness.xml_plist([("CFBundleShortVersionString", version.clone())]))?
+    std.sys.write_text("$path/Contents/MacOS/Littmann", "I am $version")?
+}
+
+/// What an address looks like, and a sum that could be one.
+priv fn address(version: str) -> str { "https://littmann.dev/download/$version/littmann.dmg" }
+priv const SUM: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
+priv fn offered(version: str) -> Release { Release { version: version.clone(), url: address(version), sha256: SUM, bytes: 1_000, macos: "15.0", news: ["Better."] } }
+
+/// Opens the shop in `dir`: this Mac has the version that runs, and the website has `99.0.0`.
+priv fn open_shop(dir: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    for folder in ["online", "rooms", "disk", "home"] { std.sys.Fs.make_dir_all("$dir/$folder")? }
+    write_app("$dir/apps/Littmann.app", ir.TOOL_VERSION)?
+    write_app("$dir/disk/Littmann.app", "99.0.0")?
+    std.sys.write_text("$dir/sum", SUM)?
+    std.sys.write_text("$dir/latest.json", std.json.encode(offered("99.0.0")))?
+    assert did("/usr/bin/hdiutil", ["create", "-quiet", "-volname", "Littmann", "-srcfolder", "$dir/disk", "-fs", "HFS+", "-format", "UDZO", "$dir/littmann.dmg"])
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = [e.name.clone() for e in std.sys.Fs.list(folder) ?? []]
+    out.sort()
+    out
+}
+
+test "a version is three numbers, and a later one has more" {
+    assert numbers("0.1.3") == .Some((0, 1, 3)) && numbers("12.0.9999") == .Some((12, 0, 9_999))
+    for text in ["", "1", "1.2", "1.2.3.4", "1.2.", ".1.2", "1..2", "01.2.3", "1.2.03", "+1.2.3", "-1.2.3", "1.2.3-beta", "1.2.10000", " 1.2.3", "1.2.3\n", "a.b.c", "1.2.3/..", "٣.1.2"] { assert "$text: ${numbers(text).is_none()}" == "$text: true" }
+    for (a, b) in [("0.1.4", "0.1.3"), ("0.1.10", "0.1.9"), ("0.2.0", "0.1.99"), ("1.0.0", "0.99.99")] { assert is_later(a, b) && !is_later(b, a) }
+    assert !is_later("0.1.3", "0.1.3") && !is_later("0.1.4", "") && !is_later("", "0.1.3") && !is_later("0.1.4b", "0.1.3")
+    assert system_of("15.0") == 15_000 && system_of("26.4") == 26_004 && system_of("27") == 27_000 && system_of("26.4.1") == 26_004 && system_of("") == 0 && system_of("Sequoia") == 0 && system_of("99999.1") == 0
+}
+
+test "what the website says counts only when all of it makes sense" {
+    let good = offered("0.2.0")
+    assert release_in(std.json.encode(good)) == .Some(good.clone())
+    // The website of 0.1.3 said no more than this, and that of later versions may say things that nobody knows here.
+    assert release_in("{\"version\":\"0.1.3\",\"url\":\"${address("0.1.3")}\",\"sha256\":\"$SUM\",\"bytes\":7}") == .Some(Release { version: "0.1.3", url: address("0.1.3"), sha256: SUM, bytes: 7 })
+    assert release_in("{\"channel\":{\"name\":[1,null]},\"version\":\"0.2.0\",\"url\":\"${address("0.2.0")}\",\"sha256\":\"$SUM\",\"bytes\":1000,\"macos\":\"15.0\",\"news\":[\"Better.\"],\"signed\":true}") == .Some(good.clone())
+    let bad: Vec<Release> = [
+        Release { version: "0.2", ..good.clone() }, Release { version: "0.2.1", ..good.clone() },
+        // The file is on this website, under its own version, and nowhere else.
+        Release { url: "https://littmann.dev.evil.com/download/0.2.0/littmann.dmg", ..good.clone() }, Release { url: "http://littmann.dev/download/0.2.0/littmann.dmg", ..good.clone() }, Release { url: address("0.1.0"), ..good.clone() }, Release { url: "", ..good.clone() },
+        Release { sha256: "", ..good.clone() }, Release { sha256: SUM.replace("a", "A"), ..good.clone() }, Release { sha256: "$SUM$SUM", ..good.clone() }, Release { sha256: SUM.replace("0", "z"), ..good.clone() },
+        Release { bytes: 0, ..good.clone() }, Release { bytes: MAX_BYTES + 1, ..good.clone() }, Release { macos: "a macOS that is not out yet", ..good.clone() },
+    ]
+    for r in bad { assert "$r ${release_in(std.json.encode(r)).is_none()}" == "$r true" }
+    for text in ["", "null", "[]", "{}", "<!doctype html>", "{\"version\":0}", std.text.repeat("[", 5_000)] { assert release_in(text).is_none() }
+    // No more of the news than the card has room for, and each on a line of its own.
+    let many = Release { news: ["  Two\n\tlines  ", "", " \n", std.text.repeat("ö", 200), "3", "4", "5", "6"], ..good }
+    let .Some(r) = release_in(std.json.encode(many)) else { assert false }
+    assert r.news.len() == MAX_NEWS && r.news[0] == "Two lines" && r.news[1] == "${std.text.repeat("ö", MAX_SENTENCE / 2)}…" && r.news[2..].to_vec() == ["3", "4", "5"]
+}
+
+test "the app says what a version means for this Mac, and why it cannot replace itself" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let home = "$at/apps/Littmann.app"
+        write_app(home, "0.1.3")?
+        provide { Shop(at.clone()) } {
+            assert answer_about(offered("0.1.4"), "0.1.3", home) == .Newer(viewer.Newer { version: "0.1.4", news: ["Better."] })
+            assert answer_about(offered("0.1.3"), "0.1.3", home) == .Latest && answer_about(offered("0.1.2"), "0.1.3", home) == .Latest
+            assert answer_about(Release { macos: "27.2", ..offered("0.1.4") }, "0.1.3", home) is .Newer(_)
+            assert answer_about(Release { macos: "27.3", ..offered("0.1.4") }, "0.1.3", home) == .Unfit { version: "0.1.4", macos: "27.3" }
+            // An older one is no news, whatever it runs on.
+            assert answer_about(Release { macos: "99.0", ..offered("0.1.2") }, "0.1.3", home) == .Latest
+            assert obstacle("/Volumes/Littmann/Littmann.app") is .Some(why) && why.contains("Applications folder")
+            assert obstacle("/private/var/folders/x/T/AppTranslocation/1F/d/Littmann.app") is .Some(why) && why.contains("Applications folder")
+            assert obstacle("$at/build/littmann") is .Some(why) && why.contains("built on this Mac")
+            std.sys.write_text("$at/locked", "")?
+            assert obstacle(home) is .Some(why) && why.contains("You may not change $at/apps,")
+            std.sys.write_text("$at/foreign", "home")?
+            assert obstacle(home) is .Some(why) && why.contains("built on this Mac")
+            // Offered all the same, for whoever gets it by hand.
+            assert answer_about(offered("0.1.4"), "0.1.3", home) is .Newer(n) && n.version == "0.1.4" && n.obstacle.is_some()
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "only what its maker signed takes the place of the app, as a whole and in one step" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        open_shop(at)?
+        let home = "$at/apps/Littmann.app"
+        let r = offered("99.0.0")
+        provide { Shop(at.clone()) } {
+            // Something is wrong with each of these, and nothing is left of any.
+            for (name, text, wrong) in [("sum", "0", "as a whole"), ("foreign", "image", "not from the maker"), ("foreign", "app", "not from the maker")] {
+                let before = std.sys.Fs.read_text("$at/$name") ?? ""
+                std.sys.write_text("$at/$name", text)?
+                assert fetch(1, r, home) is .Err(why) && why.contains(wrong)
+                std.sys.write_text("$at/$name", before)?
+                assert names_in("$at/rooms").is_empty() && version_at(home) == ir.TOOL_VERSION
+            }
+            // The app says another version than the website: an old one with a new label.
+            assert fetch(2, offered("99.0.1"), home) is .Err(why) && why.contains("not from the maker") && names_in("$at/rooms").is_empty()
+            // Nothing there, and something that is no disk image.
+            std.sys.Fs.rename("$at/littmann.dmg", "$at/kept.dmg")?
+            assert fetch(3, r, home) is .Err(why) && why.contains("did not arrive")
+            std.sys.write_text("$at/littmann.dmg", "no image")?
+            assert fetch(4, r, home) is .Err(why) && why.contains("unpacked") && names_in("$at/rooms").is_empty()
+            std.sys.Fs.rename("$at/kept.dmg", "$at/littmann.dmg")?
+            // This is the one.
+            let .Ok(f) = fetch(5, r, home) else { assert false }
+            assert f.version == "99.0.0" && names_in(f.room) == ["Littmann.app", "disk"] && names_in("${f.room}/disk").is_empty() && version_at(home) == ir.TOOL_VERSION
+            assert take_over(f, home) && version_at(home) == "99.0.0" && std.sys.Fs.read_text("$home/Contents/MacOS/Littmann")? == "I am 99.0.0"
+            assert names_in("$at/rooms").is_empty() && names_in("$at/apps") == ["Littmann.app"]
+        }
+    }
+}
+
+/// A version of the app that waits in a room of its own.
+priv fn waiting(dir: str, version: str) -> Fresh needs { std.sys.Fs } fails { std.sys.IoError } {
+    let room = "$dir/rooms/${std.perf.now_ns()}"
+    write_app("$room/Littmann.app", version)?
+    Fresh { version: version.clone(), app: "$room/Littmann.app", room }
+}
+
+test "what waited is looked at once more before it takes the place of the app" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let home = "$at/apps/Littmann.app"
+        write_app(home, "2.0.0")?
+        provide { Shop(at.clone()) } {
+            // One that this Mac has already, and an older one.
+            for version in ["2.0.0", "1.9.9"] { assert !take_over(waiting(at, version)?, home) && version_at(home) == "2.0.0" && names_in("$at/rooms").is_empty() }
+            // Somebody has put another one into the room, or changed this one.
+            let f = waiting(at, "2.0.1")?
+            write_app(f.app, "2.0.2")?
+            assert !take_over(f, home) && version_at(home) == "2.0.0" && names_in("$at/rooms").is_empty()
+            std.sys.write_text("$at/foreign", "app")?
+            assert !take_over(waiting(at, "2.0.1")?, home) && version_at(home) == "2.0.0" && names_in("$at/rooms").is_empty()
+            std.sys.write_text("$at/foreign", "")?
+            assert take_over(waiting(at, "2.0.1")?, home) && version_at(home) == "2.0.1" && names_in("$at/rooms").is_empty()
+            // The app is gone, and nothing takes the place of nothing.
+            std.sys.Fs.remove_tree(home)?
+            assert !take_over(waiting(at, "2.0.2")?, home) && names_in("$at/rooms").is_empty() && names_in("$at/apps").is_empty()
+        }
+        // In one step, or in two.
+        write_app("$at/new.app", "2.0.0")?
+        write_app("$at/old.app", "1.0.0")?
+        assert swap("$at/new.app", "$at/old.app", "$at/aside.app") && version_at("$at/old.app") == "2.0.0" && version_at("$at/new.app") == "1.0.0"
+        assert swap_in_two("$at/new.app", "$at/old.app", "$at/aside.app") && version_at("$at/old.app") == "1.0.0" && version_at("$at/aside.app") == "2.0.0" && !std.sys.Fs.exists("$at/new.app")?
+        std.sys.Fs.remove_tree("$at/aside.app")?
+        // With nothing to put there, everything is as before.
+        assert !swap("$at/none.app", "$at/old.app", "$at/aside.app") && version_at("$at/old.app") == "1.0.0" && !std.sys.Fs.exists("$at/aside.app")?
+        assert !swap("$at/old.app", "$at/none.app", "$at/aside.app") && version_at("$at/old.app") == "1.0.0"
+    }
+}
+
+@timeout(ms: 180_000)
+test "nothing goes online before the user says yes, and after that once a day" {
+    provide { Real, ui.WindowHost, ui.desktop.Host.Memory, Dates, Extras, NoTrash } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        open_shop(at)?
+        let home = "$at/home"
+        std.sys.Fs.write("$at/Sample.ipa", harness.sample_ipa())?
+        provide { Shop(at.clone()) } {
+            with_app(home) { mut d, mut r, todo, news =>
+                assert d.state.can_look && d.state.looks.is_none()
+                give(mut d, mut r, [(.Artifact, "$at/Sample.ipa")])
+                finish(mut d, mut r, todo, news)
+                assert d.state.report().is_some() && names_in("$at/online").is_empty() && read_memory(home).looks.is_none()
+                tell(mut d, mut r, .LookDaily { yes: true })
+                finish(mut d, mut r, todo, news)
+                assert names_in("$at/online") == ["ask-1"] && d.state.newer is .Some(n) && n.version == "99.0.0" && n.obstacle.is_none() && !d.state.showing && d.state.note.is_empty()
+                assert d.look_at > Dates.now() + DAY - 60
+            }
+            let m = read_memory(home)
+            assert m.looks == .Some(true) && Dates.now() - m.looked < 60 && m.newer == .Some(offered("99.0.0")) && m.visits.len() == 1
+            // The next start knows it without asking, and asks again once a day is over.
+            with_app(home) { mut d, mut r, todo, news =>
+                recall_newer(mut d, todo)
+                finish(mut d, mut r, todo, news)
+                assert d.state.newer.is_some() && names_in("$at/online") == ["ask-1"]
+            }
+        }
+    }
+}
+
+test "without an answer it asks again in an hour, and after a no never" {
+    provide { Real, ui.WindowHost, ui.desktop.Host.Memory, Dates, Extras, NoTrash } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let home = "$at/home"
+        std.sys.Fs.make_dir_all("$at/online")?
+        std.sys.Fs.make_dir_all(home)?
+        assert write_memory(home, Memory { looks: .Some(true), looked: Dates.now() - DAY })
+        provide { Shop(at.clone()) } {
+            with_app(home) { mut d, mut r, todo, news =>
+                finish(mut d, mut r, todo, news)
+                // That is nothing to bother anybody with.
+                assert names_in("$at/online") == ["ask-1"] && d.state.newer.is_none() && d.state.note.is_empty()
+                assert d.look_at > Dates.now() + HOUR - 60 && d.look_at <= Dates.now() + HOUR && read_memory(home).looked < Dates.now() - DAY + 60
+                // A clock that somebody sets back by years does not keep it from that.
+                d.look_at = Dates.now() + 400 * DAY
+                keep_looking(mut d, mut r)
+                assert d.state.online == 2 && d.look_at <= Dates.now() + HOUR
+                finish(mut d, mut r, todo, news)
+                tell(mut d, mut r, .LookDaily { yes: false })
+                finish(mut d, mut r, todo, news)
+                d.look_at = 0
+                finish(mut d, mut r, todo, news)
+                assert d.state.online == 2
+            }
+            let m = read_memory(home)
+            assert m.looks == .Some(false) && write_memory(home, Memory { newer: .Some(offered("99.0.0")), looked: 0, ..m })
+            with_app(home) { mut d, mut r, todo, news =>
+                recall_newer(mut d, todo)
+                finish(mut d, mut r, todo, news)
+                assert d.state.newer.is_none() && d.state.online == 0
+                tell(mut d, mut r, .LookDaily { yes: true })
+                tell(mut d, mut r, .LookDaily { yes: false })
+                finish(mut d, mut r, todo, news)
+                assert d.state.online == 0
+            }
+            // Nothing is left of what was found before the no.
+            std.sys.write_text("$at/latest.json", std.json.encode(offered("99.0.0")))?
+            with_app(home) { mut d, mut r, todo, news =>
+                tell(mut d, mut r, .LookDaily { yes: true })
+                finish(mut d, mut r, todo, news)
+                assert read_memory(home).newer.is_some()
+                tell(mut d, mut r, .LookDaily { yes: false })
+                finish(mut d, mut r, todo, news)
+                assert read_memory(home).newer.is_none() && read_memory(home).looks == .Some(false)
+            }
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "from the menu to the newer version, which starts with what was on screen" {
+    provide { Real, ui.WindowHost, ui.desktop.Host.Memory, Dates, Extras, NoTrash } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        open_shop(at)?
+        let (home, own) = ("$at/home", "$at/apps/Littmann.app")
+        std.sys.Fs.write("$at/Sample.ipa", harness.sample_ipa())?
+        provide { Shop(at.clone()) } {
+            with_app(home) { mut d, mut r, todo, news =>
+                give(mut d, mut r, [(.Artifact, "$at/Sample.ipa")])
+                finish(mut d, mut r, todo, news)
+                assert until(mut d, mut r, todo, news) { _ => Extras.test_look() == 1 }
+                assert until(mut d, mut r, todo, news) { d => d.state.showing }
+                finish(mut d, mut r, todo, news)
+                // They asked once, which is no wish to hear of it every day.
+                assert d.state.newer is .Some(n) && n.version == "99.0.0" && read_memory(home).looks.is_none() && read_memory(home).newer.is_none()
+                // It takes its time, and somebody changes their mind. All of it is not enough: somebody has to look at it.
+                std.sys.write_text("$at/slow", "") ?? ()
+                std.sys.write_text("$at/loaded", "420") ?? ()
+                tell(mut d, mut r, .GetNewer)
+                assert until(mut d, mut r, todo, news) { d => d.state.newer is .Some(n) && n.progress == viewer.Progress.Coming { percent: 42 } }
+                std.sys.write_text("$at/loaded", "1000") ?? ()
+                for _ in 0..5 { let _ = turn(mut d, mut r, todo, news) }
+                assert d.state.newer is .Some(n) && n.progress == viewer.Progress.Coming { percent: 99 }
+                tell(mut d, mut r, .StopGetting)
+                finish(mut d, mut r, todo, news)
+                assert d.state.newer is .Some(n) && n.progress is .Offered && d.state.note != "The new version did not arrive. Are you online?" && d.fresh.is_none() && names_in("$at/rooms").is_empty()
+                std.sys.Fs.remove("$at/slow") ?? ()
+                // Online says 100, and the last percent is for looking at it.
+                std.sys.write_text("$at/loaded", "1000") ?? ()
+                tell(mut d, mut r, .GetNewer)
+                finish(mut d, mut r, todo, news)
+                assert d.state.newer is .Some(n) && n.progress is .Here && d.fresh is .Some(f) && f.version == "99.0.0" && version_at(own) == ir.TOOL_VERSION
+                tell(mut d, mut r, .StartNewer)
+                let from = std.perf.now_ns()
+                while turn(mut d, mut r, todo, news) && std.perf.now_ns() - from < PATIENCE_NS {}
+                assert d.leaving && d.fresh.is_none() && version_at(own) == "99.0.0" && names_in("$at/rooms").is_empty()
+                assert (std.sys.Fs.read_text("$at/reopened") ?? "") == "$own\n$at/Sample.ipa"
+            }
+            assert names_in("$at/online") == ["ask-1", "load-2", "load-3"] && std.sys.Fs.read_text("$at/online/load-3")? == address("99.0.0")
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "one that waits takes its place when the user quits, and nothing holds up the end of the app" {
+    provide { Real, ui.WindowHost, ui.desktop.Host.Memory, Dates, Extras, NoTrash } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        open_shop(at)?
+        let (home, own) = ("$at/home", "$at/apps/Littmann.app")
+        provide { Shop(at.clone()) } {
+            let fresh: Option<Fresh> = .None
+            with_app(home) { mut d, mut r, todo, news =>
+                tell(mut d, mut r, .LookForNewer { aloud: true })
+                finish(mut d, mut r, todo, news)
+                tell(mut d, mut r, .GetNewer)
+                finish(mut d, mut r, todo, news)
+                fresh = d.fresh.clone()
+            }
+            leave(fresh)
+            assert version_at(own) == "99.0.0" && names_in("$at/rooms").is_empty() && !std.sys.Fs.exists("$at/reopened")?
+            // Without the right to do so, it stays as it is, and the user gets it by hand from then on.
+            std.sys.Fs.remove_tree(own)?
+            write_app(own, ir.TOOL_VERSION)?
+            with_app(home) { mut d, mut r, todo, news =>
+                tell(mut d, mut r, .LookForNewer { aloud: true })
+                finish(mut d, mut r, todo, news)
+                tell(mut d, mut r, .GetNewer)
+                finish(mut d, mut r, todo, news)
+                std.sys.write_text("$at/foreign", "app") ?? ()
+                tell(mut d, mut r, .StartNewer)
+                finish(mut d, mut r, todo, news)
+                assert !d.leaving && version_at(own) == ir.TOOL_VERSION && d.state.showing && d.state.newer is .Some(n) && n.progress is .Offered && n.obstacle is .Some(why) && why.contains("could not be replaced")
+                tell(mut d, mut r, .GetNewer)
+                finish(mut d, mut r, todo, news)
+                assert ui.desktop.MemoryDesktopCtrl.opened_urls() == [viewer.WEBSITE.clone()] && !d.state.showing
+            }
+            std.sys.write_text("$at/foreign", "")?
+            // The app ends while a file is on its way.
+            std.sys.write_text("$at/slow", "")?
+            std.sys.Fs.remove("$at/stopped") ?? ()
+            let from = std.perf.now_ns()
+            with_app(home) { mut d, mut r, todo, news =>
+                tell(mut d, mut r, .LookForNewer { aloud: true })
+                finish(mut d, mut r, todo, news)
+                tell(mut d, mut r, .GetNewer)
+                assert until(mut d, mut r, todo, news) { _ => names_in("$at/online").any({ x => x.starts_with("load") }) }
+            }
+            assert std.perf.now_ns() - from < PATIENCE_NS && std.sys.Fs.read_text("$at/stopped")? == "${std.u64.MAX}" && names_in("$at/rooms").is_empty() && version_at(own) == ir.TOOL_VERSION
+        }
+    }
+}
+
+test "a version that this macOS cannot start stays away, and so does one that comes too late" {
+    provide { Real, ui.WindowHost, ui.desktop.Host.Memory, Dates, Extras, NoTrash } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        for folder in ["online", "rooms", "home"] { std.sys.Fs.make_dir_all("$at/$folder")? }
+        write_app("$at/apps/Littmann.app", ir.TOOL_VERSION)?
+        std.sys.Fs.make_dir_all("$at/disk/Littmann.app/Contents/MacOS")?
+        std.sys.Fs.write("$at/disk/Littmann.app/Contents/Info.plist", harness.xml_plist([("CFBundleShortVersionString", "99.0.0"), ("LSMinimumSystemVersion", "27.3")]))?
+        std.sys.write_text("$at/sum", SUM)?
+        assert did("/usr/bin/hdiutil", ["create", "-quiet", "-volname", "Littmann", "-srcfolder", "$at/disk", "-fs", "HFS+", "-format", "UDZO", "$at/littmann.dmg"])
+        provide { Shop(at.clone()) } {
+            // The website said 15.0.
+            assert fetch(1, offered("99.0.0"), "$at/apps/Littmann.app") == .Err("Littmann 99.0.0 needs macOS 27.3") && names_in("$at/rooms").is_empty()
+            // One that is here although nobody waits for it anymore: it was stopped, or the window is closed.
+            let late = waiting(at, "99.0.0")?
+            let later = waiting(at, "99.0.0")?
+            with_app("$at/home") { mut d, mut r, todo, news =>
+                let _ = news.send(.GotNewer { turn: 7, got: .Ok(late) })
+                let _ = until(mut d, mut r, todo, news) { _ => names_in("$at/rooms").len() == 1 }
+                assert names_in("$at/rooms").len() == 1 && d.fresh.is_none()
+                let _ = news.send(.GotNewer { turn: 8, got: .Ok(later) })
+            }
+            assert names_in("$at/rooms").is_empty()
+        }
+    }
+}

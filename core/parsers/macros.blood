@@ -1,0 +1,513 @@
+/// Names that the preprocessor of C puts together: `#define COMMAND(name) { #name, name ## _command }` makes
+/// `open_command` of `COMMAND(open)`, and no search for `open_command` finds that. So the macros that do such a thing are carried out
+/// where somebody calls them, with the other macros that they lead to.
+namespace parsers.macros
+
+/// One `#define`.
+@derive(Eq, Show)
+pub struct Macro {
+    pub name: str,
+    /// What it is given, by name. `.None` for one without brackets.
+    params: Option<Vec<str>>,
+    /// Its last name stands for all that is left: `...` or `args...`.
+    variadic: bool = false,
+    /// What it stands for, token by token. `##` is one.
+    body: Vec<str> = [],
+    /// It counts only when nobody has said something else: `#ifndef BRAND`. The build can, and then nobody here knows it.
+    replaceable: bool = false,
+    /// It is longer than anything that is read to its end.
+    is_cut: bool = false,
+}
+
+/// All that were found, by name. One can have several, for several configurations.
+pub struct Macros {
+    all: Map<str, Vec<Macro>> = Map.new(),
+    /// Those that put names together, or lead to one that does.
+    pub makers: Set<str> = Set.new(),
+    /// Those that the build can say something else for.
+    open: Set<str> = Set.new(),
+    /// Those with more definitions than anybody tries.
+    many: Set<str> = Set.new(),
+}
+
+/// What carrying out all calls in a file came to.
+@derive(Eq, Show)
+pub struct Made {
+    /// Names, whole.
+    pub words: Vec<str> = [],
+    /// Names with a part that nobody knows, with `*` for it.
+    pub shapes: Vec<str> = [],
+}
+
+/// Limits for what comes from a file that anybody may have written: how deep macros can be in each other, how many tokens are read of one, how
+/// many tokens one call comes to, with more for one that is long itself, how many definitions of one name are kept, how many combinations of
+/// them are tried, and how many tokens all calls of one file come to, with more for a large one. Whatever is beyond leaves a pattern, so that
+/// nothing which it could make is certain.
+priv const MAX_DEPTH: u64 = 48
+priv const MAX_BODY: u64 = 400_000
+priv const MAX_TOKENS: u64 = 4_000
+priv const MAX_PER_TOKEN: u64 = 16
+priv const MAX_DEFINITIONS: u64 = 64
+priv const MAX_ROUNDS: u64 = 64
+priv const MAX_FILE: u64 = 1_000_000
+priv const MAX_PER_BYTE: u64 = 16
+
+/// Where the directive that begins at `at` ends: a `\` at the end of a line goes on to the next one, also with blanks behind it.
+priv fn directive_end(src: [u8], at: u64) -> u64 { parsers.outline.end_of_directive(src, at) }
+
+/// The tokens of `src` between `from` and `to`, as text, but for what is beyond [[MAX_BODY]]. A string is one, with its quotes.
+priv fn tokens(src: [u8], from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let l = parsers.lexer.lexer(src[..to], from, .C)
+    let before: Option<parsers.lexer.Token> = .None
+    loop {
+        let t = l.next()
+        if t.kind == .End { return out }
+        if out.len() > MAX_BODY { return out }
+        let joins: bool = t.mark == '#' && before is .Some(b) && b.mark == '#' && b.to == t.from
+        if joins {
+            out.truncate(out.len() - 1)
+            out.push("##")
+            before = .None
+            continue
+        }
+        if t.kind == .Mark && t.mark == '\\' { continue }
+        out.push(if t.kind == .Text { "\"${std.text.from_utf8_lossy(src[t.from..t.to])}\"" } else { std.text.from_utf8_lossy(src[t.from..t.to]) })
+        before = .Some(t)
+    }
+}
+
+/// Every macro that the file `src` defines.
+pub fn definitions(src: [u8]) -> Vec<Macro> {
+    let out: Vec<Macro> = []
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(src, at, src.len(), "define")
+        if at >= src.len() { return out }
+        let from = at
+        at += "define".len()
+        // Back to the `#`, with nothing but room before it.
+        let i = from
+        while i > 0 && src[i - 1] is ' ' | '\t' { i -= 1 }
+        if i == 0 || src[i - 1] != '#' { continue }
+        while at < src.len() && src[at] is ' ' | '\t' { at += 1 }
+        let end = parsers.lexer.word_end(src, at)
+        if end == at { continue }
+        let stop = directive_end(src, from)
+        let m = Macro { name: std.text.from_utf8_lossy(src[at..std.num.min(end, stop)]), params: .None, replaceable: is_guarded(src, i - 1, src[at..std.num.min(end, stop)]) }
+        at = std.num.min(end, stop)
+        if at < stop && src[at] == '(' {
+            let close = src.find_byte(at, stop, ')')
+            if close >= stop { continue }
+            let names: Vec<str> = []
+            for p in std.text.from_utf8_lossy(src[at + 1..close]).split(",") {
+                let name = p.trim()
+                if name.ends_with("...") {
+                    m.variadic = true
+                    name = if name == "..." { "__VA_ARGS__" } else { name[0..name.len() - 3].trim() }
+                }
+                if !name.is_empty() { names.push(name) }
+            }
+            m.params = .Some(names)
+            at = close + 1
+        }
+        m.body = tokens(src, at, stop)
+        m.is_cut = m.body.len() > MAX_BODY
+        at = stop
+        out.push(m)
+    }
+}
+
+/// Whether the line in front of the one with the `#` at `at` says that what follows is only for those who have no `name` yet.
+priv fn is_guarded(src: [u8], at: u64, name: [u8]) -> bool {
+    let end = parsers.outline.line_start(src, at)
+    while end > 0 {
+        let from = parsers.outline.line_start(src, end - 1)
+        let line = std.bytes.trim_ascii(src[from..end])
+        end = from
+        if line.is_empty() || line.starts_with(b"//") { continue }
+        let words = std.text.split_whitespace(std.text.from_utf8_lossy(line).replace("(", " ").replace(")", " ").replace("#", " ").replace("!", " "))
+        return line.starts_with(b"#") && words.len() > 1 && name.eq(words[words.len() - 1]) && (words[0] == "ifndef" || (words[0] == "if" && words[1] == "defined" && std.bytes.count_byte(line, '!') > 0))
+    }
+    false
+}
+
+/// Whether `m` always stands for one text as it is in the code: `#define kBanner @"LGBanner"`, or for what it is given: `#define NAME(x) @#x`.
+pub fn Macro.is_text(m: Macro) -> bool {
+    let given = m.params ?? []
+    let texts: u64 = 0
+    for i in 0..m.body.len() {
+        let t = m.body[i]
+        if t.starts_with("\"") { texts += 1 } else if given.contains(t) && i > 0 && m.body[i - 1] == "#" { texts += 1 } else if !(t is "@" | "(" | ")" | "#") { return false }
+    }
+    texts == 1 && !m.replaceable
+}
+
+/// The names of the files that `src` takes in and that are no headers, wherever the line for it stands: `#include "Fields.def"` in a table.
+pub fn included(src: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in ["include", "import"] {
+        let at: u64 = 0
+        loop {
+            at = std.bytes.find(src, at, src.len(), word)
+            if at >= src.len() { break }
+            let i = at
+            while i > 0 && src[i - 1] is ' ' | '\t' { i -= 1 }
+            at += word.len()
+            if i == 0 || src[i - 1] != '#' { continue }
+            while at < src.len() && src[at] is ' ' | '\t' { at += 1 }
+            if at >= src.len() || !(src[at] is '"' | '<') { continue }
+            let end = src.find_byte(at + 1, src.len(), if src[at] == '<' { '>' } else { '"' })
+            let path = std.text.from_utf8_lossy(src[at + 1..end])
+            // `<vector>` is a header too.
+            if !path.contains("\n") && !path.ends_with(".h") && (src[at] == '"' || parsers.paths.base_name(path).contains(".")) { out.push(parsers.paths.base_name(path)) }
+            at = end
+        }
+    }
+    out
+}
+
+/// The words that `m` hands to one of its own arguments, one after the other: `kLGIdle` and `kLGBusy` of `#define LG_STATES(X) X(kLGIdle) X(kLGBusy)`. Whoever is given that can declare them.
+pub fn Macro.lists(m: Macro) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(params) = m.params else { return out }
+    let i: u64 = 0
+    while i + 1 < m.body.len() {
+        if !params.contains(m.body[i]) || m.body[i + 1] != "(" {
+            i += 1
+            continue
+        }
+        i += 2
+        while i < m.body.len() && m.body[i] != ")" {
+            if is_name(m.body[i]) && !params.contains(m.body[i]) { out.push(m.body[i].clone()) }
+            i += 1
+        }
+    }
+    out
+}
+
+/// Adds the definitions that a list of build settings has: `BRAND=Acme DEBUG=1`, `-DBRAND=Acme`.
+pub fn in_settings(text: str) -> Vec<Macro> {
+    let out: Vec<Macro> = []
+    for word in std.text.split_whitespace(text) {
+        let plain = std.text.trim_matches(word, "'\"(),")
+        let body = std.text.strip_prefix(plain, "-D") ?? plain
+        let at = body.find("=") ?? continue
+        let name = body[0..at].clone()
+        let value = std.text.trim_matches(body[at + 1..].clone(), "'\"\\")
+        if value.is_empty() || !is_name(name) { continue }
+        // `BRAND=$(NAME)`: nobody knows here what that comes to.
+        out.push(Macro { name, params: .None, body: [if is_name(value) { value } else { "*" }] })
+    }
+    out
+}
+
+/// Whether `text` is one word of C that is no number.
+priv fn is_name(text: str) -> bool {
+    !text.is_empty() && !std.text.is_ascii_digit(text.byte(0)) && std.bytes.of_str(text).view_of().all({ c => std.text.is_ascii_alnum(c) || c == '_' || c >= 0x80 })
+}
+
+/// Whether the body `b` puts two tokens together. `, ##__VA_ARGS__` only takes the comma away when there is nothing behind it.
+priv fn pastes(b: [str]) -> bool {
+    for i in 0..b.len() { if b[i] == "##" && i > 0 && i + 1 < b.len() && b[i - 1] != "," { return true } }
+    false
+}
+
+/// Puts `all` in order, and finds out which of them make names.
+pub fn collect(move all: Vec<Macro>) -> Macros {
+    let out = Macros {}
+    for m in all {
+        let k = out.all.ensure(m.name.clone(), [])
+        let is_more: bool = false
+        out.all.with_value_mut(k) { mut found => if !found.contains(m) { if found.len() < MAX_DEFINITIONS { found.push(m.clone()) } else { is_more = true } } }
+        if is_more || m.is_cut { let _ = out.many.insert(m.name.clone()) }
+        if m.replaceable && !m.body.is_empty() { let _ = out.open.insert(m.name.clone()) }
+    }
+    // Who leads to whom, the other way around.
+    let used_by: Map<str, Vec<str>> = Map.new()
+    let left: Vec<str> = []
+    for k in 0..out.all.len() {
+        for m in out.all.values_view()[k] {
+            if pastes(m.body) { left.push(m.name.clone()) }
+            for w in m.body { if out.all.contains(w) && w != m.name { used_by.push_entry(w.clone(), m.name.clone()) } }
+        }
+    }
+    while (try left.pop()).ok() is .Some(name) {
+        if !out.makers.insert(name.clone()) { continue }
+        left.append_cloned(used_by.get_cloned(name) ?? [])
+    }
+    out
+}
+
+/// One call that is being carried out.
+priv struct Work {
+    /// Which of its definitions counts for a macro that has several, by name. The first one without an entry.
+    choices: Map<str, u64> = Map.new(),
+    /// Each of those that came up, with how many ways there are for it, in the order in which they did.
+    met: Vec<(str, u64)> = [],
+    /// None of them counts, and what it stands for is a `*`.
+    is_any: bool = false,
+    made: Made = Made {},
+    /// It came to too much, and nobody knows the rest.
+    lost: bool = false,
+    spent: u64 = 0,
+    limit: u64 = MAX_TOKENS,
+}
+
+/// Whether nobody here knows what `word` stands for, although it looks like a macro: `BRAND`.
+priv fn is_open(m: Macros, word: str) -> bool {
+    // `__COUNTER__` is a number that nobody can write down.
+    let plain = std.text.trim_matches(word, "_").clone()
+    plain.len() > 1 && (!m.all.contains(word) || m.open.contains(word)) && std.text.is_ascii_upper(plain.byte(0)) && std.bytes.of_str(word).view_of().all({ c => std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == '_' })
+}
+
+/// Notes that `left` and `right` make one name, and answers that.
+priv fn paste(m: Macros, left: str, right: str, mut w: Work) -> str {
+    let whole = "$left$right"
+    if left.contains("*") || right.contains("*") {
+        w.made.shapes.push(whole.clone())
+        return whole
+    }
+    if !is_name(whole) { return whole }
+    // `BRAND ## Banner`, with a value that only somebody else knows.
+    if is_open(m, left) && right.len() > 2 { w.made.shapes.push("*$right") }
+    if is_open(m, right) && left.len() > 2 { w.made.shapes.push("$left*") }
+    w.made.words.push(whole.clone())
+    whole
+}
+
+/// The arguments behind the bracket at `at`, and where the call ends. `.None` when it does not.
+priv fn arguments(all: [str], at: u64) -> Option<(Vec<Vec<str>>, u64)> {
+    let out: Vec<Vec<str>> = [[]]
+    let deep: u64 = 0
+    for i in at..all.len() {
+        let t = all[i]
+        if t is "(" | "[" | "{" {
+            deep += 1
+            if deep == 1 { continue }
+        }
+        if t is ")" | "]" | "}" {
+            deep -= 1
+            if deep == 0 { return .Some((out, i + 1)) }
+        }
+        if t == "," && deep == 1 { out.push([]) } else { out[out.len() - 1].push(t.clone()) }
+    }
+    .None
+}
+
+/// What the macro `d` comes to with `given`: names beside a `##` are put in as they are, and all others carried out first.
+priv fn put_in(m: Macros, d: Macro, given: [Vec<str>], hidden: [str], depth: u64, mut w: Work) -> Vec<str> {
+    let params = d.params ?? []
+    let out: Vec<str> = []
+    let joins: bool = false
+    for i in 0..d.body.len() {
+        // What it is given can stand in it many times.
+        if out.len() > w.limit {
+            w.lost = true
+            return out
+        }
+        let t = d.body[i]
+        if t == "##" && i > 0 && i + 1 < d.body.len() {
+            joins = true
+            continue
+        }
+        let k: Option<u64> = .None
+        for j in 0..params.len() { if params[j] == t { k = .Some(j) } }
+        let next: bool = i + 1 < d.body.len() && d.body[i + 1] == "##"
+        let piece: Vec<str> = []
+        if k is .Some(n) {
+            let mine: Vec<str> = if n < given.len() { given[n].clone() } else { [] }
+            if d.variadic && n + 1 == params.len() { for x in given[std.num.min(n + 1, given.len())..] { mine.push(","); mine.append_cloned(x) } }
+            piece = if next || joins || (i > 0 && d.body[i - 1] == "#") { mine } else { carry_out(m, mine, hidden, depth + 1, mut w) }
+        } else {
+            piece.push(t.clone())
+        }
+        if joins && out.len() > 0 && piece.len() > 0 && out[out.len() - 1] != "," {
+            let last = (try out.pop()).ok() ?? ""
+            out.push(paste(m, last, piece[0], mut w))
+            for x in piece.view_of()[1..] { out.push(x.clone()) }
+        } else {
+            out.append_move(piece)
+        }
+        joins = false
+    }
+    out
+}
+
+/// Whether there is a macro `name` that is called with brackets.
+priv fn takes_something(m: Macros, name: str) -> bool {
+    let .Some(k) = m.all.index_of_str_opt(name) else { return false }
+    m.all.values_view()[k].view_of().any({ x => x.params.is_some() })
+}
+
+/// Whether there is a macro `name` that is one word, without brackets.
+priv fn takes_nothing(m: Macros, name: str) -> bool {
+    let .Some(k) = m.all.index_of_str_opt(name) else { return false }
+    m.all.values_view()[k].view_of().any({ x => x.params.is_none() })
+}
+
+/// Carries out all macros in `all`, but for `hidden`, which are being carried out already. One that is defined in several ways has all of them, also
+/// where a file has one of its own: that can stand in a comment, below the call, or in a branch that nobody builds.
+priv fn carry_out(m: Macros, all: [str], hidden: [str], depth: u64, mut w: Work) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < all.len() {
+        w.spent += 1
+        if w.spent > w.limit || depth > MAX_DEPTH {
+            w.lost = true
+            return out
+        }
+        let t = all[i]
+        i += 1
+        let known = m.all.index_of_str_opt(t)
+        if known.is_none() || hidden.any({ h => h == t }) {
+            out.push(t.clone())
+            continue
+        }
+        let found = m.all.values_view()[known ?? 0].view_of()
+        // One more turn for what only the build knows.
+        let turns = found.len() + if m.open.contains(t) { 1u64 } else { 0 }
+        let is_beyond: bool = m.many.contains(t)
+        if turns > 1 && !w.met.view_of().any({ x => x.0 == t }) { w.met.push((t.clone(), turns)) }
+        if turns > 1 && w.is_any || is_beyond && !found[0].params.is_some() {
+            out.push("*")
+            continue
+        }
+        if is_beyond { w.lost = true }
+        let turn = std.num.min(w.choices.get_cloned(t) ?? 0, turns - 1)
+        if turn == found.len() {
+            out.push(t.clone())
+            continue
+        }
+        let d = found[turn].clone()
+        let given: Vec<Vec<str>> = []
+        if d.params.is_some() {
+            if i >= all.len() || all[i] != "(" {
+                out.push(t.clone())
+                continue
+            }
+            let Some((args, end)) = arguments(all, i) else {
+                out.push(t.clone())
+                continue
+            }
+            given = args
+            i = end
+        }
+        let inner = put_in(m, d, given, hidden, depth, mut w)
+        let deeper = hidden.to_vec()
+        deeper.push(t.clone())
+        // What stands behind it can be what the last word of it is called with.
+        let rest = carry_out(m, inner, deeper, depth + 1, mut w)
+        // `ROW(Home)(Shop)(Cart)` goes on as long as there are brackets.
+        while rest.len() > 0 && i < all.len() && all[i] == "(" && takes_something(m, rest[rest.len() - 1]) && !w.lost {
+            let Some((_, end)) = arguments(all, i) else { break }
+            let last = (try rest.pop()).ok() ?? ""
+            out.append_move(rest)
+            let call: Vec<str> = [last]
+            for x in all[i..end] { call.push(x.clone()) }
+            rest = carry_out(m, call, hidden, depth + 1, mut w)
+            i = end
+        }
+        out.append_move(rest)
+    }
+    out
+}
+
+/// Carries out the calls in the file `src` that make names, or lead to one that does.
+pub fn Macros.made_in(m: Macros, src: [u8]) -> Made {
+    let out = Made {}
+    if m.makers.len() == 0 { return out }
+    let l = parsers.lexer.lexer(src, 0, .C)
+    let left = MAX_FILE + src.len() * MAX_PER_BYTE
+    let seen: Set<str> = Set.new()
+    loop {
+        let t = l.next()
+        if t.kind == .End { break }
+        // What a macro is made of is carried out where that one is called.
+        if t.mark == '#' && t.fresh {
+            l = parsers.lexer.lexer(src, directive_end(src, t.from), .C)
+            continue
+        }
+        if t.kind != .Word { continue }
+        let name = std.text.from_utf8_lossy(src[t.from..t.to])
+        let is_maker: bool = m.makers.contains(name)
+        if !is_maker && !m.all.contains(name) { continue }
+        let end = t.to
+        let ahead = l
+        if ahead.next().mark == '(' {
+            let deep: u64 = 1
+            while deep > 0 {
+                let x = ahead.next()
+                if x.kind == .End { break }
+                if x.mark is '(' | '[' | '{' { deep += 1 } else if x.mark is ')' | ']' | '}' { deep -= 1 }
+                end = x.to
+            }
+        }
+        if end - t.from > 65_536 { continue }
+        let call = tokens(src, t.from, end)
+        // `STATES(TITLE)` calls the macro that it is given.
+        if !is_maker && !call.view_of().any({ x => m.makers.contains(x) }) { continue }
+        if seen.insert(std.text.join(call, " ")) { m.run(call, mut out, mut left) }
+    }
+    tidy(mut out)
+    out
+}
+
+/// The same for the words of a text that the preprocessor reads too, such as a property list.
+pub fn Macros.made_in_text(m: Macros, text: [u8]) -> Made {
+    let out = Made {}
+    if m.makers.len() == 0 { return out }
+    let left = MAX_FILE + text.len() * MAX_PER_BYTE
+    let seen: Set<str> = Set.new()
+    let i: u64 = 0
+    while i < text.len() {
+        let end = parsers.lexer.word_end(text, i)
+        if end == i {
+            i += 1
+            continue
+        }
+        let word = std.text.from_utf8_lossy(text[i..end])
+        i = end
+        if m.makers.contains(word) && takes_nothing(m, word) && seen.insert(word.clone()) { m.run([word], mut out, mut left) }
+    }
+    tidy(mut out)
+    out
+}
+
+/// Carries out `call` with each combination of definitions of the macros in it, while there is something `left` for its file.
+priv fn Macros.run(m: Macros, call: [str], mut into: Made, mut left: u64) {
+    // The bodies that it begins with.
+    let bodies: Vec<Macro> = []
+    for t in call { bodies.append_move(m.all.get_cloned(t) ?? []) }
+    let limit = MAX_TOKENS + MAX_PER_TOKEN * call.len()
+    for b in bodies { limit += MAX_PER_TOKEN * b.body.len() }
+    let choices: Map<str, u64> = Map.new()
+    for round in 0..MAX_ROUNDS + 1 {
+        // There are more combinations than that. So each stands for anything.
+        let w = Work { choices: choices.clone(), is_any: round == MAX_ROUNDS, lost: left == 0, limit }
+        if !w.lost { let _ = carry_out(m, call, [], 0, mut w) }
+        left = std.u64.saturating_sub(left, w.spent)
+        // Whoever cannot follow it to its end only knows what it was given.
+        if w.lost {
+            for x in call[1..] { if is_name(x) && x.len() > 3 { into.shapes.push("*$x*") } }
+            for b in bodies { for x in b.body { if is_name(x) && x.len() > 3 { into.shapes.push("*$x*") } } }
+        }
+        into.words.append_move(w.made.words)
+        into.shapes.append_move(w.made.shapes)
+        if w.is_any { return }
+        // The next one: the last choice that has another way goes on, and all behind that begin again.
+        let next: Option<u64> = .None
+        for k in 0..w.met.len() { if (w.choices.get_cloned(w.met[k].0) ?? 0) + 1 < w.met[k].1 { next = .Some(k) } }
+        let .Some(at) = next else { return }
+        choices = Map.new()
+        for k in 0..at { choices.insert(w.met[k].0.clone(), w.choices.get_cloned(w.met[k].0) ?? 0) }
+        choices.insert(w.met[at].0.clone(), (w.choices.get_cloned(w.met[at].0) ?? 0) + 1)
+    }
+}
+
+priv fn tidy(mut m: Made) {
+    m.words.sort()
+    m.words.dedup()
+    m.shapes.sort()
+    m.shapes.dedup()
+}

@@ -1,0 +1,367 @@
+/// The `.ipa` container: its central directory and the decoded bytes of single
+/// entries, through positioned reads. The archive is never held in memory: a 500 MB `.ipa` costs
+/// its directory, and an entry costs one piece at a time.
+namespace parsers.zip
+
+priv const END_SIG: u32 = 0x0605_4b50
+priv const END64_SIG: u32 = 0x0606_4b50
+priv const LOCATOR64_SIG: u32 = 0x0706_4b50
+priv const ENTRY_SIG: u32 = 0x0201_4b50
+priv const LOCAL_SIG: u32 = 0x0403_4b50
+
+priv const END_LEN: u64 = 22
+priv const END64_LEN: u64 = 56
+priv const LOCATOR64_LEN: u64 = 20
+priv const ENTRY_LEN: u64 = 46
+priv const LOCAL_LEN: u64 = 30
+priv const MAX_COMMENT: u64 = 65_535
+
+/// A 32-bit field whose real value is in a ZIP64 record.
+priv const SATURATED: u64 = 0xffff_ffff
+
+/// The entry count that says the same.
+priv const SATURATED_COUNT: u64 = 0xffff
+
+priv const STORED: u16 = 0
+priv const DEFLATED: u16 = 8
+
+/// The most decoded bytes handed over at once.
+priv const PIECE: u64 = 1_048_576
+
+/// A gzip member header. An entry's raw DEFLATE data between this and its own CRC-32 and size is
+/// a complete gzip member, which `std`'s streaming decoder reads in a fixed window and verifies.
+priv const GZIP_HEADER: [u8; 10] = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff]
+
+/// What is wrong with one entry.
+@derive(Eq, Show, Copy)
+pub enum Fault { Offset, Overlap, Encrypted, Method { id: u16 }, Data }
+
+/// Why an archive cannot be read.
+@derive(Eq, Show)
+pub enum Error {
+    /// No end-of-central-directory record.
+    NoDirectory,
+    /// A directory record is malformed, or points outside the archive.
+    BadDirectory { at: u64 },
+    TooManyEntries { limit: u64 },
+    DirectoryTooLarge { bytes: u64, limit: u64 },
+    DuplicateName { path: str },
+    BadEntry { path: str, fault: Fault },
+}
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NoDirectory => "not a ZIP archive, or cut short: it has no central directory",
+        .BadDirectory { at } => "the central directory is malformed at byte $at",
+        .TooManyEntries { limit } => "the archive lists more than $limit entries",
+        .DirectoryTooLarge { bytes, limit } => "the central directory is $bytes bytes, more than the limit of $limit",
+        .DuplicateName { path } => "two entries are named $path",
+        .BadEntry { path, fault } => match fault {
+            .Offset => "$path: its data lies outside the archive",
+            .Overlap => "$path: its data overlaps another entry",
+            .Encrypted => "$path: it is password-protected",
+            .Method { id } => "$path: compression method $id is not supported",
+            .Data => "$path: its data does not match its size or checksum",
+        },
+    }
+}
+
+/// Bounds on what an archive may make the reader allocate.
+@derive(Copy)
+pub struct Limits {
+    pub max_entries: u64 = 500_000,
+    pub max_directory_bytes: u64 = 268_435_456,
+}
+
+/// One item the central directory lists.
+@derive(Eq, Show)
+pub struct Entry {
+    pub path: str,
+    pub kind: ir.ItemKind,
+    pub compressed_bytes: u64,
+    pub install_bytes: u64,
+    pub crc32: u32,
+    priv method: u16,
+    priv encrypted: bool,
+    priv header_at: u64,
+}
+
+/// A byte range of a decoded entry.
+@derive(Eq, Show, Copy)
+pub struct Window {
+    pub at: u64,
+    pub len: u64,
+}
+
+/// Where an entry's header and data lie in the archive, for finding overlaps.
+@derive(Eq, Ord, Copy)
+priv struct Extent {
+    start: u64,
+    end: u64,
+    index: u64,
+}
+
+@derive(Copy)
+priv struct Located {
+    at: u64,
+    bytes: u64,
+    count: u64,
+}
+
+priv fn u16_at(b: [u8], at: u64) -> u64 { std.bytes.load_u16_le(b, at).to_u64() }
+priv fn u32_at(b: [u8], at: u64) -> u64 { std.bytes.load_u32_le(b, at).to_u64() }
+
+/// Exactly `len` bytes at `at`, or `.None` when the archive ends first.
+priv fn read_exact(at: u64, len: u64) -> Option<Vec<u8>> needs { ir.ArtifactSource } fails { ir.SourceError } {
+    let b = std.bytes.Bytes.new()
+    let got = ir.ArtifactSource.read_at("", at, len, mut b)?
+    if got == len { .Some(b.into_vec()) } else { .None }
+}
+
+/// The offset in `tail` of the end record: the last one whose comment ends exactly where the
+/// archive does, or else the last one whose comment fits, for an archive with bytes after it.
+priv fn find_end(tail: [u8]) -> Option<u64> {
+    let spare: Option<u64> = .None
+    let at = std.u64.saturating_sub(tail.len() + 1, END_LEN)
+    while at > 0 {
+        at -= 1
+        if std.bytes.load_u32_le(tail, at) == END_SIG {
+            let comment = u16_at(tail, at + 20)
+            let room = tail.len() - at - END_LEN
+            if comment == room { return .Some(at) }
+            if comment < room && spare.is_none() { spare = .Some(at) }
+        }
+    }
+    spare
+}
+
+/// Finds the central directory of an archive of `total` bytes.
+priv fn locate(total: u64) -> Located needs { ir.ArtifactSource } fails { Error, ir.SourceError } {
+    let want = std.num.min(total, END_LEN + MAX_COMMENT)
+    let base = total - want
+    let .Some(tail) = read_exact(base, want)? else { fail .NoDirectory }
+    let .Some(at) = find_end(tail) else { fail .NoDirectory }
+    let end_at = base + at
+    let found = Located { at: u32_at(tail, at + 16), bytes: u32_at(tail, at + 12), count: u16_at(tail, at + 10) }
+    // The directory must end before the record that describes it.
+    let before = end_at
+    let saturated = found.count == SATURATED_COUNT || found.bytes == SATURATED || found.at == SATURATED
+    if saturated && end_at >= LOCATOR64_LEN + END64_LEN {
+        let .Some(locator) = read_exact(end_at - LOCATOR64_LEN, LOCATOR64_LEN)? else { fail .NoDirectory }
+        if std.bytes.load_u32_le(locator, 0) == LOCATOR64_SIG {
+            let record_at = std.bytes.load_u64_le(locator, 8)
+            if record_at > end_at - LOCATOR64_LEN - END64_LEN { fail .BadDirectory { at: record_at } }
+            let .Some(record) = read_exact(record_at, END64_LEN)? else { fail .BadDirectory { at: record_at } }
+            if std.bytes.load_u32_le(record, 0) != END64_SIG { fail .BadDirectory { at: record_at } }
+            if found.count == SATURATED_COUNT { found.count = std.bytes.load_u64_le(record, 32) }
+            if found.bytes == SATURATED { found.bytes = std.bytes.load_u64_le(record, 40) }
+            if found.at == SATURATED { found.at = std.bytes.load_u64_le(record, 48) }
+            before = record_at
+        }
+    }
+    if found.bytes > before || found.at > before - found.bytes { fail .BadDirectory { at: found.at } }
+    if found.count > found.bytes / ENTRY_LEN { fail .BadDirectory { at: found.at } }
+    found
+}
+
+/// The ZIP64 field of an entry's extra data.
+priv fn zip64_field(extra: [u8]) -> Option<[u8]> {
+    let at: u64 = 0
+    while extra.len() - at >= 4 {
+        let len = u16_at(extra, at + 2)
+        if len > extra.len() - at - 4 { return .None }
+        if u16_at(extra, at) == 1 { return .Some(extra[at + 4..at + 4 + len]) }
+        at += 4 + len
+    }
+    .None
+}
+
+priv fn bad(path: str, fault: Fault) -> Error { Error.BadEntry { path: path.clone(), fault } }
+
+/// One directory record: its fixed part, name and extra data. `data_end` is where the directory
+/// starts, which every entry's data must lie before.
+priv fn parse_entry(fixed: [u8], name: [u8], extra: [u8], data_end: u64) -> Entry fails { Error } {
+    let path = std.text.from_utf8_lossy(name)
+    let method = std.bytes.load_u16_le(fixed, 10)
+    let compressed_bytes = u32_at(fixed, 20)
+    let install_bytes = u32_at(fixed, 24)
+    let header_at = u32_at(fixed, 42)
+    if zip64_field(extra) is .Some(words) {
+        // Only the saturated fields are present, in this order.
+        let r = std.bytes.Reader.new(words)
+        if install_bytes == SATURATED { install_bytes = r.u64_le() ?? (fail bad(path, .Offset)) }
+        if compressed_bytes == SATURATED { compressed_bytes = r.u64_le() ?? (fail bad(path, .Offset)) }
+        if header_at == SATURATED { header_at = r.u64_le() ?? (fail bad(path, .Offset)) }
+    }
+    let room = std.u64.saturating_sub(data_end, LOCAL_LEN + name.len())
+    if header_at > room || compressed_bytes > room - header_at { fail bad(path, .Offset) }
+    if method == STORED && compressed_bytes != install_bytes { fail bad(path, .Data) }
+    // The upper byte of "version made by" is the system whose attributes follow: 3 is Unix.
+    let mode = u32_at(fixed, 38) >> 16
+    let kind: ir.ItemKind = if path.ends_with("/") {
+        .Folder
+    } else if fixed[5] == 3 && (mode & 0o170000) == 0o120000 {
+        .Link
+    } else {
+        .File
+    }
+    Entry {
+        path,
+        kind,
+        compressed_bytes,
+        install_bytes,
+        crc32: std.bytes.load_u32_le(fixed, 16),
+        method,
+        encrypted: (fixed[8] & 1) != 0,
+        header_at,
+    }
+}
+
+/// The entries of the directory `dir`, which starts at `data_end` in the archive. The records
+/// decide how many there are: a writer without ZIP64 support keeps only the low 16 bits of
+/// `count`, and those must agree.
+priv fn parse_directory(dir: [u8], count: u64, data_end: u64, limits: Limits) -> Vec<Entry> fails { Error } {
+    let out: Vec<Entry> = Vec.with_capacity(count)
+    let extents: Vec<Extent> = Vec.with_capacity(count)
+    let at: u64 = 0
+    while dir.len() - at >= ENTRY_LEN && std.bytes.load_u32_le(dir, at) == ENTRY_SIG {
+        if out.len() == limits.max_entries { fail .TooManyEntries { limit: limits.max_entries } }
+        let rest = dir[at..]
+        let name_end = ENTRY_LEN + u16_at(rest, 28)
+        let extra_end = name_end + u16_at(rest, 30)
+        let next = extra_end + u16_at(rest, 32)
+        if name_end == ENTRY_LEN || rest.len() < next { fail .BadDirectory { at: data_end + at } }
+        let e = parse_entry(rest[0..ENTRY_LEN], rest[ENTRY_LEN..name_end], rest[name_end..extra_end], data_end)?
+        let end = e.header_at + LOCAL_LEN + (name_end - ENTRY_LEN) + e.compressed_bytes
+        extents.push(Extent { start: e.header_at, end, index: out.len() })
+        out.push(e)
+        at += next
+    }
+    if (out.len() ^ count) & 0xffff != 0 { fail .BadDirectory { at: data_end + at } }
+    // Entries that share bytes make an archive unpack to far more than it holds.
+    extents.sort_unstable()
+    for i in 1..extents.len() {
+        if extents[i].start < extents[i - 1].end { fail bad(out[extents[i].index].path, .Overlap) }
+    }
+    out
+}
+
+/// Reads the central directory: every entry's path, sizes and checksum, and no entry data.
+pub fn read_directory(limits: Limits) -> Vec<Entry> needs { ir.ArtifactSource } fails { Error, ir.SourceError } {
+    let found = locate(ir.ArtifactSource.size("")?)?
+    if found.bytes > limits.max_directory_bytes {
+        fail .DirectoryTooLarge { bytes: found.bytes, limit: limits.max_directory_bytes }
+    }
+    let .Some(dir) = read_exact(found.at, found.bytes)? else { fail .BadDirectory { at: found.at } }
+    parse_directory(dir, found.count, found.at, limits)?
+}
+
+/// Where the entry's data starts. The local header's name and extra lengths decide, and they may
+/// differ from the directory's.
+priv fn data_at(e: Entry) -> u64 needs { ir.ArtifactSource } fails { Error, ir.SourceError } {
+    if e.encrypted { fail bad(e.path, .Encrypted) }
+    let .Some(h) = read_exact(e.header_at, LOCAL_LEN)? else { fail bad(e.path, .Offset) }
+    if std.bytes.load_u32_le(h, 0) != LOCAL_SIG { fail bad(e.path, .Offset) }
+    e.header_at + LOCAL_LEN + u16_at(h, 26) + u16_at(h, 28)
+}
+
+priv fn stream_stored(e: Entry, at: u64, step: u64, sink: [u8] -> bool) needs { ir.ArtifactSource } fails { Error, ir.SourceError } {
+    let buf = std.bytes.Bytes.new()
+    let crc: u32 = 0
+    let done: u64 = 0
+    while done < e.install_bytes {
+        let want = std.num.min(step, e.install_bytes - done)
+        buf.clear()
+        if ir.ArtifactSource.read_at("", at + done, want, mut buf)? != want { fail bad(e.path, .Offset) }
+        crc = std.hash.crc32_from(crc, buf)
+        done += want
+        if !sink(buf.view_of()) { return }
+    }
+    if crc != e.crc32 { fail bad(e.path, .Data) }
+}
+
+priv fn stream_deflated(e: Entry, at: u64, step: u64, sink: [u8] -> bool) needs { ir.ArtifactSource } fails { Error, ir.SourceError } {
+    let decoder = std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: e.install_bytes })
+    let input = std.bytes.Bytes.new()
+    input.push_bytes(GZIP_HEADER)
+    let out: Vec<u8> = []
+    let fed: u64 = 0
+    let made: u64 = 0
+    while fed < e.compressed_bytes {
+        let want = std.num.min(step, e.compressed_bytes - fed)
+        if ir.ArtifactSource.read_at("", at + fed, want, mut input)? != want { fail bad(e.path, .Offset) }
+        fed += want
+        if fed == e.compressed_bytes {
+            input.push_u32_le(e.crc32)
+            input.push_u32_le(e.install_bytes.to_u32())
+        }
+        let _ = decoder.push_bounded(input, step, mut out) ?? (fail bad(e.path, .Data))
+        input.clear()
+        while out.len() > 0 {
+            made += out.len()
+            if !sink(out) { return }
+            out.clear()
+            if decoder.staged_input() > 0 {
+                let _ = decoder.push_bounded(b"", step, mut out) ?? (fail bad(e.path, .Data))
+            }
+        }
+    }
+    while !decoder.is_finished() {
+        let _ = decoder.finish_bounded(step, mut out) ?? (fail bad(e.path, .Data))
+        if out.len() > 0 {
+            made += out.len()
+            if !sink(out) { return }
+            out.clear()
+        }
+    }
+    if made != e.install_bytes { fail bad(e.path, .Data) }
+}
+
+priv fn stream_by(e: Entry, step: u64, sink: [u8] -> bool) needs { ir.ArtifactSource } fails { Error, ir.SourceError } {
+    let at = data_at(e)?
+    match e.method {
+        STORED => stream_stored(e, at, step, sink)?,
+        DEFLATED => stream_deflated(e, at, step, sink)?,
+        id => fail bad(e.path, .Method { id }),
+    }
+}
+
+/// Hands the decoded bytes of `e` to `sink` in order, at most 1 MB at a time, until the entry
+/// ends or `sink` answers `false`. An entry read to its end is checked against its size and
+/// CRC-32.
+pub fn Entry.stream(e: Entry, sink: [u8] -> bool) needs { ir.ArtifactSource } fails { Error, ir.SourceError } {
+    stream_by(e, PIECE, sink)?
+}
+
+/// The decoded bytes of `e` in each of `wants`, which are sorted and do not overlap. A window
+/// past the end comes back short. Stored entries are read in place; deflated ones are decoded in
+/// one pass that stops after the last window.
+pub fn Entry.windows(e: Entry, wants: [Window]) -> Vec<Vec<u8>> needs { ir.ArtifactSource } fails { Error, ir.SourceError } {
+    let outs: Vec<Vec<u8>> = [[] for _ in wants]
+    if e.method == STORED {
+        let at = data_at(e)?
+        for i in 0..wants.len() {
+            let from = std.num.min(wants[i].at, e.install_bytes)
+            let len = std.num.min(wants[i].len, e.install_bytes - from)
+            let .Some(got) = read_exact(at + from, len)? else { fail bad(e.path, .Offset) }
+            outs[i] = got
+        }
+        return outs
+    }
+    let stop: u64 = 0
+    for w in wants { stop = std.num.max(stop, std.u64.saturating_add(w.at, w.len)) }
+    if stop == 0 { return outs }
+    let pos: u64 = 0
+    stream_by(e, std.num.min(stop, PIECE)) { piece =>
+        let end = pos + piece.len()
+        for i in 0..wants.len() {
+            let from = std.num.max(pos, wants[i].at)
+            let to = std.num.min(end, std.u64.saturating_add(wants[i].at, wants[i].len))
+            if from < to { outs[i].push_bytes(piece[from - pos..to - pos]) }
+        }
+        pos = end
+        pos < stop
+    }?
+    outs
+}

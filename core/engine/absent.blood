@@ -1,0 +1,1333 @@
+/// What a project is made of and does not have here: sources that a script writes, that git ignores, or that a link leads
+/// to, and libraries that somebody fetches. Whatever is not here can use code that nothing else does.
+namespace engine
+
+/// What is missing, by its path, each once.
+priv struct Absent {
+    targets: Map<str, Vec<u64>> = Map.new(),
+    why: Map<str, str> = Map.new(),
+}
+
+/// Notes that `target` is made of what would be at `path`. `why` says how anybody knows, when the project does not list it.
+priv fn Absent.add(mut a: Absent, path: str, target: u64, why: str) {
+    if (a.targets.get_cloned(path) ?? []).contains(target) { return }
+    a.targets.push_entry(path.clone(), target)
+    if !a.why.contains(path) { a.why.insert(path.clone(), why.clone()) }
+}
+
+priv fn Absent.all(a: Absent) -> Vec<dead.Missing> { [dead.Missing { path: a.targets.keys_view()[i].clone(), targets: a.targets.values_view()[i].clone(), why: a.why.get_cloned(a.targets.keys_view()[i]) ?? "" } for i in 0..a.targets.len()] }
+
+/// What of `all` somebody here needs. Of a project in another repository, only what the app is built on was read, and nobody asked for the demo beside that.
+priv fn needed_here(p: Project, all: [dead.Missing]) -> Vec<dead.Missing> {
+    let is_apart = [parsers.tree.is_outside(t.defined_in) && t.defined_in.ends_with(".pbxproj") for t in p.build.targets]
+    if !is_apart.contains(true) { return all.to_vec() }
+    let asked = parsers.build.reach(p.build, [t for t in 0..is_apart.len() if !is_apart[t]])
+    [m.clone() for m in all if m.targets.is_empty() || m.targets.view_of().any({ t => t >= asked.len() || asked[t] })]
+}
+
+/// Whether there is something at `path`, a file or a folder.
+priv fn is_there(path: str) -> bool needs { ir.ProjectSource } { (try ir.ProjectSource.size(path)).is_ok() || (try ir.ProjectSource.list(path)).is_ok() }
+
+/// Whether the file at `path` is code that can mention other code.
+priv fn is_code(path: str) -> bool { has_ending(path, [".swift", ".m", ".mm", ".h", ".c", ".cc", ".cpp"]) }
+
+/// Settings whose value is the path of a file that says something about the code.
+priv const FILE_SETTINGS: [str; 10] = [
+    "INFOPLIST_FILE", "CODE_SIGN_ENTITLEMENTS", "SWIFT_OBJC_BRIDGING_HEADER", "GCC_PREFIX_HEADER", "INFOPLIST_PREFIX_HEADER", "MODULEMAP_FILE", "MODULEMAP_PRIVATE_FILE", "EXPORTED_SYMBOLS_FILE", "UNEXPORTED_SYMBOLS_FILE", "ORDER_FILE",
+]
+
+/// Those of them without which nobody knows what a target needs: its classes by their names, and what Swift sees.
+priv const TELLING: [str; 4] = ["INFOPLIST_FILE", "SWIFT_OBJC_BRIDGING_HEADER", "GCC_PREFIX_HEADER", "MODULEMAP_FILE"]
+
+/// What stands for the folder of a project, or of its repository, in front of a path: `$(SRCROOT)/App`.
+priv const HOMES: [str; 4] = ["SRCROOT", "PROJECT_DIR", "SOURCE_ROOT", "GITHUB_WORKSPACE"]
+
+/// `path` without that.
+priv fn without_home(path: str) -> str {
+    for h in HOMES { for front in ["$$($h)/", "$${$h}/", "$$$h/"] { if (try std.text.strip_prefix(path, front)).ok() is .Some(rest) { return rest } } }
+    path.clone()
+}
+
+/// What the folder of a project is for the settings in it.
+priv fn at_home() -> parsers.build.Level { parsers.build.Level { place: "", settings: [parsers.build.Setting { key: k.clone(), conditional: false, value: "." } for k in ["SRCROOT", "PROJECT_DIR", "SOURCE_ROOT"]], incomplete: false } }
+
+/// The files that the settings of the targets of `p` name, each with the setting and the target.
+priv fn named_in_settings(p: Project) -> Vec<(str, str, u64)> {
+    let out: Vec<(str, str, u64)> = []
+    for i in 0..p.build.targets.len() {
+        let t = p.build.targets[i]
+        if !t.defined_in.ends_with("/project.pbxproj") { continue }
+        let home = std.path.parent(std.path.parent(t.defined_in) ?? "") ?? ""
+        let levels = t.levels.clone()
+        levels.push(at_home())
+        let values = parsers.build.Target { levels, ..t.clone() }.spelled_out(FILE_SETTINGS[..])
+        for k in 0..values.len() {
+            if values[k].is_empty() || values[k].contains("$$") { continue }
+            if p.tree.locate(home, values[k]) is .Some(path) { out.push((path, FILE_SETTINGS[k].clone(), i)) }
+        }
+    }
+    out
+}
+
+/// Where Sourcery puts what it writes: `App/Generated` of `output: App/Generated`, of `output:` with a `path:` below it, or of `--output App/Generated`.
+priv fn sourcery_outputs(name: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if name.contains("sourcery") && (name.ends_with(".yml") || name.ends_with(".yaml")) {
+        let is_below: bool = false
+        for line in text.lines() {
+            let said = line[0..(try line.find(" #")).ok() ?? line.len()].trim()
+            let value = if said.starts_with("output:") || is_below && (said.starts_with("path:") || said.starts_with("- path:")) { said[(said.find(":") ?? 0) + 1..].trim() } else if is_below && line.starts_with(" ") && !said.contains(":") { (std.text.strip_prefix(said, "- ") ?? said).trim() } else { "" }
+            is_below = said.starts_with("output:") && value.is_empty() || is_below && line.starts_with(" ")
+            if !value.is_empty() { out.push(std.text.trim_matches(value, "'\"").clone()) }
+        }
+        return out
+    }
+    for line in text.lines() {
+        if !line.contains("sourcery") || line.trim().starts_with("#") { continue }
+        let words = std.text.split_whitespace(line)
+        for i in 0..words.len() {
+            if words[i] == "--output" && i + 1 < words.len() { out.push(std.text.trim_matches(words[i + 1], "'\"").clone()) }
+            if (try std.text.strip_prefix(words[i], "--output=")).ok() is .Some(value) { out.push(std.text.trim_matches(value, "'\"").clone()) }
+        }
+    }
+    out
+}
+
+/// The words of `text` that are paths of source files, without the folder of the project in front.
+priv fn sources_named_in(text: str) -> Vec<str> {
+    let (out, seen): (Vec<str>, Set<str>) = ([], Set.new())
+    let from: u64 = 0
+    for i in 0..text.len() + 1 {
+        if i < text.len() && !(text.byte(i) is ' ' | '\t' | '\n' | '\r' | '"' | '\'' | ',' | ';' | '=' | '<' | '>' | '|' | '`' | '&' | '(' | ')') { continue }
+        let word = text[from..i].clone()
+        from = i + 1
+        // A variable in brackets is part of the word.
+        if i < text.len() && text.byte(i) is '(' | ')' { continue }
+        for front in ["SRCROOT/", "PROJECT_DIR/", "./"] { word = std.text.strip_prefix(word, front) ?? word }
+        word = without_home(word)
+        if word.starts_with("/") { word = word[1..].clone() }
+        if is_code(word) && !word.contains("$$") && !word.contains("*") && !word.contains("\\") && !word.contains("{") && seen.insert(word.clone()) { out.push(word) }
+    }
+    out
+}
+
+/// Whether the file at `path` is one that a person or a server runs, or that says what is run.
+priv fn is_run(path: str) -> bool {
+    let name = base_name(path)
+    !name.contains(".") || has_ending(name, [".sh", ".zsh", ".bash", ".command", ".py", ".rb", ".pl", ".yml", ".yaml", ".mk", ".rake", ".tool"])
+}
+
+/// The longest file of that kind worth reading.
+priv const MAX_RUN_BYTES: u64 = 1_048_576
+
+/// Whether the file at `path` is a job of a server, or a script for a shell. Whatever it is called, it can do more than that: `lint.yml` and
+/// `unit-tests.sh` write a source first, so that the app can be built.
+priv fn is_job(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    is_of_server(low) || has_ending(low, [".sh", ".zsh", ".bash", ".command"]) || base_name(low) is "makefile" | "justfile"
+}
+
+/// Whether the file at `path` only looks at code, as the settings of a linter do, or is there to test a script: that has paths which nobody ever had.
+priv fn only_looks(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    // `scripts/latest` has the last ones of something, and `api/spec` says what a server does. Only Ruby has its tests in such a folder.
+    let folders = (std.path.parent(low) ?? "").split("/")
+    if folders.view_of().any({ x => x == "test" || x.ends_with("tests") || x == "spec" && low.ends_with(".rb") }) || base_name(low).starts_with("dangerfile") { return true }
+    let words = base_name(low).replace("-", "_").replace(".", "_").split("_")
+    !is_job(path) && (LOOKING[..].any({ w => base_name(low).contains(w) }) || words.view_of().any({ w => w is "test" | "tests" | "spec" | "unittest" | "unittests" }))
+}
+
+/// The files of `p` that somebody runs, each with what it says.
+priv fn read_runs(p: Project, rest: [str]) -> Vec<(str, str)> needs { ir.ProjectSource } {
+    let out: Vec<(str, str)> = []
+    let files = p.tree.files.view_of()[0..p.tree.own()].to_vec()
+    for r in rest { files.push(r.clone()) }
+    for f in files {
+        let low = std.text.ascii_lower_str(f)
+        if !is_run(f) || only_looks(f) { continue }
+        if (try ir.ProjectSource.size(f)).ok() is .Some(size) && size > MAX_RUN_BYTES { continue }
+        let text = project_text(f) ?? continue
+        // `Makefile` and `Fastfile` are run, and `CODEOWNERS` and `LICENSE` are not.
+        if !base_name(f).contains(".") && !low.ends_with("file") && !text.starts_with("#!") { continue }
+        out.push((f.clone(), text))
+    }
+    out
+}
+
+/// What the names of files have in them that say what a tool looks at, or leaves out, and that make nothing.
+priv const LOOKING: [str; 11] = ["lint", "swiftformat", "periphery", "codecov", "coverage", "slather", "sonar", "jazzy", "dependabot", "renovate", "labeler"]
+
+/// Something that says which sources it writes, and that a build of the project or somebody can run.
+priv struct Writer {
+    /// What it says about that, and the folders in which its paths can begin.
+    said: str,
+    folders: Vec<str>,
+    why: str,
+    /// Where it is, when it is a script that only people run, and what it sets its variables to.
+    by_hand: str = "",
+    sets: Map<str, str> = Map.new(),
+    /// It is a path, and no command.
+    is_list: bool = false,
+}
+
+/// Sources in a folder of which a target takes everything, that a script or a build phase names and that are not there: it writes them. No
+/// project lists what is in such a folder, so nothing else says that one is missing.
+priv fn yet_to_be_written(p: Project, runs: [(str, str)], mut out: Absent) needs { ir.ProjectSource } {
+    if p.build.whole.is_empty() { return }
+    // Xcode begins in the folder of the project that has the phase.
+    let homes = tidy_names([t.home() for t in p.build.targets if !t.is_of_package()])
+    homes.push("")
+    let all: Vec<Writer> = []
+    for t in p.build.outputs { all.push(Writer { said: t.clone(), folders: homes.clone(), why: "A build phase writes it, and it is not there", is_list: true }) }
+    for list in p.build.output_lists {
+        let place = without_home(list)
+        // `swiftgen.yml.file-list.out` is made of `swiftgen.yml`, and goes on about what that does not write anymore.
+        let source = if place.ends_with(".file-list.out") { project_text(place[0..place.len() - ".file-list.out".len()]) } else { Option<str>.None }
+        let text = project_text(place) ?? continue
+        let said = [l.clone() for l in text.lines() if source is .None || (source ?? "").contains(base_name(l.trim()))]
+        all.push(Writer { said: std.text.join(said, "\n"), folders: homes.clone(), why: "A build phase writes it, and it is not there", is_list: true })
+    }
+    for t in p.build.scripts { all.push(Writer { said: lines_that_write(t, variables_in(t)), folders: homes.clone(), why: "A build phase names it, and it is not there", sets: variables_in(t) }) }
+    let in_builds = run_by_builds(p, runs)
+    for i in 0..runs.len() {
+        let (f, text) = runs[i].clone()
+        let folder = std.path.parent(f) ?? ""
+        let folders = homes.clone()
+        folders.append_move([folder.clone(), std.path.parent(folder) ?? ""])
+        let sets = variables_in(text)
+        all.push(Writer { said: lines_that_write(text, sets), folders, why: "$f writes it, and it is not there", by_hand: if in_builds[i] { "" } else { f }, sets })
+    }
+    let here: Set<str> = Set.new()
+    for f in p.tree.files { let _ = here.insert(base_name(f)) }
+    for f in p.tree.ignored { let _ = here.insert(base_name(f)) }
+    for f in p.lost.items_view() { let _ = here.insert(base_name(f)) }
+    for w in all {
+        let paths = sources_named_in(w.said)
+        for place in sources_somewhere(w.said) {
+            // Nobody knows whether that is a folder of the app, so the name is enough when nothing here is called like that. In a list of what a phase writes, one that is not in the project is that of a build, and Xcode knows what it takes from there.
+            // What somebody has to say who runs a script by hand is for something new.
+            if is_for_a_while(place) || w.is_list && without_home(place) == place || here.contains(base_name(place)) || !w.by_hand.is_empty() && is_asked_for(place, w.by_hand, w.sets) { continue }
+            for t in p.build.whole { out.add(base_name(place), t.target, w.why) }
+        }
+        for name in paths {
+            // Xcode writes the header for the Swift code of a target.
+            if !name.contains("/") || name.ends_with("-Swift.h") { continue }
+            let places = [std.path.normalize(parsers.tree.join(f, name)) for f in w.folders]
+            if places.view_of().any({ x => is_there(x) }) { continue }
+            for x in places { for t in p.build.whole { if is_below(x, t.path) { out.add(x, t.target, w.why) } } }
+        }
+    }
+    // Sourcery writes code about types that it finds by what is above or behind their names, so nothing in the project says which.
+    let said_there: Vec<(str, str)> = [(t.0.clone(), t.1.clone()) for t in runs]
+    for t in p.build.texts { said_there.push(("", t.clone())) }
+    for (f, text) in said_there {
+        let folder = std.path.parent(f) ?? ""
+        for said in sourcery_outputs(std.text.ascii_lower_str(base_name(f)), text) {
+            let place = std.path.normalize(parsers.tree.join(folder, without_home(filled_in(said, variables_in(text)))))
+            // Of `$SRCROOT/$TARGET_NAME/Generated`, only the last folder is known, and that is enough when no code is in one of that name.
+            let is_open: bool = place.contains("$")
+            if is_open { place = base_name(place) }
+            let is_done: bool = if place.contains("$") { true } else if is_code(place) { if is_open { here.contains(place) } else { is_there(place) } } else { has_code(p, { x => if is_open { "/$x".contains("/$place/") } else { is_below(x, place) } }) }
+            if !is_done { for w in p.build.whole { if is_open || is_below(place, w.path) || is_below(w.path, place) { out.add(place, w.target, "Sourcery writes code there, and none is there") } } }
+        }
+    }
+}
+
+/// What the scripts of `p` say about its sources: which ones they name, and so may write again, and which functions the tools that collect
+/// texts look for.
+priv struct Told {
+    written: Vec<(str, str)> = [],
+    routines: Vec<str> = [],
+}
+
+/// A script that names more sources than this lists them, and writes none.
+priv const MAX_WRITTEN: u64 = 40
+
+priv fn told_by_scripts(p: Project, runs: [(str, str)]) -> Told {
+    let out = Told {}
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    for i in 0..p.tree.own() { if is_code(p.tree.files[i]) { by_name.push_entry(base_name(p.tree.files[i]), i) } }
+    if by_name.is_empty() { return out }
+    // One word is the value of a setting: `App/Bridging.h`.
+    let texts: Vec<(str, str)> = [("A build setting or a build phase", t.clone()) for t in p.build.texts if t.trim().contains(" ") || t.trim().contains("\n")]
+    for t in p.build.outputs { texts.push(("A build phase", t.clone())) }
+    for (f, text) in runs { texts.push((f.clone(), text.clone())) }
+    for (by, text) in texts {
+        if text.contains("genstrings") || text.contains("xcstringstool") {
+            let words = [w.clone() for w in text.replace("\n", " ").replace("\\", " ").split(" ") if !w.is_empty()]
+            for i in 1..words.len() { if words[i - 1] is "-s" | "-r" | "--routine" | "--localized-string-macro-name" { out.routines.push(words[i].clone()) } }
+        }
+        let mine: Vec<(str, str)> = []
+        for name in sources_named_in(text) { for i in by_name.get_cloned(base_name(name)) ?? [] { if "/${p.tree.files[i]}".ends_with("/$name") { mine.push((p.tree.files[i].clone(), by.clone())) } } }
+        if mine.len() <= MAX_WRITTEN { out.written.append_move(mine) }
+    }
+    out.written.sort()
+    out.written.dedup()
+    out
+}
+
+/// The sources of `p` that something other than its own projects can put into a target: `others`, and those that one of the scripts `runs` or a build phase says by their names. `cp Templates/Keys-Template.swift "$OUTPUT"`
+/// makes a part of the app of one that no target has.
+priv fn taken_elsewhere(p: Project, runs: [(str, str)], others: [str]) -> Vec<str> needs { ir.ProjectSource } {
+    let out = others.to_vec()
+    let said: Set<str> = Set.new()
+    let texts = p.build.texts.clone()
+    // The setting that leaves sources out of a target puts none into one.
+    let (out_of_it, others_say): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for (key, value) in p.build.said { let _ = if key == "EXCLUDED_SOURCE_FILE_NAMES" { out_of_it.insert(value.clone()) } else { others_say.insert(value.clone()) } }
+    texts.retain { x => !out_of_it.contains(x) || others_say.contains(x) }
+    texts.append_cloned(p.build.inputs)
+    for (_, text) in runs { texts.push(text.clone()) }
+    for f in p.tree.files.view_of()[0..p.tree.own()] { if f.ends_with(".xcfilelist") { texts.push(project_text(f) ?? "") } }
+    for text in texts {
+        let from: u64 = 0
+        while (try text.find_from(".swift", from)).ok() is .Some(at) {
+            from = at + ".swift".len()
+            let begin = at
+            while begin > 0 && !(text.byte(begin - 1) is '/' | ' ' | '\t' | '\n' | '"' | '\'' | '=' | '(' | ',' | ':' | '}') { begin -= 1 }
+            let _ = said.insert(text[begin..from].clone())
+        }
+    }
+    if said.len() > 0 { for f in p.tree.files.view_of()[0..p.tree.own()] { if f.ends_with(".swift") && said.contains(base_name(f)) { out.push(f.clone()) } } }
+    tidy_names(out)
+}
+
+/// Settings of Periphery that leave files out of what it reports: a team has looked at them.
+priv const SPARING: [str; 3] = ["retain_files:", "report_exclude:", "index_exclude:"]
+
+/// The sources that every `.periphery.yml` of `p` leaves out, for a team that has looked for dead code with that.
+priv fn spared_by_periphery(p: Project) -> Vec<str> needs { ir.ProjectSource } {
+    let out: Vec<str> = []
+    let patterns: Vec<parsers.glob.Pattern> = []
+    for f in p.tree.files.view_of()[0..p.tree.own()] {
+        if base_name(f) != ".periphery.yml" { continue }
+        let folder = std.path.parent(f) ?? ""
+        let is_list: bool = false
+        for line in (project_text(f) ?? "").lines() {
+            // `- App/Old.swift # the bridge`
+            let text = line[0..(try line.find(" #")).ok() ?? line.len()].trim()
+            if text.is_empty() || text.starts_with("#") { continue }
+            let is_key: bool = !text.starts_with("-") && text.contains(":")
+            if is_key { is_list = SPARING[..].any({ k => text.starts_with(k) }) }
+            if !is_list { continue }
+            // `retain_files: ["a", "b"]`, over one line or several, and `retain_files: a`
+            let said = if is_key { text[(text.find(":") ?? 0) + 1..].clone() } else { (std.text.strip_prefix(text, "-") ?? text).clone() }
+            for x in said.split(",") { note_pattern(x, folder, mut patterns) }
+        }
+    }
+    if patterns.is_empty() { return out }
+    for f in p.tree.files.view_of()[0..p.tree.own()] { if is_code(f) && patterns.view_of().any({ x => x.covers(f) }) { out.push(f.clone()) } }
+    out
+}
+
+/// Adds the pattern that `said` is in the folder `folder`, without what stands around it in a list.
+priv fn note_pattern(said: str, folder: str, mut into: Vec<parsers.glob.Pattern>) {
+    let from: u64 = if (try said.find("[")).ok() is .Some(at) { at + 1 } else { 0 }
+    let plain = std.text.trim_matches(said[from..].trim(), "'\"]")
+    let text = std.text.strip_prefix(plain, "./") ?? plain
+    if !text.is_empty() && parsers.glob.parse("/${parsers.tree.join(folder, text)}") is .Some(x) { into.push(x) }
+}
+
+/// Whether one of the sources that are here is one that `is_it` means: in the tree, or left out there for what git ignores.
+priv fn has_code(p: Project, is_it: str -> bool) -> bool { p.tree.files.view_of().any({ f => is_code(f) && is_it(f) }) || p.build.unlisted.view_of().any({ w => is_code(w.path) && is_it(w.path) }) }
+
+/// Names of folders that git ignores and that nobody writes sources to.
+priv const NOT_SOURCES: [str; 9] = ["build", "Build", "Pods", "Carthage", "xcuserdata", "node_modules", "vendor", "Packages", "fastlane"]
+
+/// Whether a folder `name` is one of these, or for what Xcode writes: `derived_data`.
+priv fn is_for_builds(name: str) -> bool { NOT_SOURCES[..].any({ n => n == name }) || std.text.ascii_lower_str(name).replace("_", "").replace("-", "").starts_with("deriveddata") }
+
+/// What stands in the names of folders into which people put something other than code, and in those of folders for code that somebody keeps to themselves.
+priv const NO_SOURCES: [str; 34] = ["font", "model", "asset", "image", "icon", "resource", "sound", "audio", "voice", "video", "media", "data", "framework", "lib", "js", "json", "css", "html", "web", "www", "site", "editor", "dist", "doc", "string", "locali", "translat", "theme", "template", "fixture", "snapshot", "shader", "bundle", "cert"]
+priv const PRIVATE: [str; 16] = ["internal", "private", "secret", "propriet", "enterprise", "premium", "closed", "source", "src", "swift", "core", "kit", "module", "sdk", "feature", "shared"]
+
+/// Whether the last part `name` of a path is the name of code, or of a folder that is called like one with code that a tool writes.
+priv fn is_named_for_code(name: str) -> bool { is_code(name) || ["generated", "autogen", "codegen", "derived"][..].any({ w => std.text.ascii_lower_str(name).contains(w) }) }
+
+/// What a command has in it that writes code to somewhere, what one has that makes or fetches something, and what one has that copies or unpacks a whole folder with anything in it.
+priv const MAKERS: [str; 17] = [".swift", ".m ", ".mm", ".h ", "swiftgen", "sourcery", "codegen", "apollo", "protoc", "openapi", "graphql", "gyb", "mockolo", "swagger", "flatc", "thrift", "cuckoo"]
+priv const FETCHERS: [str; 4] = ["generate", "clone", "submodule", "checkout"]
+priv const MOVERS: [str; 9] = ["rsync", " sync ", "tar ", "unzip ", "ditto ", "cp -", "cp_r", "copytree", "ln -"]
+
+/// Whether the command `c` can bring code into a folder `name`.
+priv fn brings_code(c: str, name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    MAKERS[..].any({ m => c.contains(m) }) || !NO_SOURCES[..].any({ w => low.contains(w) }) && (FETCHERS[..].any({ m => c.contains(m) }) || MOVERS[..].any({ m => c.contains(m) }) && PRIVATE[..].any({ w => low.contains(w) }))
+}
+
+/// What a line of a `.gitignore` is about, when that can be code: a source, all sources with a part of their name, or a folder.
+priv struct Kept {
+    /// `Secrets.swift`, `Generated`, and `.generated.swift` of `*.generated.swift`.
+    name: str,
+    /// There is a star in front of that, or behind it.
+    is_end: bool = false,
+    is_begin: bool = false,
+    is_folder: bool = false,
+    /// It can be anywhere below `home`, and `place` is only what the line says of its path.
+    is_wide: bool,
+    home: str,
+    place: str,
+}
+
+/// Whether the part `name` of a pattern stands for any source: `*`, `**` and `*.swift`.
+priv fn is_anything(name: str) -> bool {
+    let rest = std.text.trim_matches(name, "*")
+    name.starts_with("*") && (rest.is_empty() || rest.starts_with(".") && !rest[1..].contains(".") && is_code("x$rest"))
+}
+
+/// What `pattern` is about, in a `.gitignore` in the folder `base`. Nothing when that is no code.
+priv fn kept_by(base: str, pattern: parsers.glob.Pattern) -> Option<Kept> {
+    if pattern.negated || ["xcshareddata", "xcuserdata", ".xcodeproj", ".xcworkspace", "[", "?"][..].any({ w => pattern.text.contains(w) }) { return .None }
+    let parts = parsers.tree.join(base, pattern.text).split("/")
+    // `App/Generated/*` and `App/Generated/*.swift` are about the folder, and so is `*` in a file that lies in there.
+    let end = parts.len()
+    while end > 0 && is_anything(parts[end - 1]) { end -= 1 }
+    if end == 0 { return .None }
+    let last = parts[end - 1].clone()
+    // What only a header uses is never certain, and whoever takes one in says so.
+    if is_a_header(last) { return .None }
+    let is_folder: bool = end < parts.len() || !is_code(last)
+    if is_folder && (last.contains(".") || is_for_builds(last)) { return .None }
+    // The longest part without a star, but for the ending alone: `Row` of `Row*.swift`.
+    let name = ""
+    for piece in last.split("*") { if piece.len() > name.len() && !is_anything("*$piece") { name = piece.clone() } }
+    // `Modules/*/Generated` can be in any folder below `Modules`, and so can a line without a folder below its file.
+    let stars = [i for i in 0..end - 1 if parts[i].contains("*")]
+    let is_loose: bool = !pattern.anchored && end == parts.len()
+    let is_wide: bool = is_loose || stars.len() > 0
+    if name.is_empty() || name != last && is_wide && name.len() < SHORTEST_NAME { return .None }
+    let from = if is_loose { end - 1 } else if stars.len() > 0 { stars[stars.len() - 1] + 1 } else { 0 }
+    let home = parts.view_of()[0..stars.get_cloned(0) ?? end - 1].to_vec()
+    .Some(Kept { name: name.clone(), is_end: !last.starts_with(name), is_begin: !last.ends_with(name), is_folder, is_wide, home: std.text.join(home, "/"), place: std.text.join(parts.view_of()[from..end].to_vec(), "/") })
+}
+
+/// What is shorter stands for anything.
+priv const SHORTEST_NAME: u64 = 5
+
+/// Whether something is called what `k` is about: `All.generated.swift`.
+priv fn Kept.fits(k: Kept, name: str) -> bool { if k.is_end && k.is_begin { name.contains(k.name) } else if k.is_end { name.ends_with(k.name) } else if k.is_begin { name.starts_with(k.name) } else { name == k.name } }
+
+/// Whether the source at `path` is what `k` is about, or lies in it.
+priv fn Kept.has(k: Kept, path: str) -> bool {
+    if !k.is_wide { return if k.is_folder { path != k.place && parsers.tree.is_in(path, k.place) } else { (std.path.parent(path) ?? "") == (std.path.parent(k.place) ?? "") && k.fits(base_name(path)) } }
+    if !k.home.is_empty() && !parsers.tree.is_in(path, k.home) { return false }
+    if k.is_folder { (std.path.parent(path) ?? "").split("/").view_of().any({ x => k.fits(x) }) } else { k.fits(base_name(path)) }
+}
+
+/// Whether what `k` is about can be in `folder`, of which a target takes everything.
+priv fn Kept.can_be_in(k: Kept, folder: str) -> bool { if k.is_wide { k.home.is_empty() || is_below(k.home, folder) || parsers.tree.is_in(folder, k.home) } else { is_below(k.place, folder) } }
+
+/// A text that can say what `k` is about: a script, a build phase, or a file with settings. Its paths can begin in `folders`.
+priv struct Speech {
+    text: str,
+    folders: Vec<str>,
+    /// It is a file with settings, which has keys and no variables.
+    is_data: bool = false,
+    /// What it does something with: each of [[commands_in]] with its paths, once somebody asks.
+    done: Vec<(str, Vec<Vec<str>>)> = [],
+    is_read: bool = false,
+}
+
+/// Whether one of `paths` has `name` as a part: see [[paths_in]].
+priv fn says_part(paths: [Vec<str>], name: str) -> bool { paths.any({ p => p.view_of().any({ x => std.text.trim_matches(x, "$") == name }) }) }
+
+priv fn is_in_name(b: u8) -> bool { std.text.is_ascii_alnum(b) || b == '_' }
+
+/// How often `text` has `name` as a word of its own.
+priv fn times_said(text: str, name: str) -> u64 {
+    let (out, at): (u64, u64) = (0, 0)
+    while (try text.find_from(name, at)).ok() is .Some(i) {
+        at = i + name.len()
+        if (i == 0 || !is_in_name(text.byte(i - 1))) && (at == text.len() || !is_in_name(text.byte(at))) { out += 1 }
+    }
+    out
+}
+
+/// The variable that the command `c` sets, `OUT` of `export OUT="$ROOT/App/Made"`, or nothing when it does something else: `CI=1 gen --into App/Made`.
+priv fn variable_of(c: str) -> str {
+    let eq = c.find("=") ?? (return "")
+    let (front, value): (str, str) = (c[0..eq].clone(), c[eq + 1..].clone())
+    let words = std.text.split_whitespace(front.replace(":", " ").replace("?", " ").replace("+", " "))
+    let name = words.get_cloned(std.num.max(words.len(), 1) - 1) ?? ""
+    let is_name: bool = std.bytes.of_str(name).view_of().all({ x => std.text.is_ascii_alnum(x) || x == '_' }) && words.view_of().all({ w => w == name || w is "export" | "local" | "readonly" | "let" | "const" | "var" | "override" })
+    if is_name && (value.starts_with(" ") || !bare_of(value.trim().clone()).view_of().any({ x => x == ' ' })) { name } else { "" }
+}
+
+/// So many variables of a text are looked up in it, and so many folders. Behind that, one counts as used, and any folder can be the one.
+priv const MANY_NAMES: u64 = 50
+
+/// A path has no more parts than this in front of something: a list of thousands of texts looks like one path.
+priv const MOST_PARTS: u64 = 16
+
+/// The path that `s` has in front of what `k` is about, wherever it does something with that: `App/Net` of `App/Net/Made`, and nothing where a path begins with it. A folder with a name for anything needs a tool for code beside it, or one that
+/// fetches a whole folder, and has to be the end of the path. A variable that is only thrown away says nothing.
+priv fn folders_said(s: Speech, k: Kept) -> Vec<str> {
+    let (out, asked): (Set<str>, u64) = (Set.new(), 0)
+    let any_name: bool = k.is_folder && !is_named_for_code(k.name)
+    for (c, paths) in s.done {
+        let fronts: Vec<str> = []
+        for p in paths { for i in 0..p.len() { if k.fits(p[i]) && (!any_name || i + 1 == p.len() || i + 2 == p.len() && p[i + 1].is_empty() || is_code(p[p.len() - 1])) {
+            // `["gen", "--into", "Made"]` is a command as well.
+            let from = i
+            while from > 0 && i - from < MOST_PARTS && !p[from - 1].starts_with("-") { from -= 1 }
+            fronts.push(std.text.join(p.view_of()[from..i].to_vec(), "/"))
+        } } }
+        if fronts.is_empty() { continue }
+        // `uses: actions/checkout` stands on another line than the `path:` of that.
+        let counts: bool = !any_name || brings_code(if c.trim().starts_with("path:") && s.text.contains("actions/checkout") { "checkout" } else { c }, k.name)
+        let name = if s.is_data { "" } else { variable_of(c) }
+        if !name.is_empty() && asked < MANY_NAMES {
+            asked += 1
+            let users = [x.0.clone() for x in s.done if x.0 != c && times_said(x.0, name) > 0]
+            if users.is_empty() && times_said(s.text, name) > times_said(c, name) { continue }
+            counts = counts || users.view_of().any({ u => brings_code(u, k.name) })
+        }
+        if counts { for f in fronts { let _ = out.insert(f.clone()) } }
+    }
+    if out.len() > MANY_NAMES { ["$"] } else { out.items_view().to_vec() }
+}
+
+/// The lines of every `.gitignore` that is about `p`, each with the folder that they begin in.
+priv fn lines_for_git(p: Project) -> Vec<(str, Vec<str>)> needs { ir.ProjectSource } {
+    let lines: Vec<(str, Vec<str>)> = []
+    for f in p.tree.files.view_of()[0..p.tree.own()] { if base_name(f) == ".gitignore" { lines.push((std.path.parent(f) ?? "", (project_text(f) ?? "").lines())) } }
+    let place = [x.clone() for x in place_in_repository(p.tree.home, p.above).0.split("/") if !x.is_empty()]
+    for n in 1..place.len() + 1 {
+        // `ios/App/Generated/` above is `App/Generated/` for the project in `ios`.
+        let front = "${std.text.join(place.view_of()[place.len() - n..].to_vec(), "/")}/"
+        let mine: Vec<str> = []
+        for line in (project_text("${std.text.join([".." for _ in 0..n], "/")}/.gitignore") ?? "").lines() {
+            let plain = (std.text.strip_prefix(line.trim(), "/") ?? line.trim()).clone()
+            if plain.starts_with(front) { mine.push("/${plain[front.len()..]}") } else if !std.text.trim_matches(plain, "/").contains("/") && plain == line.trim() { mine.push(plain) }
+        }
+        lines.push(("", mine))
+    }
+    lines
+}
+
+/// What sources of Swift and headers are called that git ignores by their very names and that are not here: `Keys.swift` for a line `App/Keys.swift`. When the code uses a
+/// type of that name which nobody declares, that is where it is.
+priv fn kept_sources(p: Project) -> Vec<str> needs { ir.ProjectSource } {
+    let out: Vec<str> = []
+    for (base, all) in lines_for_git(p) {
+        for line in all {
+            let pattern = parsers.glob.parse(line) ?? continue
+            let name = base_name(pattern.text)
+            if pattern.negated || !parsers.paths.has_ending(name, [".swift", ".h", ".hh", ".hpp", ".hxx", ".inc"]) || name.contains("*") || name.contains("[") || name.contains("?") { continue }
+            let is_here: bool = p.tree.files.view_of().any({ f => base_name(f) == name }) || p.tree.ignored.view_of().any({ f => base_name(f) == name }) || !pattern.text.contains("*") && is_there(parsers.tree.join(base, pattern.text))
+            if !is_here { out.push(name) }
+        }
+    }
+    tidy_names(out)
+}
+
+/// No more lines for git than this are asked about.
+priv const MANY_LINES: u64 = 1_000
+
+/// The longest file with settings in which somebody looks for a source. What is longer has data.
+priv const MAX_SETTINGS_BYTES: u64 = 65_536
+
+/// What else in `p` can say what somebody does with a source: files with settings, a generator in any language, and what a scheme runs. A catalog of pictures and a list of versions are none.
+priv fn read_settings(p: Project) -> Vec<Speech> needs { ir.ProjectSource } {
+    let compiled: Set<u64> = Set.new()
+    for m in p.build.compiled { let _ = compiled.insert(m.file) }
+    let out: Vec<Speech> = []
+    for i in 0..p.tree.own() {
+        let f = p.tree.files[i]
+        let is_data: bool = has_ending(f, [".json", ".toml"])
+        if !(is_data || has_ending(f, [".js", ".mjs", ".cjs", ".ts", ".go", ".rs", ".kts", ".gradle", ".xcscheme", ".xcfilelist", ".gyb"]) || f.ends_with(".swift") && !compiled.contains(i)) || is_data && (f.contains(".xcassets/") || base_name(f).contains("lock")) || only_looks(f) { continue }
+        if (try ir.ProjectSource.size(f)).ok() is .Some(size) && size > (if is_data { MAX_SETTINGS_BYTES } else { MAX_RUN_BYTES }) { continue }
+        let text = project_text(f) ?? continue
+        // `"exclude":["Pods"],"output":"App/Made"` has no blank in it, and `&quot;` is a quote.
+        if is_data { text = text.replace("\":", "\": ").replace(",", ", ") } else if f.ends_with(".xcscheme") { text = text.replace("&quot;", "\"").replace("&#10;", "\n").replace("&amp;", "&") }
+        out.push(Speech { text, folders: [std.path.parent(f) ?? ""], is_data })
+    }
+    out
+}
+
+/// What people write for people about `p`, but for what is gone in a history and what is a rule for whoever changes something.
+priv fn read_documents(p: Project) -> Vec<str> needs { ir.ProjectSource } {
+    [project_text(f) ?? "" for f in p.tree.files.view_of()[0..p.tree.own()] if has_ending(f, [".md", ".txt", ".rst"]) && !["change", "history", "release", "news", "agents", "claude", "contributing", "template"][..].any({ w => std.text.ascii_lower_str(base_name(f)).contains(w) })]
+}
+
+priv fn is_a_header(name: str) -> bool { has_ending(name, [".h", ".hh", ".hpp", ".pch"]) }
+
+/// Endings of files out of which a tool or somebody makes another one.
+priv const TEMPLATES: [str; 7] = [".gyb", ".stencil", ".template", ".erb", ".mustache", ".in", ".tpl"]
+
+/// Whether something here is there to make the source `k` of: `Secrets.swift.example`, `Secrets.example.swift` or `Secrets.stencil`, and not `Secrets.xcconfig.example`. Or whether it is a part of one that is here, as `Keys+Secret.swift`
+/// is of `Keys.swift`: somebody keeps that to themselves.
+priv fn has_origin(p: Project, k: Kept) -> bool {
+    let (stem, ending) = (parsers.paths.stem(k.name), k.name[parsers.paths.stem(k.name).len()..].clone())
+    let whole = "${stem.split("+")[0]}.swift"
+    p.tree.files.view_of()[0..p.tree.own()].any { f =>
+        let name = base_name(f)
+        name.starts_with("$stem.") && name != k.name && (name.contains(ending) || has_ending(name, TEMPLATES)) && (k.is_wide || (std.path.parent(f) ?? "") == (std.path.parent(k.place) ?? "")) || stem.contains("+") && name == whole
+    }
+}
+
+/// What the lines for git say about code in folders of which a target takes everything, and that is not there: whoever builds the app has it made, or gets it from somewhere. Such lines often stay after what they are about, or come from a list
+/// that somebody copied, so something in `p` has to speak of it as well: a script, a build phase, a file with settings, a template, or a text that tells people where to get it.
+priv fn ignored_and_gone(p: Project, runs: [(str, str)], mut out: Absent) needs { ir.ProjectSource } {
+    if p.build.whole.is_empty() { return }
+    let homes = tidy_names([t.home() for t in p.build.targets if !t.is_of_package()])
+    homes.push("")
+    let all = [Speech { text: t.clone(), folders: homes.clone() } for t in p.build.scripts]
+    all.push(Speech { text: std.text.join(p.build.outputs, "\n"), folders: homes.clone() })
+    for r in runs { all.push(Speech { text: r.1.clone(), folders: [std.path.parent(r.0) ?? ""] }) }
+    let documents: Vec<str> = []
+    let asked: u64 = 0
+    for (base, lines) in lines_for_git(p) {
+        for line in lines {
+            let pattern = parsers.glob.parse(line) ?? continue
+            let k = kept_by(base, pattern) ?? continue
+            let mine = [i for i in 0..p.build.whole.len() if k.can_be_in(p.build.whole[i].path)]
+            // One that is here, that the project has by its name, or of which somebody has said it already. What git ignores is here with the folder around it, too.
+            if mine.is_empty() || !k.is_folder && !k.is_wide && (is_there(k.place) || p.tree.ignored.view_of().any({ i => parsers.tree.is_in(k.place, i) })) || has_code(p, { f => k.has(f) }) || p.lost.items_view().any({ x => k.has(x) }) || out.targets.keys_view().any({ x => x == k.place || k.has(x) }) { continue }
+            asked += 1
+            if asked > MANY_LINES {
+                for i in mine { out.add(parsers.tree.join(base, ".gitignore"), p.build.whole[i].target, "It has more lines about sources than a scan looks for") }
+                return
+            }
+            if asked == 1 {
+                all.append_move(read_settings(p))
+                documents = read_documents(p)
+            }
+            let is_one: bool = !k.is_folder && k.name == base_name(k.place)
+            // Several lines can be about one source: `apps/ios/**/Keys.swift` and `apps/mac/**/Keys.swift`.
+            let path = if out.targets.keys_view().find_index({ x => is_one && base_name(x) == k.name }) is .Some(i) { out.targets.keys_view()[i].clone() } else if k.is_wide { parsers.tree.join(base, pattern.text) } else { k.place.clone() }
+            let said: Vec<(str, u64)> = []
+            for i in 0..all.len() {
+                if !(all[i].text.contains(k.name) || k.name.contains(" ") && all[i].text.contains(k.name.replace(" ", "\\ "))) { continue }
+                if !all[i].is_read {
+                    let sets = if all[i].is_data { Map.new() } else { variables_in(all[i].text) }
+                    all[i].done = [(c.clone(), paths_in(if c.contains("$") { std.text.join([filled_in(w, sets) for w in c.split(" ")], " ") } else { c })) for c in commands_in(all[i].text)]
+                    all[i].is_read = true
+                }
+                for front in folders_said(all[i], k) { said.push((front.clone(), i)) }
+            }
+            // Which folder a script says for a single source does not matter. What people have to do for it, a `README.md` says.
+            let is_known: bool = is_one && (said.len() > 0 || has_origin(p, k)) || documents.view_of().any({ t => if is_one { t.contains(k.name) } else { !k.is_wide && is_named_for_code(k.name) && k.place.contains("/") && t.contains(k.place) } })
+            for i in mine {
+                let w = p.build.whole[i]
+                if is_known || !is_one && said.view_of().any({ x => is_folder_of(p, k, w.path, x.0, all[x.1]) }) { out.add(path, w.target, "Git ignores it, and nothing of that name is there") }
+            }
+        }
+    }
+}
+
+/// Whether `front`, the path that the text of `s` has in front of what `k` is about, is where that is in the folder `whole` of a target: it ends with the folder in the line for git or with one that a variable says, or there is none, when the text
+/// says that folder somewhere else, `cd "$ROOT/App"`, or lies in it. A line without a folder can be about one anywhere in `whole`, and `src/generated` in a `package.json` is not.
+priv fn is_folder_of(p: Project, k: Kept, whole: str, front: str, s: Speech) -> bool {
+    let around = std.path.parent(k.place) ?? ""
+    let (is_any, is_all): (bool, bool) = (k.is_wide && around.is_empty(), whole.is_empty() || whole == ".")
+    let there = if is_any { whole.clone() } else { around.clone() }
+    let name = base_name(if there.is_empty() { p.tree.home.clone() } else { there.clone() })
+    // Beside the folders of the app lie tools and libraries, so one with a name for anything has to be in one of these by what the line or the text says.
+    let parts = [x.clone() for x in front.split("/") if !(x is "" | "." | "..")]
+    let last = if parts.is_empty() { "" } else { parts[parts.len() - 1].clone() }
+    if around.is_empty() && k.is_folder && !is_named_for_code(k.name) { return last == name && !is_all }
+    if last == name || last.contains("$") || last.contains("%") || is_any && is_all { return true }
+    if parts.is_empty() { return there.is_empty() || k.is_end || s.done.view_of().any({ x => says_part(x.1, name) }) || s.folders.view_of().any({ f => parsers.tree.is_in(f, there) }) }
+    if !is_any { return false }
+    let (from, to) = p.tree.below(whole)
+    parts.view_of().any({ x => x == name }) || p.tree.files.view_of()[from..to].any({ f => f[whole.len()..].contains("/$last/") })
+}
+
+/// Whether `path` is in `folder`, which can be that of the project itself.
+priv fn is_below(path: str, folder: str) -> bool { folder.is_empty() || folder == "." || parsers.tree.is_in(path, folder) }
+
+/// Whether something at `path` is in `folder`, or the other way around, so that one of them has all or a part of the other. The folder of
+/// the project itself has everything.
+priv fn overlaps(path: str, folder: str) -> bool { folder.is_empty() || folder == "." || parsers.tree.is_in(path, folder) || parsers.tree.is_in(folder, path) }
+
+/// Notes each of `unfetched`, git submodules whose files are not here, for the targets that would take code out of it. They use whatever that
+/// says, and no project lists what is in such a folder.
+priv fn unfetched_code(p: Project, unfetched: [str], mut out: Absent) {
+    if unfetched.is_empty() { return }
+    let placed: Set<u64> = Set.new()
+    for w in p.build.whole {
+        let _ = placed.insert(w.target)
+        for m in unfetched { if overlaps(m, w.path) { out.add(m, w.target, UNFETCHED) } }
+    }
+    // A target of a package whose folder is not there has none that anybody could name.
+    for i in 0..p.build.targets.len() {
+        let t = p.build.targets[i]
+        if placed.contains(i) || t.opaque || !t.defined_in.ends_with("Package.swift") { continue }
+        for front in ["Sources", "Source", "src", "srcs"] {
+            let folder = parsers.tree.join(std.path.parent(t.defined_in) ?? "", "$front/${t.name}")
+            for m in unfetched { if overlaps(m, folder) { out.add(m, i, UNFETCHED) } }
+        }
+    }
+}
+
+priv const UNFETCHED: str = "Nobody has fetched this git submodule"
+
+/// Source files, and folders, that the targets of `p` are made of and that are not there. `gone` are the links that lead nowhere,
+/// `unfetched` the submodules without files, and `named` what settings name: see [[named_in_settings]].
+priv fn missing_sources(p: Project, gone: [str], unfetched: [str], runs: [(str, str)], rest: [str], named: [(str, str, u64)]) -> Vec<dead.Missing> needs { ir.ProjectSource } {
+    let out = Absent {}
+    unfetched_code(p, unfetched, mut out)
+    for link in gone { if is_code(link) || !base_name(link).contains(".") { for w in p.build.whole { if is_below(link, w.path) { out.add(link, w.target, "It is a link to something that is not there") } } } }
+    for f in p.build.unlisted { if p.lost.contains(f.path) && is_code(f.path) { out.add(f.path, f.target, "") } }
+    for w in p.build.away {
+        if !w.own || w.target == parsers.build.NOBODY || p.tree.covers(w.path) || !(w.folder || is_code(w.path)) { continue }
+        // What lies in another folder of the repository was read with that.
+        if rest.any({ x => x == w.path || w.folder && parsers.tree.is_in(x, w.path) }) { continue }
+        out.add(w.path, w.target, "")
+    }
+    // All of a folder. Copies of packages often come without their tests. An Xcode project that has some knows what they use, and nobody here does.
+    for w in p.build.whole {
+        let of_tests: bool = p.build.targets[w.target].product == .Test
+        if of_tests && (p.build.targets[w.target].defined_in.ends_with("Package.swift") || knows_no_name(p, w.target)) || w.path.is_empty() || p.tree.below(w.path).0 < p.tree.below(w.path).1 || unfetched.any({ m => parsers.tree.is_in(w.path, m) }) || is_there(w.path) { continue }
+        out.add(w.path, w.target, if of_tests { "The tests of ${p.build.targets[w.target].name} $TESTS_GONE" } else { "" })
+    }
+    missing_in_packages(p, unfetched, mut out)
+    // What a rule or a plugin writes while the app is built can use anything, and nobody can read it before.
+    for w in p.build.written { if !only_checks(p, w.path) { out.add(w.path, w.target, "") } }
+    let (in_c, in_swift): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    for m in p.build.compiled { let _ = if has_ending(p.tree.files[m.file], [".m", ".mm", ".c", ".cc", ".cpp", ".cxx"]) { in_c.insert(m.target) } else { p.tree.files[m.file].ends_with(".swift") && in_swift.insert(m.target) } }
+    for w in p.build.unlisted { if w.path.ends_with(".swift") { let _ = in_swift.insert(w.target) } }
+    for (path, key, target) in named { if is_read(p.build.targets[target], key, in_c.contains(target), in_swift.contains(target)) && TELLING[..].any({ k => k == key }) && p.build.targets[target].product != .Test && p.tree.index_of(path).is_none() && !is_there(path) { out.add(path, target, "$key of ${p.build.targets[target].name} names it, and it is not there") } }
+    yet_to_be_written(p, runs, mut out)
+    ignored_and_gone(p, runs, mut out)
+    for w in p.build.unlent { if !is_there(w.path) { out.add(w.path, w.target, "") } }
+    needed_here(p, out.all())
+}
+
+/// Whether the tests with the index `t` can say no name of the project, so that nothing waits for them when they are not here. Tests of the window are a program of their own, which starts the app as people do. But they can import every
+/// framework and every package of the project, linked with it or not, and use what is in a source that they have together with something other than tests.
+priv fn knows_no_name(p: Project, t: u64) -> bool {
+    if p.build.targets[t].kind != "bundle.ui-testing" || p.build.targets.view_of().any({ x => x.product is .Framework | .Library && !x.opaque }) { return false }
+    !p.build.compiled.view_of().any({ m => m.target == t && parsers.build.targets_of(p.build.compiled, m.file).any({ x => p.build.targets[x.target].product != .Test }) })
+}
+
+/// Whether Xcode reads what the setting `key` of `t` names. A header for Swift is there for its sources in Swift, one for all sources for those in C, and only what becomes a folder or a file with a list of properties has one.
+priv fn is_read(t: parsers.build.Target, key: str, in_c: bool, in_swift: bool) -> bool {
+    match key {
+        "GCC_PREFIX_HEADER" | "MODULEMAP_FILE" => in_c,
+        "SWIFT_OBJC_BRIDGING_HEADER" => in_swift,
+        "INFOPLIST_FILE" => !(t.kind is "library.static" | "library.dynamic" | "objfile" | "tool") || t.setting("CREATE_INFOPLIST_SECTION_IN_BINARY", "NO") != "NO",
+        _ => true,
+    }
+}
+
+/// Notes the targets of packages that have no folder, or no source although a product has them or somebody imports them. Neither Xcode nor SwiftPM builds anything with such a package, whoever needs that
+/// target. A package that nothing leads to can be one for a test.
+priv fn missing_in_packages(p: Project, unfetched: [str], mut out: Absent) needs { ir.ProjectSource } {
+    for w in p.build.homeless {
+        let t = p.build.targets[w.target]
+        if is_led_to(p, t) && !unfetched.any({ m => parsers.tree.is_in(w.path, m) }) && !is_there(w.path) { out.add(w.path, w.target, "${t.defined_in} has a target ${t.name}, and its folder is not there") }
+    }
+    let full: Set<u64> = Set.new()
+    for m in p.build.compiled { let _ = full.insert(m.target) }
+    for w in p.build.unlisted { let _ = full.insert(w.target) }
+    for w in p.build.whole {
+        let t = p.build.targets[w.target]
+        // Which files are in the folder of the project itself, nobody has looked at here.
+        if w.path == "." || full.contains(w.target) || !t.is_of_package() || t.opaque || t.product == .Test || !is_led_to(p, t) || out.targets.values_view().any({ all => all.contains(w.target) }) || !is_there(w.path) { continue }
+        if p.build.products.view_of().any({ x => x.targets.contains(w.target) }) || p.imports.view_of().any({ x => x.module == t.module }) { out.add(w.path, w.target, "${t.defined_in} has a target ${t.name}, and there is no source in its folder") }
+    }
+}
+
+/// Whether whoever builds the project needs the manifest of `t`: a project or another manifest leads to it, or it is the project itself. One beside an Xcode project that never asks for it can be for a tool, or for others.
+priv fn is_led_to(p: Project, t: parsers.build.Target) -> bool { p.build.leads.contains(t.defined_in) || t.defined_in == "Package.swift" && !p.build.targets.view_of().any({ x => !x.is_of_package() }) }
+
+/// The files with settings that a build of `p` needs and that are not there: Xcode stops without them. Nobody knows what they switch on, but they use nothing of the code. Those of CocoaPods come with the
+/// pods, which `has_pods` says are here.
+priv fn missing_settings(p: Project, has_pods: bool) -> Vec<dead.Missing> needs { ir.ProjectSource } {
+    let out = Absent {}
+    for (path, by, target) in p.build.configs_gone {
+        let name = p.build.targets[target].name
+        // All that CocoaPods writes comes at once.
+        let pods = if (try "/$path".find("/Pods/")).ok() is .Some(at) { path[0..at + 4].clone() } else { "" }
+        if p.build.targets[target].product == .Test || !has_pods && !pods.is_empty() { continue }
+        if !pods.is_empty() && !is_there(pods) { out.add(pods, target, "The settings of $name are based on files in there, and nobody has installed the pods") } else { out.add(path, target, if by.is_empty() { "The settings of $name are based on it, and it is not there" } else { "$by includes it, and it is not there" }) }
+    }
+    [dead.Missing { targets: [], is_idle: true, ..m.clone() } for m in out.all()]
+}
+
+/// The keys of a property list behind which the name of a class stands. iOS makes one of it when it starts the app or the extension, shows a window, or opens a file.
+priv const NAMES_CLASS: [str; 7] = ["NSPrincipalClass", "NSExtensionPrincipalClass", "CLKComplicationPrincipalClass", "UISceneClassName", "UISceneDelegateClassName", "WKExtensionDelegateClassName", "NSDocumentClass"]
+
+/// What stands in front of such a key when a setting says it, so that Xcode writes it into the list: `INFOPLIST_KEY_NSPrincipalClass`.
+priv const IN_SETTINGS: str = "INFOPLIST_KEY_"
+
+/// What stands for the module of a target in front of such a name.
+priv const OWN_MODULE: [str; 5] = ["PRODUCT_MODULE_NAME", "PRODUCT_NAME:c99extidentifier", "PRODUCT_NAME", "EXECUTABLE_NAME", "TARGET_NAME"]
+
+/// The class that `value` stands for behind `key` in the property list of the target with the index `target`: `$$(PRODUCT_MODULE_NAME).SceneDelegate`. Nothing for one of another module, and for one that only a build knows.
+priv fn starter_in(p: Project, target: u64, key: str, value: str) -> Option<dead.Starter> {
+    // What runs a pack of stickers is a program of Apple, which has the `StickerBrowserViewController` that Xcode writes into its list.
+    if p.build.targets[target].kind.ends_with("sticker-pack") { return .None }
+    if !NAMES_CLASS[..].any({ w => w == key }) { return .None }
+    let plain = value.replace("$${", "$$(").replace("}", ")")
+    let own: bool = OWN_MODULE[..].any({ w => plain.starts_with("$$($w).") }) || plain.starts_with("${p.build.targets[target].module}.")
+    let parts = plain.split(".")
+    let name = if own { parts[parts.len() - 1].clone() } else { plain }
+    if name.is_empty() || name.contains("$$") || name.contains(".") { .None } else { .Some(dead.Starter { name, own, key: key.clone(), target }) }
+}
+
+/// The classes that the property lists of the targets of `p` name, also those that Xcode writes by the settings, and which targets are widgets by these. `named` is what settings name.
+priv fn told_by_lists(p: Project, named: [(str, str, u64)]) -> (Vec<dead.Starter>, Vec<u64>) needs { ir.ProjectSource } {
+    let (out, widgets): (Vec<dead.Starter>, Vec<u64>) = ([], [])
+    for i in 0..p.build.targets.len() {
+        let t = p.build.targets[i]
+        if t.product == .Test { continue }
+        // Of several levels, the first one counts.
+        let said: Set<str> = Set.new()
+        for l in t.levels { for s in l.settings { if s.key.starts_with(IN_SETTINGS) && !s.conditional && said.insert(s.key.clone()) { if starter_in(p, i, s.key[IN_SETTINGS.len()..].clone(), s.value) is .Some(x) { out.push(x) } } } }
+    }
+    for (path, setting, target) in named {
+        let t = p.build.targets[target]
+        if setting != "INFOPLIST_FILE" || t.product == .Test { continue }
+        let text = project_text(path) ?? continue
+        if text.contains("com.apple.widgetkit-extension") { widgets.push(target) }
+        for (key, value, at) in texts_of_list(text) { if starter_in(p, target, key, value) is .Some(s) { out.push(dead.Starter { path: path.clone(), line: parsers.outline.line_of(text, at), ..s }) } }
+    }
+    (out, widgets)
+}
+
+/// The texts in the property list `text`, each with the key in front of it and where that stands, but for those in comments.
+priv fn texts_of_list(text: str) -> Vec<(str, str, u64)> {
+    let out: Vec<(str, str, u64)> = []
+    let at: u64 = 0
+    // Where the next comment begins. Most lists have none, and nobody has to look for that behind each key.
+    let remark = (try text.find("<!--")).ok() ?? text.len()
+    while at < text.len() {
+        let open = (try text.find_from("<key>", at)).ok() ?? break
+        if remark < at { remark = (try text.find_from("<!--", at)).ok() ?? text.len() }
+        if remark < open {
+            at = ((try text.find_from("-->", remark)).ok() ?? break) + 3
+            continue
+        }
+        let end = (try text.find_from("</key>", open)).ok() ?? break
+        at = end + 6
+        let from = at
+        while from < text.len() && text.byte(from) is ' ' | '\t' | '\r' | '\n' { from += 1 }
+        if !text[from..].starts_with("<string>") { continue }
+        let close = (try text.find_from("</string>", from)).ok() ?? break
+        out.push((text[open + 5..end].clone(), text[from + 8..close].trim().clone(), open))
+    }
+    out
+}
+
+/// Whether one of the `lines` for git, each with the folder that it is about, leaves out what is at `path`, or a folder around that.
+priv fn is_kept_from_git(lines: [(str, Vec<str>)], path: str) -> bool {
+    for (base, all) in lines {
+        if !base.is_empty() && !parsers.tree.is_in(path, base) { continue }
+        let mine: view str = path[(if base.is_empty() { 0 } else { std.num.min(base.len() + 1, path.len()) })..]
+        for line in all { if parsers.glob.parse(line) is .Some(x) && !x.negated && (x.covers(mine) || x.matches(mine, true)) { return true } }
+    }
+    false
+}
+
+/// What XcodeGen and Tuist make an Xcode project of, in the folder of that.
+priv const DESCRIBES_PROJECT: [str; 3] = ["project.yml", "project.yaml", "Project.swift"]
+
+/// Projects that a workspace or another project puts beside this one and that are not there, since a tool makes them, and those outside of the
+/// folder of `p` that take something out of it. Nobody knows what they use.
+priv fn missing_projects(p: Project, unfetched: [str]) -> Vec<dead.Missing> needs { ir.ProjectSource } {
+    let out: Vec<str> = []
+    for path in p.build.neighbours.projects {
+        if parsers.tree.is_outside(path) || base_name(path) is "Pods.xcodeproj" || unfetched.any({ m => parsers.tree.is_in(path, m) }) || out.contains(path) { continue }
+        if !is_there(path) { out.push(path.clone()) }
+    }
+    // A workspace often goes on about one that somebody has thrown away. Git has nothing of such a project, and no line leaves it out, as it does for one that a tool makes. Of what lies in a submodule, only that knows.
+    // As long as a target takes something that nobody here makes, it can be from there.
+    if out.len() > 0 && p.doubt.is_none() && tracked_in(p) is .Some(tracked) && tracked.len() > 0 {
+        let lines = lines_for_git(p)
+        out.retain { x => is_kept_from_git(lines, x) || DESCRIBES_PROJECT[..].any({ n => is_there(parsers.tree.join(std.path.parent(x) ?? "", n)) }) || p.tree.nested.view_of().any({ n => parsers.tree.is_in(x, n) }) || tracked.view_of().any({ t => parsers.tree.is_in(t.path, x) }) }
+    }
+    out.sort()
+    let all = [dead.Missing { path: x.clone(), why: "Another project or a workspace has it, and it is not there" } for x in out]
+    if is_sparse(p) { all.push(dead.Missing { path: parsers.tree.join(std.text.join([".." for _ in 0..p.above ?? 0], "/"), ".git/info/sparse-checkout"), why: "Only a part of the repository is here. Fetch all of it" }) }
+    all
+}
+
+/// The folders in which git keeps what it knows about the repository of `p`: `.git`, or what the file of that name leads to, and for a worktree the one
+/// around that.
+priv fn homes_of_git(p: Project) -> Vec<str> needs { ir.ProjectSource } {
+    if p.above.is_none() { return [] }
+    let git = parsers.tree.join(std.text.join([".." for _ in 0..p.above ?? 0], "/"), ".git")
+    let homes: Vec<str> = [git.clone()]
+    for line in (project_text(git) ?? "").lines() {
+        let to = (try std.text.strip_prefix(line, "gitdir:")).ok() ?? continue
+        let there = if to.trim().starts_with("/") { to.trim().clone() } else { parsers.tree.join(std.path.parent(git) ?? "", to.trim()) }
+        homes.append_move([there.clone(), parsers.tree.join(there, "../..")])
+    }
+    homes
+}
+
+/// Whether the repository of `p` is a submodule of another one, which nobody looks into here and which can use whatever this one offers.
+priv fn is_submodule(p: Project) -> bool needs { ir.ProjectSource } {
+    if p.above.is_none() { return false }
+    let ups = std.text.join([".." for _ in 0..p.above ?? 0], "/")
+    if (project_text(parsers.tree.join(ups, ".git")) ?? "").lines().any({ l => l.starts_with("gitdir:") && l.contains("/modules/") }) { return true }
+    // One that somebody has cloned first keeps its own `.git`, and only the repository around it says that it is one.
+    let steps = [x.clone() for x in place_in_repository(p.tree.home, p.above).1.split("/") if !x.is_empty()]
+    for n in 1..std.num.min(steps.len(), 4) + 1 {
+        let path = std.text.join(steps.view_of()[steps.len() - n..].to_vec(), "/")
+        let above = std.text.join([".." for _ in 0..(p.above ?? 0) + n], "/")
+        for line in (project_text("$above/.gitmodules") ?? "").lines() { if line.trim().starts_with("path") && (line.split("=").get_cloned(1) ?? "").trim() == path { return true } }
+    }
+    false
+}
+
+/// What git tracks in the repository of `p`, by the paths as seen from the project, or nothing when nobody can say.
+priv fn tracked_in(p: Project) -> Option<Vec<parsers.gitindex.Tracked>> needs { ir.ProjectSource } {
+    let front = place_in_repository(p.tree.home, p.above).0
+    let ups = std.text.join([".." for x in front.split("/") if !x.is_empty()], "/")
+    for h in homes_of_git(p) {
+        let data = std.bytes.Bytes.new()
+        if (try ir.ProjectSource.read(parsers.tree.join(h, "index"), parsers.gitindex.MAX_BYTES, mut data)).is_err() { continue }
+        let all = parsers.gitindex.read(data) ?? continue
+        return .Some([parsers.gitindex.Tracked { path: if front.is_empty() { t.path.clone() } else if parsers.tree.is_in(t.path, front) { t.path[std.num.min(front.len() + 1, t.path.len())..].clone() } else { parsers.tree.join(ups, t.path) }, is_module: t.is_module } for t in all])
+    }
+    .None
+}
+
+/// The files that git tracks although a line of a `.gitignore` leaves them out: somebody has added them all the same.
+priv fn tracked_and_ignored(p: Project, ignored: [str]) -> Vec<str> needs { ir.ProjectSource } {
+    let left = [i.clone() for i in ignored if !(base_name(i) is "build" | "DerivedData" | "node_modules" | "Pods" | ".DS_Store")]
+    if left.is_empty() { return [] }
+    [t.path.clone() for t in tracked_in(p) ?? [] if !t.is_module && (is_code(t.path) || parsers.refs.syntax_of(t.path).is_some()) && left.view_of().any({ i => parsers.tree.is_in(t.path, i) })]
+}
+
+/// The last folder of `path` with its name: `App/Shop.swift`.
+priv fn last_two(path: str) -> str { parsers.tree.join(base_name(std.path.parent(path) ?? ""), base_name(path)) }
+
+/// What the Xcode projects and packages among `files` are made of and no walk has listed: what git ignores in the folder of a target, or what lies in one that is
+/// called like that of a tool. They are apps and tools beside the project, whose targets nobody counts to it, and that can use whatever is here. `t` has all of the
+/// repository.
+priv fn made_of(files: [str], t: parsers.tree.Tree) -> parsers.tree.Rest needs { ir.ProjectSource } { left_out_of(built_by(files, t)) }
+
+priv fn left_out_of(b: parsers.build.Build) -> parsers.tree.Rest { parsers.tree.Rest { files: [u.path.clone() for u in b.unlisted], unread: b.unread.clone() } }
+
+/// The targets of these.
+priv fn built_by(files: [str], t: parsers.tree.Tree) -> parsers.build.Build needs { ir.ProjectSource } {
+    let b = parsers.build.Build {}
+    for f in files { read_targets(f, t, mut b) }
+    b
+}
+
+/// The same as something that is missing: whoever has looked at a part of it alone knows nothing about the rest.
+priv fn unread_ones(all: [ir.SourceError]) -> Vec<dead.Missing> { [dead.Missing { path: e.path.clone(), why: "It could not be read to its end: ${e.reason}" } for e in all] }
+
+/// What targets of `p` take from elsewhere in the repository, which is `t`, and the walk has left out there.
+priv fn taken_beside(p: Project, t: parsers.tree.Tree) -> parsers.tree.Rest needs { ir.ProjectSource } {
+    let out = parsers.tree.Rest {}
+    for w in p.build.away {
+        if !w.own || p.tree.covers(w.path) || !t.covers(w.path) || t.index_of(w.path).is_some() { continue }
+        let more = t.rest_in(w.path, .Xcode) { _ => false }
+        out.files.append_move(more.files)
+        out.unread.append_move(more.unread)
+    }
+    out
+}
+
+/// Folders in the place of a build, or in one of a tool, that hold what was made or fetched. The others only do so beside what a build keeps for itself: anywhere
+/// else, `Build` can be the screen on which somebody builds something.
+priv const MADE_THERE: [str; 5] = ["ModuleCache", "DerivedData", "node_modules", "Pods", "xcuserdata"]
+priv const MADE_BESIDE: [str; 4] = ["Build", "SourcePackages", "checkouts", "repositories"]
+
+/// What is said of tests that are not here.
+priv const TESTS_GONE: str = "are not here, and nobody knows what they use"
+
+/// What is said of a resource that a target has and that is not here.
+priv const AS_RESOURCE: str = "has it as a resource, and it is not there"
+
+/// No more folders than this are looked into for one that was left out, and no more code is taken from there. Whoever has more has not been heard.
+priv const MAX_ASIDE_FOLDERS: u64 = 50_000
+priv const MAX_ASIDE: u64 = 20_000
+
+/// Whether most of the sources `mine` in a folder that was left out are copies of those of `p`, by whose last two names `known` has their paths: with the same
+/// bytes. `Sources/main.swift` says nothing by its name, since every tool has one, and a second app has an `App/ContentView.swift` as well.
+priv fn is_copy(mine: [str], known: Map<str, Vec<str>>) -> bool needs { ir.ProjectSource } {
+    let same: u64 = 0
+    for f in mine {
+        let all = known.get_cloned(last_two(f)) ?? []
+        if all.is_empty() { continue }
+        let size = ir.ProjectSource.size(f) ?? 0
+        let alike = [k.clone() for k in all if (ir.ProjectSource.size(k) ?? 0) == size]
+        let is_placed: bool = all.view_of().any({ k => k.contains("/") && f.ends_with("/$k") })
+        if alike.view_of().any({ k => is_placed || project_text(k) == project_text(f) }) { same += 1 }
+        if same * 2 >= mine.len() { return true }
+    }
+    false
+}
+
+/// Whether the folder `at` is a worktree that git knows in one of the folders `worktrees`: `gitdir: /x/App/.git/worktrees/fix`.
+priv fn is_worktree_in(p: Project, at: str, worktrees: [str]) -> bool needs { ir.ProjectSource } {
+    let text = project_text(parsers.tree.join(at, ".git")) ?? ""
+    let place = p.tree.locate(at, (std.text.strip_prefix(text.trim(), "gitdir:") ?? "").trim()) ?? ""
+    parsers.tree.leads_to_worktree(text) && worktrees.any({ w => parsers.tree.is_in(place, w) })
+}
+
+/// The code in `folders`, which were left out for their names or for something in them: a tool of the project in `.ci` or in `build`, or an app in
+/// `photos.app`. What it says is in use. A copy of the project, as agents make them, says nothing new, and neither does what a build leaves behind.
+/// Another worktree of the repository is all of it in another state, however different that is, and uses nothing here. An Xcode project or a package in
+/// there says itself what it is made of ([[made_of]]). `t` has all of the repository.
+priv fn code_aside(p: Project, folders: [str], t: parsers.tree.Tree) -> parsers.tree.Rest needs { ir.ProjectSource } {
+    let out = parsers.tree.Rest {}
+    if folders.is_empty() { return out }
+    let known: Map<str, Vec<str>> = Map.new()
+    for f in p.tree.files.view_of()[0..p.tree.own()] { if is_code(f) { known.push_entry(last_two(f), f.clone()) } }
+    let worktrees = [w.clone() for h in homes_of_git(p) if p.tree.locate("", parsers.tree.join(h, "worktrees")) is .Some(w)]
+    for folder in folders {
+        let found: Vec<str> = []
+        let is_output: bool = false
+        // What lies close to the top comes first, and with that the projects.
+        let all: Vec<str> = [folder.clone()]
+        let next: u64 = 0
+        while next < all.len() && next < MAX_ASIDE_FOLDERS && !is_output && found.len() <= MAX_ASIDE {
+            let at = all[next].clone()
+            next += 1
+            let items = ir.ProjectSource.list(at) ?? []
+            if items.view_of().any({ x => x.name == ".git" && x.kind == .File }) && is_worktree_in(p, at, worktrees) { continue }
+            let is_work: bool = parsers.tree.is_workplace(items)
+            for x in items {
+                let path = parsers.tree.join(at, x.name)
+                if x.kind == .File {
+                    is_output = is_output || x.name == "CMakeCache.txt" || has_ending(x.name, [".o", ".ninja"])
+                    if is_code(x.name) || x.name.ends_with(".pbxproj") { found.push(path) }
+                } else if x.kind == .Folder && !MADE_THERE[..].any({ m => m == x.name }) && !(is_work && MADE_BESIDE[..].any({ m => m == x.name })) && !has_ending(x.name, [".noindex", ".framework", ".xcframework", ".xcarchive"]) && !(x.name is ".git" | ".build" | ".swiftpm") { all.push(path) }
+            }
+        }
+        let mine = [f.clone() for f in found if is_code(f)]
+        if mine.is_empty() || is_copy(mine, known) { continue }
+        let made = made_of(found, t)
+        out.files.append_move(made.files)
+        out.unread.append_move(made.unread)
+        if is_output { continue }
+        if found.len() > MAX_ASIDE || next < all.len() { out.unread.push(ir.SourceError { path: folder.clone(), reason: "it has more than ${if found.len() > MAX_ASIDE { "$MAX_ASIDE sources" } else { "$MAX_ASIDE_FOLDERS folders" }}" }) }
+        out.files.append_move(found)
+    }
+    out
+}
+
+/// What a workspace of `p` has beside the project, in other repositories: the code of the projects that are there, and those that are not.
+priv struct Beside {
+    files: Vec<str> = [],
+    gone: Vec<dead.Missing> = [],
+}
+
+/// The repository that the folder `path` outside of the project is in, `../shop` for `../shop/ios`, or that folder itself when none is close by. Packages of
+/// the app there often lie beside its Xcode project.
+priv fn repository_around(path: str) -> str needs { ir.ProjectSource } {
+    let at = path.clone()
+    for _ in 0..4 {
+        if at.is_empty() || parsers.tree.is_around(at) { break }
+        if is_there(parsers.tree.join(at, ".git")) { return at }
+        at = std.path.parent(at) ?? ""
+    }
+    path.clone()
+}
+
+priv fn beside_in_workspace(p: Project) -> Beside needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out = Beside {}
+    let seen: Set<str> = Set.new()
+    // A package is a folder with its description in it, and what a workspace has beside that can be any folder.
+    let all: Vec<str> = p.build.neighbours.projects.clone()
+    for x in p.build.neighbours.packages { all.push(parsers.tree.join(x, "Package.swift")) }
+    for path in all {
+        // What lies in the same repository is read with that.
+        let steps = path.split("/").filter({ x => x == ".." }).len()
+        if !parsers.tree.is_outside(path) || base_name(path) == "Pods.xcodeproj" || path.contains("node_modules/") || !path.starts_with("/") && steps <= (p.above ?? 0) || p.tree.covers(path) || !seen.insert(path.clone()) { continue }
+        let folder = std.path.parent(path) ?? ""
+        if !is_there(path) {
+            if path.ends_with("Package.swift") { continue }
+            out.gone.push(dead.Missing { path: path.clone(), why: "A workspace or another project has it, and it is not there" })
+        } else if parsers.tree.is_around(folder) {
+            // Whatever lies around the project can be anything, and nobody has said that it belongs to it.
+            out.gone.push(dead.Missing { path: path.clone(), why: "A workspace has it, and its folder is around this one, so it was not read. Scan that folder" })
+        } else {
+            let there = parsers.tree.neighbour(repository_around(folder))
+            for f in there.files { if is_code(f) || parsers.refs.syntax_of(f).is_some() { out.files.push(f.clone()) } }
+            if there.truncated { out.gone.push(dead.Missing { path: path.clone(), why: "A workspace has it, and there are more files around it than one scan covers. Scan that folder" }) }
+            let made = made_of(there.files, p.tree.with(there))
+            out.files.append_move(made.files)
+            out.gone.append_move(unread_ones(made.unread))
+        }
+    }
+    out
+}
+
+/// Whether git has only a part of the repository of `p` here. It says so in one of two files, and for a worktree in the folder that `.git` leads to.
+priv fn is_sparse(p: Project) -> bool needs { ir.ProjectSource } {
+    for h in homes_of_git(p) { for name in ["config", "config.worktree"] { if std.text.ascii_lower_str(project_text(parsers.tree.join(h, name)) ?? "").replace(" ", "").contains("sparsecheckout=true") { return true } } }
+    false
+}
+
+/// Whether `path` is that of something in iOS itself, on a Mac or in an SDK: `/System/Library/Frameworks/SwiftUI.framework`, or
+/// `../../../../usr/lib/libz.dylib`, whatever that leads to from here. Xcode takes what the SDK has by that name.
+priv fn is_of_system(path: str) -> bool {
+    let plain = path.clone()
+    while plain.starts_with("../") { plain = plain[3..].clone() }
+    if !plain.starts_with("/") { plain = "/$plain" }
+    let is_there: bool = plain.starts_with("/System/Library/") || plain.starts_with("/usr/lib/") || plain.contains(".sdk/System/Library/") || plain.contains(".sdk/usr/lib/")
+    is_there && (path.starts_with("/") || path.starts_with("../") || path.contains(".sdk/"))
+}
+
+/// Libraries that targets are linked with and that are not there.
+priv fn missing_libraries(p: Project, sdks: [str], foreign: [str]) -> Vec<dead.Missing> needs { ir.ProjectSource } {
+    let out = Absent {}
+    for w in p.build.linked {
+        // Xcode unpacks it to where it keeps those from a server.
+        if w.path.ends_with(".zip") && !artifact_of(p.build.targets[w.target].name, foreign).is_empty() { continue }
+        if p.build.targets[w.target].product != .Test && w.path.ends_with(".zip") && is_there(w.path) {
+            out.add(w.path, w.target, "${p.build.targets[w.target].name} is a packed library, which nobody looks into here. Unpack it, and let the package have the folder")
+            continue
+        }
+        if p.build.targets[w.target].product == .Test || p.tree.index_of(w.path).is_some() || is_of_system(w.path) || is_there(w.path) { continue }
+        // Xcode looks for one by its name: among what the project makes, and among what iOS has. The path can be that of a build on another Mac.
+        let name = base_name(w.path)
+        if p.build.made.contains(name) || sdks.any({ s => is_there(parsers.tree.join(s, "System/Library/Frameworks/$name")) }) { continue }
+        out.add(w.path, w.target, "${p.build.targets[w.target].name} ${if p.build.targets[w.target].opaque { "has this path in its package" } else { "is linked with it" }}, and it is not there")
+    }
+    // An interface file, a model or a list can name classes, and nobody can say which. That of Google only has numbers.
+    for w in p.build.gone { if p.build.targets[w.target].product != .Test && has_ending(w.path, [".storyboard", ".xib", ".xcdatamodeld", ".xcdatamodel", ".plist", ".json", ".intentdefinition", ".bundle", ".scn", ".sdef"]) && base_name(w.path) != "GoogleService-Info.plist" && !is_there(w.path) { out.add(w.path, w.target, "${p.build.targets[w.target].name} $AS_RESOURCE") } }
+    // SwiftPM only warns, but without any resource, a target has no `Bundle.module`.
+    for w in p.build.hollow { if p.build.targets[w.target].product != .Test && is_led_to(p, p.build.targets[w.target]) && !is_there(w.path) && needs_bundle(p, w.target) { out.add(w.path, w.target, "${p.build.targets[w.target].name} $AS_RESOURCE") } }
+    for w in p.build.fetched { if artifact_of(w.path, foreign).is_empty() { out.add(w.path, w.target, "A package gets it from a server, and it is not there") } }
+    let all = needed_here(p, out.all())
+    for name in closed_and_gone(foreign) { if !all.view_of().any({ m => m.path == name }) { all.push(dead.Missing { path: name.clone(), why: "A package gets it from a server, and it is not there" }) } }
+    // `Firebase/Core` is a part of the pod `Firebase`.
+    let pods = tidy_names([x.split("/")[0].clone() for x in p.build.neighbours.pods])
+    let places = [f.clone() for f in foreign if base_name(f) == "Pods"]
+    let has_own: bool = p.tree.files.view_of()[0..p.tree.own()].any({ f => f.starts_with("Pods/") || f.contains("/Pods/") })
+    let here: Set<str> = Set.new()
+    // Of one that needs no other pod, there has to be more than its license: git ignores a library in machine code for its size.
+    for f in places { for x in ir.ProjectSource.list(f) ?? [] { if x.kind != .Folder || !p.build.neighbours.whole_pods.contains(x.name) || has_library(parsers.tree.join(f, x.name), 6) { let _ = here.insert(x.name.split(".")[0].clone()) } } }
+    // One of the project itself, or of React Native, lies in a folder of its own.
+    for (name, home) in p.build.neighbours.placed { if is_there(home) || p.tree.covers(home) { let _ = here.insert(name.split("/")[0].split(".")[0].clone()) } }
+    let gone = [x.clone() for x in pods if !here.contains(x.split(".")[0])]
+    if gone.len() > 0 && !(places.is_empty() && has_own) {
+        let count: str = if pods.len() == 1 { "1 pod" } else { "${pods.len()} pods" }
+        all.push(if gone.len() == pods.len() || places.is_empty() { dead.Missing { path: "Pods", why: "Podfile.lock has $count, and nobody has installed ${if pods.len() == 1 { "it" } else { "them" }}" } } else { dead.Missing { path: "Pods/${gone[0]}", why: "Podfile.lock has $count, and ${gone.len()} of them ${if gone.len() == 1 { "is" } else { "are" }} not in the folder Pods" } })
+    }
+    all
+}
+
+/// Whether the code of the target `t` of a package asks for the bundle with its resources, `Bundle.module`, that SwiftPM writes only when it has some, and this has none.
+priv fn needs_bundle(p: Project, t: u64) -> bool needs { ir.ProjectSource } {
+    // Xcode makes a resource of a shader, of a model and of the like, although it compiles them.
+    let mine = [p.tree.files[m.file].clone() for m in p.build.compiled if m.target == t]
+    for w in p.build.unlisted { if w.target == t { mine.push(w.path.clone()) } }
+    if p.build.copied.view_of().any({ m => m.target == t }) || p.build.catalogs.view_of().any({ m => m.target == t }) || !mine.view_of().all({ f => is_code(f) }) { return false }
+    let texts = [project_text(f) ?? "" for f in mine if f.ends_with(".swift")]
+    texts.view_of().any({ x => asks_for_module(x) }) && !texts.view_of().any({ x => x.contains(" var module") || x.contains(" let module") })
+}
+
+/// Whether the code `text` of Swift asks for the bundle of its module: `Bundle.module`, and `Image("star", bundle: .module)`. A `shop.module` is something else.
+priv fn asks_for_module(text: str) -> bool {
+    let at: u64 = 0
+    while (try text.find_from(".module", at)).ok() is .Some(i) {
+        at = i + ".module".len()
+        let is_whole: bool = at == text.len() || !(std.text.is_ascii_alnum(text.byte(at)) || text.byte(at) == '_')
+        if is_whole && (text[0..i].ends_with("Bundle") || i == 0 || text.byte(i - 1) is ' ' | '(' | '\n' | '\t') { return true }
+    }
+    false
+}
+
+/// Whether there is anything in `folder`, down to `levels` below it, but a license and what else people write for people.
+priv fn has_library(folder: str, levels: u64) -> bool needs { ir.ProjectSource } {
+    let left: Vec<(str, u64)> = [(folder.clone(), levels)]
+    while (try left.pop()).ok() is .Some(next) {
+        for x in ir.ProjectSource.list(next.0) ?? [] {
+            // Whoever keeps pods somewhere else has links here.
+            let low = std.text.ascii_lower_str(x.name)
+            if x.kind == .Folder { if next.1 > 0 { left.push((parsers.tree.join(next.0, x.name), next.1 - 1)) } } else if x.kind == .Link || !(low.starts_with(".") || has_ending(low, [".md", ".txt", ".rst"]) || ["license", "licence", "readme", "notice", "copying", "changelog", "authors"][..].any({ w => low.starts_with(w) })) { return true }
+        }
+    }
+    false
+}
+
+/// The libraries without their code that packages in `foreign` get from a server, and that are not here. One can belong to a package that only another package needs, and then nothing
+/// else speaks of it. Whoever resolves the packages gets those of all of them. Xcode makes a folder for each before it fetches that, `artifacts/kit/Kit`, and leaves it empty when the
+/// server does not answer. Without any `artifacts`, the manifests say what is missing.
+priv fn closed_and_gone(foreign: [str]) -> Vec<str> needs { ir.ProjectSource } {
+    let out: Vec<str> = []
+    for f in foreign {
+        let checkouts = if base_name(f) == CHECKOUTS { f.clone() } else { parsers.tree.join(f, CHECKOUTS) }
+        let packages = ir.ProjectSource.list(checkouts) ?? []
+        if packages.is_empty() { continue }
+        let place = artifacts_of(checkouts)
+        let programs: Set<str> = Set.new()
+        for x in packages {
+            if x.kind != .Folder { continue }
+            let said = parsers.swiftpm.from_server(project_text(parsers.tree.join(checkouts, "${x.name}/Package.swift")) ?? "")
+            for name in said.programs { let _ = programs.insert(name.clone()) }
+            if is_folder_there(place) { continue }
+            if said.hides_names { out.push(x.name.clone()) }
+            out.append_cloned(said.libraries)
+        }
+        for package in ir.ProjectSource.list(place) ?? [] {
+            // What it unpacks there is gone after that.
+            if package.kind != .Folder || package.name == "extract" { continue }
+            for target in ir.ProjectSource.list(parsers.tree.join(place, package.name)) ?? [] {
+                if target.kind == .Folder && !programs.contains(target.name) && !is_fetched(parsers.tree.join(place, "${package.name}/${target.name}")) { out.push(target.name.clone()) }
+            }
+        }
+    }
+    tidy_names(out)
+}
+
+/// Where the library `name` is that a package gets from a server: Xcode keeps it in the folder `artifacts` beside the checkouts of packages, some of which are
+/// in `foreign`. Nothing when it is not there.
+priv fn artifact_of(name: str, foreign: [str]) -> str needs { ir.ProjectSource } {
+    for f in foreign {
+        let left: Vec<(str, u64)> = [(artifacts_of(f), 0), (parsers.tree.join(f, "artifacts"), 0)]
+        while (try left.pop()).ok() is .Some(next) {
+            for x in ir.ProjectSource.list(next.0) ?? [] {
+                if x.kind != .Folder { continue }
+                let path = parsers.tree.join(next.0, x.name)
+                if x.name == "$name.xcframework" || x.name == "$name.framework" { return path }
+                // Xcode gives each target a folder of its own, `artifacts/wireavs/WireAVS/avs.xcframework`, whatever the library in there is called. So does a program that builds something.
+                if base_name(next.0) == name && next.1 == 2 && has_ending(x.name, [".xcframework", ".framework", ".artifactbundle"]) { return path }
+                if next.1 < 3 && !x.name.ends_with(".xcframework") { left.push((path, next.1 + 1)) }
+            }
+        }
+    }
+    ""
+}
+
+/// The libraries without their code that targets of `p` are linked with and that are there, although the tree has none of them: git ignores what a script
+/// fetches.
+priv fn libraries_here(p: Project, foreign: [str]) -> Vec<str> needs { ir.ProjectSource } {
+    let out = [w.path.clone() for w in p.build.linked if p.tree.products.view_of().all({ x => x != w.path }) && has_ending(w.path, [".framework", ".xcframework", ".a", ".dylib"]) && !is_of_system(w.path) && is_there(w.path)]
+    for w in p.build.fetched { let path = artifact_of(w.path, foreign) ; if !path.is_empty() { out.push(path) } }
+    for t in p.build.targets {
+        if t.product == .Test { continue }
+        let flagged = t.flagged()
+        let home = std.path.parent(std.path.parent(t.defined_in) ?? "") ?? ""
+        for f in flagged {
+            let path = std.path.normalize(parsers.tree.join(home, f.path))
+            if !f.path.is_empty() && !p.tree.products.contains(path) && is_there(path) { out.push(path) }
+        }
+        for place in t.places_of_libraries() {
+            let deep: bool = place.ends_with("**")
+            // Whoever says where a framework is needs no flag for it: an import is enough. Only that of a build knows the parts with a setting in it.
+            let is_made: bool = place.contains("*") && !deep
+            if flagged.is_empty() && !is_made { continue }
+            for folder in folders_like(std.path.normalize(parsers.tree.join(home, if deep { place[0..place.len() - 2].clone() } else { place.clone() }))) {
+                let found = library_files(folder, if deep { 4 } else { 0 })
+                for x in found { if (is_made && has_ending(x, [".framework", ".xcframework"]) || flagged.view_of().any({ f => is_library_of(f, x) })) && !p.tree.products.contains(x) && p.tree.index_of(x).is_none() { out.push(x.clone()) } }
+                // Each configuration and each kind of device has the same.
+                if is_made && found.len() > 0 { break }
+            }
+        }
+    }
+    tidy_names(out)
+}
+
+/// How many folders are looked at for one place with a setting in it.
+priv const MOST_FOLDERS: u64 = 64
+
+/// The folders that `path` stands for, with any name in place of each `*`: `shared/build/xcode-frameworks/Release/iphoneos27.3` for
+/// `shared/build/xcode-frameworks/*/*`.
+priv fn folders_like(path: str) -> Vec<str> needs { ir.ProjectSource } {
+    if !path.contains("*") { return [path.clone()] }
+    let out: Vec<str> = [""]
+    let is_first: bool = true
+    for part in path.split("/") {
+        let next: Vec<str> = []
+        for at in out {
+            if !part.contains("*") { next.push(if is_first { part.clone() } else { "$at/$part" }) } else if !is_first && !parsers.tree.is_around(at) {
+                let names = [x.name.clone() for x in ir.ProjectSource.list(at) ?? [] if x.kind == .Folder && parsers.refs.can_be(part, x.name)]
+                names.sort()
+                // What is for a phone comes first.
+                for is_wanted in [true, false] { for n in names { if n.contains("simulator") != is_wanted { next.push("$at/$n") } } }
+            }
+        }
+        out = next.view_of()[0..std.num.min(next.len(), MOST_FOLDERS)].to_vec()
+        is_first = false
+    }
+    out
+}
+
+/// Whether the library at `path` is the one that a flag for the linker means: `Libs/libvendor.a` for `-lvendor`.
+priv fn is_library_of(f: parsers.build.Flagged, path: str) -> bool {
+    let stem = parsers.paths.stem(path)
+    if f.is_framework { has_ending(path, [".framework", ".xcframework"]) && stem == f.name } else { has_ending(path, [".a", ".dylib", ".xcframework"]) && (stem == "lib${f.name}" || stem == f.name) }
+}
+
+/// The libraries in machine code in the folder at `folder`, and down to `levels` below it.
+priv fn library_files(folder: str, levels: u64) -> Vec<str> needs { ir.ProjectSource } {
+    let out: Vec<str> = []
+    if parsers.tree.is_around(folder) { return out }
+    for x in ir.ProjectSource.list(folder) ?? [] {
+        let path = parsers.tree.join(folder, x.name)
+        if has_ending(x.name, [".framework", ".xcframework", ".a", ".dylib"]) { out.push(path) } else if x.kind == .Folder && levels > 0 { out.append_move(library_files(path, levels - 1)) }
+    }
+    out
+}
+
+/// Whether `path` is a plugin of a package in the project that writes no code: `plugin:InputFilesChecker`. One that does says where it goes.
+priv fn only_checks(p: Project, path: str) -> bool needs { ir.ProjectSource } {
+    let name = std.text.strip_prefix(path, "plugin:") ?? (return false)
+    let mine = [f.clone() for f in p.tree.files if f.ends_with(".swift") && (f.starts_with("Plugins/$name/") || f.contains("/Plugins/$name/"))]
+    // What is here says it itself, and of all others there is only the name.
+    if mine.is_empty() { return parsers.xcode.is_checker(name) }
+    let text = std.text.join([project_text(f) ?? "outputFiles:" for f in mine], "\n").replace(" ", "").replace("outputFiles:[]", "")
+    if !text.contains("utputFiles") { return true }
+    // A command that runs before each build has to name a folder for that, `outputFilesDirectory:`, also when it only has a linter look at the code. And one that writes something can only note that it has run.
+    let tools = tools_run(text)
+    (parsers.xcode.is_checker(name) || !tools.is_empty() && tools.view_of().all({ t => parsers.xcode.is_checker(t) })) && !(text.contains("outputFiles:") && text.contains(".swift\""))
+}
+
+/// What the commands in the source `text` of a plug-in run, without the blanks in there: `swiftlint` of `context.tool(named:"swiftlint")`, and of `executable:Path("/opt/homebrew/bin/swiftlint")`. Nothing for one of which that is worked out.
+priv fn tools_run(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for sign in ["tool(named:", "executable:"] {
+        let at: u64 = 0
+        while (try text.find_from(sign, at)).ok() is .Some(i) {
+            at = i + sign.len()
+            let rest = text[at..(try text.find_from(if sign == "executable:" { "," } else { ")" }, at)).ok() ?? text.len()].clone()
+            // `executable:tool.path`
+            if sign == "executable:" && (rest.contains("tool(named:") || !rest.contains("\"")) { continue }
+            out.push(base_name(rest.split("\"").get_cloned(1) ?? ""))
+        }
+    }
+    out
+}
+
+/// Whether there is anything in the folder `path` that git has put there. The Finder leaves a `.DS_Store` in every folder that somebody has looked at.
+priv fn is_fetched(path: str) -> bool needs { ir.ProjectSource } { (ir.ProjectSource.list(path) ?? []).any({ x => x.name == ".git" || !x.name.starts_with(".") }) }
+
+/// The folders of the git submodules of `p` that are empty or not there. The repository can begin above the project, and a submodule can have
+/// some of its own. Behind them are those in the rest of the repository.
+priv fn unfetched_modules(p: Project) -> (Vec<str>, Vec<str>) needs { ir.ProjectSource } {
+    let homes = [std.path.parent(f) ?? "" for f in p.tree.files.view_of()[0..p.tree.own()] if base_name(f) == ".gitmodules"]
+    homes.push(std.text.join([".." for _ in 0..p.above ?? 0], "/"))
+    homes.sort()
+    homes.dedup()
+    let (out, beside): (Vec<str>, Vec<str>) = ([], [])
+    for home in homes {
+        for line in (project_text(parsers.tree.join(home, ".gitmodules")) ?? "").lines() {
+            let words = line.trim()
+            if !words.starts_with("path") { continue }
+            let at = words.find("=") ?? continue
+            if !words[4..at].trim().is_empty() { continue }
+            let path = p.tree.locate(home, words[at + 1..].trim()) ?? continue
+            if path.is_empty() || out.contains(path) || beside.contains(path) || is_fetched(path) { continue }
+            if parsers.tree.is_outside(path) { beside.push(path) } else { out.push(path) }
+        }
+    }
+    // What tests look at is no code of the app, and nothing that the app offers is for that.
+    out.retain { x => !parsers.paths.is_test("$x/x.swift") && !(p.build.whole.view_of().any({ w => is_below(x, w.path) }) && p.build.whole.view_of().all({ w => !overlaps(x, w.path) || p.build.targets[w.target].product == .Test })) }
+    beside.retain { x => !parsers.paths.is_test("$x/x.swift") }
+    if out.is_empty() && beside.is_empty() { return (out, beside) }
+    // People forget to change `.gitmodules`. What git has says whether there still is one to fetch.
+    if tracked_in(p) is .Some(tracked) && tracked.len() > 0 {
+        let real: Set<str> = Set.new()
+        for t in tracked { if t.is_module { let _ = real.insert(t.path.clone()) } }
+        // A submodule in another one is known to that alone.
+        let nested = p.tree.nested.clone()
+        out.retain { x => real.contains(x) || nested.view_of().any({ n => parsers.tree.is_in(x, n) }) }
+        beside.retain { x => real.contains(x) }
+    }
+    out.sort()
+    beside.sort()
+    (out, beside)
+}

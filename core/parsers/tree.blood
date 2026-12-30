@@ -1,0 +1,663 @@
+/// The files of an iOS project: a walk that leaves out build products, dependency
+/// checkouts and whatever `.gitignore` leaves out. Links are not followed, so no file is seen
+/// twice and no cycle is entered. What the project needs from elsewhere is an annex,
+/// and walked the same way. The names of folders are only a guess about what is in them. What a target
+/// is made of is read whatever it is called ([[Tree.rest_in]]).
+namespace parsers.tree
+
+/// What a walk covers.
+@derive(Copy)
+pub struct Options {
+    /// Walk `Pods/` as well.
+    pub include_pods: bool = false,
+    /// Files and folders to look at before giving up.
+    pub max_items: u64 = 1_000_000,
+}
+
+/// The project's files.
+@derive(Eq, Show)
+pub struct Tree {
+    /// Every file: those in the project folder, sorted, and then those from annexes, sorted too. Paths are as
+    /// seen from the project folder, so the second ones begin with `../` or `/`.
+    pub files: Vec<str>,
+    /// Folders that are one product, such as a binary framework. Nothing inside is listed.
+    pub products: Vec<str>,
+    /// What could not be listed or read.
+    pub unreadable: Vec<ir.SourceError>,
+    /// The walk stopped at `max_items`.
+    pub truncated: bool,
+    /// How many of `files` are from annexes.
+    pub borrowed: u64 = 0,
+    /// The folders among the annexes, none of which is in another.
+    pub annexes: Vec<str> = [],
+    /// How many files and folders were looked at.
+    pub items: u64 = 0,
+    /// The absolute path of the project folder, or nothing when nobody says where it is.
+    pub home: str = "",
+    /// The file of a workspace outside of the project folder that puts the project together with others, as
+    /// seen from there, or nothing.
+    pub workspace: str = "",
+    /// What is known of packages and projects that were not walked.
+    pub peeks: Vec<Peek> = [],
+    /// Folders with a git repository of their own, such as submodules.
+    pub nested: Vec<str> = [],
+    /// Links to files and folders, whatever they are called. Nobody follows them here: what is behind one is somewhere else, or outside.
+    pub links: Vec<str> = [],
+    /// Files and folders that git ignores, and folders that are called like one a build makes. A target can have what is in there all the
+    /// same, when it takes everything in a folder.
+    pub ignored: Vec<str> = [],
+    /// Folders that were left out for what they are called, or for something in them: `.ci`, `build`, `Photos.app`, one in which Xcode has built
+    /// something, and another worktree. Somebody can have code of the project in there all the same.
+    pub aside: Vec<str> = [],
+    /// Folders, and links, that were left out for their names alone, also those in which tools keep what they fetched and made: `.build`,
+    /// `Carthage/Checkouts`, `Index.noindex`. Nobody looks into one of these unless a target is made of it: see [[Tree.rest_in]].
+    pub passed: Vec<str> = [],
+}
+
+/// What a package or an Xcode project makes, from a look at the one file that says so.
+@derive(Eq, Show)
+pub struct Peek {
+    /// The folder of the package, or the path of the project.
+    pub path: str,
+    /// Names of its products: `Kit`, or `Kit.framework`.
+    pub makes: Vec<str>,
+    /// It computes some of them.
+    pub vague: bool,
+}
+
+/// Folders no project keeps its own sources in.
+priv const SKIPPED: [str; 4] = ["DerivedData", "build", "node_modules", "xcuserdata"]
+
+/// Folders that are the result of a build.
+priv const PRODUCTS: [str; 5] = [".framework", ".xcframework", ".app", ".xcarchive", ".dSYM"]
+
+/// The longest `.gitignore` worth reading.
+priv const MAX_IGNORE_BYTES: u64 = 1_048_576
+
+/// The rules of one `.gitignore`, and of the ones in the folders above it.
+priv struct Rules {
+    base: str,
+    /// For one above the project folder, where that is as seen from there: `ios`.
+    front: str = "",
+    patterns: Vec<parsers.glob.Pattern>,
+    /// Index of the next rules outward, or [[NO_RULES]].
+    outer: u64,
+}
+
+priv const NO_RULES: u64 = std.u64.MAX
+
+/// A folder still to be listed.
+priv struct Pending {
+    path: str,
+    rules: u64,
+}
+
+/// What one folder holds.
+priv struct Listing {
+    files: Vec<str> = [],
+    folders: Vec<str> = [],
+    products: Vec<str> = [],
+    patterns: Vec<parsers.glob.Pattern> = [],
+    failures: Vec<ir.SourceError> = [],
+    /// It has a git repository of its own.
+    nested: bool = false,
+    links: Vec<str> = [],
+    ignored: Vec<str> = [],
+    aside: Vec<str> = [],
+    passed: Vec<str> = [],
+}
+
+/// `name` inside `folder`.
+pub fn join(folder: str, name: str) -> str { if folder.is_empty() { name.clone() } else { "$folder/$name" } }
+
+/// `path`, written in the folder `folder`, as seen from the project folder: it begins with `../` or `/` when
+/// it leads out of the project. `.None` when a variable in it says where it is.
+pub fn Tree.locate(t: Tree, folder: str, path: str) -> Option<str> {
+    if path.contains("$(") { return .None }
+    let full = std.path.normalize(if path.starts_with("/") { path.clone() } else { join(folder, path) })
+    if full == "." { return .Some("") }
+    let here = if is_outside(full) { seen_from(t.home, full) } else { full }
+    .Some(if is_outside(here) || t.index_of(here).is_some() { here } else { t.spelled(here) ?? here })
+}
+
+/// How a name looks to a disk that does not tell capitals from small letters, as those of most Macs do not.
+pub fn folded(name: view str) -> str { std.text.ascii_lower_str(parsers.forms.one(std.bytes.of_str(name))) }
+
+/// The way in which the disk writes `path`, when a file or a folder is there that only has other capitals, or another form of an accent.
+/// A project whose folder somebody has renamed goes on building like this for years.
+priv fn Tree.spelled(t: Tree, path: str) -> Option<str> {
+    let at = ""
+    for part in path.split("/") {
+        let (i, end) = t.within(at)
+        if i == end { return .None }
+        let wanted = folded(part)
+        let found: Option<str> = .None
+        while i < end {
+            let rest: view str = relative(t.files[i], at)
+            let name = rest[0..std.text.find_byte_in(rest, 0, rest.len(), '/')].clone()
+            let whole = join(at, name)
+            let next = if name.len() == rest.len() { i + 1 } else { std.num.max(t.within(whole).1, i + 1) }
+            if name == part {
+                found = .Some(whole)
+                break
+            }
+            if found.is_none() && name.len() < 4 * part.len() + 8 && folded(name) == wanted { found = .Some(whole) }
+            i = next
+        }
+        at = found ?? (return .None)
+    }
+    .Some(at)
+}
+
+/// `path` in the way in which `home` is written: `/tmp` is a link to `/private/tmp`, and so are two more, and both names mean one place.
+priv fn as_written(path: str, home: str) -> str {
+    for name in ["tmp", "var", "etc"] {
+        if is_in(path, "/private/$name") && is_in(home, "/$name") { return path["/private".len()..].clone() }
+        if is_in(path, "/$name") && is_in(home, "/private/$name") { return "/private$path" }
+    }
+    path.clone()
+}
+
+/// `path`, which leads out of the folder `home`, by the only name that its place has from there: two files
+/// can write it in two ways, and one that leads back in is none of the outside.
+pub fn seen_from(home: str, path: str) -> str {
+    if home.is_empty() { return path.clone() }
+    let full = if path.starts_with("/") { path.clone() } else { std.path.normalize("$home/$path") }
+    let here = [p.clone() for p in home.split("/") if !p.is_empty()]
+    let there = [p.clone() for p in as_written(full, home).split("/") if !p.is_empty()]
+    let same: u64 = 0
+    while same < here.len() && same < there.len() && here[same] == there[same] { same += 1 }
+    if same == 0 { return full }
+    let steps = [".." for _ in same..here.len()]
+    for p in there.view_of()[same..] { steps.push(p.clone()) }
+    std.text.join(steps, "/")
+}
+
+/// Whether what [[Tree.locate]] answered lies outside of the project folder.
+pub fn is_outside(path: str) -> bool { path == ".." || path.starts_with("../") || path.starts_with("/") }
+
+/// Whether the folder at `path` has the project folder in it, and with it whatever lies beside that.
+pub fn is_around(path: str) -> bool { path is ".." | "/" || path.ends_with("/..") }
+
+/// Whether `path` is the folder `folder` or in it.
+pub fn is_in(path: str, folder: str) -> bool {
+    if !path.starts_with(folder) || (path.len() > folder.len() && path.byte(folder.len()) != '/') { return false }
+    // `../../x` begins with `..` and is not in there.
+    path.len() == folder.len() || !is_around(folder) || !is_outside(path[folder.len() + 1..])
+}
+
+/// Whether `path` is one of `folders` or in one, however many these are.
+pub fn is_in_one(path: str, folders: Set<str>) -> bool {
+    let at = path.clone()
+    while !at.is_empty() {
+        if folders.contains(at) { return true }
+        at = std.path.parent(at) ?? ""
+    }
+    false
+}
+
+/// How many of the files are in the project folder itself. They come first.
+pub fn Tree.own(t: Tree) -> u64 { t.files.len() - t.borrowed }
+
+/// The files among which one at `path` would be, sorted, as the index of the first and the one after the last.
+priv fn Tree.side(t: Tree, path: str) -> (u64, u64) { if is_outside(path) { (t.own(), t.files.len()) } else { (0, t.own()) } }
+
+/// The index of the file at `path`.
+pub fn Tree.index_of(t: Tree, path: str) -> Option<u64> {
+    let (from, to) = t.side(path)
+    let at = from + t.files.view_of()[from..to].partition_point { f => f < path }
+    if at < to && t.files[at] == path { .Some(at) } else { .None }
+}
+
+/// The files below `folder`, as the index of the first and the one after the last, however the folder is written.
+pub fn Tree.below(t: Tree, folder: str) -> (u64, u64) {
+    let (from, to) = t.within(folder)
+    if from < to || is_outside(folder) { return (from, to) }
+    if t.spelled(folder) is .Some(other) { t.within(other) } else { (from, to) }
+}
+
+/// The same for a folder that is written as on the disk.
+priv fn Tree.within(t: Tree, folder: str) -> (u64, u64) {
+    let (first, end) = t.side(folder)
+    if folder.is_empty() { return (first, end) }
+    let prefix = "$folder/"
+    let from = first + t.files.view_of()[first..end].partition_point { f => f < prefix }
+    let to = from + t.files.view_of()[from..end].partition_point { f => f.starts_with(prefix) }
+    (from, to)
+}
+
+/// Whether the place at `path` was looked at, so that what is not in the tree is not there either.
+pub fn Tree.covers(t: Tree, path: str) -> bool { !is_outside(path) || t.annexes.view_of().any({ a => is_in(path, a) }) || t.index_of(path).is_some() }
+
+/// The part of `path` below the folder `base`, which holds it.
+priv fn relative(path: str, base: str) -> view str { if base.is_empty() { path[0..] } else { path[base.len() + 1..] } }
+
+/// What `patterns`, written in the folder `base`, say about `path`: `.Some(true)` to leave it
+/// out, `.Some(false)` to keep it, `.None` when no line matches. The last line that does decides.
+priv fn verdict(patterns: [parsers.glob.Pattern], base: str, path: str, folder: bool) -> Option<bool> {
+    let name = relative(path, base)
+    let i = patterns.len()
+    while i > 0 {
+        i -= 1
+        if patterns[i].matches(name, folder) { return .Some(!patterns[i].negated) }
+    }
+    .None
+}
+
+/// Whether `path` is left out: the innermost `.gitignore` with a matching line decides.
+priv fn is_ignored(path: str, folder: bool, own: [parsers.glob.Pattern], here: Pending, all: [Rules]) -> bool {
+    if verdict(own, here.path, path, folder) is .Some(out) { return out }
+    let at = here.rules
+    while at != NO_RULES {
+        let r = all[at]
+        let found = if r.front.is_empty() { verdict(r.patterns, r.base, path, folder) } else { verdict(r.patterns, r.base, "${r.front}/$path", folder) }
+        if found is .Some(out) { return out }
+        at = r.outer
+    }
+    false
+}
+
+/// Whether `name` is a folder in which Xcode keeps the state of its builds.
+priv fn is_build_state(name: str) -> bool { name == "XCBuildData" || name.ends_with(".noindex") }
+
+/// Whether the folder at `path` is left out by its name. Behind a dot, tools keep their state, and
+/// coding agents whole copies of the project. Only `.github` says something about it.
+priv fn is_skipped(path: str, name: str, options: Options) -> bool {
+    if name.starts_with(".") { return name != ".github" }
+    if is_build_state(name) { return true }
+    for s in SKIPPED {
+        if name == s { return true }
+    }
+    if name == "Pods" { return !options.include_pods }
+    path == "Carthage/Checkouts" || path.ends_with("/Carthage/Checkouts")
+}
+
+/// Folders of tools in which nobody has code of their own: what they fetched, and what they made.
+priv const STATE: [str; 24] = [
+    ".git", ".hg", ".svn", ".build", ".swiftpm", ".gradle", ".bundle", ".yarn", ".cache", ".venv", ".npm", ".pnpm-store", ".cocoapods", ".sass-cache", ".Trash", ".Spotlight-V100", ".fseventsd", ".tuist-derived", ".tuist-cache", "DerivedData", "node_modules", "xcuserdata",
+    "Pods", "Checkouts",
+]
+
+/// Whether `items` are what Xcode or SwiftPM leaves in a folder it was told to work in. Such a
+/// folder repeats the project: the code Xcode generates there names every asset, so none would
+/// look unused, and packages are checked out there with sources and resources of their own.
+/// One with something of a project directly in it is somebody's own, whatever was built there.
+pub fn is_workplace(items: [ir.ProjectItem]) -> bool {
+    if items.any({ i => i.name == "Package.swift" || parsers.paths.has_ending(i.name, [".xcodeproj", ".xcworkspace", ".xcassets"]) || i.kind == .File && parsers.build.role(i.name) == .Source }) { return false }
+    let checkouts = items.any { i => i.kind == .Folder && i.name is "checkouts" | "repositories" }
+    items.any { i =>
+        if i.kind == .Folder { is_build_state(i.name) } else { checkouts && i.name == "workspace-state.json" }
+    }
+}
+
+priv fn is_product(name: str) -> bool {
+    for p in PRODUCTS {
+        if name.ends_with(p) { return true }
+    }
+    false
+}
+
+/// The longest `.git` that is a file: one line with the place of the repository.
+priv const MAX_LINK_BYTES: u64 = 65_536
+
+/// Whether `text`, what a file `.git` says, makes its folder another worktree of a repository: `gitdir: /x/App/.git/worktrees/fix`, or
+/// `/x/.bare/worktrees/fix`. A submodule in such a worktree has a longer one, `/x/App/.git/worktrees/fix/modules/Kit`, and one in a folder
+/// with that name looks alike, `../.git/modules/worktrees/Kit`. Both are parts of the project, and so is whatever nobody can tell.
+pub fn leads_to_worktree(text: str) -> bool {
+    let place = std.text.strip_prefix(text.trim(), "gitdir:") ?? (return false)
+    let parts = [p.clone() for p in place.trim().split("/") if !p.is_empty()]
+    let n = parts.len()
+    n > 2 && parts[n - 2] == "worktrees" && (parts[n - 3].ends_with(".git") || parts[n - 3].starts_with(".") && !(parts[n - 3] is "." | ".."))
+}
+
+/// Whether the file `.git` at `path` is one of those. Such a folder has everything twice.
+priv fn is_worktree(path: str) -> bool needs { ir.ProjectSource } {
+    let data = std.bytes.Bytes.new()
+    if (try ir.ProjectSource.read(path, MAX_LINK_BYTES, mut data)).is_err() { return false }
+    leads_to_worktree(std.text.from_utf8_lossy(data))
+}
+
+/// The pattern lines of the `.gitignore` at `path`.
+priv fn read_patterns(path: str) -> Vec<parsers.glob.Pattern> needs { ir.ProjectSource } fails { ir.SourceError } {
+    let data = std.bytes.Bytes.new()
+    ir.ProjectSource.read(path, MAX_IGNORE_BYTES, mut data)?
+    let out: Vec<parsers.glob.Pattern> = []
+    // Some editors put a mark in front of the first line that nobody sees.
+    let from: u64 = if data.view_of().starts_with(b"\xef\xbb\xbf") { 3 } else { 0 }
+    for line in std.text.from_utf8_lossy(data.view_of()[from..]).split("\n") {
+        if parsers.glob.parse(line) is .Some(p) { out.push(p.clone()) }
+    }
+    out
+}
+
+/// The rules that git has for the project folder before it looks into that, the outermost first: what somebody keeps to themselves in
+/// `.git/info/exclude`, and the `.gitignore` of every folder above it, up to the root of the repository, in which the project is the folder `place`.
+/// None, when they leave out the project itself: whoever scans it wants to see it.
+priv fn rules_above(place: str) -> Vec<Rules> needs { ir.ProjectSource } {
+    let out: Vec<Rules> = []
+    let parts = [p.clone() for p in place.split("/") if !p.is_empty()]
+    let files: Vec<(str, u64)> = [("${std.text.join([".." for _ in parts], "/")}${if parts.is_empty() { "" } else { "/" }}.git/info/exclude", parts.len())]
+    for i in 0..parts.len() { files.push(("${std.text.join([".." for _ in 0..parts.len() - i], "/")}/.gitignore", parts.len() - i)) }
+    for (path, steps) in files {
+        let patterns = (try read_patterns(path)).ok() ?? []
+        if patterns.is_empty() { continue }
+        let front = parts.view_of()[parts.len() - steps..].to_vec()
+        for n in 1..steps + 1 { if verdict(patterns, "", std.text.join(front.view_of()[0..n].to_vec(), "/"), true) == .Some(true) { return [] } }
+        out.push(Rules { base: "", front: std.text.join(front, "/"), patterns, outer: if out.is_empty() { NO_RULES } else { out.len() - 1 } })
+    }
+    out
+}
+
+/// Whether `path` is an Xcode project or something in one. Projects made by a generator are often
+/// in `.gitignore`, and they still say what the app is built from.
+priv fn is_xcode_project(path: str) -> bool { path.ends_with(".xcodeproj") || path.contains(".xcodeproj/") }
+
+/// Whether `path` is the folder `Pods` or something in one. Most projects have it in `.gitignore`, so somebody who asks for the pods means these.
+priv fn is_pod(path: str) -> bool { path == "Pods" || path.ends_with("/Pods") || path.starts_with("Pods/") || path.contains("/Pods/") }
+
+/// Lists one folder of a walk that began in `start`, and keeps what no rule leaves out.
+priv fn visit(here: Pending, start: str, skip: str, all: [Rules], options: Options) -> Listing needs { ir.ProjectSource } {
+    let out = Listing {}
+    let items = match try ir.ProjectSource.list(here.path) {
+        .Ok(found) => found.clone(),
+        .Err(e) => {
+            out.failures.push(e.clone())
+            return out
+        },
+    }
+    if here.path != start && is_workplace(items) {
+        out.aside.push(here.path.clone())
+        return out
+    }
+    if here.path != start {
+        for item in items {
+            if item.name != ".git" { continue }
+            if item.kind == .File && is_worktree(join(here.path, item.name)) {
+                out.aside.push(here.path.clone())
+                return out
+            }
+            out.nested = true
+        }
+    }
+    for item in items {
+        if item.name == ".gitignore" && item.kind == .File {
+            match try read_patterns(join(here.path, item.name)) {
+                .Ok(found) => out.patterns = found.clone(),
+                .Err(e) => out.failures.push(e.clone()),
+            }
+        }
+    }
+    for item in items {
+        let path = join(here.path, item.name)
+        let folder = item.kind == .Folder
+        // Somebody can write its name with other capitals than the disk.
+        if folder && path.len() == skip.len() && folded(path) == folded(skip) { continue }
+        let is_passed: bool = item.kind is .Folder | .Link && is_skipped(path, item.name, options)
+        if is_passed { out.passed.push(path.clone()) }
+        if item.kind == .Link { out.links.push(path.clone()) }
+        if !folder && item.kind != .File { continue }
+        if is_passed {
+            if item.name is "build" | "DerivedData" | "node_modules" | "Pods" { out.ignored.push(path.clone()) }
+            if !is_build_state(item.name) && !STATE[..].any({ s => s == item.name }) { out.aside.push(path) }
+            continue
+        }
+        if !is_xcode_project(path) && !(options.include_pods && is_pod(path)) && is_ignored(path, folder, out.patterns, here, all) {
+            out.ignored.push(path)
+            continue
+        }
+        if !folder {
+            out.files.push(path)
+        } else if is_product(item.name) {
+            out.products.push(path.clone())
+            out.aside.push(path)
+        } else {
+            out.folders.push(path)
+        }
+    }
+    out
+}
+
+/// Walks the project. Folders at the same depth are listed in parallel, and the result does not
+/// depend on how many workers there are.
+pub fn walk(options: Options) -> Tree needs { ir.ProjectSource, std.tasks.Tasks } { explore("", "", 0, options, []) }
+
+/// The same for a project that is the folder `place` of its repository, `ios`, or nothing at the root of that: whatever git leaves out there is left
+/// out here, so that a part of a repository has the same files as all of it.
+pub fn walk_at(options: Options, place: str) -> Tree needs { ir.ProjectSource, std.tasks.Tasks } { explore("", "", 0, options, rules_above(place)) }
+
+/// All other files of the repository in which the project is the folder `place`, as they are seen from the project: `../scripts/release.sh`. None
+/// when the project is all of it.
+pub fn rest_of(options: Options, place: str) -> Tree needs { ir.ProjectSource, std.tasks.Tasks } {
+    let steps = [p.clone() for p in place.split("/") if !p.is_empty()].len()
+    if steps == 0 { return Tree { files: [], products: [], unreadable: [], truncated: false, items: 0 } }
+    let root = std.text.join([".." for _ in 0..steps], "/")
+    Tree { annexes: [root.clone()], ..explore(root, join(root, place), 0, options, []) }
+}
+
+/// The files in the folder `place` outside of the project, which a workspace of it has: one with an app that is built with the project.
+pub fn neighbour(place: str) -> Tree needs { ir.ProjectSource, std.tasks.Tasks } { Tree { annexes: [place.clone()], ..explore(place, "", 0, Options { max_items: MAX_BESIDE }, []) } }
+
+/// `t` with all of `other` in it as well, a walk of what lies beside the project ([[rest_of]], [[neighbour]]).
+pub fn Tree.with(t: Tree, other: Tree) -> Tree {
+    let out = t.clone()
+    let more = out.files.view_of()[t.own()..].to_vec()
+    more.append_cloned(other.files)
+    more.sort()
+    more.dedup()
+    out.files.truncate(t.own())
+    out.borrowed = more.len()
+    out.files.append_move(more)
+    out.annexes.append_cloned(other.annexes)
+    out.ignored.append_cloned(other.ignored)
+    out.links.append_cloned(other.links)
+    out.aside.append_cloned(other.aside)
+    out.passed.append_cloned(other.passed)
+    out
+}
+
+/// More files and folders than this are not looked at there.
+priv const MAX_BESIDE: u64 = 100_000
+
+/// The files in the folder `start`, without those in `skip`, when so many `items` were looked at before, and with the rules of the folders `above` it.
+priv fn explore(start: str, skip: str, items: u64, options: Options, move above: Vec<Rules>) -> Tree needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out = Tree { files: [], products: [], unreadable: [], truncated: false, items }
+    let rules = above
+    let level: Vec<Pending> = [Pending { path: start.clone(), rules: if rules.is_empty() { NO_RULES } else { rules.len() - 1 } }]
+    while level.len() > 0 && !out.truncated {
+        let found = std.tasks.par_map_dynamic(level, 4) { here => visit(here, start, skip, rules, options) }
+        let next: Vec<Pending> = []
+        for i in 0..found.len() {
+            let inner = level[i].rules
+            if found[i].patterns.len() > 0 {
+                rules.push(Rules { base: level[i].path.clone(), patterns: std.mem.take(mut found[i].patterns), outer: inner })
+                inner = rules.len() - 1
+            }
+            out.items += found[i].files.len() + found[i].folders.len() + 1
+            out.files.append_move(std.mem.take(mut found[i].files))
+            out.products.append_move(std.mem.take(mut found[i].products))
+            out.unreadable.append_move(std.mem.take(mut found[i].failures))
+            if found[i].nested { out.nested.push(level[i].path.clone()) }
+            out.links.append_move(std.mem.take(mut found[i].links))
+            out.ignored.append_move(std.mem.take(mut found[i].ignored))
+            out.aside.append_move(std.mem.take(mut found[i].aside))
+            out.passed.append_move(std.mem.take(mut found[i].passed))
+            for folder in move std.mem.take(mut found[i].folders) { next.push(Pending { path: folder, rules: inner }) }
+        }
+        if out.items > options.max_items { out.truncated = true }
+        level = next
+    }
+    out.files.sort()
+    out.products.sort()
+    out.nested.sort()
+    out.links.sort()
+    out.ignored.sort()
+    out.passed.sort()
+    out
+}
+
+/// Who takes all that is in a folder. Neither asks what the folder is called or how deep something lies in it.
+@derive(Eq, Copy)
+pub enum Taker {
+    /// Xcode, for a synchronized folder. It passes what a version control keeps there, what is a product, and packages. Of links in the folder it takes files alone.
+    Xcode,
+    /// SwiftPM, for a target of a package. It passes what is behind a dot, and goes wherever a link leads.
+    Package,
+}
+
+/// What a folder has beside the files of the tree.
+pub struct Rest {
+    pub files: Vec<str> = [],
+    /// What of it could not be looked at.
+    pub unread: Vec<ir.SourceError> = [],
+}
+
+/// More files and folders than this are not looked at in one folder.
+priv const MAX_REST: u64 = 100_000
+
+/// Whether `by` passes what is called `name` in a folder that it takes.
+priv fn is_passed_by(by: Taker, name: str) -> bool { match by { .Xcode => name is ".git" | ".svn" | ".hg" | "CVS" || is_product(name), .Package => name.starts_with(".") } }
+
+/// The folders in `folder` that are packages of their own. Xcode passes them in a synchronized folder: what is in there is for whoever uses the package.
+pub fn Tree.packages_in(t: Tree, folder: str) -> Set<str> {
+    let (from, to) = t.below(folder)
+    let out: Set<str> = Set.new()
+    for f in t.files.view_of()[from..to] {
+        let home = std.path.parent(f) ?? ""
+        if parsers.paths.base_name(f) == "Package.swift" && home != folder { let _ = out.insert(home) }
+    }
+    out
+}
+
+/// The places in `folder` that the walk left out, whatever for, each with whether it is a link.
+priv fn Tree.left_out(t: Tree, folder: str) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    for all in [t.ignored.view_of(), t.aside.view_of(), t.passed.view_of(), t.links.view_of()] { for x in all { if if folder.is_empty() { !is_outside(x) } else { is_in(x, folder) } { out.insert(x.clone(), false) } } }
+    for x in t.links { if out.contains(x) { out.insert(x.clone(), true) } }
+    out
+}
+
+/// How many items of two folders are compared, and how far down when there is no file among them.
+priv const MAX_COMPARED: u64 = 16
+priv const MAX_COMPARED_LEVELS: u64 = 3
+
+/// Whether the folders at `a` and `b`, both with `items`, are one, as far as the first of these say: files of the same length, and folders with the same names.
+priv fn is_same(a: str, b: str, items: [ir.ProjectItem], levels: u64) -> bool needs { ir.ProjectSource } {
+    let has_files: bool = items.any({ i => i.kind == .File })
+    let left = MAX_COMPARED
+    for i in items {
+        if left == 0 { break }
+        let (x, y) = (join(a, i.name), join(b, i.name))
+        if i.kind == .File {
+            if (ir.ProjectSource.size(x) ?? 0) != (ir.ProjectSource.size(y) ?? 0) { return false }
+            left -= 1
+        } else if i.kind == .Folder && !has_files && levels > 0 {
+            let inner = ir.ProjectSource.list(x) ?? []
+            if inner != (ir.ProjectSource.list(y) ?? []) || !is_same(x, y, inner, levels - 1) { return false }
+            left -= 1
+        }
+    }
+    true
+}
+
+/// Whether the link at `path`, with `items` behind it, leads to one of the folders around it, in `home`: `include/Kit` to `..`, as packages in Objective-C have
+/// it. `known` has what these folders hold.
+priv fn leads_back(path: str, items: [ir.ProjectItem], home: str, mut known: Map<str, Vec<ir.ProjectItem>>) -> bool needs { ir.ProjectSource } {
+    let at = path.clone()
+    while at != home && !at.is_empty() {
+        at = std.path.parent(at) ?? ""
+        if !known.contains(at) { known.insert(at.clone(), ir.ProjectSource.list(at) ?? []) }
+        if known.get_view(at) is .Some(those) && items == those.view_of() && is_same(path, at, items, MAX_COMPARED_LEVELS) { return true }
+    }
+    false
+}
+
+/// The files in `folder` that the walk has left out and that `by` takes all the same: what git ignores, what lies in a folder that is called like
+/// one of a tool, and what is behind links. When the tree has nothing of the folder, that is all of it. `is_out` says which files and folders nobody
+/// wants, by their paths as seen from there.
+pub fn Tree.rest_in(t: Tree, folder: str, by: Taker, is_out: str -> bool) -> Rest needs { ir.ProjectSource } {
+    let out = Rest {}
+    let home: str = if folder == "." { "" } else { folder.clone() }
+    // Where nobody has been, nobody has left anything out.
+    if !t.covers(home) { return out }
+    let (from, to) = t.within(home)
+    if from == to && !is_outside(home) { home = t.spelled(home) ?? home }
+    let has_none: bool = t.within(home).0 == t.within(home).1
+    // Each with whether it is a link. The folder itself can be one, or lie behind one.
+    let places: Vec<(str, bool)> = []
+    let packages = if by == .Xcode { t.packages_in(home) } else { Set.new() }
+    if has_none { places.push((home.clone(), false)) } else { t.left_out(home).for_each { place, is_link => if !is_passed_by(by, parsers.paths.base_name(place)) && !is_in_one(place, packages) { places.push((place.clone(), is_link)) } } }
+    // How much was looked at that is new, and all of it.
+    let (seen, looked): (u64, u64) = (0, 0)
+    let known: Map<str, Vec<ir.ProjectItem>> = Map.new()
+    for top in places {
+        let left: Vec<(str, bool)> = [top.clone()]
+        while (try left.pop()).ok() is .Some(next) {
+            let (path, is_link) = next
+            if path != home && is_out(relative(path, home).to_owned()) { continue }
+            match try ir.ProjectSource.list(path) {
+                .Ok(items) => {
+                    let is_old: bool = is_link && (by == .Xcode || leads_back(path, items, home, mut known)) || by == .Xcode && path != home && items.view_of().any({ i => i.name == "Package.swift" })
+                    looked += items.len()
+                    if !is_old { seen += items.len() }
+                    if seen > MAX_REST || looked > 10 * MAX_REST {
+                        out.unread.push(ir.SourceError { path: top.0.clone(), reason: "a target is made of it, and it has too many files to look at all of them" })
+                        break
+                    }
+                    if is_old { continue }
+                    for i in items {
+                        if is_passed_by(by, i.name) { continue }
+                        let inner = join(path, i.name)
+                        if i.kind is .Folder | .Link { left.push((inner, i.kind == .Link)) } else if i.kind == .File && !is_out(relative(inner, home).to_owned()) { out.files.push(inner) }
+                    }
+                },
+                // Anything other than a folder has a size, also a link to a file.
+                .Err(e) => if e.reason.contains("ermission") { out.unread.push(e.clone()) } else if (try ir.ProjectSource.size(path)).is_ok() { out.files.push(path) },
+            }
+        }
+    }
+    out.files.sort()
+    out.unread.sort_by { a, b => a.path.cmp(b.path) }
+    out
+}
+
+/// Adds what is at `places`, which are folders and files outside of the project folder. Answers whether that
+/// was anything: a folder without files is as good as none, unless the walk has left out sources in it.
+pub fn Tree.annex(mut t: Tree, places: [str], options: Options) -> bool needs { ir.ProjectSource, std.tasks.Tasks } {
+    let more: Vec<str> = []
+    let folders: Vec<str> = []
+    for place in places {
+        if t.truncated || t.covers(place) { continue }
+        if (try ir.ProjectSource.list(place)).is_err() {
+            if (try ir.ProjectSource.size(place)).is_ok() { more.push(place.clone()) }
+            continue
+        }
+        let found = explore(place, "", t.items, options, [])
+        t.items = found.items
+        t.truncated = found.truncated
+        t.unreadable.append_move(std.mem.take(mut found.unreadable))
+        found.annexes.push(place.clone())
+        if found.files.is_empty() && found.rest_in(place, .Xcode, { _ => false }).files.view_of().all({ f => parsers.build.role(f) != .Source }) { continue }
+        more.append_move(std.mem.take(mut found.files))
+        t.products.append_move(std.mem.take(mut found.products))
+        t.ignored.append_move(std.mem.take(mut found.ignored))
+        t.links.append_move(std.mem.take(mut found.links))
+        t.aside.append_move(std.mem.take(mut found.aside))
+        t.passed.append_move(std.mem.take(mut found.passed))
+        folders.push(place.clone())
+    }
+    if more.is_empty() && folders.is_empty() { return false }
+    // One of them can be in another. In order, that one comes first.
+    folders.append_move(std.mem.take(mut t.annexes))
+    folders.sort()
+    for f in move folders { if !t.annexes.view_of().any({ a => is_in(f, a) }) { t.annexes.push(f) } }
+    let own = t.own()
+    for f in t.files.view_of()[own..] { more.push(f.clone()) }
+    more.sort()
+    more.dedup()
+    t.products.sort()
+    t.products.dedup()
+    t.files.truncate(own)
+    t.borrowed = more.len()
+    t.files.append_move(more)
+    true
+}

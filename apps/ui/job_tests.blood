@@ -1,0 +1,552 @@
+/// What always has to hold for an analysis, proven for the machine the app runs, by walking through every
+/// order of events: three jobs, a user who clicks whatever is there, and workers that answer
+/// whenever they like. Three are enough to have a job, one it replaced, and one replaced before.
+namespace viewer
+
+priv const JOBS: u64 = 3
+
+/// Where a worker is.
+@derive(Eq, Hash, Copy)
+priv enum Stage {
+    /// Its job was not started.
+    Absent,
+    Working,
+    /// Its answer is on the way.
+    Answering { end: Ending },
+    /// Its answer was delivered.
+    Over,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Ending { Done, Failed, Stopped }
+
+@derive(Eq, Hash, Copy)
+priv struct Worker {
+    stage: Stage = Stage.Absent,
+    /// It holds the artifact open.
+    file: bool = false,
+    /// It has a temporary copy of an asset catalog.
+    copy: bool = false,
+    /// It was told to stop.
+    told: bool = false,
+}
+
+/// The app and its workers. A report, and an error, is the number of the job that made it.
+@derive(Eq, Hash, Copy)
+priv struct World {
+    machine: Machine<u64, u64>,
+    workers: [Worker; 3] = [Worker {}; 3],
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Act {
+    Drop,
+    Cancel,
+    Dismiss,
+    Open { job: u64 },
+    Copy { job: u64 },
+    Remove { job: u64 },
+    Finish { job: u64 },
+    Fail { job: u64 },
+    /// The worker sees that it was told to stop.
+    Notice { job: u64 },
+    Deliver { job: u64 },
+}
+
+/// The app as it is, or with one thing wrong.
+@derive(Eq, Copy)
+priv enum Flaw {
+    None,
+    /// The machine takes any answer for that of its job.
+    TakesStaleAnswers,
+    /// The host loses the order to stop.
+    LosesOrders,
+    /// A worker answers and leaves its temporary copy behind.
+    AnswersFirst,
+    /// A worker that was told to stop does not look.
+    LooksAway,
+}
+
+@derive(Copy)
+priv struct AppModel { flaw: Flaw = Flaw.None }
+
+/// `w` after the machine moved on by `event` and the host did what it was asked.
+priv fn moved(w: World, move event: Event<u64, u64>, flaw: Flaw) -> World {
+    let next = w
+    for order in next.machine.on(move event) {
+        match order {
+            .Start { job } => next.workers[job - 1].stage = .Working,
+            .Stop { job } => if flaw != .LosesOrders { next.workers[job - 1].told = true },
+        }
+    }
+    next
+}
+
+/// `w` after the worker of `job` let go of everything and sent its answer.
+priv fn answered(w: World, job: u64, end: Ending, flaw: Flaw) -> World {
+    let next = w
+    next.workers[job - 1].file = false
+    if flaw != .AnswersFirst { next.workers[job - 1].copy = false }
+    next.workers[job - 1].stage = .Answering { end }
+    next
+}
+
+impl verify.Model<World, Act> for AppModel {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(World { machine: Machine.new<u64, u64>() }) }
+
+    fn actions(m: Self, w: World, mut out: Vec<Act>) {
+        if w.machine.last < JOBS { out.push(.Drop) }
+        // The user can click on what is not there any more: the click was on its way.
+        out.push(.Cancel)
+        out.push(.Dismiss)
+        for job in 1..JOBS + 1 {
+            let k = w.workers[job - 1]
+            if k.stage is .Answering { .. } { out.push(.Deliver { job }) }
+            if k.stage != .Working { continue }
+            if !k.file { out.push(.Open { job }) } else if !k.copy { out.push(.Copy { job }) } else { out.push(.Remove { job }) }
+            if k.file && !k.copy { out.push(.Finish { job }) }
+            out.push(.Fail { job })
+            if k.told && m.flaw != .LooksAway { out.push(.Notice { job }) }
+        }
+    }
+
+    fn step(m: Self, w: World, a: Act) -> Option<World> {
+        .Some(match a {
+            .Drop => moved(w, .Submit, m.flaw),
+            .Cancel => moved(w, .Cancel, m.flaw),
+            .Dismiss => moved(w, .Dismiss, m.flaw),
+            .Open { job } => {
+                let next = w
+                next.workers[job - 1].file = true
+                next
+            },
+            .Copy { job } => {
+                let next = w
+                next.workers[job - 1].copy = true
+                next
+            },
+            .Remove { job } => {
+                let next = w
+                next.workers[job - 1].copy = false
+                next
+            },
+            .Finish { job } => answered(w, job, .Done, m.flaw),
+            .Fail { job } => answered(w, job, .Failed, m.flaw),
+            .Notice { job } => answered(w, job, .Stopped, m.flaw),
+            .Deliver { job } => {
+                let .Answering { end } = w.workers[job - 1].stage else { return .None }
+                // The flawed machine does not see which job an answer is from.
+                let from = if m.flaw == .TakesStaleAnswers { w.machine.last } else { job }
+                let next = moved(w, .Answer { job: from, end: match end { .Done => .Done { report: job }, .Failed => .Failed { error: job }, .Stopped => .Stopped } }, m.flaw)
+                next.workers[job - 1].stage = .Over
+                next
+            },
+        })
+    }
+
+    fn check(_m: Self, w: World, mut broken: Vec<verify.FailureId>) {
+        let last = w.machine.last
+        // Invariant 1: what is shown is the answer to the latest request.
+        let fresh = match w.machine.phase {
+            .Ready { job, report } => job == last && report == last,
+            .Failed { job, error } => job == last && error == last,
+            .Analyzing { job } | .Cancelling { job } => job == last,
+            .Idle => true,
+        }
+        if !fresh { broken.push(verify.FailureId.invariant("stale", verify.FailureKind.Custom("stale"))) }
+        for job in 1..JOBS + 1 {
+            let k = w.workers[job - 1]
+            // Invariant 2: a job whose answer was delivered holds nothing.
+            if k.stage == .Over && (k.file || k.copy) { broken.push(verify.FailureId.invariant("leak", verify.FailureKind.Custom("leak"))) }
+            // Nobody works on for nothing: whoever is not wanted was told.
+            let wanted = w.machine.phase is .Analyzing { job: current } && current == job
+            if k.stage == .Working && !wanted && !k.told { broken.push(verify.FailureId.invariant("orphan", verify.FailureKind.Custom("orphan"))) }
+        }
+        // The machine never waits for an answer that cannot come.
+        if w.machine.is_busy() && w.workers[last - 1].stage is .Absent | .Over { broken.push(verify.FailureId.invariant("silence", verify.FailureKind.Custom("silence"))) }
+    }
+}
+
+impl verify.Named<Act> for AppModel {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Drop => "drop", .Cancel => "cancel", .Dismiss => "dismiss",
+            .Open { job } => "open $job", .Copy { job } => "copy $job", .Remove { job } => "remove $job",
+            .Finish { job } => "finish $job", .Fail { job } => "fail $job", .Notice { job } => "notice $job", .Deliver { job } => "deliver $job",
+        }
+    }
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Claim { Cancelling, LetGo, Analyzing, Settled }
+
+/// What is bound to happen in the end when it stays possible: a worker sees that it was told to
+/// stop, one that keeps working ends, and an answer arrives.
+@derive(Eq, Hash, Copy)
+priv enum Law { Notices { job: u64 }, Ends { job: u64 }, Arrives { job: u64 } }
+
+impl verify.Temporal<World, Act, Claim, Law> for AppModel {
+    fn holds(_m: Self, claim: Claim, w: World) -> bool {
+        match claim {
+            .Cancelling => w.machine.phase is .Cancelling { .. },
+            // `Idle`, or a newer job.
+            .LetGo => w.machine.phase is .Idle | .Analyzing { .. },
+            .Analyzing => w.machine.phase is .Analyzing { .. },
+            .Settled => !w.machine.is_busy(),
+        }
+    }
+    fn law(_m: Self, a: Act) -> Option<Law> {
+        match a {
+            .Notice { job } => .Some(.Notices { job }),
+            .Fail { job } => .Some(.Ends { job }),
+            .Deliver { job } => .Some(.Arrives { job }),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, law: Law) -> u8 {
+        (match law { .Notices { job } => job, .Ends { job } => 8 + job, .Arrives { job } => 16 + job }).to_u8()
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Claim>>, mut fair: Vec<verify.Fairness<Law>>) {
+        // Invariant 3: a cancelled job does not keep the app waiting for ever.
+        props.push(.LeadsTo { trigger: .Cancelling, response: .LetGo })
+        for job in 1..JOBS + 1 {
+            fair.push(.Weak { law: .Notices { job } })
+            fair.push(.Weak { law: .Arrives { job } })
+        }
+    }
+}
+
+test "every order of events keeps the invariants, and cancelling always ends" {
+    let spec = verify.spec<AppModel, World, Act>(AppModel {})
+    let space = spec.explore(.{ name: "job" })
+    // All there are. A change that makes the model see less would prove less.
+    assert space.states_len() == 1_096
+    spec.liveness(space, .{ name: "job" })
+    // An analysis that nobody cancels ends as well, once workers are bound to.
+    let ends: Vec<verify.Fairness<Law>> = []
+    for job in 1..JOBS + 1 {
+        ends.push(.Weak { law: .Ends { job } })
+        ends.push(.Weak { law: .Arrives { job } })
+    }
+    let settles: Vec<verify.Property<Claim>> = [.LeadsTo { trigger: .Analyzing, response: .Settled }]
+    spec.liveness_of(space, settles, ends, .{ name: "job" })
+}
+
+/// What is wrong with a flawed app: the name of the invariant that catches it.
+priv fn caught(flaw: Flaw) -> str {
+    let spec = verify.spec<AppModel, World, Act>(AppModel { flaw })
+    let found = spec.try_explore(.{ name: "job" })
+    if found.verdict is .Violated { id, .. } { return id.op.clone() }
+    if spec.try_liveness(found.space, .{ name: "job" }) is .Violated { id, .. } { return id.op.clone() }
+    "nothing"
+}
+
+test "each invariant can fail: an app with one thing wrong is caught by it" {
+    assert caught(.None) == "nothing"
+    assert caught(.TakesStaleAnswers) == "stale"
+    assert caught(.LosesOrders) == "orphan"
+    assert caught(.AnswersFirst) == "leak"
+    // A worker that never looks can only be waited for in vain.
+    assert caught(.LooksAway) == "~>"
+}
+
+/// The phase as the diagram in `docs/mac-app.md` names it, with the orders that led there.
+priv fn told(m: Machine<str, str>, orders: [JobOrder]) -> str {
+    let name = match m.phase {
+        .Idle => "Idle",
+        .Analyzing { job } => "Analyzing($job)",
+        .Cancelling { job } => "Cancelling($job)",
+        .Ready { job, report } => "Ready($job, $report)",
+        .Failed { job, error } => "Failed($job, $error)",
+    }
+    for o in orders { name.push(match o { .Start { job } => " start $job", .Stop { job } => " stop $job" }) }
+    name
+}
+
+test "the transitions are those of the diagram in docs/mac-app.md" {
+    let m = Machine.new<str, str>()
+    assert told(m, m.on(.Submit)) == "Analyzing(1) start 1"
+    assert told(m, m.on(.Submit)) == "Analyzing(2) stop 1 start 2"
+    assert told(m, m.on(.Answer { job: 1, end: .Done { report: "old" } })) == "Analyzing(2)"
+    assert told(m, m.on(.Answer { job: 2, end: .Done { report: "new" } })) == "Ready(2, new)"
+    assert told(m, m.on(.Answer { job: 1, end: .Failed { error: "late" } })) == "Ready(2, new)"
+    // There is nothing to cancel, and nothing to dismiss.
+    assert told(m, m.on(.Cancel)) == "Ready(2, new)" && told(m, m.on(.Dismiss)) == "Ready(2, new)"
+    assert told(m, m.on(.Submit)) == "Analyzing(3) start 3"
+    assert told(m, m.on(.Cancel)) == "Cancelling(3) stop 3"
+    assert told(m, m.on(.Answer { job: 2, end: .Stopped })) == "Cancelling(3)"
+    // A result that was in time is thrown away: the user said so.
+    assert told(m, m.on(.Answer { job: 3, end: .Done { report: "unwanted" } })) == "Idle"
+    assert told(m, m.on(.Submit)) == "Analyzing(4) start 4"
+    assert told(m, m.on(.Cancel)) == "Cancelling(4) stop 4"
+    // It was told once already.
+    assert told(m, m.on(.Submit)) == "Analyzing(5) start 5"
+    assert told(m, m.on(.Answer { job: 5, end: .Failed { error: "no app" } })) == "Failed(5, no app)"
+    assert told(m, m.on(.Dismiss)) == "Idle"
+}
+
+priv const APPS: u64 = 2
+priv const BASES: u64 = 3
+
+/// What a job came to: its number, and the round of files it was made with.
+@derive(Eq, Hash, Copy)
+priv struct Made { job: u64, round: u64 }
+
+/// A worker as far as the two jobs together are concerned. What one holds open is checked above.
+@derive(Eq, Hash, Copy)
+priv struct Helper {
+    stage: Stage = Stage.Absent,
+    told: bool = false,
+    round: u64 = 0,
+}
+
+/// A window with both of its jobs.
+@derive(Eq, Hash)
+priv struct Pair {
+    jobs: Jobs<Made, u64>,
+    /// How often the user gave files that both builds are analyzed with.
+    round: u64 = 0,
+    /// Whether the user has a base to compare with.
+    wanted: bool = false,
+    apps: [Helper; 2] = [Helper {}; 2],
+    bases: [Helper; 3] = [Helper {}; 3],
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Deed {
+    Analyze { compare: bool },
+    Compare,
+    Part,
+    Cancel,
+    Dismiss,
+    Finish { who: Who, job: u64 },
+    Fail { who: Who, job: u64 },
+    Notice { who: Who, job: u64 },
+    Deliver { who: Who, job: u64 },
+}
+
+/// The two jobs as they are, or with one rule between them broken.
+@derive(Eq, Copy)
+priv enum Slip {
+    None,
+    /// Other files beside the app leave the base as it was.
+    MixesRounds,
+    /// A new app without a base keeps the one before.
+    KeepsBase,
+    /// The base goes on when the app could not be analyzed.
+    GoesOnAlone,
+    /// A base that is given while the app is on its way is not looked at.
+    LosesWish,
+}
+
+@derive(Copy)
+priv struct PairModel { slip: Slip = Slip.None }
+
+priv fn Pair.helper(p: Pair, who: Who, job: u64) -> Helper { if who == .App { p.apps[job - 1] } else { p.bases[job - 1] } }
+
+priv fn Pair.put(mut p: Pair, who: Who, job: u64, h: Helper) { if who == .App { p.apps[job - 1] = h } else { p.bases[job - 1] = h } }
+
+/// Whether the rule that `slip` breaks would have had something to do about `event`.
+priv fn slips(p: Pair, event: JobsEvent<Made, u64>, slip: Slip) -> bool {
+    match slip {
+        .None => false,
+        .MixesRounds => event is .Analyze { compare: true } && p.jobs.base.phase is .Ready { .. },
+        .KeepsBase => event is .Analyze { compare: false },
+        .GoesOnAlone => event is .Answer { who: .App, .. },
+        .LosesWish => event is .Compare && p.jobs.app.phase is .Analyzing { .. },
+    }
+}
+
+/// `p` after both jobs moved on by `event` and the host did what it was asked.
+priv fn passed_on(p: Pair, move event: JobsEvent<Made, u64>, slip: Slip) -> Pair {
+    let next = p.clone()
+    let orders: Vec<(Who, JobOrder)> = []
+    if slips(p, event, slip) {
+        // The app moves on by itself.
+        let alone: Vec<JobOrder> = match move event {
+            .Analyze { .. } => next.jobs.app.on(.Submit),
+            .Answer { job, end, .. } => next.jobs.app.on(.Answer { job, end }),
+            _ => [],
+        }
+        for o in alone { orders.push((.App, o)) }
+    } else {
+        orders = next.jobs.on(move event)
+    }
+    for (who, order) in orders {
+        match order {
+            .Start { job } => next.put(who, job, Helper { stage: .Working, round: next.round }),
+            .Stop { job } => next.put(who, job, Helper { told: true, ..next.helper(who, job) }),
+        }
+    }
+    next
+}
+
+priv fn done_with(p: Pair, who: Who, job: u64, end: Ending) -> Pair {
+    let next = p.clone()
+    next.put(who, job, Helper { stage: .Answering { end }, ..p.helper(who, job) })
+    next
+}
+
+priv fn jobs_of(who: Who) -> u64 { if who == .App { APPS } else { BASES } }
+
+/// Whether a machine shows or makes something.
+priv fn is_on(phase: Phase<Made, u64>) -> bool { phase is .Analyzing { .. } | .Ready { .. } | .Failed { .. } }
+
+impl verify.Model<Pair, Deed> for PairModel {
+    fn init(_m: Self, mut out: Vec<Pair>) { out.push(Pair { jobs: Jobs.new<Made, u64>() }) }
+
+    fn actions(_m: Self, p: Pair, mut out: Vec<Deed>) {
+        let more = p.jobs.base.last < BASES
+        if p.jobs.app.last < APPS {
+            out.push(.Analyze { compare: false })
+            if more { out.push(.Analyze { compare: true }) }
+        }
+        if more { out.push(.Compare) }
+        for deed in [Deed.Part, .Cancel, .Dismiss] { out.push(deed) }
+        for who in [Who.App, .Base] {
+            for job in 1..jobs_of(who) + 1 {
+                let h = p.helper(who, job)
+                if h.stage is .Answering { .. } { out.push(.Deliver { who, job }) }
+                if h.stage != .Working { continue }
+                out.push(.Finish { who, job })
+                out.push(.Fail { who, job })
+                if h.told { out.push(.Notice { who, job }) }
+            }
+        }
+    }
+
+    fn step(m: Self, p: Pair, a: Deed) -> Option<Pair> {
+        .Some(match a {
+            .Analyze { compare } => {
+                let next = p.clone()
+                next.round += 1
+                next.wanted = compare
+                passed_on(next, .Analyze { compare }, m.slip)
+            },
+            .Compare => {
+                let next = p.clone()
+                next.wanted = true
+                passed_on(next, .Compare, m.slip)
+            },
+            .Part => {
+                let next = p.clone()
+                next.wanted = false
+                passed_on(next, .Part, m.slip)
+            },
+            .Cancel => passed_on(p, .Cancel, m.slip),
+            .Dismiss => passed_on(p, .Dismiss, m.slip),
+            .Finish { who, job } => done_with(p, who, job, .Done),
+            .Fail { who, job } => done_with(p, who, job, .Failed),
+            .Notice { who, job } => done_with(p, who, job, .Stopped),
+            .Deliver { who, job } => {
+                let h = p.helper(who, job)
+                let .Answering { end } = h.stage else { return .None }
+                let said: End<Made, u64> = match end { .Done => .Done { report: Made { job, round: h.round } }, .Failed => .Failed { error: job }, .Stopped => .Stopped }
+                let next = passed_on(p, .Answer { who, job, end: said }, m.slip)
+                next.put(who, job, Helper { stage: .Over, ..next.helper(who, job) })
+                next
+            },
+        })
+    }
+
+    fn check(_m: Self, p: Pair, mut broken: Vec<verify.FailureId>) {
+        let fails: Vec<str> = []
+        for (who, m) in [(Who.App, p.jobs.app), (Who.Base, p.jobs.base)] {
+            let fresh = match m.phase {
+                .Ready { job, report } => job == m.last && report.job == m.last,
+                .Failed { job, error } => job == m.last && error == m.last,
+                .Analyzing { job } | .Cancelling { job } => job == m.last,
+                .Idle => true,
+            }
+            if !fresh { fails.push("stale") }
+            for job in 1..jobs_of(who) + 1 {
+                let h = p.helper(who, job)
+                if h.stage == .Working && !h.told && !(m.phase is .Analyzing { job: current } && current == job) { fails.push("orphan") }
+            }
+            if m.is_busy() && p.helper(who, m.last).stage is .Absent | .Over { fails.push("silence") }
+        }
+        // Two builds that are on screen were analyzed with the same files, and with the latest.
+        if p.jobs.app.phase is .Ready { report: mine, .. } && p.jobs.base.phase is .Ready { report: other, .. } && (mine.round != other.round || mine.round != p.round) { fails.push("mixed") }
+        let has_app = p.jobs.app.phase is .Analyzing { .. } | .Ready { .. }
+        if is_on(p.jobs.base.phase) && !has_app { fails.push("alone") }
+        if is_on(p.jobs.base.phase) && !p.wanted { fails.push("unwanted") }
+        // Whoever wants to compare gets there, or is told why not.
+        if p.wanted && has_app && !is_on(p.jobs.base.phase) { fails.push("lost") }
+        for f in fails { broken.push(verify.FailureId.invariant(f, verify.FailureKind.Custom(f.clone()))) }
+    }
+}
+
+impl verify.Named<Deed> for PairModel {
+    fn action_name(_m: Self, a: Deed) -> str {
+        match a {
+            .Analyze { compare } => if compare { "analyze and compare" } else { "analyze" }, .Compare => "compare", .Part => "part", .Cancel => "cancel", .Dismiss => "dismiss",
+            .Finish { who, job } => "finish ${whose(who)} $job", .Fail { who, job } => "fail ${whose(who)} $job", .Notice { who, job } => "notice ${whose(who)} $job", .Deliver { who, job } => "deliver ${whose(who)} $job",
+        }
+    }
+}
+
+priv fn whose(who: Who) -> str { if who == .App { "app" } else { "base" } }
+
+@derive(Eq, Hash, Copy)
+priv enum Hope { Leaving, Left, Waiting, Known }
+
+@derive(Eq, Hash, Copy)
+priv enum Duty { Notices { who: Who, job: u64 }, Ends { who: Who, job: u64 }, Arrives { who: Who, job: u64 } }
+
+impl verify.Temporal<Pair, Deed, Hope, Duty> for PairModel {
+    fn holds(_m: Self, hope: Hope, p: Pair) -> bool {
+        match hope {
+            .Leaving => p.jobs.base.phase is .Cancelling { .. },
+            .Left => p.jobs.base.phase is .Idle | .Analyzing { .. },
+            .Waiting => p.jobs.base.phase is .Analyzing { .. },
+            .Known => !p.jobs.base.is_busy(),
+        }
+    }
+    fn law(_m: Self, a: Deed) -> Option<Duty> {
+        match a {
+            .Notice { who, job } => .Some(.Notices { who, job }),
+            .Fail { who, job } => .Some(.Ends { who, job }),
+            .Deliver { who, job } => .Some(.Arrives { who, job }),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, duty: Duty) -> u8 {
+        let (group, who, job) = match duty { .Notices { who, job } => (0u64, who, job), .Ends { who, job } => (8u64, who, job), .Arrives { who, job } => (16u64, who, job) }
+        (group + job + (if who == .App { 0 } else { APPS })).to_u8()
+    }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Hope>>, mut fair: Vec<verify.Fairness<Duty>>) {
+        props.push(.LeadsTo { trigger: .Leaving, response: .Left })
+        for job in 1..BASES + 1 {
+            fair.push(.Weak { law: .Notices { who: .Base, job } })
+            fair.push(.Weak { law: .Arrives { who: .Base, job } })
+        }
+    }
+}
+
+test "both jobs together: no mixed builds, no comparison that nobody wants, and none that gets lost" {
+    let spec = verify.spec<PairModel, Pair, Deed>(PairModel {})
+    let space = spec.explore(.{ name: "pair" })
+    assert space.states_len() == 117_352
+    spec.liveness(space, .{ name: "pair" })
+    let ends: Vec<verify.Fairness<Duty>> = []
+    for job in 1..BASES + 1 {
+        ends.push(.Weak { law: .Ends { who: .Base, job } })
+        ends.push(.Weak { law: .Arrives { who: .Base, job } })
+    }
+    let settles: Vec<verify.Property<Hope>> = [.LeadsTo { trigger: .Waiting, response: .Known }]
+    spec.liveness_of(space, settles, ends, .{ name: "pair" })
+}
+
+/// The invariant that catches what is wrong between the two jobs.
+priv fn caught_between(slip: Slip) -> str {
+    let spec = verify.spec<PairModel, Pair, Deed>(PairModel { slip })
+    let found = spec.try_explore(.{ name: "pair" })
+    if found.verdict is .Violated { id, .. } { id.op.clone() } else { "nothing" }
+}
+
+test "each rule between the two jobs is needed: without it, an invariant fails" {
+    assert caught_between(.MixesRounds) == "mixed"
+    assert caught_between(.KeepsBase) == "unwanted"
+    assert caught_between(.GoesOnAlone) == "alone"
+    assert caught_between(.LosesWish) == "lost"
+}

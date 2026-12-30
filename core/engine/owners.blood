@@ -1,0 +1,326 @@
+/// Who owns each part of the app: the companions that say so, wherever they come from,
+/// and the bytes each owner answers for.
+namespace engine
+
+/// The longest companion file worth reading.
+priv const MAX_COMPANION_BYTES: u64 = 16_777_216
+
+/// The rules in the owners file the user named.
+priv fn given_owners(file: Option<Companion>) -> Option<parsers.owners.Owners> fails { Error } {
+    let .Some(c) = file else { return .None }
+    try { .Some(parsers.owners.read(c.name, c.data)?) } catch { e => fail Error.Companion { name: c.name.clone(), reason: e.message() } }
+}
+
+/// The pins in the lock file the user named.
+priv fn given_pins(file: Option<Companion>) -> Option<Vec<ir.Package>> fails { Error } {
+    let .Some(c) = file else { return .None }
+    try { .Some(parsers.swiftpm.pins(c.data)?) } catch { e => fail Error.Companion { name: c.name.clone(), reason: e.message() } }
+}
+
+/// Where a project keeps its owners: this tool's own file, then the places GitHub looks.
+priv const OWNER_FILES: [str; 4] = [".littmann-owners.json", ".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"]
+
+priv fn read_companion(path: str) -> Vec<u8> needs { ir.ProjectSource } fails { ir.SourceError } {
+    let data = std.bytes.Bytes.new()
+    ir.ProjectSource.read(path, MAX_COMPANION_BYTES, mut data)?
+    data.into_vec()
+}
+
+/// The rules that the repository in `folder` has for its files. A file that cannot be read is skipped with a
+/// warning.
+priv fn owners_in(tree: parsers.tree.Tree, folder: str, mut warnings: Vec<ir.Warning>) -> Option<parsers.owners.Owners> needs { ir.ProjectSource } {
+    for name in OWNER_FILES {
+        let path = parsers.tree.join(folder, name)
+        if tree.index_of(path).is_none() { continue }
+        try {
+            let data = read_companion(path)?
+            return .Some(parsers.owners.read(path, data)?)
+        } catch {
+            ir.SourceError { reason, .. } => warnings.push(warning(ir.W_COMPANION_SKIPPED, "$path: $reason")),
+            e => warnings.push(warning(ir.W_COMPANION_SKIPPED, "$path: ${e.message()}")),
+        }
+    }
+    .None
+}
+
+/// Finds an owners file in the project unless the user named one, and with it those of the folders that were
+/// read along: a repository says whose its own files are, and no others.
+priv fn discover_owners(mut facts: Facts, mut warnings: Vec<ir.Warning>) -> ir.Capability needs { ir.ProjectSource } {
+    let beside: Vec<(str, parsers.owners.Owners)> = []
+    if facts.project is .Some(p) {
+        if facts.owners.is_none() { facts.owners = owners_in(p.tree, "", mut warnings) }
+        // Without rules for the project, nobody asked for owners.
+        if facts.owners.is_some() { for a in p.tree.annexes { if owners_in(p.tree, a, mut warnings) is .Some(rules) { beside.push((a.clone(), rules.clone())) } } }
+    }
+    facts.owners_beside = beside
+    if facts.owners.is_some() { .Ok } else { .NotProvided }
+}
+
+/// Collects the pins of every lock file in the project unless the user named one.
+priv fn discover_pins(mut facts: Facts, given: bool, mut warnings: Vec<ir.Warning>) -> ir.Capability needs { ir.ProjectSource } {
+    if given { return .Ok }
+    let .Some(p) = facts.project else { return .NotProvided }
+    let read: u64 = 0
+    let skipped: u64 = 0
+    let pins: Vec<ir.Package> = []
+    // Xcode takes the versions from the project, and never from a package that it uses.
+    for path in p.tree.files.view_of()[0..p.tree.own()] {
+        if path != "Package.resolved" && !path.ends_with("/Package.resolved") { continue }
+        try {
+            let data = read_companion(path)?
+            pins.append_move(parsers.swiftpm.pins(data)?)
+            read += 1
+        } catch {
+            ir.SourceError { reason, .. } => {
+                skipped += 1
+                warnings.push(warning(ir.W_COMPANION_SKIPPED, "$path: $reason"))
+            },
+            e => {
+                skipped += 1
+                warnings.push(warning(ir.W_COMPANION_SKIPPED, "$path: ${e.message()}"))
+            },
+        }
+    }
+    // Two lock files may pin one package at two versions. The first one read stands for it.
+    pins.sort_by { a, b => a.identity.cmp(b.identity) }
+    pins.dedup_by { a, b => a.identity == b.identity }
+    facts.packages = pins
+    if skipped > 0 { .Partial } else if read > 0 { .Ok } else { .NotProvided }
+}
+
+/// The package that `module` was most likely built from. Identities often say the
+/// platform or the language as well: `lottie-ios`, `swift-collections`.
+priv fn package_of(module: str, facts: Facts) -> Option<str> {
+    let wanted = parsers.swiftpm.plain(module)
+    if facts.project is .Some(p) {
+        for t in p.build.targets {
+            for u in t.uses {
+                if parsers.swiftpm.plain(u.product) == wanted && !u.package.is_empty() { return .Some(parsers.swiftpm.identity_of(u.package)) }
+            }
+        }
+    }
+    for package in facts.packages {
+        let name = package.identity.clone()
+        for word in ["swift-", "ios-"] { name = std.text.strip_prefix(name, word) ?? name }
+        for word in ["-swift", "-ios", ".swift", "-spm", "-sdk"] { name = std.text.strip_suffix(name, word) ?? name }
+        if parsers.swiftpm.plain(name) == wanted || parsers.swiftpm.plain(package.identity) == wanted { return .Some(package.identity.clone()) }
+    }
+    .None
+}
+
+/// Adds up what every owner has.
+priv struct Ledger {
+    totals: Vec<ir.OwnerTotal> = [],
+    index: Map<str, u64> = Map.new(),
+}
+
+priv fn Ledger.row(mut l: Ledger, owner: str) -> u64 {
+    if l.index.lookup_str(owner) is .Some(at) { return at }
+    l.index.insert(owner.clone(), l.totals.len())
+    l.totals.push(ir.OwnerTotal { owner: owner.clone(), install_bytes: 0, download_bytes: .None, reclaimable_install_bytes: 0, module_count: 0, file_count: 0 })
+    l.totals.len() - 1
+}
+
+/// Credits `bytes` of the file `f`, and the same share of its compressed size.
+priv fn Ledger.credit(mut l: Ledger, owner: str, bytes: u64, f: ir.FileNode) {
+    let at = l.row(owner)
+    l.totals[at].install_bytes += bytes
+    if f.download_bytes is .Some(packed) {
+        // Dropping low bits of both keeps the product in range.
+        let shift: u64 = if f.install_bytes > 0xffff_ffff { 32 } else { 0 }
+        let share = if f.install_bytes == 0 { 0 } else { std.u64.saturating_mul(packed, bytes >> shift) / std.num.max(f.install_bytes >> shift, 1) }
+        l.totals[at].download_bytes = .Some((l.totals[at].download_bytes ?? 0) + share)
+    }
+}
+
+/// What decides who owns something: the rules, and the project they talk about.
+priv struct Attribution {
+    rules: parsers.owners.Owners,
+    /// The rules of the folders that were read along, each for the files in it.
+    beside: Vec<(str, parsers.owners.Owners)>,
+    /// The one owner of all the owned sources of each module, or `.None` when they have several.
+    modules: Map<str, Option<str>>,
+    /// Owners of source files, by the module and the name of the object file made from them.
+    objects: Map<str, Option<str>>,
+}
+
+/// The owner of the file at `path` in the project, or in a folder that was read along.
+priv fn Attribution.file(a: Attribution, path: str) -> Option<str> {
+    let said = a.rules.of(.Path, path)
+    if said.is_some() { return said }
+    for (folder, rules) in a.beside { if parsers.tree.is_in(path, folder) { return rules.of(.Path, path[folder.len() + 1..].clone()) } }
+    .None
+}
+
+priv fn learn(rules: parsers.owners.Owners, beside: [(str, parsers.owners.Owners)], project: Option<Project>) -> Attribution {
+    let out = Attribution { rules: rules.clone(), beside: beside.to_vec(), modules: Map.new(), objects: Map.new() }
+    let .Some(p) = project else { return out }
+    for m in p.build.compiled {
+        let path = p.tree.files[m.file]
+        let owner = out.file(path)
+        let module = p.build.targets[m.target].module
+        out.objects.insert("$module/${plain_name(std.path.file_name(path) ?? "")}", owner.clone())
+        if owner.is_none() { continue }
+        match out.modules.lookup_str(module) {
+            .None => out.modules.insert(module.clone(), owner),
+            .Some(known) => if known != owner { out.modules.insert(module.clone(), .None) },
+        }
+    }
+    // The sources that are not here may be somebody else's.
+    for module in p.torn { out.modules.insert(module.clone(), .None) }
+    out
+}
+
+priv fn Attribution.module(a: Attribution, name: str) -> Option<str> {
+    if a.rules.of(.Module, name) is .Some(owner) { return .Some(owner.clone()) }
+    a.modules.lookup_str(parsers.xcode.module_name(name)) ?? .None
+}
+
+/// The owner of the first of `paths` that has one.
+priv fn Attribution.sources(a: Attribution, paths: [str]) -> Option<str> {
+    for path in paths {
+        if a.file(path) is .Some(owner) { return .Some(owner.clone()) }
+    }
+    .None
+}
+
+/// `owner`, or the name that stands for nobody.
+priv fn or_nobody(owner: Option<str>) -> str { if owner is .Some(o) { o.clone() } else { parsers.owners.UNOWNED.clone() } }
+
+/// Says whose each piece of dead code is, when there is ownership data: that of whoever has the file with its body.
+priv fn own_dead(mut scan: ir.DeadCodeScan, facts: Facts) {
+    let .Some(rules) = facts.owners else { return }
+    let a = learn(rules, facts.owners_beside, facts.project)
+    let owners = [or_nobody(a.sources([p.path.clone() for p in d.places])) for d in scan.all]
+    for i in 0..owners.len() { scan.all[i].owner = .Some(owners[i].clone()) }
+}
+
+/// Gives every byte of the app and every finding an owner, and adds up what each one has.
+/// Without rules nobody owns anything, and the answer is empty.
+priv fn attribute(mut facts: Facts, mut findings: Vec<ir.Finding>) -> Vec<ir.OwnerTotal> {
+    let packages = [package_of(m.name, facts) for m in facts.links.modules]
+    for i in 0..packages.len() { facts.links.modules[i].package = packages[i].clone() }
+    let .Some(rules) = facts.owners else { return [] }
+    let a = learn(rules, facts.owners_beside, facts.project)
+    for m in mut facts.links.modules { m.owner = .Some(or_nobody(a.module(m.name))) }
+    for map in mut facts.links.maps {
+        for o in mut map.objects {
+            let made = a.objects.lookup_str("${parsers.xcode.module_name(o.module)}/${o.stem}") ?? .None
+            o.owner = .Some(or_nobody(if made.is_some() { made } else { a.module(o.module) }))
+        }
+    }
+    let ledger = Ledger {}
+    attribute_app(mut facts, a, mut ledger)
+    for m in facts.links.modules {
+        let at = ledger.row(or_nobody(m.owner))
+        ledger.totals[at].module_count += 1
+    }
+    for f in mut findings {
+        let shares = shares_of(f, facts, a)
+        f.owner = .Some(shares[0].0.clone())
+        for (owner, bytes) in shares {
+            let at = ledger.row(owner)
+            ledger.totals[at].reclaimable_install_bytes = std.u64.saturating_add(ledger.totals[at].reclaimable_install_bytes, bytes)
+        }
+    }
+    let out = ledger.totals
+    out.sort_by { x, y => y.install_bytes.cmp(x.install_bytes).then(x.owner.cmp(y.owner)) }
+    out
+}
+
+/// Gives the files, the assets and the duplicates of the app their owners, and credits them.
+priv fn attribute_app(mut facts: Facts, a: Attribution, mut ledger: Ledger) {
+    let files: Vec<str> = []
+    let groups: Vec<str> = []
+    // An asset whose sources belong to nobody goes with the catalog it is in.
+    let catalogs: Map<str, str> = Map.new()
+    if facts.app is .Some(app) {
+        files = [or_nobody(bundle_owner(f.path, facts, a)) for f in app.files]
+        for g in app.duplicates {
+            let owner = Option<str>.None
+            for path in g.paths { if owner.is_none() { owner = bundle_owner(path, facts, a) } }
+            groups.push(or_nobody(owner))
+        }
+        for i in 0..files.len() { if app.files[i].path.ends_with(".car") { catalogs.insert(app.files[i].path.clone(), files[i].clone()) } }
+    }
+    for x in mut facts.assets {
+        let owner = a.sources(x.source_paths)
+        x.owner = .Some(owner ?? catalogs.lookup_str(x.catalog) ?? parsers.owners.UNOWNED.clone())
+    }
+    let app = std.mem.take(mut facts.app)
+    if move app is .Some(owned) {
+        for i in 0..files.len() {
+            owned.files[i].owner = .Some(files[i].clone())
+            credit_file(owned.files[i], files[i], facts, mut ledger)
+        }
+        for i in 0..groups.len() { owned.duplicates[i].owner = .Some(groups[i].clone()) }
+        facts.app = .Some(owned)
+    }
+}
+
+/// The owner of one path in the app, by a rule about the app, by where it came from, or by the
+/// module of the binary it is.
+priv fn bundle_owner(path: str, facts: Facts, a: Attribution) -> Option<str> {
+    if a.rules.of(.Bundle, path) is .Some(owner) { return .Some(owner.clone()) }
+    if facts.project is .Some(p) {
+        if facts.origins is .Some(o) {
+            if a.sources(origin_files(o, p, path)) is .Some(owner) { return .Some(owner.clone()) }
+        }
+    }
+    let name = std.path.file_name(path) ?? path.clone()
+    if facts.app is .Some(app) && binary_at(app, path).is_some() { a.module(name) } else { .None }
+}
+
+/// The owner of what comes from the files `sources` of the project, and is at `bundles` in the app.
+priv fn owner_of(sources: [str], bundles: [str], facts: Facts, a: Attribution) -> str {
+    if a.sources(sources) is .Some(owner) { return owner.clone() }
+    for path in bundles {
+        if bundle_owner(path, facts, a) is .Some(owner) { return owner.clone() }
+    }
+    parsers.owners.UNOWNED.clone()
+}
+
+/// Whose the bytes of `f` are, and how many each one has, the most first. All of them have one owner, but for what
+/// another app needs: that is one finding however many files it is about, and they can belong to several.
+priv fn shares_of(f: ir.Finding, facts: Facts, a: Attribution) -> Vec<(str, u64)> {
+    let shares: Map<str, u64> = Map.new()
+    if f.rule == .OtherAppResource && facts.project is .Some(p) {
+        let about: Set<str> = Set.new()
+        for path in f.source_paths { let _ = about.insert(path.clone()) }
+        let at = [i for i in 0..p.resources.len() if p.resources[i].needed_by.len() > 0 && about.contains(p.resources[i].paths[0])]
+        for w in weights_of(p, at, facts.app) {
+            let owner = owner_of(p.resources[w.at].paths, w.found.paths, facts, a)
+            shares.insert(owner.clone(), std.u64.saturating_add(shares.lookup_str(owner) ?? 0, w.found.bytes))
+        }
+    }
+    if shares.len() == 0 { return [(owner_of(f.source_paths, f.bundle_paths, facts, a), f.reclaimable_install_bytes)] }
+    let out = [(shares.keys_view()[i].clone(), shares.values_view()[i]) for i in 0..shares.len()]
+    out.sort_by { x, y => y.1.cmp(x.1).then(x.0.cmp(y.0)) }
+    out
+}
+
+/// Credits one file of the app, which is `owner`'s. A binary with a LinkMap is divided between its
+/// object files, and a compiled catalog between its assets. What neither accounts for goes to the
+/// owner of the whole file.
+priv fn credit_file(f: ir.FileNode, owner: str, facts: Facts, mut ledger: Ledger) {
+    let at = ledger.row(owner)
+    ledger.totals[at].file_count += 1
+    let left = f.install_bytes
+    for i in 0..facts.links.maps.len() {
+        if facts.links.binaries[i] != .Some(f.path.clone()) { continue }
+        for o in facts.links.maps[i].objects {
+            let bytes = std.num.min(o.bytes, left)
+            ledger.credit(or_nobody(o.owner), bytes, f)
+            left -= bytes
+        }
+    }
+    if f.path.ends_with(".car") {
+        for x in facts.assets {
+            if x.catalog != f.path { continue }
+            let bytes = std.num.min(x.install_bytes, left)
+            ledger.credit(or_nobody(x.owner), bytes, f)
+            left -= bytes
+        }
+    }
+    ledger.credit(owner, left, f)
+}

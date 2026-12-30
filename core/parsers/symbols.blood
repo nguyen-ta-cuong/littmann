@@ -1,0 +1,192 @@
+/// The symbol file of a snapshot: the columns of [[ir.SymbolRow]], what the numbers
+/// in them stand for, and the text of every name. A query reads the columns where they lie in
+/// the file, so it never builds a symbol that it does not show.
+///
+/// Numbers are little-endian. A header of 32 bytes ([[MAGIC]], then the number of rows, the length
+/// of the directory and the length of the names) is followed by the six columns in the order of
+/// [[COLUMNS]], the directory as JSON, and the names, one after the other without a gap.
+namespace parsers.symbols
+
+/// How a symbol file starts. The last byte is the version of the layout.
+pub const MAGIC: [u8; 8] = b"ipasyms\x01"
+
+priv const HEADER_BYTES: u64 = 32
+
+/// What one row takes in the columns together.
+priv const ROW_BYTES: u64 = 36
+
+/// A column of [[ir.SymbolRow]].
+@derive(Eq, Show, Copy)
+pub enum Column { Address, Bytes, NameAt, Object, Section, NameLen }
+
+/// The columns in the order they are written. The wide ones come first, so all are aligned.
+pub const COLUMNS: [Column; 6] = [Column.Address, Column.Bytes, Column.NameAt, Column.Object, Column.Section, Column.NameLen]
+
+/// A section of one of the binaries.
+@derive(Eq, Show, std.Json)
+pub struct Section {
+    /// With its segment: `__TEXT,__text`.
+    pub name: str,
+    /// Whether it takes room in the file. Zero-filled data takes none.
+    pub in_file: bool,
+}
+
+/// An object file, and what is known about it.
+@derive(Eq, Show, std.Json)
+pub struct Object {
+    /// As the linker names it.
+    pub path: str,
+    pub module: str,
+    /// Index of the binary it was linked into.
+    pub binary: u64,
+    pub owner: Option<str>,
+}
+
+/// What the numbers in the columns stand for.
+@derive(Eq, Show, std.Json)
+pub struct Directory {
+    /// Paths of the binaries in the app, one for each LinkMap.
+    pub binaries: Vec<str>,
+    pub sections: Vec<Section>,
+    pub objects: Vec<Object>,
+}
+
+/// Where the numbers of one LinkMap start among those of all.
+@derive(Copy)
+pub struct Base {
+    pub objects: u64 = 0,
+    pub sections: u64 = 0,
+    pub names: u64 = 0,
+}
+
+/// Appends the header of a file of `rows` symbols.
+pub fn push_header(mut out: std.bytes.Bytes, rows: u64, directory_bytes: u64, names_bytes: u64) {
+    out.push_bytes(MAGIC)
+    out.push_u64_le(rows)
+    out.push_u64_le(directory_bytes)
+    out.push_u64_le(names_bytes)
+}
+
+/// Appends the column `c` of `rows`, with their numbers moved up by `base`.
+pub fn push_column(mut out: std.bytes.Bytes, c: Column, rows: ir.SymbolRow.SoA, base: Base) {
+    let part = rows.view_of()
+    let n = rows.len()
+    match c {
+        .Address => for i in 0..n { out.push_u64_le(part.address[i]) },
+        .Bytes => for i in 0..n { out.push_u64_le(part.bytes[i]) },
+        .NameAt => {
+            let at = base.names
+            for i in 0..n {
+                out.push_u64_le(at)
+                at += part.name_len[i].to_u64()
+            }
+        },
+        .Object => for i in 0..n { out.push_u32_le((part.object[i].to_u64() + base.objects).to_u32()) },
+        .Section => for i in 0..n {
+            let s = part.section[i]
+            out.push_u32_le(if s == ir.NO_SECTION { s } else { (s.to_u64() + base.sections).to_u32() })
+        },
+        .NameLen => for i in 0..n { out.push_u32_le(part.name_len[i]) },
+    }
+}
+
+/// Appends the names of `rows`, which are ranges of `text`.
+pub fn push_names(mut out: std.bytes.Bytes, rows: ir.SymbolRow.SoA, text: [u8]) {
+    let part = rows.view_of()
+    for i in 0..rows.len() {
+        let at = part.name_at[i]
+        out.push_bytes(text[at..at + part.name_len[i].to_u64()])
+    }
+}
+
+/// How many bytes the names of `rows` take.
+pub fn names_bytes(rows: ir.SymbolRow.SoA) -> u64 {
+    let part = rows.view_of()
+    let total: u64 = 0
+    for i in 0..rows.len() { total += part.name_len[i].to_u64() }
+    total
+}
+
+/// Why a file cannot be read.
+@derive(Eq, Show, Copy)
+pub enum Error { NotASymbolFile, Damaged }
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotASymbolFile => "it is not a symbol file of this version of littmann",
+        .Damaged => "its table does not add up",
+    }
+}
+
+/// An opened symbol file. Its functions take the file's bytes, which the caller keeps, and a row
+/// below `rows`.
+pub struct Table {
+    pub rows: u64,
+    pub directory: Directory,
+    /// Where the names start.
+    priv names_at: u64,
+}
+
+/// Reads the header and the directory, and checks every row, so that no row leads out of `data`.
+pub fn open(data: [u8]) -> Table fails { Error } {
+    if data.len() < HEADER_BYTES || !data.starts_with(MAGIC) { fail .NotASymbolFile }
+    let rows = std.bytes.load_u64_le(data, 8)
+    let directory_bytes = std.bytes.load_u64_le(data, 16)
+    let names_bytes = std.bytes.load_u64_le(data, 24)
+    let left = data.len() - HEADER_BYTES
+    if rows > left / ROW_BYTES { fail .Damaged }
+    let directory_at = HEADER_BYTES + rows * ROW_BYTES
+    left -= rows * ROW_BYTES
+    if directory_bytes > left || left - directory_bytes != names_bytes { fail .Damaged }
+    let names_at = directory_at + directory_bytes
+    let directory = try {
+        std.json.decode<Directory>(std.text.from_utf8_slice(data[directory_at..names_at])?)?
+    } catch {
+        std.json.Bad { .. } => fail .Damaged,
+        std.Malformed { .. } => fail .Damaged,
+    }
+    for o in directory.objects { if o.binary >= directory.binaries.len() { fail .Damaged } }
+    let t = Table { rows, directory, names_at }
+    let objects = t.directory.objects.len()
+    let sections = t.directory.sections.len()
+    for i in 0..rows {
+        let section = t.narrow(data, .Section, i)
+        let at = t.wide(data, .NameAt, i)
+        if t.narrow(data, .Object, i) >= objects || (section >= sections && section != ir.NO_SECTION.to_u64()) || at > names_bytes || t.narrow(data, .NameLen, i) > names_bytes - at { fail .Damaged }
+    }
+    t
+}
+
+/// The number in a column of 8 bytes a row.
+priv fn Table.wide(t: Table, data: [u8], c: Column, row: u64) -> u64 {
+    let column: u64 = match c { .Address => 0, .Bytes => 1, _ => 2 }
+    std.bytes.load_u64_le(data, HEADER_BYTES + (t.rows * column + row) * 8)
+}
+
+/// The number in a column of 4 bytes a row.
+priv fn Table.narrow(t: Table, data: [u8], c: Column, row: u64) -> u64 {
+    let column: u64 = match c { .Object => 6, .Section => 7, _ => 8 }
+    std.bytes.load_u32_le(data, HEADER_BYTES + (t.rows * column + row) * 4).to_u64()
+}
+
+/// Bytes the symbol takes in the file of its binary.
+pub fn Table.install_bytes(t: Table, data: [u8], row: u64) -> u64 {
+    let section = t.narrow(data, .Section, row)
+    if section < t.directory.sections.len() && t.directory.sections[section].in_file { t.wide(data, .Bytes, row) } else { 0 }
+}
+
+/// The number of its object file.
+pub fn Table.object(t: Table, data: [u8], row: u64) -> u64 { t.narrow(data, .Object, row) }
+
+/// The section it is in, such as `__TEXT,__text`, or nothing when no section holds it.
+pub fn Table.section(t: Table, data: [u8], row: u64) -> str {
+    let section = t.narrow(data, .Section, row)
+    if section < t.directory.sections.len() { t.directory.sections[section].name.clone() } else { "" }
+}
+
+/// Its name as the linker wrote it, which need not be UTF-8.
+pub fn Table.name(t: Table, data: [u8], row: u64) -> [u8] from { data } {
+    let at = t.names_at + t.wide(data, .NameAt, row)
+    data[at..at + t.narrow(data, .NameLen, row)]
+}

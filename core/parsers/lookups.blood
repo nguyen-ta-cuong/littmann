@@ -1,0 +1,960 @@
+/// Where code asks for a class, a method or an interface file by a name that only a running app knows. What such a
+/// name can be, no scan can say. Somebody who reads the place can. A name counts as known when all of it stands in the code: a text, a
+/// constant, or what a class is called. One that is put together leaves what it looks like, and with that others are compared.
+namespace parsers.lookups
+
+/// What is asked for.
+@derive(Eq, Show, Copy)
+pub enum Kind {
+    /// `NSClassFromString(name)`, or all classes that there are.
+    Class,
+    /// `NSSelectorFromString(name)`, or all methods of a class.
+    Method,
+    /// `[object valueForKey:name]`, which calls a getter, and the setters that go with it.
+    Key,
+    /// `UINib(nibName: name, bundle: nil)`.
+    Nib,
+    /// `NSLocalizedString(key, comment: "")`: the text for a key, which the tools that collect the keys from the code cannot see there.
+    Text,
+    /// `dlsym(RTLD_DEFAULT, name)`: a function of C.
+    Symbol,
+}
+
+/// One place that does it.
+@derive(Eq, Show, Copy)
+pub struct Lookup {
+    pub kind: Kind,
+    pub at: u64,
+    /// It asks itself: `[self valueForKey:name]`. So it is about its own class, and those above and below that.
+    pub of_self: bool = false,
+    /// It asks for all that there are, those without a name that anybody could write down included.
+    pub every: bool = false,
+    /// It gets a value, and with that calls whatever has the name: `[page valueForKey:action]`. Other lookups only want values.
+    pub gets: bool = false,
+    /// It finds types of any kind, structures and enums as well: `_typeByName(name)`.
+    pub any_type: bool = false,
+}
+
+/// A name that is put together, and that something asks for.
+@derive(Eq, Show)
+pub struct Shape {
+    pub kind: Kind,
+    pub at: u64,
+    /// With `*` for what is not known: `*Cell`. For a key, all methods that it can lead to.
+    pub patterns: Vec<str>,
+}
+
+/// A place that asks by the name of a constant, or with a macro. What that stands for, every file with one of that name says ([[fixed_names]]).
+@derive(Eq, Show)
+pub struct Named {
+    pub kind: Kind,
+    pub at: u64,
+    pub name: str,
+    /// As in [[Lookup]].
+    pub gets: bool = false,
+}
+
+/// What one file looks up.
+@derive(Eq, Show)
+pub struct Found {
+    pub lookups: Vec<Lookup> = [],
+    pub shapes: Vec<Shape> = [],
+    pub named: Vec<Named> = [],
+    /// Classes that it asks for by a text as it stands: `NSClassFromString(@"ASIdentifierManager")`.
+    pub classes: Vec<str> = [],
+    /// It takes the list behind a key to change it: `mutableSetValueForKey:`. That calls methods which nothing else does.
+    pub fills: bool = false,
+}
+
+/// Functions whose first argument is such a name.
+priv fn asked_by(word: [u8]) -> Option<Kind> {
+    if word.len() < 6 { return .None }
+    match std.text.from_utf8_lossy(word) {
+        "NSClassFromString" | "objc_getClass" | "objc_lookUpClass" | "objc_getRequiredClass" | "objc_getMetaClass" | "NSProtocolFromString" | "objc_getProtocol" | "classNamed" | "NSValueTransformerName" => .Some(.Class),
+        "NSSelectorFromString" | "sel_registerName" | "sel_getUid" | "Selector" => .Some(.Method),
+        "loadNibNamed" => .Some(.Nib),
+        "NSLocalizedString" | "NSLocalizedStringFromTable" | "NSLocalizedStringFromTableInBundle" | "NSLocalizedStringWithDefaultValue" => .Some(.Text),
+        _ => .None,
+    }
+}
+
+/// Functions whose second argument is the name of a function.
+priv fn finds_symbols(word: [u8]) -> bool { word.eq(b"dlsym") || word.eq(b"CFBundleGetFunctionPointerForName") || word.eq(b"CFBundleGetDataPointerForName") || word.eq(b"CFBundleGetFunctionPointersForNames") }
+
+/// `rest` behind the first comma that is in no other bracket.
+priv fn past_first(rest: parsers.lexer.Lexer) -> Option<parsers.lexer.Lexer> {
+    let l = rest
+    let deep: u64 = 0
+    for _ in 0..MAX_TOKENS {
+        let t = l.next()
+        if t.kind == .End || (deep == 0 && is_close(t.mark)) { return .None }
+        if is_open(t.mark) { deep += 1 } else if is_close(t.mark) { deep -= 1 }
+        if deep == 0 && t.mark == ',' { return .Some(l) }
+    }
+    .None
+}
+
+/// Labels whose argument is one, in the Objective-C form and in that of Swift.
+priv fn labelled(label: [u8], language: parsers.lexer.Language, callee: [u8], first: [u8]) -> Option<Kind> {
+    if label.len() < 3 { return .None }
+    match std.text.from_utf8_lossy(label) {
+        "classNamed" | "valueTransformerForName" => .Some(.Class),
+        // `NSExpression(forFunction: shop, selectorName: name, arguments: [])`
+        "selectorName" => .Some(.Method),
+        "sectionNameKeyPath" => .Some(.Key),
+        "valueForKey" | "valueForKeyPath" | "mutableArrayValueForKey" | "mutableSetValueForKey" | "mutableOrderedSetValueForKey" | "mutableArrayValueForKeyPath" | "mutableSetValueForKeyPath" | "setValuesForKeysWithDictionary" | "dictionaryWithValuesForKeys" | "expressionForKeyPath" | "sortDescriptorWithKey" | "animationWithKeyPath" | "initWithKeyPath" | "setKeyPath" => .Some(.Key),
+        "localizedStringForKey" => .Some(.Text),
+        // `setObject:forKey:` is about a dictionary, and `setValue:forKey:` about any object.
+        "forKey" | "forKeyPath" => if language == .Swift {
+            match std.text.from_utf8_lossy(callee) {
+                "localizedString" => .Some(.Text),
+                "value" | "setValue" | "mutableArrayValue" | "mutableSetValue" | "mutableOrderedSetValue" | "addObserver" | "NSExpression" | "init" | "validateValue" => .Some(.Key),
+                _ => .None,
+            }
+        } else if first.eq(b"setValue") || first.eq(b"addObserver") || first.eq(b"validateValue") { .Some(.Key) } else { .None },
+        // `[field bind:NSValueBinding toObject:order withKeyPath:key options:nil]`, on the Mac.
+        "withKeyPath" => if first.eq(b"bind") || callee.eq(b"bind") { .Some(.Key) } else { .None },
+        "forKeys" => if callee.eq(b"dictionaryWithValues") { .Some(.Key) } else { .None },
+        "keyPath" => if callee.eq(b"init") || std.bytes.ends_with(callee, b"Animation") || std.bytes.ends_with(callee, b"MotionEffect") { .Some(.Key) } else { .None },
+        "key" => if callee.eq(b"NSSortDescriptor") { .Some(.Key) } else { .None },
+        "initWithKey" => .Some(.Key),
+        "nibWithNibName" | "loadNibNamed" | "initWithNibName" | "storyboardWithName" | "nibName" | "nibNamed" => .Some(.Nib),
+        "name" => if callee.eq(b"UIStoryboard") || callee.eq(b"NSStoryboard") { .Some(.Nib) } else { .None },
+        _ => .None,
+    }
+}
+
+/// Functions that answer with all of something, and with that with whatever nobody names.
+priv fn lists(word: [u8]) -> Option<Kind> {
+    if word.len() < 11 { return .None }
+    match std.text.from_utf8_lossy(word) {
+        // `[LGTool _subclasses]`
+        "_subclasses" => .Some(.Class),
+        "objc_copyClassList" | "objc_getClassList" | "objc_copyClassNamesForImage" | "objc_enumerateClasses" => .Some(.Class),
+        "class_copyMethodList" => .Some(.Method),
+        "setValuesForKeys" | "class_copyPropertyList" => .Some(.Key),
+        _ => .None,
+    }
+}
+
+/// Whether `text` is the part of a program that lists its classes, or the types of Swift. Whoever reads that finds all of them.
+priv fn is_class_list(text: [u8]) -> bool { ["__objc_classlist", "__objc_nlclslist", "__objc_catlist", "_subclasses"][..].any({ s => std.bytes.find(text, 0, text.len(), s) < text.len() }) || lists_types(text) }
+
+/// Whether that has structures and enums in it as well: Swift lists all of its types, and what each conforms to.
+priv fn lists_types(text: [u8]) -> bool { ["__swift5_types", "__swift5_proto"][..].any { s => std.bytes.find(text, 0, text.len(), s) < text.len() } }
+
+/// What the text `text` asks for when it is the name of something that asks by names itself: `NSSelectorFromString(@"valueForKey:")`. Behind
+/// `dlsym`, the symbol of a class is one as well.
+priv fn asked_through_text(text: [u8]) -> Option<Kind> {
+    if text.len() < 12 || text.len() > 32 { return .None }
+    match std.text.from_utf8_lossy(text) {
+        "NSClassFromString" | "objc_getClass" | "objc_lookUpClass" | "OBJC_CLASS_$$_" | "_OBJC_CLASS_$$_" => .Some(.Class),
+        "NSSelectorFromString" | "sel_registerName" => .Some(.Method),
+        "valueForKey:" | "valueForKeyPath:" | "setValue:forKey:" | "setValue:forKeyPath:" => .Some(.Key),
+        _ => .None,
+    }
+}
+
+/// Whether the text `t` is the path of an interface file whose name is put together: `@"%@/%@.nib"`, `"\(name).nib"`.
+priv fn is_nib_path(src: [u8], t: parsers.lexer.Token) -> bool { (t.computed || src.find_byte(t.from, t.to, '%') < t.to) && [".nib", ".storyboardc"][..].any({ w => src[t.from..t.to].ends_with(std.bytes.of_str(w)) }) }
+
+/// What a controller is asked for by iOS to find its interface file.
+priv const ASKED_FOR_NIB: [str; 2] = ["nibName", "windowNibName"]
+
+/// Whether nobody knows what the code answers with that begins behind the next `{` of `rest`, a method that iOS asks for the name of an interface
+/// file: `override var nibName: String? { Settings.look }`. More than one expression is more than anybody follows here.
+priv fn answers_openly(src: [u8], known: Known, rest: parsers.lexer.Lexer, language: parsers.lexer.Language, at: u64, mut into: Found) -> bool {
+    let l = rest
+    let t = l.next()
+    let steps: u64 = 0
+    while t.mark != '{' {
+        // Nothing but its type stands in front of that.
+        if t.kind == .End || t.mark is ';' | '}' || steps > 8 { return false }
+        steps += 1
+        t = l.next()
+    }
+    let all: Vec<parsers.lexer.Token> = []
+    let deep: u64 = 1
+    loop {
+        let x = l.next()
+        if x.kind == .End || all.len() > MAX_TOKENS { return true }
+        if is_open(x.mark) { deep += 1 } else if is_close(x.mark) { deep -= 1 }
+        if deep == 0 { break }
+        if x.mark == '{' || is_word(src, x, "get") || is_word(src, x, "if") || is_word(src, x, "return") && all.len() > 0 { return true }
+        if x.mark != ';' && !is_word(src, x, "return") { all.push(x) }
+    }
+    note_values(values(src, known, all, language, .Nib, 0), .Nib, at, mut into)
+}
+
+/// Functions that answer with a part of the program, and which of their arguments names that.
+priv fn reads_section(word: [u8]) -> Option<u64> {
+    if word.eq(b"getsectiondata") || word.eq(b"getsectbynamefromheader") || word.eq(b"getsectbynamefromheader_64") || word.eq(b"getsectdatafromheader") || word.eq(b"getsectdatafromheader_64") || word.eq(b"getsectdatafromFramework") { .Some(2) } else if word.eq(b"getsectbyname") || word.eq(b"getsectdata") { .Some(1) } else { .None }
+}
+
+/// Whether the word `word` is a `#define` in `src` with a text that is no list of classes.
+priv fn is_plain_section(src: [u8], word: [u8]) -> bool {
+    let l = parsers.lexer.lexer(src, 0, .C)
+    let before = parsers.lexer.Token { kind: .End, from: 0, to: 0 }
+    loop {
+        let t = l.next()
+        if t.kind == .End { return false }
+        if is_word(src, before, "define") && t.kind == .Word && src[t.from..t.to].eq(word) {
+            let line = src[t.to..std.num.min(src.find_byte(t.to, src.len(), '\n'), src.len())]
+            // A list of classes can be put together: `"__objc_" "classlist"`.
+            return std.bytes.count_byte(line, '"') == 2 && !is_class_list(line) && std.bytes.find(line, 0, line.len(), "__objc_") >= line.len() && std.bytes.find(line, 0, line.len(), "__swift5_") >= line.len()
+        }
+        before = t
+    }
+}
+
+/// Whether the word is what somebody calls a constant, whose text stands somewhere in the code: `LGCellName`, `kCellName`.
+priv fn is_constant(word: [u8]) -> bool { std.text.is_ascii_upper(word[0]) || (word[0] == 'k' && word.len() > 1 && std.text.is_ascii_upper(word[1])) }
+
+/// How many letters `text` has.
+priv fn letters(text: [u8]) -> u64 {
+    let n: u64 = 0
+    for c in text { if std.text.is_ascii_alpha(c) || c >= 0x80 { n += 1 } }
+    n
+}
+
+/// A pattern with fewer letters of its own says nothing.
+priv const MIN_LETTERS: u64 = 3
+
+/// What a name can come to.
+@derive(Eq, Show)
+priv struct Value {
+    /// With `*` for what this place does not say.
+    pattern: str,
+    /// All of it stands somewhere in the code.
+    settled: bool,
+    /// It is what this constant or macro stands for.
+    named: str = "",
+}
+
+priv fn unknown() -> Vec<Value> { [Value { pattern: "*", settled: false }] }
+priv fn settled() -> Vec<Value> { [Value { pattern: "*", settled: true }] }
+priv fn named(name: str) -> Vec<Value> { [Value { pattern: "*", settled: false, named: name.clone() }] }
+
+/// The longest argument that is worth reading, in tokens, how deep expressions can be in it, and how many names it can come to.
+priv const MAX_TOKENS: u64 = 400
+priv const MAX_DEPTH: u64 = 24
+priv const MAX_VALUES: u64 = 16
+
+priv fn is_open(mark: u8) -> bool { mark is '(' | '[' | '{' }
+priv fn is_close(mark: u8) -> bool { mark is ')' | ']' | '}' }
+
+/// The index of the bracket that closes the one at `i`, or how many tokens there are.
+priv fn close_of(all: [parsers.lexer.Token], i: u64) -> u64 {
+    let deep: u64 = 0
+    for k in i..all.len() {
+        if is_open(all[k].mark) { deep += 1 } else if is_close(all[k].mark) {
+            deep -= 1
+            if deep == 0 { return k }
+        }
+    }
+    all.len()
+}
+
+priv fn is_word(src: [u8], t: parsers.lexer.Token, word: str) -> bool { t.kind == .Word && src[t.from..t.to].eq(word) }
+
+/// The tokens of the argument that begins with the next one of `rest`. `.None` when it is too long.
+priv fn argument(src: [u8], rest: parsers.lexer.Lexer, language: parsers.lexer.Language) -> Option<Vec<parsers.lexer.Token>> {
+    let out: Vec<parsers.lexer.Token> = []
+    let l = rest
+    let (deep, choices): (u64, u64) = (0, 0)
+    let t = l.next()
+    loop {
+        if t.kind == .End || out.len() > MAX_TOKENS { return .None }
+        let next = l.next()
+        if deep == 0 {
+            if t.mark is ',' | ';' || is_close(t.mark) { return .Some(out) }
+            if t.mark == '?' { choices += 1 }
+            if t.mark == ':' && choices > 0 { choices -= 1 }
+            // The next label of a message in Objective-C ends the argument.
+            if language == .C && out.len() > 0 && t.kind == .Word && next.mark == ':' && choices == 0 { return .Some(out) }
+        }
+        if is_open(t.mark) { deep += 1 } else if is_close(t.mark) { deep -= 1 }
+        out.push(t)
+        t = next
+    }
+}
+
+/// The text of the string `t`, with `*` for each expression in it.
+priv fn text_of(src: [u8], t: parsers.lexer.Token) -> str {
+    if !t.computed { return std.text.from_utf8_lossy(src[t.from..t.to]) }
+    let out = ""
+    for p in parsers.lexer.pieces(src, t) { out.push(if p.computed { "*" } else { std.text.from_utf8_lossy(src[p.from..p.to]) }) }
+    out
+}
+
+/// What a format comes to, with `*` for each of its arguments.
+priv fn formatted(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let b = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '%' {
+            out.push_byte(b[i])
+            i += 1
+            continue
+        }
+        i += 1
+        // `%1$$@`, `%02d`, `%ld`
+        while i < b.len() && (std.text.is_ascii_digit(b[i]) || b[i] is '$' | '.' | '-' | '+' | ' ' | '#' | 'l' | 'h' | 'z' | 'q') { i += 1 }
+        if i < b.len() && b[i] == '%' { out.push_byte('%') } else { out.push_byte('*') }
+        i += 1
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Every name of `a` with every one of `b` behind it. Two texts make a name that stands nowhere as a whole.
+priv fn joined(a: [Value], b: [Value]) -> Vec<Value> {
+    if a.len() * b.len() > MAX_VALUES { return unknown() }
+    let out: Vec<Value> = []
+    for x in a { for y in b { out.push(Value { pattern: "${x.pattern}${y.pattern}", settled: x.settled && y.settled && (x.pattern.is_empty() || y.pattern.is_empty()) }) } }
+    out
+}
+
+/// What is asked for the state of something: its answer is in no code.
+priv const STATEFUL: [str; 12] = ["shared", "sharedInstance", "sharedManager", "default", "defaults", "standard", "standardUserDefaults", "current", "currentDevice", "instance", "main", "mainBundle"]
+
+/// Whether the tokens `all` name a type, so that what they are called is the name of a class: `Banner.self`, `type(of: self)`, `[self class]`.
+/// Nobody knows it of a variable, whatever it is called.
+priv fn is_type(src: [u8], known: Known, all: [parsers.lexer.Token]) -> bool {
+    let n = all.len()
+    if n == 0 { return false }
+    // `name.self` is what `name` is, and in a method of an object, `self` is that.
+    if is_word(src, all[n - 1], "self") { return if n == 1 { is_in_shared(known, all[0].from) } else { n > 2 && all[n - 2].mark == '.' && all[n - 3].kind == .Word && std.text.is_ascii_upper(src[all[n - 3].from]) } }
+    if is_word(src, all[n - 1], "Self") || is_word(src, all[n - 1], "class") { return true }
+    if is_word(src, all[0], "type") && n > 1 && all[1].mark == '(' && close_of(all, 1) == n - 1 { return true }
+    all[0].mark == '[' && close_of(all, 0) == n - 1 && n > 2 && is_word(src, all[n - 2], "class")
+}
+
+priv fn in_name(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c >= 0x80 }
+
+/// The value of an expression that is a name, or several with dots between them.
+priv fn chained(src: [u8], known: Known, all: [parsers.lexer.Token], language: parsers.lexer.Language, kind: Kind, depth: u64) -> Vec<Value> {
+    let words = [std.text.from_utf8_lossy(src[t.from..t.to]) for t in all if t.kind == .Word]
+    if words.is_empty() { return unknown() }
+    let (first, last) = (words[0].clone(), words[words.len() - 1].clone())
+    if words.len() == 1 && all[0].kind == .Word {
+        if last is "nil" | "NULL" | "Nil" | "nullptr" { return settled() }
+        // What it is given is asked for where somebody gives it.
+        if last is "nibNameOrNil" | "nibBundleOrNil" { return if known.changed.contains(last) { unknown() } else { settled() } }
+        return if is_constant(std.bytes.of_str(last)) && !known.changed.contains(last) { named(last) } else { unknown() }
+    }
+    if last == "UTF8String" { return values(src, known, all[..all.len() - 2], language, kind, depth + 1) }
+    if last == "_kvcKeyPathString" || last == "self" && is_type(src, known, all) { return settled() }
+    // `Names.banner`, and `.banner` alone.
+    if words.view_of().any({ w => STATEFUL[..].any({ s => s == w }) }) || !(all[0].mark == '.' || is_constant(std.bytes.of_str(first))) { return unknown() }
+    if words.len() < 3 && last != "rawValue" || is_constant(std.bytes.of_str(last)) { named(last) } else { unknown() }
+}
+
+/// What the expression `all` can come to.
+priv fn values(src: [u8], known: Known, all: [parsers.lexer.Token], language: parsers.lexer.Language, kind: Kind, depth: u64) -> Vec<Value> {
+    let n = all.len()
+    if n == 0 || depth > MAX_DEPTH { return unknown() }
+    // `\\Row.title`, which the compiler looks up.
+    if language == .Swift && all[0].mark == '\\' { return settled() }
+    if all[0].mark == '(' {
+        let end = close_of(all, 0)
+        if end + 1 == n { return values(src, known, all[1..n - 1], language, kind, depth + 1) }
+        // `(NSString *)name`
+        if language == .C && end < n && all[1..end].all({ t => t.kind == .Word || t.mark is '*' | '<' | '>' }) { return values(src, known, all[end + 1..], language, kind, depth + 1) }
+    }
+    // One of two: `a ? b : c`, `a ?: b` and `a ?? b`.
+    let i: u64 = 0
+    let plus: Vec<u64> = []
+    let cast: Option<u64> = .None
+    while i < n {
+        if is_open(all[i].mark) {
+            i = close_of(all, i) + 1
+            continue
+        }
+        if all[i].mark == '?' {
+            let next: u8 = if i + 1 < n && all[i + 1].from == all[i].to { all[i + 1].mark } else { 0 }
+            if next == '?' || (next == ':' && language == .C) {
+                let out = values(src, known, all[..i], language, kind, depth + 1)
+                out.append_move(values(src, known, all[std.num.min(i + 2, n)..], language, kind, depth + 1))
+                return out
+            }
+            // `a?.b` asks for no choice.
+            if next != '.' && i + 1 < n && (language == .C || i == 0 || all[i].from > all[i - 1].to) {
+                let (k, open): (u64, u64) = (i + 1, 0)
+                while k < n {
+                    if is_open(all[k].mark) {
+                        k = close_of(all, k) + 1
+                        continue
+                    }
+                    if all[k].mark == '?' { open += 1 }
+                    if all[k].mark == ':' { if open == 0 { break } else { open -= 1 } }
+                    k += 1
+                }
+                if k >= n { return unknown() }
+                let out = values(src, known, all[i + 1..k], language, kind, depth + 1)
+                out.append_move(values(src, known, all[k + 1..], language, kind, depth + 1))
+                return out
+            }
+        }
+        if all[i].mark == '+' { plus.push(i) }
+        if language == .Swift && is_word(src, all[i], "as") && i > 0 && cast.is_none() { cast = .Some(i) }
+        i += 1
+    }
+    if cast is .Some(at) { return values(src, known, all[..at], language, kind, depth + 1) }
+    if plus.len() > 0 {
+        let out: Vec<Value> = [Value { pattern: "", settled: true }]
+        let from: u64 = 0
+        plus.push(n)
+        for at in plus {
+            out = joined(out, values(src, known, all[std.num.min(from, at)..at], language, kind, depth + 1))
+            from = at + 1
+        }
+        return out
+    }
+    if all[n - 1].mark == '!' { return values(src, known, all[..n - 1], language, kind, depth + 1) }
+    // Texts one behind the other, with macros between them: `@"Legacy" SUFFIX`, `"Legacy" #name`.
+    if all.any({ t => t.kind == .Text }) && all.all({ t => t.kind == .Text || t.mark is '@' | '#' || (t.kind == .Word && language == .C) }) {
+        // `@"LG\u0053hop"`, and a text that goes on in the next line: nobody finds the name in that.
+        if kind != .Text && all.any({ t => t.kind == .Text && !t.computed && std.bytes.find(src, t.from, t.to, "\\") < t.to }) { return unknown() }
+        let text = ""
+        // A star in a text for people is one, and in a name there is none.
+        for k in 0..n { if all[k].kind == .Text { text.push(if kind == .Text && !all[k].computed { text_of(src, all[k]).replace("*", " ") } else { text_of(src, all[k]) }) } else if all[k].kind == .Word { text.push("*") } }
+        // `"\(Banner.self)"` is what a class is called.
+        if n == 1 && all[0].computed {
+            let parts = parsers.lexer.pieces(src, all[0])
+            if parts.len() == 1 && parts[0].computed && src[parts[0].from..parts[0].to].ends_with(b".self") && std.text.is_ascii_upper(src[parts[0].from]) { return settled() }
+        }
+        let pieces: bool = [t.from for t in all if t.kind == .Text].len() > 1
+        return [Value { settled: !text.contains("*") && !pieces, pattern: text }]
+    }
+    // `#name` and `@#name` stand for a word that whoever uses the macro writes.
+    if language == .C && all[n - 1].kind == .Word && all[..n - 1].all({ t => t.mark is '@' | '#' }) && n > 1 && all[n - 2].mark == '#' { return settled() }
+    if all[0].mark == '@' && n > 1 {
+        if all[1].mark == '(' && close_of(all, 1) == n - 1 { return values(src, known, all[2..n - 1], language, kind, depth + 1) }
+        if all[1].mark == '[' && close_of(all, 1) == n - 1 { return listed(src, known, all[2..n - 1], language, kind, depth) }
+        // `@selector(show:)`, `@keypath(self.title)`
+        if all[1].kind == .Word && n > 2 && all[2].mark == '(' && close_of(all, 2) == n - 1 { return settled() }
+        return unknown()
+    }
+    if all[0].mark == '#' && n > 2 && all[1].kind == .Word && all[2].mark == '(' && close_of(all, 2) == n - 1 { return settled() }
+    if all[0].mark == '[' && close_of(all, 0) == n - 1 { return if language == .Swift { listed(src, known, all[1..n - 1], language, kind, depth) } else { asked(src, known, all[1..n - 1], kind, depth) } }
+    if all.all({ t => t.kind == .Word || t.mark is '.' | '?' }) { return chained(src, known, all, language, kind, depth) }
+    if all[n - 1].mark == ')' { return called(src, known, all, language, kind, depth) }
+    if n > 3 && is_word(src, all[n - 1], "UTF8String") && all[n - 2].mark == '.' { return values(src, known, all[..n - 2], language, kind, depth + 1) }
+    unknown()
+}
+
+/// The names in a list: all of them have to stand in the code.
+priv fn listed(src: [u8], known: Known, all: [parsers.lexer.Token], language: parsers.lexer.Language, kind: Kind, depth: u64) -> Vec<Value> {
+    let out: Vec<Value> = []
+    let (from, i): (u64, u64) = (0, 0)
+    while i <= all.len() {
+        if i < all.len() && is_open(all[i].mark) {
+            i = close_of(all, i) + 1
+            continue
+        }
+        if i >= all.len() || all[i].mark == ',' {
+            if from < std.num.min(i, all.len()) { out.append_move(values(src, known, all[from..std.num.min(i, all.len())], language, kind, depth + 1)) }
+            from = i + 1
+        }
+        i += 1
+    }
+    if out.is_empty() || out.view_of().any({ v => !v.settled && v.named.is_empty() }) { return unknown() }
+    out.retain { v => !v.named.is_empty() }
+    if out.is_empty() { settled() } else { out }
+}
+
+/// What a call at the end of `all` answers with.
+priv fn called(src: [u8], known: Known, all: [parsers.lexer.Token], language: parsers.lexer.Language, kind: Kind, depth: u64) -> Vec<Value> {
+    let n = all.len()
+    // The bracket that opens the last group.
+    let open: u64 = 0
+    while open < n {
+        if is_open(all[open].mark) {
+            let end = close_of(all, open)
+            if end == n - 1 { break }
+            open = end
+        }
+        open += 1
+    }
+    if open == 0 || open >= n || all[open - 1].kind != .Word { return unknown() }
+    let inner = all[open + 1..n - 1]
+    let word = std.text.from_utf8_lossy(src[all[open - 1].from..all[open - 1].to])
+    let whose = all[..open - 1]
+    if whose.is_empty() {
+        if word is "NSStringFromClass" | "NSStringFromSelector" | "NSStringFromProtocol" { return settled() }
+        // A macro that makes a text of what it is given.
+        if language == .C && std.bytes.of_str(word).view_of().all({ c => !std.text.is_ascii_lower(c) }) { return named(word) }
+        if !(word is "String" | "NSString" | "Substring") { return unknown() }
+        return made(src, known, inner, language, kind, depth)
+    }
+    let base = whose[..whose.len() - 1]
+    if whose[whose.len() - 1].mark != '.' || base.is_empty() { return unknown() }
+    if word == "init" && base.len() == 1 && is_word(src, base[0], "String") { return made(src, known, inner, language, kind, depth) }
+    if word == "appending" { return joined(values(src, known, base, language, kind, depth + 1), values(src, known, inner, language, kind, depth + 1)) }
+    unknown()
+}
+
+/// What `String(...)` with these arguments makes.
+priv fn made(src: [u8], known: Known, inner: [parsers.lexer.Token], language: parsers.lexer.Language, kind: Kind, depth: u64) -> Vec<Value> {
+    if inner.len() < 3 || inner[1].mark != ':' { return values(src, known, inner, language, kind, depth + 1) }
+    if is_word(src, inner[0], "describing") || is_word(src, inner[0], "reflecting") { return if is_type(src, known, inner[2..]) { settled() } else { unknown() } }
+    if is_word(src, inner[0], "format") && inner[2].kind == .Text { return [Value { pattern: formatted(text_of(src, inner[2])), settled: false }] }
+    unknown()
+}
+
+/// What the message `all` of Objective-C, without its brackets, answers with.
+priv fn asked(src: [u8], known: Known, all: [parsers.lexer.Token], kind: Kind, depth: u64) -> Vec<Value> {
+    let n = all.len()
+    let (i, choices): (u64, u64) = (0, 0)
+    // The first label.
+    while i < n {
+        if is_open(all[i].mark) {
+            i = close_of(all, i) + 1
+            continue
+        }
+        if all[i].mark == '?' { choices += 1 }
+        if i > 0 && all[i].kind == .Word && i + 1 < n && all[i + 1].mark == ':' && choices == 0 { break }
+        i += 1
+    }
+    if i >= n {
+        // `[name UTF8String]`, `[self class]`
+        if n < 2 || all[n - 1].kind != .Word { return unknown() }
+        let whose = all[..n - 1]
+        let word = std.text.from_utf8_lossy(src[all[n - 1].from..all[n - 1].to])
+        if word is "UTF8String" | "copy" | "mutableCopy" { return values(src, known, whose, .C, kind, depth + 1) }
+        return if word == "class" { settled() } else { unknown() }
+    }
+    let label = std.text.from_utf8_lossy(src[all[i].from..all[i].to])
+    // Its argument goes on up to the next label.
+    let (from, end): (u64, u64) = (i + 2, i + 2)
+    choices = 0
+    while end < n {
+        if is_open(all[end].mark) {
+            end = close_of(all, end) + 1
+            continue
+        }
+        if all[end].mark == ',' { break }
+        if all[end].mark == '?' { choices += 1 }
+        if all[end].mark == ':' && choices > 0 { choices -= 1 }
+        if end > from && all[end].kind == .Word && end + 1 < n && all[end + 1].mark == ':' && choices == 0 { break }
+        end += 1
+    }
+    let given = all[std.num.min(from, n)..std.num.min(end, n)]
+    let whose = all[..i]
+    let format = if given.len() == 2 && given[0].mark == '@' && given[1].kind == .Text { formatted(text_of(src, given[1])) } else { "*" }
+    match label {
+        "stringByAppendingString" => joined(values(src, known, whose, .C, kind, depth + 1), values(src, known, given, .C, kind, depth + 1)),
+        "stringWithFormat" | "initWithFormat" | "localizedStringWithFormat" => [Value { pattern: format, settled: false }],
+        "stringByAppendingFormat" => joined(values(src, known, whose, .C, kind, depth + 1), [Value { pattern: format, settled: false }]),
+        "stringWithString" | "initWithString" | "stringWithUTF8String" | "initWithUTF8String" => values(src, known, given, .C, kind, depth + 1),
+        _ => unknown(),
+    }
+}
+
+/// Reads the argument that begins with the next token of `rest`, which names something of the kind `kind`. Answers whether nobody knows what.
+/// What is known of a name in pieces goes to `into`, and so do constants, with the place `at` that asks for it.
+priv fn is_open_question(src: [u8], known: Known, rest: parsers.lexer.Lexer, language: parsers.lexer.Language, kind: Kind, at: u64, mut into: Found) -> bool {
+    if kind == .Text && is_one_text(src, rest) { return false }
+    let all = argument(src, rest, language) ?? (return true)
+    // `NSLocalizedString("A long text, " + "in two pieces")`, and one of two texts.
+    if kind == .Text { return !is_known_text(src, known, all, language) }
+    // `Selector.init(_:)` as a value, and nothing at all.
+    if all.is_empty() { return true }
+    // `sectionNameKeyPath: String?` says what it is given, and asks for nothing.
+    if language == .Swift && is_word(src, all[0], "String") && (all.len() == 1 || all[1].mark is '?' | '=' | '!') { return false }
+    // `Selector(stringLiteral: name)`, `NSValueTransformerName(rawValue: name)`
+    let from: u64 = if language == .Swift && all.len() > 2 && all[0].kind == .Word && all[1].mark == ':' { 2 } else { 0 }
+    note_values(values(src, known, all.view_of()[from..], language, kind, 0), kind, at, mut into)
+}
+
+/// Whether the expression `all` is a text that stands in the code, in one piece or in several.
+priv fn is_known_text(src: [u8], known: Known, all: [parsers.lexer.Token], language: parsers.lexer.Language) -> bool { !all.is_empty() && values(src, known, all, language, .Text, 0).view_of().all({ v => v.settled || (v.named.is_empty() && !v.pattern.contains("*")) }) }
+
+/// The same for what the argument can come to.
+priv fn note_values(all: [Value], kind: Kind, at: u64, mut into: Found) -> bool {
+    let out: bool = false
+    for v in all {
+        if v.settled { continue }
+        if !v.named.is_empty() {
+            into.named.push(Named { kind, at, name: v.named.clone() })
+            continue
+        }
+        // In front of a class can stand its module. Each part of a way to a key is a key of its own.
+        let parts: Vec<str> = if kind == .Key { v.pattern.split(".") } else if kind == .Class && (try v.pattern.rfind(".")).ok() is .Some(dot) { [v.pattern[dot + 1..].clone()] } else { [v.pattern.clone()] }
+        for name in parts {
+            // `@sum`, and a part that stands there in full.
+            if parts.len() > 1 && (name.starts_with("@") || !name.contains("*")) { continue }
+            if letters(std.bytes.of_str(name)) < MIN_LETTERS {
+                out = true
+                continue
+            }
+            // The linker has a symbol for each class: `OBJC_CLASS_$_LGBanner`.
+            if kind == .Symbol && name.contains("OBJC_CLASS_") { into.lookups.push(Lookup { kind: .Class, at }) }
+            into.shapes.push(Shape { kind, at, patterns: if kind == .Key { behind_key(name) } else { [name.clone()] } })
+        }
+    }
+    out
+}
+
+/// The names of all methods that a key which looks like `name` can lead to.
+pub fn behind_key(name: str) -> Vec<str> {
+    let first = if name.is_empty() { 0 } else if std.text.is_ascii_lower(name.byte(0)) { 1 } else { 0u64 }
+    let big = "${std.text.ascii_upper_str(name[0..first].clone())}${name[first..]}"
+    [
+        name.clone(), "set$big", "is$big", "get$big", "_$name", "_get$big", "_is$big", "_set$big", "setIs$big", "_countOf$big", "${name}AtIndexes:", "get$big:range:", "indexIn${big}OfObject:", "validate$big:error:",
+        "insert$big:atIndexes:", "remove${big}AtIndexes:", "replace${big}AtIndexes:with$big:", "add$big:", "add${big}Object:", "remove$big:", "remove${big}Object:", "intersect$big:",
+    ]
+}
+
+/// The brackets around a token, by what was called with them.
+@derive(Copy)
+priv struct Frame {
+    /// The word in front of the bracket.
+    from: u64 = 0,
+    to: u64 = 0,
+    /// The first label in it.
+    first_from: u64 = 0,
+    first_to: u64 = 0,
+    /// What is called belongs to `self`.
+    of_self: bool = false,
+    /// The last word of what is asked: `headers` of `[self.headers setValue:value forKey:key]`.
+    who_from: u64 = 0,
+    who_to: u64 = 0,
+    /// How many `?` wait for their `:`.
+    choices: u64 = 0,
+}
+
+priv const MAX_FRAMES: u64 = 64
+
+/// Functions of Swift that are given a selector first.
+priv const PERFORMING: [str; 5] = ["perform", "responds", "instancesRespond", "performSelector", "sendAction"]
+
+/// How many tokens behind a `Selector` that says a type an `.init(...)` can be one of it: `let action: Selector = .init(name)`.
+priv const NEAR: u64 = 40
+
+/// All such places in the source file `data`.
+pub fn read(data: [u8], language: parsers.lexer.Language) -> Found { read_deep(data, language, 0) }
+
+/// Strings with expressions that have strings in them, further than this, are read as text.
+priv const MAX_INNER: u64 = 6
+
+priv fn read_deep(data: [u8], language: parsers.lexer.Language, inner: u64) -> Found {
+    let out = Found {}
+    // Most files look nothing up, so this is read when something does.
+    let known = Known {}
+    let near: u64 = 0
+    let l = parsers.lexer.lexer(data, 0, language)
+    let frames: Vec<Frame> = []
+    let deeper: u64 = 0
+    let before = parsers.lexer.Token { kind: .End, from: 0, to: 0 }
+    // The two tokens in front of that one, the last one first.
+    let (earlier, first) = (before, before)
+    let t = l.next()
+    while t.kind != .End {
+        // The text after `t` has not been read yet, so that an argument can be looked at from its beginning.
+        if t.kind == .Word {
+            let word = data[t.from..t.to]
+            let ahead = l
+            let next = ahead.next()
+            let is_other: bool = before.mark == '#' || is_declared(data, before)
+            let is_performed: bool = frames.len() > 0 && deeper == 0 && PERFORMING[..].any({ w => data[frames[frames.len() - 1].from..frames[frames.len() - 1].to].eq(w) })
+            // `action: .init(name)`, `selector: .init(name)`
+            let is_labelled: bool = earlier.mark == ':' && first.kind == .Word && (is_word(data, first, "action") || is_word(data, first, "selector") || std.bytes.ends_with(data[first.from..first.to], b"Selector"))
+            let is_made: bool = (near > 0 || is_performed || is_labelled) && word.eq(b"init") && before.mark == '.' && next.mark == '(' && !((earlier.kind == .Word || is_close(earlier.mark)) && earlier.to == before.from)
+            if !known.is_read && !is_other && (is_made || asked_by(word).is_some() || next.mark == '(' && (finds_symbols(word) || word.eq(b"UIApplicationMain"))) { known = know(data, language) }
+            if !is_other && word.eq(b"_typeByName") {
+                // It is given a name as the linker has it, `4Shop6BannerV`, and that is no word of the code.
+                out.lookups.push(Lookup { kind: .Class, at: t.from, any_type: true })
+            } else if !is_other && asked_by(word) is .Some(kind) {
+                let is_type_name: bool = word.eq(b"Selector") || word.eq(b"NSValueTransformerName")
+                if kind == .Class && next.mark == '(' && text_alone(data, ahead) is .Some(name) { out.classes.push(name) }
+                if next.mark == '(' && !next.fresh {
+                    if is_open_question(data, known, ahead, language, kind, t.from, mut out) { out.lookups.push(Lookup { kind, at: t.from }) }
+                } else if is_type_name {
+                    // `Selector.init(name)`, `names.map(Selector.init)`, and a type.
+                    let second = ahead.next()
+                    let third = ahead.next()
+                    if next.mark == '.' && is_word(data, second, "init") { if third.mark != '(' || is_open_question(data, known, ahead, language, kind, t.from, mut out) { out.lookups.push(Lookup { kind, at: t.from }) } } else if kind == .Method { near = NEAR }
+                } else if kind != .Text && next.mark != ':' {
+                    // Somebody else gets the function, and calls it: `names.compactMap(NSClassFromString)`, `#define LGFind NSClassFromString`.
+                    out.lookups.push(Lookup { kind, at: t.from })
+                }
+            }
+            // `perform(.init(name))` makes one as well.
+            if is_made {
+                near = 0
+                if !known.is_read { known = know(data, language) }
+                if is_open_question(data, known, ahead, language, .Method, t.from, mut out) { out.lookups.push(Lookup { kind: .Method, at: t.from }) }
+            }
+            if !is_other && next.mark != '(' && finds_symbols(word) { out.lookups.push(Lookup { kind: .Symbol, at: t.from }) }
+            if !is_other && next.mark == '(' && finds_symbols(word) && past_first(ahead) is .Some(second) && is_open_question(data, known, second, language, .Symbol, t.from, mut out) { out.lookups.push(Lookup { kind: .Symbol, at: t.from }) }
+            if lists(word) is .Some(kind) && !is_other { out.lookups.push(Lookup { kind, at: t.from, every: kind == .Class }) }
+            if !is_other && next.mark == '(' && reads_section(word) is .Some(skip) {
+                let place: Option<parsers.lexer.Lexer> = .Some(ahead)
+                for _ in 0..skip { place = if place is .Some(p) { past_first(p) } else { .None } }
+                // What is a text there is looked at below.
+                if place is .Some(p) && argument(data, p, language) is .Some(all) && all.len() > 0 && !(all.len() == 1 && all[0].kind == .Text) && !(all.len() == 1 && all[0].kind == .Word && is_plain_section(data, data[all[0].from..all[0].to])) { out.lookups.push(Lookup { kind: .Class, at: t.from, every: true, any_type: true }) }
+            }
+            let is_answer: bool = if language == .Swift { (is_word(data, before, "var") && (is_word(data, earlier, "override") || is_word(data, first, "override"))) } else { before.mark == ')' && next.mark == '{' }
+            if is_answer && ASKED_FOR_NIB[..].any({ w => word.eq(std.bytes.of_str(w)) }) {
+                if !known.is_read { known = know(data, language) }
+                if answers_openly(data, known, l, language, t.from, mut out) { out.lookups.push(Lookup { kind: .Nib, at: t.from }) }
+            }
+            // `[path stringByAppendingPathExtension:@"nib"]`
+            if (word.eq(b"stringByAppendingPathExtension") || word.eq(b"appendingPathExtension")) && next.mark is ':' | '(' && is_nib_type(data, ahead) { out.lookups.push(Lookup { kind: .Nib, at: t.from }) }
+            // `UIApplicationMain(argc, argv, nil, name)`
+            if !is_other && next.mark == '(' && word.eq(b"UIApplicationMain") && past_first(ahead) is .Some(a) && past_first(a) is .Some(b) {
+                if is_open_question(data, known, b, language, .Class, t.from, mut out) { out.lookups.push(Lookup { kind: .Class, at: t.from }) }
+                if past_first(b) is .Some(d) && is_open_question(data, known, d, language, .Class, t.from, mut out) { out.lookups.push(Lookup { kind: .Class, at: t.from }) }
+            }
+            // `animation.keyPath = key`
+            if word.eq(b"keyPath") && before.mark == '.' && next.mark == '=' {
+                let value = ahead.next()
+                if value.mark == '@' { value = ahead.next() }
+                if value.mark != '=' && value.mark != '#' && !(value.kind == .Text && !value.computed) && !is_word(data, value, "nil") { out.lookups.push(Lookup { kind: .Key, at: t.from }) }
+            }
+            out.fills = out.fills || word.starts_with(b"mutableSetValue") || word.starts_with(b"mutableArrayValue") || word.starts_with(b"mutableOrderedSetValue")
+            // `static var nibName: String { ... }` asks for nothing.
+            let is_named: bool = language == .Swift && (is_word(data, before, "var") || is_word(data, before, "let"))
+            // In `[a ? b : c setValue:text forKey:key]`, the `b` is no label.
+            if next.mark == ':' && frames.len() > 0 && deeper == 0 && !is_named && !(language == .C && frames[frames.len() - 1].choices > 0) {
+                let last = frames.len() - 1
+                if frames[last].first_to == 0 {
+                    frames[last].first_from = t.from
+                    frames[last].first_to = t.to
+                }
+                let f = frames[last]
+                let kind = labelled(word, language, data[f.from..f.to], data[f.first_from..f.first_to])
+                if kind.is_none() && language == .Swift && data[f.from..f.to].eq(b"init") {
+                    // `.init(name: name, bundle: nil)` is a storyboard, and what else has a bundle is a nib.
+                    if word.eq(b"name") && has_label(data, ahead, "bundle") { kind = .Some(.Nib) }
+                    if word.eq(b"key") && has_label(data, ahead, "ascending") { kind = .Some(.Key) }
+                }
+                let is_format: bool = word.eq(b"predicateWithFormat") || word.eq(b"expressionWithFormat") || (word.eq(b"format") && (data[f.from..f.to].eq(b"NSPredicate") || data[f.from..f.to].eq(b"NSExpression") || data[f.from..f.to].eq(b"init") && !(data[f.who_from..f.who_to].eq(b"String") || data[f.who_from..f.who_to].eq(b"NSString"))))
+                let is_file: bool = word.eq(b"ofType") || word.eq(b"withExtension")
+                if !known.is_read && (kind.is_some() || is_format || is_file) { known = know(data, language) }
+                // `pathForResource:name ofType:@"nib"`, and all of them.
+                if is_file && is_nib_type(data, ahead) {
+                    let front = parsers.lexer.lexer(data, f.first_to, language)
+                    let _ = front.next()
+                    if is_open_question(data, known, front, language, .Nib, t.from, mut out) { out.lookups.push(Lookup { kind: .Nib, at: t.from }) }
+                }
+                if (word.eq(b"forResourcesWithExtension") || word.eq(b"pathsForResourcesOfType") || word.eq(b"forResourcesOfType") || word.eq(b"URLsForResourcesWithExtension")) && is_nib_type(data, ahead) { out.lookups.push(Lookup { kind: .Nib, at: t.from }) }
+                // A predicate and an expression can have keys in them.
+                if is_format && asks_in_format(data, known, ahead, language, t.from, mut out) { out.lookups.push(Lookup { kind: .Key, at: t.from }) }
+                if kind is .Some(k) && !(k == .Key && is_store(data, f)) {
+                    let named_before = out.named.len()
+                    let is_open: bool = is_open_question(data, known, ahead, language, k, t.from, mut out)
+                    if is_open || out.named.len() > named_before {
+                        // A path goes on from what the first key leads to: "order.priceText".
+                        let is_path: bool = word.ends_with(b"KeyPath")
+                        let gets: bool = word.starts_with(b"valueForKey") || data[f.from..f.to].eq(b"value")
+                        for i in named_before..out.named.len() { out.named[i].gets = gets }
+                        if is_open { out.lookups.push(Lookup { kind: k, at: t.from, of_self: !is_path && f.of_self && !(f.to > f.from && is_constant(data[f.from..f.to])) && !is_near_local_type(known, t.from), gets }) }
+                    }
+                }
+            }
+            if language == .C && frames.len() > 0 && deeper == 0 {
+                let k = frames.len() - 1
+                // `[self->_order valueForKey:key]`, `[self[0] ...]` and `[self ? a : b ...]` ask somebody else.
+                if before.mark == '[' && (word.eq(b"self") || word.eq(b"super")) { frames[k].of_self = !(next.mark is '-' | '[' | '?') }
+                // `self.headers`, `headers`, and `[self headers]` have it last, before the first label.
+                if before.mark is '[' | '.' && frames[k].first_to == 0 && (before.mark == '[' || frames[k].who_to == earlier.to) {
+                    frames[k].who_from = t.from
+                    frames[k].who_to = t.to
+                    if before.mark == '.' { frames[k].of_self = false }
+                }
+            }
+        }
+        if !known.is_read && t.kind == .Text && !t.computed && std.bytes.find(data, t.from, t.to, "%K") < t.to { known = know(data, language) }
+        if t.kind == .Text && !t.computed && std.bytes.find(data, t.from, t.to, "%K") < t.to { if asks_by_key(data, known, t, l, language, mut out) { out.lookups.push(Lookup { kind: .Key, at: t.from }) } }
+        // `"\(bill.value(forKey: key) ?? "")"`
+        if t.kind == .Text && !t.computed && is_class_list(data[t.from..t.to]) { out.lookups.push(Lookup { kind: .Class, at: t.from, every: true, any_type: lists_types(data[t.from..t.to]) }) }
+        if t.kind == .Text && !t.computed && asked_through_text(data[t.from..t.to]) is .Some(kind) { out.lookups.push(Lookup { kind, at: t.from }) }
+        if t.kind == .Text && is_nib_path(data, t) { out.lookups.push(Lookup { kind: .Nib, at: t.from }) }
+        if t.kind == .Text && t.computed && inner < MAX_INNER {
+            for p in parsers.lexer.pieces(data, t) {
+                if !p.computed { continue }
+                let found = read_deep(data[p.from..p.to], language, inner + 1)
+                for l in found.lookups { out.lookups.push(Lookup { at: l.at + p.from, ..l }) }
+                for x in found.shapes { out.shapes.push(Shape { at: x.at + p.from, ..x.clone() }) }
+                for x in found.named { out.named.push(Named { at: x.at + p.from, ..x.clone() }) }
+                out.fills = out.fills || found.fills
+            }
+        }
+        near = std.u64.saturating_sub(near, 1)
+        if language == .C && frames.len() > 0 && deeper == 0 && t.mark is '?' | ':' {
+            let k = frames.len() - 1
+            frames[k].choices = if t.mark == '?' { frames[k].choices + 1 } else { std.u64.saturating_sub(frames[k].choices, 1) }
+        }
+        if t.mark is '(' | '[' | '{' {
+            // `row.value?(forKey: key)` calls what stands in front of the mark.
+            let is_perhaps: bool = t.mark == '(' && before.mark is '?' | '!' && before.to == t.from && earlier.kind == .Word && earlier.to == before.from && first.mark == '.'
+            if frames.len() == MAX_FRAMES { deeper += 1 } else if is_perhaps { frames.push(Frame { from: earlier.from, to: earlier.to }) } else { frames.push(if before.kind == .Word && (before.to == t.from || t.mark == '(' && !t.fresh) { Frame { from: before.from, to: before.to, of_self: language == .Swift && (earlier.mark != '.' || is_self(data, first)), who_from: if earlier.mark is '.' | '?' && first.kind == .Word { first.from } else { 0 }, who_to: if earlier.mark is '.' | '?' && first.kind == .Word { first.to } else { 0 } } } else { Frame {} }) }
+        }
+        if t.mark is ')' | ']' | '}' {
+            if deeper > 0 { deeper -= 1 } else if frames.len() > 0 {
+                let ended = frames[frames.len() - 1]
+                frames.truncate(frames.len() - 1)
+                // What `[NSUserDefaults standardUserDefaults]` answers is asked next. One that is given something can answer with anything.
+                if language == .C && t.mark == ']' && ended.first_to == 0 && before.kind == .Word && frames.len() > 0 && frames[frames.len() - 1].first_to == 0 {
+                    frames[frames.len() - 1].who_from = before.from
+                    frames[frames.len() - 1].who_to = before.to
+                }
+            }
+        }
+        first = earlier
+        earlier = before
+        before = t
+        t = l.next()
+    }
+    out
+}
+
+/// Whether the argument behind the one that begins with the next token of `rest` has the label `label`.
+priv fn has_label(src: [u8], rest: parsers.lexer.Lexer, label: str) -> bool {
+    let l = rest
+    let deep: u64 = 0
+    for _ in 0..MAX_TOKENS {
+        let t = l.next()
+        if t.kind == .End || (deep == 0 && is_close(t.mark)) { return false }
+        if is_open(t.mark) { deep += 1 } else if is_close(t.mark) { deep -= 1 }
+        if deep == 0 && t.mark == ',' { return is_word(src, l.next(), label) }
+    }
+    false
+}
+
+/// Whether the argument that begins with the next token of `rest` is the ending of an interface file.
+priv fn is_nib_type(src: [u8], rest: parsers.lexer.Lexer) -> bool {
+    let l = rest
+    let t = l.next()
+    if t.mark == '@' { t = l.next() }
+    t.kind == .Text && ["nib", "storyboardc"][..].any({ w => src[t.from..t.to].eq(w) })
+}
+
+/// Whether a `*` in the format `pattern` is where a predicate can have a key: anywhere but in quotes, which a value has that is a text. A function, a
+/// list and a part of the predicate can stand there too: `CAST(%@, 'NSDate')`, `{%@, 7}`.
+priv fn asks_in_text(pattern: str) -> bool {
+    let quote: u8 = 0
+    for b in std.bytes.of_str(pattern) { if quote != 0 { if b == quote { quote = 0 } } else if b is '\'' | '"' { quote = b } else if b == '*' { return true } }
+    false
+}
+
+/// Whether the format of a predicate or an expression that begins with the next token of `rest` can have keys in it that nobody knows. One that is
+/// a text as it stands has its keys in it, and `%K` is looked at where that is.
+priv fn asks_in_format(src: [u8], known: Known, rest: parsers.lexer.Lexer, language: parsers.lexer.Language, at: u64, mut into: Found) -> bool {
+    let all = argument(src, rest, language) ?? (return true)
+    if all.is_empty() { return false }
+    // `predicateWithFormat:@"%K == 1" argumentArray:@[key]` has them in a list.
+    let l = rest
+    let deep: u64 = 0
+    for _ in 0..MAX_TOKENS {
+        let t = l.next()
+        if t.kind == .End || (deep == 0 && is_close(t.mark)) { break }
+        if is_open(t.mark) { deep += 1 } else if is_close(t.mark) { deep -= 1 }
+        if deep > 0 || !is_word(src, t, "argumentArray") { continue }
+        let _ = l.next()
+        if all.view_of().any({ x => x.kind == .Text && std.bytes.find(src, x.from, x.to, "%K") >= x.to }) { break }
+        if argument(src, l, language) is .Some(given) { if note_values(values(src, known, given, language, .Key, 0), .Key, at, mut into) { return true } } else { return true }
+        break
+    }
+    let whole: bool = all.view_of().all({ t => t.kind == .Text || t.mark == '@' })
+    // The arguments behind it are read where one text has a `%K`. With more than that, nobody knows here which of them is a key.
+    if [t.from for t in all if t.mark != '@'].len() > 1 && all.view_of().any({ t => t.kind == .Text && std.bytes.find(src, t.from, t.to, "%K") < t.to }) { return true }
+    if whole {
+        for t in all {
+            // `FUNCTION(%@, %@)` calls a method of the first by the name that is the second.
+            if t.kind == .Text && std.bytes.find(src, t.from, t.to, "FUNCTION(") < t.to && (t.computed || src.find_byte(t.from, t.to, '%') < t.to) { return true }
+            if t.kind != .Text || !t.computed { continue }
+            // `"\(#keyPath(Shop.name)) == %@"` says it, and so does a constant.
+            let text = ""
+            for p in parsers.lexer.pieces(src, t) {
+                if !p.computed {
+                    text.push(std.text.from_utf8_lossy(src[p.from..p.to]))
+                    continue
+                }
+                let inner = src[p.from..p.to]
+                let tokens: Vec<parsers.lexer.Token> = []
+                let r = parsers.lexer.lexer(inner, 0, language)
+                loop {
+                    let x = r.next()
+                    if x.kind == .End || tokens.len() > MAX_TOKENS { break }
+                    tokens.push(x)
+                }
+                let found = values(inner, known, tokens, language, .Key, 0)
+                let is_said: bool = found.view_of().all({ v => v.settled || !v.named.is_empty() }) || is_number(inner)
+                // What a constant stands for only matters where a key is.
+                if is_said && asks_in_text("$text*${std.text.from_utf8_lossy(src[p.to..t.to])}") { for v in found { if !v.named.is_empty() { into.named.push(Named { kind: .Key, at, name: v.named.clone() }) } } }
+                text.push(if is_said { "x" } else { "*" })
+            }
+            if asks_in_text(text) { return true }
+        }
+        return false
+    }
+    // A constant can have a `%K` in it.
+    values(src, known, all, language, .Key, 0).view_of().any { v => !v.named.is_empty() || !v.settled && (v.pattern == "*" || asks_in_text(v.pattern)) }
+}
+
+/// Whether the expression `inner` makes a number of something, which is no key: `Int(row)`.
+priv fn is_number(inner: [u8]) -> bool {
+    let text = std.bytes.trim_ascii(inner)
+    ["Int(", "Int32(", "Int64(", "UInt(", "UInt32(", "UInt64(", "Double(", "Float("][..].any { w => text.starts_with(std.bytes.of_str(w)) } && std.bytes.find(text, 0, text.len(), ")") == text.len() - 1
+}
+
+/// Whether the format `text` of a predicate, with its arguments behind it, takes a key that nobody knows: `"%K == %@", key, value`.
+priv fn asks_by_key(src: [u8], known: Known, text: parsers.lexer.Token, rest: parsers.lexer.Lexer, language: parsers.lexer.Language, mut into: Found) -> bool {
+    let l = rest
+    let out: bool = false
+    let i = text.from
+    while i + 1 < text.to {
+        if src[i] != '%' || src[i + 1] == '%' {
+            i += if src[i] == '%' { 2 } else { 1 }
+            continue
+        }
+        i += 1
+        while i + 1 < text.to && (std.text.is_ascii_digit(src[i]) || src[i] is 'l' | 'h' | 'z' | 'q' | '.') { i += 1 }
+        // The comma in front of the argument, and what is before it.
+        let deep: u64 = 0
+        loop {
+            let t = l.next()
+            if t.kind == .End || (deep == 0 && is_close(t.mark)) { return out }
+            if is_open(t.mark) { deep += 1 } else if is_close(t.mark) { deep -= 1 }
+            if deep == 0 && t.mark == ',' { break }
+        }
+        if src[i] == 'K' && is_open_question(src, known, l, language, .Key, text.from, mut into) { out = true }
+        i += 1
+    }
+    out
+}
+
+/// The argument that begins with the next token of `rest`, when it is nothing but one text.
+priv fn text_alone(src: [u8], rest: parsers.lexer.Lexer) -> Option<str> {
+    let l = rest
+    let t = l.next()
+    if t.mark == '@' { t = l.next() }
+    if t.kind == .Text && !t.computed && l.next().mark == ')' { .Some(std.text.from_utf8_lossy(src[t.from..t.to])) } else { .None }
+}
+
+/// Whether the argument that begins with the next token of `rest` is one text as it stands, or a constant. Only that can be collected.
+priv fn is_one_text(src: [u8], rest: parsers.lexer.Lexer) -> bool {
+    let l = rest
+    let t = l.next()
+    if t.mark == '@' { t = l.next() }
+    if !((t.kind == .Text && !t.computed) || (t.kind == .Word && is_constant(src[t.from..t.to]))) { return false }
+    let next = l.next()
+    next.mark is ',' | ')' || (next.kind == .Text && !next.computed)
+}
+
+priv fn is_self(src: [u8], t: parsers.lexer.Token) -> bool { t.kind == .Word && (src[t.from..t.to].eq(b"self") || src[t.from..t.to].eq(b"super")) }
+
+/// Whether what is asked in `f` are the settings of the app, which keep values by keys of their own and never call a method for one. So does a
+/// dictionary, and nothing here says that a variable is one.
+priv fn is_store(src: [u8], f: Frame) -> bool {
+    let who = src[f.who_from..f.who_to]
+    let front = std.bytes.trim_ascii(src[std.u64.saturating_sub(f.who_from, 32)..f.who_from])
+    who.eq(b"standard") && front.ends_with(b"UserDefaults.") || who.eq(b"standardUserDefaults") && (front.ends_with(b"NSUserDefaults") || front.ends_with(b"NSUserDefaults."))
+}
+
+/// Whether the word behind `before` is being declared, and not called.
+priv fn is_declared(src: [u8], before: parsers.lexer.Token) -> bool { before.kind == .Word && src[before.from..before.to].eq(b"func") }

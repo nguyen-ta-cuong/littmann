@@ -1,0 +1,366 @@
+/// Traps in how types hang together: what a protocol asks for can stand in another type, a key can lead further than to its own class, and
+/// something may only be there so that others compile. Each was built.
+namespace engine
+
+/// More of iOS than [[small_sdk]] has.
+priv fn more_sdk() -> (str, Vec<u8>) { ("/P/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIMore.h", text("@interface UIView : UIResponder\n@end\n@interface UITableViewCell : UIView\n@end\n@interface UIButton : UIView\n@end\n@interface UIColor : NSObject\n@end\n")) }
+
+/// The same as [[dead_swift]] and [[dead_objc]] with that.
+priv fn dead_swift_there(code: str) -> str needs { std.tasks.Tasks } fails { Error } { listed_as(dead_in([more_sdk(), ("/P/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/usr/lib/swift/Swift.swiftmodule/arm64e-apple-ios.swiftinterface", text("@frozen public struct String {\n}\npublic protocol RawRepresentable<RawValue> {\n}\n")), ("App/App.swift", text("import SwiftUI\n@main struct Nimbus: App {\n    var body: some Scene { live() }\n}\n")), ("App/Code.swift", text(code))])?) }
+priv fn dead_objc_there(header: str, code: str) -> str needs { std.tasks.Tasks } fails { Error } { listed_as(dead_in([more_sdk(), ("App/main.m", text("#import \"LGCode.h\"\nint main(int argc, char *argv[]) { return UIApplicationMain(argc, argv, nil, NSStringFromClass([LGApp class])); }\n")), ("App/LGCode.h", text(header)), ("App/LGCode.m", text(code))])?) }
+
+test "dead code: what the project adds to a type of iOS can be what a missing protocol asks another one for" {
+    provide { std.tasks.PoolTasks } {
+        let code = "import Promo\nimport UIKit\nfunc live() { OrderCell(); Orders(); Size.big }\nclass OrderCell: UITableViewCell, NamedRow {}\nclass Orders: UIViewController {}\nenum Size: Int, Promoted { case big }\nextension UITableViewCell { static var rowName: Int { 1 } }\nextension UIButton { static var buttonName: Int { 1 } }\nextension RawRepresentable { var eventName: Int { 1 } }\nextension String { var gone: Int { 1 } }\n"
+        assert dead_swift_there(code)? == "clear String.gone; clear UIButton.buttonName; medium RawRepresentable.eventName; medium UITableViewCell.rowName"
+        // iOS asks as well, by the names that its own protocols have.
+        assert dead_swift("func live() { Size.big }\nenum Size: Int, View { case big }\nextension RawRepresentable { var body: Int { 1 }\n var gone: Int { 1 } }\n")? == "clear RawRepresentable.gone"
+        // A type in a function is one all the same.
+        assert dead_swift("func live() { enum Day: Int, Counted, View { case a }\n Day.a }\nprotocol Counted {}\nextension Counted { var body: Int { 1 }\n var gone: Int { 1 } }\n")? == "clear Counted.gone"
+        // And so is one that stands behind another name.
+        assert dead_swift("func live() { List() }\nclass Base<T> { func numberOfSections(in t: UITableView) -> Int { 1 }\n func gone() {} }\ntypealias OrderBase = Base<Int>\nclass List: OrderBase, UITableViewDataSource {}\n")? == "clear Base.gone()"
+        // A parent can be a type in the superclass of what is around, and can stand in brackets.
+        assert dead_swift("func live() { Orders.Own() }\nclass Shop { class Provider { func numberOfSections(in t: UITableView) -> Int { 1 }\n func gone() {} } }\nclass Orders: Shop { class Own: Provider, (UITableViewDataSource) {} }\n")? == "clear Shop.Provider.gone()"
+    }
+}
+
+test "dead code: what only says a name in quotes need not go along" {
+    provide { std.tasks.PoolTasks } {
+        let f = dead_in([("App/App.swift", text(START)), ("App/Code.swift", text("import Foundation\nclass Presenter: NSObject { @objc func show() {} }\nenum Texts { static let less = \"show less\" }\nenum Uses { static func go() { Presenter().show() } }\n"))])?
+        let of = [d.needs.len() for d in f.scan.all if d.name == "Presenter"]
+        // `Uses` calls it, and has to go first. The text does not.
+        assert listed_as(f) == "clear Presenter; clear Texts; clear Uses" && of == [1]
+        let ids = [d.id.clone() for d in f.scan.all if d.name == "Presenter"]
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text(START)), ("App/Code.swift", text("import Foundation\nclass Presenter: NSObject { @objc func show() {} }\nenum Texts { static let less = \"show less\" }\nenum Uses { static func go() { Presenter().show() } }\n"))]
+        let b = provide { ir.ProjectSource.Memory([x.clone() for x in files]) } { f.bury(ids) }
+        // Nothing goes behind the back of somebody who asked for something else.
+        let uses = [d.id.clone() for d in f.scan.all if d.name == "Uses"][0].clone()
+        assert b.goes.is_empty() && b.edits.is_empty() && b.stays == [(ids[0].clone(), "Uses would have to go with it, and nobody asked for that: $uses")]
+        ids.push(uses)
+        let both = provide { ir.ProjectSource.Memory(files) } { f.bury(ids) }
+        assert both.goes.len() == 2 && both.stays.is_empty() && both.along.is_empty()
+    }
+}
+
+test "dead code: names that others have as well tie nothing together" {
+    provide { std.tasks.PoolTasks } {
+        // Each of them has a `viewDidLoad` and calls that of UIKit, and two have a `refresh` that one of them calls.
+        let screens = ""
+        for name in ["One", "Two", "Three"] { screens.push("class ${name}Screen: UIViewController {\n    override func viewDidLoad() { super.viewDidLoad() ; refresh() }\n    func refresh() {}\n}\n") }
+        let f = dead_in([("App/App.swift", text(START)), ("App/Code.swift", text("import UIKit\n$screens"))])?
+        assert listed_as(f) == "clear OneScreen; clear ThreeScreen; clear TwoScreen" && f.scan.all.view_of().all({ d => d.needs.is_empty() && d.reason == "Nothing refers to it" })
+        // Only one has a `shimmer`, so whoever calls that may mean it.
+        let g = dead_in([("App/App.swift", text(START)), ("App/Code.swift", text("struct Cover { func shimmer() {}\n    func go() {} }\nenum Uses { static func go(_ x: Any) { x.shimmer() ; x.go() } }\n"))])?
+        assert g.scan.all.view_of().any({ d => d.name == "Cover" && d.needs.len() == 1 && d.reason == "Nothing refers to it. Uses, which nothing uses, may mean something in it" })
+    }
+}
+
+test "dead code: a static function goes with the last one that uses it, and that is said" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [("App/main.m", text("int main(int argc, char *argv[]) { return 0; }\n")), ("App/LGBadge.m", text("static NSString *LGOldPrefix(void) {\n    return @\"* \";\n}\n\n@interface LGBadge : NSObject\n@end\n\n@implementation LGBadge\n\n- (void)go {\n    LGOldPrefix();\n}\n\n@end\n"))]
+        let f = dead_in([x.clone() for x in files])?
+        assert listed_as(f) == "clear LGBadge; clear LGOldPrefix()"
+        let (badge, prefix) = (f.scan.all.filter({ d => d.name == "LGBadge" })[0].id.clone(), f.scan.all.filter({ d => d.name == "LGOldPrefix()" })[0].id.clone())
+        let b = provide { ir.ProjectSource.Memory([x.clone() for x in files]) } { f.bury([badge]) }
+        assert b.goes.len() == 2 && b.stays.is_empty() && b.along == [(prefix.clone(), "LGOldPrefix() is static, and only what goes uses it")]
+        let alone = provide { ir.ProjectSource.Memory(files) } { f.bury([prefix]) }
+        assert alone.goes.is_empty() && alone.stays[0].1.starts_with("LGBadge would have to go with it")
+    }
+}
+
+test "dead code: what only compiles because something dead declares it" {
+    provide { std.tasks.PoolTasks } {
+        // The file asks an `id`, and imports only the old header.
+        let app = "#import \"LGCell.h\"\n@interface LGApp : UIViewController\n@end\n@implementation LGApp\n- (void)viewDidLoad { id cell = NSStringFromClass([LGCell class]); }\n@end\nint main() { [LGApp new]; }\n"
+        let list = "#import \"LGOldCell.h\"\n@interface LGList : NSObject\n@end\n@implementation LGList\n+ (void)load { id cell = nil; [cell showOrder:@\"a\"]; }\n@end\n"
+        let files: Vec<(str, Vec<u8>)> = [("App/main.m", text(app)), ("App/LGList.m", text(list)), ("App/LGCell.h", text(cell_header("LGCell"))), ("App/LGCell.m", text("#import \"LGCell.h\"\n@implementation LGCell\n- (void)showOrder:(NSString *)order { }\n@end\n")), ("App/LGOldCell.h", text(cell_header("LGOldCell"))), ("App/LGOldCell.m", text("#import \"LGOldCell.h\"\n@implementation LGOldCell\n- (void)showOrder:(NSString *)order { }\n@end\n")), ("App/LGOlder.h", text("@interface LGOlder : NSObject\n@end\n")), ("App/LGOlder.m", text("#import \"LGOlder.h\"\n@implementation LGOlder\n@end\n"))]
+        let f = dead_in(files.clone())?
+        assert listed_as(f) == "clear LGOlder; medium LGOldCell" && f.scan.all.view_of().any({ d => d.check == "LGList.m asks something for showOrder: and sees no other declaration of that. Check that it does not need this one" })
+        // With the other header in sight, nobody needs the old one.
+        for x in mut files { if x.0 == "App/LGList.m" { x.1 = text(list.replace("LGOldCell.h", "LGCell.h")) } }
+        assert listed_as(dead_in(files)?) == "clear LGOldCell; clear LGOlder"
+    }
+}
+
+/// The header of a cell that shows an order.
+priv fn cell_header(name: str) -> str { "@interface $name : NSObject\n- (void)showOrder:(NSString *)order;\n@end\n" }
+
+test "dead code: what is lent to Swift, and to code that is dead itself" {
+    provide { std.tasks.PoolTasks } {
+        // The other class with this method is private to its file, so whoever asks cannot see that one.
+        let pay = [("App/App.swift", text("import SwiftUI\n@main struct Main: App { let a = Plugins.pay(NSClassFromString(\"LGPlugin\")) }\n")), ("App/Plugins.swift", text("enum Plugins { static func pay(_ x: AnyObject) { x.payCents?(5) } }\n")), ("App/Lender.swift", text("class Lender: NSObject { @objc func payCents(_ a: Int) {} }\nclass Alone: NSObject { @objc func refund(_ a: Int) {} }\n"))]
+        let hidden: Vec<(str, Vec<u8>)> = [(p.0.clone(), p.1.clone()) for p in pay]
+        hidden.push(("App/Plugin.swift", text("@objc(LGPlugin) private class Plugin: NSObject { @objc func payCents(_ a: Int) {} }\n")))
+        assert listed_as(dead_in(hidden)?) == "clear Alone; medium Lender"
+        let open: Vec<(str, Vec<u8>)> = [(p.0.clone(), p.1.clone()) for p in pay]
+        open.push(("App/Plugin.swift", text("@objc(LGPlugin) class Plugin: NSObject { @objc func payCents(_ a: Int) {} }\n")))
+        assert listed_as(dead_in(open)?) == "clear Alone; clear Lender"
+        // Saved objects may be of this class, so it stays, and what it needs stays with it.
+        assert dead_swift("func live() {}\nclass Report: NSObject, NSCoding { func read(_ m: AnyObject) { m.volts } }\nclass Meter: NSObject { @objc var volts = 0 }\nclass Other: NSObject { @objc var amps = 0 }\n")? == "clear Other; medium Meter; medium Report"
+        // A property has a setter, and a getter that can have a name of its own.
+        let bar = "#import \"Bar.h\"\nint main() { id tab = nil; [tab setBadge:@\"1\"]; [tab isQuiet]; }\n"
+        let header = "@protocol LGBadged\n@property (nonatomic) NSString *badge;\n@end\n@protocol LGQuiet\n@property (nonatomic, getter=isQuiet) BOOL quiet;\n@end\n@protocol LGMoving\n@property (nonatomic) int place;\n@end\n"
+        assert listed_as(dead_in([("App/main.m", text(bar)), ("App/Bar.h", text(header))])?) == "clear LGMoving; medium LGBadged; medium LGQuiet"
+    }
+}
+
+test "dead code: a key can lead to a class, to a function of Swift, and further than to its own object" {
+    provide { std.tasks.PoolTasks } {
+        let colors = "@interface LGApp : NSObject\n@end\n@interface UIColor (Brand)\n+ (UIColor *)brandCoral;\n+ (void)reset;\n- (UIColor *)lighter;\n@end\n"
+        let has = "@implementation UIColor (Brand)\n+ (UIColor *)brandCoral { return nil; }\n+ (void)reset { }\n- (UIColor *)lighter { return nil; }\n@end\n"
+        // Whoever is asked, and whatever that is said to be: a class has methods for a key as well as an object.
+        for (more, asked) in [("", "UIColor"), ("", "self.color"), ("@interface LGApp ()\n@property (nonatomic) UIColor *color;\n@end\n", "self.color")] {
+            assert dead_objc_there(colors, "$more@implementation LGApp\n- (void)load { [$asked valueForKey:self.name]; }\n@end\n$has")? == "medium +[UIColor brandCoral]; medium +[UIColor reset]; medium -[UIColor lighter]"
+        }
+        // Nobody runs a method without an answer to sort by it.
+        assert dead_objc_there(colors, "@implementation LGApp\n- (void)load { [NSSortDescriptor sortDescriptorWithKey:self.name ascending:YES]; }\n@end\n$has- (void)a { }\n")?.contains("medium -[UIColor lighter]")
+        // `[self valueForKeyPath:path]` goes on from what `self` has.
+        let order = "@interface LGApp : UIView\n@end\n@interface LGOrder : NSObject\n- (NSString *)priceText;\n@end\n@interface UIView (More)\n- (void)setTilt:(int)a;\n@end\n@interface UIButton (More)\n- (void)setGlow:(int)a;\n@end\n"
+        let rest = "@implementation LGOrder\n+ (void)load { }\n- (NSString *)priceText { return nil; }\n@end\n@implementation UIView (More)\n- (void)setTilt:(int)a { }\n@end\n@implementation UIButton (More)\n- (void)setGlow:(int)a { }\n@end\n"
+        assert dead_objc_there(order, "@implementation LGApp\n- (void)load { [self valueForKeyPath:self.path]; }\n@end\n$rest")? == "medium -[LGOrder priceText]; medium -[UIButton setGlow:]; medium -[UIView setTilt:]"
+        // A key of `self` is one of its class, and of all that is a part of.
+        assert dead_objc_there(order, "@implementation LGApp\n- (void)load { [self setValue:x forKey:self.path]; }\n@end\n$rest")? == "clear -[LGOrder priceText]; clear -[UIButton setGlow:]; medium -[UIView setTilt:]"
+        assert dead_swift("func live(k: String) { let a = CAKeyframeAnimation(); a.keyPath = k; Bill() }\nclass Bill: NSObject { @objc var amount: Int { 1 }\n @objc func print() {} }\n")? == "clear Bill.print(); medium Bill.amount"
+        assert dead_swift("func live() { let a = CAKeyframeAnimation(); a.keyPath = \"position\"; Bill() }\nclass Bill: NSObject { @objc var amount: Int { 1 } }\n")? == "clear Bill.amount"
+        // A method of Objective-C has a name in Swift, and a protocol there can ask for that.
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("import SwiftUI\n@main struct Main: App { let a = Page() }\nextension Page: View {}\n")), ("App/Page.h", text("@interface Page : NSObject\n- (id)makeBody NS_SWIFT_NAME(body());\n- (id)gone;\n@end\n")), ("App/Page.m", text("#import \"Page.h\"\n@implementation Page\n- (id)makeBody { return nil; }\n- (id)gone { return nil; }\n@end\n"))]
+        assert listed_as(dead_in(files)?) == "clear -[Page gone]"
+        // What is behind `@objc` is a name as good as any.
+        assert dead_swift("func live() { Table() }\nclass Table: NSObject { @objc(numberOfSectionsInTableView:) func rows(_ t: Any) -> Int { 1 }\n @objc(numberOfPagesInTableView:) func pages(_ t: Any) -> Int { 1 } }\n")? == "clear Table.pages(_:)"
+        assert dead_swift("func live(k: String) { Bill().value(forKey: k) }\nclass Bill: NSObject {\n @objc func amountText() -> String { \"\" }\n @objc func print() {}\n}\n")? == "medium Bill.amountText(); medium Bill.print()"
+    }
+}
+
+test "dead code: operators, private names of every object, and macros of iOS" {
+    provide { std.tasks.PoolTasks } {
+        assert dead_swift("func live() { let a: CGFloat = .points(1) ~| .screens(2) }\nenum Space { case points(Int), screens(Int)\n static func ~| (a: Space, b: Space) -> CGFloat { 1 } }\nenum Plain { case x\n static func == (a: Plain, b: Self) -> Bool { true } }\nenum Sum { case x\n static func + (a: Sum, b: Sum) -> Sum { a } }\n")? == "clear Plain; medium Space; medium Sum"
+        // `case .header:` finds the operator, and with it the type, through what stands on the other side.
+        assert dead_swift("func live(n: Int) { switch n { case .header: print(1)\n default: print(2) } }\nenum Section: Int { case header\n static func ~= (a: Section, b: Int) -> Bool { a.rawValue == b } }\n")? == "medium Section"
+        assert dead_objc("@interface LGApp : NSObject\n@end\n", "@implementation LGApp\n- (BOOL)_tryRetain { return YES; }\n- (BOOL)_nimbusRetain { return YES; }\n@end\n")? == "clear -[LGApp _nimbusRetain]; medium -[LGApp _tryRetain]"
+        assert dead_objc("@interface LGApp : NSObject\n@end\n", "@implementation LGApp\n- (void)load { __CONCAT(LGOpen, MP3)(); }\n@end\nvoid LGOpenMP3(void) { }\nvoid LGCloseWAV(void) { }\n")? == "clear LGCloseWAV()"
+    }
+}
+
+test "dead code: a name from a raw value, and one that a type works out" {
+    provide { std.tasks.PoolTasks } {
+        let screens = "class NewsScreen: NSObject {}\n"
+        assert dead_swift("func live() { NSClassFromString(Tab.news.className) }\nenum Tab: String { case news\n var className: String { \"A.\\(rawValue)Screen\" } }\n$screens")? == "medium NewsScreen"
+        // An enum can work it out, and a constant can have one from elsewhere.
+        assert dead_swift("func live() { NSClassFromString(Tab.news.rawValue) }\nenum Tab { case news\n var rawValue: String { [\"News\", ending()].joined() } }\nfunc ending() -> String { \"\" }\n$screens")? == "medium NewsScreen"
+        // A list of texts that is joined says what comes out.
+        assert dead_swift("func live() { NSClassFromString([\"News\", \"Screen\"].joined()) }\n$screens")? == ""
+        assert dead_swift("func live() { NSClassFromString(Key.help.rawValue) }\nstruct Key { let rawValue: String\n static let help = Key(rawValue: load()) }\nfunc load() -> String { \"\" }\n$screens")? == "medium NewsScreen"
+        assert dead_swift("func live() { NSClassFromString(Row.className) }\nclass Row: NSObject {}\nextension NSObject { static var className: String { String(describing: self) } }\n$screens")? == "medium NewsScreen"
+        // What it is called itself is no other name.
+        assert dead_swift("func live() { NSClassFromString(\"\\(Row.self)\") }\nclass Row: NSObject {}\n$screens")? == "clear NewsScreen"
+    }
+}
+
+test "dead code: what a type has in itself says nothing about others with that name" {
+    provide { std.tasks.PoolTasks } {
+        // The error at the top is one of Swift, and not that of the radio.
+        assert dead_swift("func live() { Radio.make() }\nenum Radio { enum Error: Tag { case a }\n static func make() -> Any { Error.a } }\nenum OldTrouble: Error { case old }\n")? == "clear OldTrouble"
+        // In a type that inherits from the radio, it is that one.
+        assert dead_swift("func live() { Radio.make(); Pocket.make() }\nclass Radio { class Failure: Tag {}\n static func make() -> Any { Failure() } }\nclass Pocket: Radio { class LoadFailure: Failure {} }\n")? == "medium Pocket.LoadFailure"
+        assert dead_swift("func live() { Radio.make(); Pocket() }\nclass Radio { class Failure: Tag {}\n static func make() -> Any { Failure() } }\nclass Pocket {}\nclass LoadFailure: Radio.Failure {}\n")? == "medium LoadFailure"
+    }
+}
+
+test "dead code: types in a circle, and with more above them than anybody can follow" {
+    provide { std.tasks.PoolTasks } {
+        // This does not compile. It has to come to an end all the same.
+        assert dead_swift("func live() { A() }\nclass A: B { override func go() {}\n func gone() {} }\nclass B: C {}\nclass C: A { func go() {} }\nprotocol P: Q {}\nprotocol Q: P {}\n")? == "clear A.go(); clear A.gone(); clear C.go(); clear P; clear Q"
+        let sizes: Vec<(u64, str)> = [(900, "clear"), (1_100, "medium")]
+        for (many, sure) in sizes {
+            let code = "func live() { Last() }\nprotocol P0 {}\n"
+            for i in 1..many { code.push("protocol P$i: P${i - 1} {}\n") }
+            code.push("class Last: P${many - 1} { func gone() {} }\n")
+            assert dead_swift(code)? == "$sure Last.gone()"
+        }
+    }
+}
+
+test "dead code: what Objective-C cannot see is only asked for by a protocol" {
+    provide { std.tasks.PoolTasks } {
+        // iOS has a `viewDidLoad` and a `numberOfSections`. The compiler wants an `override` for the first in a view controller, and the second is
+        // only one of iOS when the class says that it has it. Until then, somebody has to look whether it does.
+        let screen = "func live() { Orders() }\nclass Orders: UIViewController PROTOCOL { WORDS func numberOfSections(in t: UITableView) -> Int { 1 } }\n"
+        assert dead_swift(screen.replace("PROTOCOL", "").replace("WORDS", ""))? == "medium Orders.numberOfSections(in:)"
+        assert dead_swift(screen.replace("PROTOCOL", ", UITableViewDataSource").replace("WORDS", ""))? == "" && dead_swift(screen.replace("PROTOCOL", "").replace("WORDS", "@objc"))? == ""
+        // The protocol can stand in an extension, or on a class above it in the project.
+        assert dead_swift("${screen.replace("PROTOCOL", "").replace("WORDS", "")}extension Orders: UITableViewDataSource {}\n")? == ""
+        assert dead_swift("func live() { Orders() }\nclass Base: UIViewController, UITableViewDataSource {}\nclass Orders: Base { func numberOfSections(in t: UITableView) -> Int { 1 } }\n")? == ""
+        // Without a class of iOS above it, nothing changes.
+        assert dead_swift("func live() { Orders() }\nclass Orders: Strange { func numberOfSections(in t: UITableView) -> Int { 1 } }\n")? != "clear Orders.numberOfSections(in:)"
+    }
+}
+
+test "dead code: a name in brackets behind @objc is as good as any other" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("@main struct Nimbus: App { init(name: String) { let a = NSClassFromString(name) } }\nimport SwiftUI\n")), ("App/Modules.swift", text("import Foundation\n@objc(RDNews) final class NewsModule: NSObject {}\n@objc(RDWeather) final class WeatherModule: NSObject {}\n"))]
+        let f = dead_in([x.clone() for x in files])?
+        let of = std.text.join(["${x.name} ${x.also_called} ${x.check}" for x in f.scan.all], " / ")
+        assert of == "NewsModule [RDNews] App.swift:1 asks for a class by a name that only the running app knows. Check that it is never RDNews, which is this one / WeatherModule [RDWeather] App.swift:1 asks for a class by a name that only the running app knows. Check that it is never RDWeather, which is this one"
+        files.push(("A.xcodeproj/project.pbxproj", one_app(synced()).bytes()))
+        files.append_move(small_sdk())
+        let about = provide { ir.ProjectSource.Memory([x.clone() for x in files]) } { f.about("RDWeather") }
+        assert about.1 == 1 && about.0[0].name == "WeatherModule" && about.0[0].also_called == ["RDWeather"]
+        let settled = ir.Decisions { settled: [ir.Settled { doubt: f.scan.doubts[0].id.clone(), names: ["RDNews"], because: "the list on the server" }] }
+        let g = provide { ir.ProjectSource.Memory([x.clone() for x in files]) } { find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, settled)? }
+        assert g.strangers.is_empty() && listed_as(g) == "medium WeatherModule" && g.scan.all[0].settled_by.len() == 1
+        let kept = provide { ir.ProjectSource.Memory(files) } { find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions { keep: [ir.Kept { name: "RDWeather" }] })? }
+        assert kept.strangers.is_empty() && listed_as(kept) == "medium NewsModule"
+    }
+}
+
+test "dead code: the place of a header only gets the imports that nothing else brings" {
+    provide { std.tasks.PoolTasks } {
+        let header = "#import <UIKit/UIKit.h>\n\n@interface NAME : UIView\n@end\n"
+        for (other, expected) in [("#import \"LGNew.h\"\n", "#import \"LGNew.h\"\n"), ("", "#import <UIKit/UIKit.h>\n"), ("#if DEBUG\n#import \"LGNew.h\"\n#endif\n", "#if DEBUG\n#import \"LGNew.h\"\n#endif\n#import <UIKit/UIKit.h>\n")] {
+            let files: Vec<(str, Vec<u8>)> = [("App/main.m", text("$other#import \"LGOld.h\"\nint main() { [LGNew new]; }\n")), ("App/LGNew.h", text(header.replace("NAME", "LGNew"))), ("App/LGNew.m", text("#import \"LGNew.h\"\n@implementation LGNew\n@end\n")), ("App/LGOld.h", text(header.replace("NAME", "LGOld"))), ("App/LGOld.m", text("#import \"LGOld.h\"\n@implementation LGOld\n@end\n"))]
+            let f = dead_in([x.clone() for x in files])?
+            assert listed_as(f) == "clear LGOld"
+            let b = provide { ir.ProjectSource.Memory(files) } { f.bury([f.scan.all[0].id.clone()]) }
+            let main = [std.text.from_utf8_lossy(e.after()) for e in b.edits if e.path == "App/main.m"]
+            assert main == ["${expected}int main() { [LGNew new]; }\n"]
+        }
+    }
+}
+
+test "dead code: an operator in something that goes keeps nothing" {
+    provide { std.tasks.PoolTasks } {
+        // `==` stays with whatever compares such things, and says the name of the class that it is in.
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text(START)), ("App/Code.swift", text("class Record<T>: Hashable {\n    static func == (a: Record<T>, b: Record<T>) -> Bool { true }\n    func hash(into h: inout Hasher) {}\n}\n\nfunc record() -> Record<Int> { Record() }\n"))]
+        let f = dead_in([x.clone() for x in files])?
+        assert listed_as(f) == "clear Record; clear record()"
+        let b = provide { ir.ProjectSource.Memory(files) } { f.bury([d.id.clone() for d in f.scan.all]) }
+        assert b.goes.len() == 2 && b.stays.is_empty()
+    }
+}
+
+test "dead code: whether something is used, by any of its names" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/App.swift", text("import SwiftUI\n@main struct Main: App { init() { LGTool.run(); Panel().show() } }\n")),
+            ("App/Panel.swift", text("class Panel: NSObject { func show() {}\n @objc func paint(withColor: Int) {}\n @objc func mix(_ a: Int, with b: Int) {} }\n")),
+            ("App/LGTool.h", text("@interface LGTool : NSObject\n+ (void)run;\n+ (instancetype)toolWithTitle:(id)title size:(int)size;\n- (void)drawWithColor:(id)color inRect:(int)rect;\n@end\n")),
+            ("App/LGTool.m", text("#import \"LGTool.h\"\n@implementation LGTool\n+ (void)run { }\n+ (instancetype)toolWithTitle:(id)title size:(int)size { return nil; }\n- (void)drawWithColor:(id)color inRect:(int)rect { }\n@end\n")),
+            ("App/Old.xib", text("<document/>")),
+            ("Attic/Old.swift", text("struct Attic1 {\n    func open() {}\n}\n")),
+            ("Attic/LGOld.m", text("@implementation LGOld\n- (void)close { }\n@end\n")),
+            xcode_with(synced(), "", ""),
+        ]
+        files.append_move(small_sdk())
+        provide { ir.ProjectSource.Memory(files) } {
+            let r = find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions {})?
+            let cases = [
+                // (what somebody asks, what that is, whether it is in use, the start of the reason)
+                ("paintWithColor:", "Panel.paint(withColor:)", false, "Nothing refers to it"), ("mix:with:", "Panel.mix(_:with:)", false, "Nothing refers to it"), ("draw(with:in:)", "-[LGTool drawWithColor:inRect:]", false, "Nothing refers to it"), ("drawWithColor:inRect:", "-[LGTool drawWithColor:inRect:]", false, "Nothing refers to it"), ("drawWithColor", "-[LGTool drawWithColor:inRect:]", false, "Nothing refers to it"),
+                ("LGTool(title:size:)", "+[LGTool toolWithTitle:size:]", true, "Swift code that is in use names LGTool, and by that alone"), ("run()", "+[LGTool run]", true, "Something that is in use refers to it"),
+                ("Old.xib", "App/Old.xib", false, "Nothing refers to it"), ("Attic1", "Attic1", false, "No target compiles the file that it is in"), ("Attic1.open", "Attic1.open", false, "No target compiles"), ("close", "-[LGOld close]", false, "No target compiles"),
+            ]
+            for (asked, name, used, why) in cases {
+                let (all, total) = r.about(asked)
+                assert "$asked $total" == "$asked 1"
+                assert "$asked ${all[0].name} ${all[0].in_use ?? false} ${all[0].because.starts_with(why)}" == "$asked $name $used true"
+                // What is dead is in the list, by itself or with its file.
+                if !used { assert "$asked ${r.scan.all.view_of().any({ d => d.id == (all[0].id ?? "") })}" == "$asked true" }
+            }
+            for asked in ["draw(with:)", "drawWithColor:", "LGTool(name:size:)", "New.xib", "Attic2"] { assert "$asked ${r.about(asked).1}" == "$asked 0" }
+        }
+    }
+}
+
+/// The names of all that `r` answers with for `asked`.
+priv fn answers(r: DeadRun, asked: str) -> str needs { ir.ProjectSource, std.tasks.Tasks } {
+    let all = [x.name.clone() for x in r.about(asked).0]
+    all.sort()
+    std.text.join(all, "; ")
+}
+
+test "dead code: a name is understood in every form that somebody writes, and what stands in front counts" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/App.swift", text("import SwiftUI\n@main struct Main: App { init() { Cart().pay() } }\n")),
+            ("App/Panel.swift", text("import UIKit\nclass Panel: UIView { func refresh() {}\n @objc(startNow:) func start(now: Bool) {} }\nclass BigPanel: Panel {}\nstruct Wish { func put(_ item: String) {}\n var size: Int { 0 }\n let text = \"\"\n init(text: String) {} }\nstruct Cart { func pay() {} }\nenum Shelf { struct Row { func open(at: Int, of list: [Int: String] = [:]) {} } }\n")),
+            ("App/LGStore.h", text("@class LGShop;\n@interface LGStore : NSObject\n- (id)oldTitle;\n- (void)putItem:(NSString *)item;\n- (void)addShop:(LGShop *)shop;\n@property int amount;\n@end\n")),
+            ("App/LGStore.m", text("#import \"LGStore.h\"\n@implementation LGStore\n- (id)oldTitle { return nil; }\n- (void)putItem:(NSString *)item { }\n- (void)addShop:(LGShop *)shop { }\n@end\n")),
+            ("App/OldView.xib", text("<document/>")),
+            ("Attic/Later.swift", text("struct Watch {}\nstruct Phone {}\n")),
+            xcode_with(synced(), "", ""),
+        ]
+        files.append_move(small_sdk())
+        provide { ir.ProjectSource.Memory(files) } {
+            let r = find_dead(Request { project: .Some("./A"), home: "/w/repo/ios", above: .Some(1), platforms: "/P" }, Options {}, ir.Decisions {})?
+            for (asked, expected) in [
+                // The module in front, as a storyboard and a crash have it, and a type below the one that has it.
+                ("A.Panel", "Panel"), ("A.Panel.refresh", "Panel.refresh()"), ("-[A.Panel startNow:]", "Panel.start(now:)"), ("-[Panel startNow:]", "Panel.start(now:)"), ("Panel.startNow:", "Panel.start(now:)"), ("startNow", "Panel.start(now:)"), ("BigPanel.refresh", "Panel.refresh()"),
+                ("LGStore.oldTitle", "-[LGStore oldTitle]"), ("[LGStore oldTitle]", "-[LGStore oldTitle]"), ("-[LGStore(Offers) oldTitle]", "-[LGStore oldTitle]"), ("LGStore.oldTitle()", "-[LGStore oldTitle]"), ("A.LGStore.oldTitle", "-[LGStore oldTitle]"), (" oldTitle ", "-[LGStore oldTitle]"),
+                // Swift leaves out of a name what the type says, and nothing else.
+                ("LGStore.putItem(_:)", "-[LGStore putItem:]"), ("add(_:)", "-[LGStore addShop:]"), ("addShop(_:)", "-[LGStore addShop:]"), ("put(_:)", "Wish.put(_:)"), ("Wish.put(_ item: String)", "Wish.put(_:)"),
+                ("Row", "Shelf.Row"), ("A.Shelf.Row.open", "Shelf.Row.open(at:of:)"), ("open(at: Int, of list: [Int: String] = [:])", "Shelf.Row.open(at:of:)"), ("Row.open(at:of:)", "Shelf.Row.open(at:of:)"),
+                // A path stands for what is there, however far out somebody says it.
+                ("App/LGStore.m", "LGStore"), ("ios/App/LGStore.h", "LGStore"), ("Panel.swift", "BigPanel; Cart; Panel; Shelf; Wish"), ("OldView", "App/OldView.xib"), ("./App/OldView.xib", "App/OldView.xib"), ("ios/App/OldView.xib", "App/OldView.xib"), ("/w/repo/ios/App/OldView.xib", "App/OldView.xib"),
+                ("Watch", "Watch"), ("Attic/Later.swift", "Attic/Later.swift"), ("Later", "Attic/Later.swift"),
+                // What an object stores is no entry, and is declared all the same.
+                ("Wish.text", "Wish.text"), ("LGStore.amount", "LGStore.amount"), ("Wish(text:)", "Wish(text:)"), ("Wish.init(text:)", "Wish.init(text:)"),
+                // Nobody, another module, another side, and a type that has nothing like that.
+                ("Nobody.put(_:)", ""), ("Nobody.refresh", ""), ("Nobody.text", ""), ("B.Panel", ""), ("A.Row", ""), ("+[LGStore oldTitle]", ""), ("LGStore.put(_:)", ""), ("LGStore.add(at:)", ""), ("Cart.refresh", ""), ("Row.open(at:)", ""), ("Nowhere/OldView.xib", ""), ("iew.xib", ""),
+            ] { assert "$asked: ${answers(r, asked)}" == "$asked: $expected" }
+            // An id is as good as a name, and what is no entry says so.
+            for d in r.scan.all { assert "${d.id} ${answers(r, d.id)}" == "${d.id} ${d.name}" }
+            assert r.about("Wish.text").0[0].in_use.is_none() && r.about("Wish.text").0[0].places == [ir.CodePlace { path: "App/Panel.swift", line: 7, end_line: 7 }]
+        }
+    }
+}
+
+test "dead code: a method of Objective-C is known by the name that Swift gives it, also when it takes nothing" {
+    provide { std.tasks.PoolTasks } {
+        // `swiftc` has these names for them, and no others.
+        let files: Vec<(str, Vec<u8>)> = [
+            ("App/App.swift", text("import SwiftUI\n@main struct Main: App { init() { print(LGManager.shared()) } }\n")),
+            ("App/A-Bridging-Header.h", text("#import \"LGManager.h\"\n")),
+            ("App/LGManager.h", text("#import <UIKit/UIKit.h>\n@interface LGManager : NSObject\n+ (instancetype)sharedManager;\n+ (instancetype)oldManager;\n- (UILabel *)titleLabel;\n- (id)getText;\n- (void)hideRow;\n- (void)reloadManagerRows;\n- (void)loadWithCompletion:(void (^)(void))completion;\n- (void)fetchID:(int)x completion:(void (^)(id))completion;\n- (void)stop;\n- (void)stopManager;\n@end\n@protocol LGManaging\n- (void)managing:(LGManager *)managing openRow:(int)row;\n- (void)closeManaging;\n@property (readonly) id<LGManaging> nextManaging;\n@property (readonly) NSString *mainManaging;\n@end\n")),
+            ("App/LGManager.m", text("#import \"LGManager.h\"\n@implementation LGManager\n+ (instancetype)sharedManager { return nil; }\n+ (instancetype)oldManager { return nil; }\n- (UILabel *)titleLabel { return nil; }\n- (id)getText { return nil; }\n- (void)hideRow { }\n- (void)reloadManagerRows { }\n- (void)loadWithCompletion:(void (^)(void))completion { }\n- (void)fetchID:(int)x completion:(void (^)(id))completion { }\n- (void)stop { }\n- (void)stopManager { }\n@end\n")),
+            ("App/LGCache.h", text("@interface LGCache : NSObject\n+ (instancetype)oldCache;\n@end\n")),
+            ("App/LGCache.m", text("#import \"LGCache.h\"\n@implementation LGCache\n+ (instancetype)oldCache { return nil; }\n+ (void)load { }\n@end\n")),
+            xcode_with(synced(), "", ""),
+        ]
+        files.append_move(small_sdk())
+        provide { ir.ProjectSource.Memory(files) } {
+            let ask = Request { project: .Some("./A"), platforms: "/P" }
+            let r = find_dead(ask, Options {}, ir.Decisions {})?
+            for (asked, expected) in [
+                ("LGManager.shared()", "+[LGManager sharedManager]"), ("LGManager.shared", "+[LGManager sharedManager]"), ("A.LGManager.shared()", "+[LGManager sharedManager]"), ("LGManager.sharedManager()", "+[LGManager sharedManager]"), ("LGManager.old()", "+[LGManager oldManager]"), ("old()", "+[LGCache oldCache]; +[LGManager oldManager]"),
+                // Only the words that its class has go, and one word alone is no name in Swift.
+                ("LGManager.reloadRows()", "-[LGManager reloadManagerRows]"), ("LGManager.reload()", ""), ("LGManager.text()", ""), ("LGManager.title()", ""), ("LGManager.hide()", ""), ("LGManager.manager()", ""), ("LGManager.share()", ""), ("+[LGManager old]", ""), ("LGCache.shared()", ""), ("old", ""),
+                // One that waits gives its answer back.
+                ("LGManager.load()", "-[LGManager loadWithCompletion:]"), ("LGManager.fetchID(_:)", "-[LGManager fetchID:completion:]"), ("LGManager.load", ""), ("LGManager.fetchID()", ""),
+                // Where something has the name itself, Swift means that.
+                ("LGManager.stop()", "-[LGManager stop]"), ("LGManager.stop", "-[LGManager stop]"), ("LGManager.stopManager()", "-[LGManager stopManager]"),
+                // What a protocol asks for is no entry, and is declared all the same.
+                ("LGManaging.close()", "LGManaging.close()"), ("LGManaging.managing(_:openRow:)", "LGManaging.managing(_:openRow:)"), ("LGManaging.next", "LGManaging.next"), ("LGManaging.nextManaging", "LGManaging.nextManaging"), ("LGManaging.main", ""),
+            ] { assert "$asked: ${answers(r, asked)}" == "$asked: $expected" }
+            // Whoever says it may go, or has to stay, means the same.
+            let ids: Map<str, str> = Map.new()
+            for d in r.scan.all { ids.insert(d.name.clone(), d.id.clone()) }
+            assert r.meant(["LGManager.old()", "LGManager.old", "LGManager.stop()"]) == [dead.Meaning.Entry { id: ids.get("+[LGManager oldManager]")? }, dead.Meaning.Entry { id: ids.get("+[LGManager oldManager]")? }, dead.Meaning.Entry { id: ids.get("-[LGManager stop]")? }]
+            assert r.meant(["old()", "LGManager.shared()"]) == [dead.Meaning.Several { total: 2, names: ["+[LGCache oldCache] (${ids.get("+[LGCache oldCache]")?})", "+[LGManager oldManager] (${ids.get("+[LGManager oldManager]")?})"] }, dead.Meaning.Used]
+            let kept = find_dead(ask, Options {}, ir.Decisions { keep: [ir.Kept { name: "LGManager.old()" }] })?
+            assert kept.strangers.is_empty() && kept.scan.all.len() == r.scan.all.len() - 1 && !listed_as(kept).contains("oldManager")
+        }
+    }
+}
+
+test "dead code: a module in front of a name is the one that has it" {
+    provide { std.tasks.PoolTasks } {
+        let kit = harness.XcodeTarget { name: "Kit", kind: "framework", sources: ["Kit/K.swift"], settings: [("PRODUCT_MODULE_NAME", "ShopKit")] }
+        let app = harness.XcodeTarget { name: "My App", sources: ["App/App.swift", "App/Code.swift"], embeds: ["Kit"] }
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("import SwiftUI\nimport ShopKit\n@main struct Nimbus: App {}")), ("App/Code.swift", text("struct Here {}\nfunc greet() {}\n")), ("Kit/K.swift", text("public struct There {}\n")), ("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [app, kit] }.bytes())]
+        files.append_move(small_sdk())
+        provide { ir.ProjectSource.Memory(files) } {
+            let r = find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions {})?
+            for (asked, expected) in [("My_App.Here", "Here"), ("My_App.greet()", "greet()"), ("ShopKit.There", "There"), ("Kit.There", "There"), ("ShopKit.Here", ""), ("My_App.There", ""), ("ShopKit.greet", "")] { assert "$asked: ${answers(r, asked)}" == "$asked: $expected" }
+        }
+    }
+}

@@ -1,0 +1,467 @@
+/// The window: a bar on top, the app and its legend on the left, the map or a table
+/// in the middle, and beside the map what to do about it. Both sides can be hidden.
+namespace viewer
+
+/// `n` of something as people read it: `1 catalog`, `5,200 source files`.
+priv fn counted(n: u64, noun: str) -> str { "${engine.grouped(n)} $noun${if n == 1 { "" } else { "s" }}" }
+
+/// The width of the sidebars, each of which has a line of one point toward the middle.
+priv const LEFT: f32 = 278.0
+priv const RIGHT: f32 = 376.0
+/// The height of the bar above the map or a table.
+priv const BAR: f32 = 38.0
+/// From this width on, a window has room for both sidebars.
+priv const BOTH_W: f32 = 900.0
+
+/// How a window of some size is divided.
+@derive(Copy)
+priv struct Plan {
+    /// The room of the middle, below its own bar.
+    w: f32,
+    h: f32,
+    has_left: bool,
+    has_right: bool,
+    /// Whether the window has room for only one sidebar, and whether there is one on the right at all.
+    narrow: bool,
+    beside: bool,
+    /// How much of each sidebar is in sight.
+    left: f32,
+    right: f32,
+    /// While one of them moves: how wide the middle was before, how wide it will be, and how much of the
+    /// way is done.
+    from: f32,
+    to: f32,
+    done: f32,
+}
+
+/// The window once nothing moves in it anymore.
+priv fn plan_of(s: State, w: f32, h: f32) -> Plan {
+    let has_report = s.report().is_some()
+    let narrow = w < BOTH_W
+    // Tables need the width, and so do the builds to choose from.
+    let alone: bool = s.tab == .Code && s.report() is .Some(r) && r.analysis.artifact.is_none()
+    let beside = has_report && w >= 660.0 && (s.tab == .Map || alone || (s.tab == .Changes && s.changes_shown().is_some() && !s.choosing) || (s.tab == .History && s.history.len() > 1))
+    let has_left = has_report && s.wants(.Left, narrow)
+    let has_right = beside && s.wants(.Right, narrow)
+    let (left, right) = (if has_left { LEFT + 1.0 } else { 0.0 }, if has_right { RIGHT + 1.0 } else { 0.0 })
+    let middle = middle_of(w, left, right)
+    Plan { w: middle, h: std.num.max(h - (TOP + 1.0 + BAR), 80.0), has_left, has_right, narrow, beside, left, right, from: middle, to: middle, done: 1.0 }
+}
+
+/// What two sidebars leave of a window of `w` points.
+priv fn middle_of(w: f32, left: f32, right: f32) -> f32 { std.num.max(w - left - right, 120.0) }
+
+/// The same window as it is now: a sidebar comes from its edge and goes back there, and the middle gives
+/// way as it does.
+priv fn moving(mut v: ui.View<Msg>, s: State, p: Plan, w: f32) -> Plan {
+    let ends: (f32, f32) = (if s.wants(.Left, p.narrow) { 1.0 } else { 0.0 }, if s.wants(.Right, p.narrow) { 1.0 } else { 0.0 })
+    let (l, r) = (v.spring("left-side", ends.0, ui.motion.SETTLE), v.spring("right-side", ends.1, ui.motion.SETTLE))
+    // Only what the user calls for moves. A sidebar that this screen does not have is not on its way.
+    let (has_left, has_right) = (s.report().is_some() && l != ends.0, p.beside && r != ends.1)
+    let far = std.num.min(if has_left { std.f32.abs(1.0 - ends.0 - l) } else { 1.0 }, if has_right { std.f32.abs(1.0 - ends.1 - r) } else { 1.0 })
+    // The last point takes as long as all the others, and the names on the map wait for the end.
+    if far >= 0.995 { return p }
+    let (left, right) = (if has_left { half_point((LEFT + 1.0) * l) } else { p.left }, if has_right { half_point((RIGHT + 1.0) * r) } else { p.right })
+    let before = middle_of(w, if has_left { (LEFT + 1.0) * (1.0 - ends.0) } else { p.left }, if has_right { (RIGHT + 1.0) * (1.0 - ends.1) } else { p.right })
+    Plan { w: middle_of(w, left, right), left, right, from: before, done: std.num.max(far, 0.0), ..p }
+}
+
+/// Text is sharp where a point of the screen begins, of which there are two in one of the window.
+priv fn half_point(x: f32) -> f32 { (std.num.max(x, 0.0) * 2.0 + 0.5).to_u64().to_f32() / 2.0 }
+
+/// Draws `s`.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let k = Look.of(s.dark)
+    let (w, h) = (v.width(), v.height())
+    let p = plan_of(s, w, h)
+    p = moving(mut v, s, p, w)
+    let page = v.style(ui.Style { bg: .Some(k.page), color: .Some(k.ink), font: plain(13.0) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: page }) { mut v =>
+        v.col("all", ui.Box { w: .Fill, h: .Fill }) { mut v => screen(mut v, s, k, p, h) }
+        // The start screen has a place of its own that lights up.
+        if s.held && !(s.jobs.app.phase is .Idle) { held_over(mut v, k, w, h) }
+        if s.showing { newer_card(mut v, s, k, w, h) }
+        if !s.note.is_empty() { said_over(mut v, s, k, w) }
+        if s.tip { bar_tip(mut v, s, k, p, w) }
+    }
+    keys(mut v, s, p)
+}
+
+/// The bar on top, and below it what there is to show.
+priv fn screen(mut v: ui.View<Msg>, s: State, k: Look, p: Plan, h: f32) {
+    top_bar(mut v, s, k, p)
+    v.row("body", ui.Box { h: .Fill }) { mut v =>
+        if s.report() is .Some(r) {
+            let clip = v.style(ui.Style { clip_children: true })
+            // Of a sidebar on its way, the side toward the middle is in sight.
+            if p.left > 0.0 {
+                v.row("left-room", ui.Box { w: .Fixed { pt: p.left }, h: .Fill, justify: .End, style: clip }) { mut v =>
+                    left_side(mut v, s, r, k, h - (TOP + 1.0))
+                    v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(k.line) }) })
+                }
+            }
+            v.col("main", ui.Box { w: .Fixed { pt: p.w }, h: .Fill }) { mut v => middle(mut v, s, r, k, p) }
+            if p.right > 0.0 {
+                v.row("right-room", ui.Box { w: .Fixed { pt: p.right }, h: .Fill, style: clip }) { mut v =>
+                    v.rect("line", ui.Box { w: .Fixed { pt: 1.0 }, h: .Fill, style: v.style(ui.Style { bg: .Some(k.line) }) })
+                    right_side(mut v, s, r, k, p)
+                }
+            }
+        } else if s.jobs.app.phase is .Idle {
+            start_screen(mut v, s, k, p)
+        } else {
+            waiting(mut v, s, k, p.h + BAR)
+        }
+    }
+}
+
+/// Says that the window takes what is held over it.
+priv fn held_over(mut v: ui.View<Msg>, k: Look, w: f32, h: f32) {
+    v.col("held", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 3.0, y: 3.0, w: w - 6.0, h: h - 6.0 }, fill: k.blood.with_alpha(0.12), radius: 9.0, border_w: 3.0, border_color: k.blood })
+        v.row("pill", ui.Box { w: .Hug, h: .Fixed { pt: 34.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(k.ink), radius: 17.0, pad: ui.Insets.xy(18.0, 0.0) }) }) { mut v =>
+            line(mut v, "say", "Drop to analyze", .Hug, 20.0, strong(14.0), k.panel)
+        }
+    }
+}
+
+/// How many lines a word has at most.
+priv const NOTE_LINES: u64 = 5
+
+/// A word about what was done, at the bottom of the window, where it moves nothing aside and
+/// everything below it still takes clicks.
+priv fn said_over(mut v: ui.View<Msg>, s: State, k: Look, w: f32) {
+    let (font, room) = (strong(12.5), w - 72.0)
+    v.col("said", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, style: v.style(ui.Style { overlay: true, blocks_input: false, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 20.0 } }) }) { mut v =>
+        if s.note_lines.is_empty() {
+            v.row("pill", ui.Box { w: .Hug, h: .Fixed { pt: 32.0 }, align: .Center, style: v.style(ui.Style { bg: .Some(k.ink), radius: 16.0, pad: ui.Insets.xy(16.0, 0.0) }) }) { mut v =>
+                // A long name makes room for the size, which nobody could read half of.
+                let size = if s.note_size.is_empty() { "" } else { ", ${s.note_size}" }
+                line(mut v, "note", "${fitted(mut v, s.note, font, room - v.measure_text(size, font) - (if s.note_undo { 60.0 } else { 0.0 }))}$size", .Hug, 18.0, font, k.panel)
+                undo_word(mut v, s, k)
+            }
+            return
+        }
+        // Sentences need more room than names with a size.
+        let sized: bool = s.note_lines.view_of().any({ x => !x.1.is_empty() })
+        let wide = std.num.min(room, if sized { 320.0 } else { 540.0 })
+        // One more line takes no more room than saying that there is one.
+        let shown = if s.note_lines.len() <= NOTE_LINES + 1 { s.note_lines.len() } else { NOTE_LINES }
+        v.col("card", ui.Box { w: .Fixed { pt: wide + 32.0 }, h: .Hug, gap: 2.0, style: v.style(ui.Style { bg: .Some(k.ink), radius: 14.0, pad: ui.Insets.xy(16.0, 11.0) }) }) { mut v =>
+            v.row("top", ui.Box { h: .Fixed { pt: 20.0 }, align: .Center }) { mut v =>
+                line(mut v, "note", fitted(mut v, s.note, font, wide - (if s.note_undo { 60.0 } else { 0.0 })), .Fill, 20.0, font, k.panel)
+                undo_word(mut v, s, k)
+            }
+            for i in 0..shown {
+                v.row_ix(i, ui.Box { h: .Fixed { pt: 19.0 }, align: .Center, gap: 10.0 }) { mut v =>
+                    line(mut v, "name", fitted(mut v, s.note_lines[i].0, plain(12.0), wide - (if sized { SIZE_W + 10.0 } else { 0.0 })), .Fill, 16.0, plain(12.0), k.panel)
+                    if sized { line(mut v, "size", s.note_lines[i].1, .Fixed { pt: SIZE_W }, 16.0, digits(12.0), k.panel) }
+                }
+            }
+            if shown < s.note_lines.len() { line(mut v, "rest", "and ${engine.grouped(s.note_lines.len() - shown)} more", .Fill, 17.0, plain(12.0), ui.Color.mix_srgb(k.panel, k.ink, 0.35)) }
+        }
+    }
+}
+
+/// The way back, after the word about what was moved to the Trash.
+priv fn undo_word(mut v: ui.View<Msg>, s: State, k: Look) {
+    if !s.note_undo || (if s.undo_code { s.code.gone.is_empty() } else { s.swept.is_empty() }) { return }
+    v.spacer("before-undo", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+    let style = v.style(ui.Style { pad: ui.Insets.xy(8.0, 3.0), radius: 5.0, bg: .Some(k.panel.with_alpha(0.0)), hover_bg: .Some(k.panel.with_alpha(0.16)), color: .Some(k.panel), font: ui.Font.sized(12.5, ui.FACE_BOLD) })
+    v.button_styled("undo", "Undo", style, if s.undo_code { .Unbury } else { .PutBack { findings: s.swept[s.swept.len() - 1].clone() } })
+}
+
+priv fn keys(mut v: ui.View<Msg>, s: State, p: Plan) {
+    let command = ui.Mods { cmd: true }
+    v.key(.Char { ch: 'o' }, command, .Pick(.Artifact))
+    v.key(.Escape, ui.Mods {}, if s.jobs.app.phase is .Analyzing { .. } { .Cancel } else { .Back })
+    if s.report().is_none() { return }
+    v.key(.Char { ch: '1' }, command, .ShowTab(TABS[0]))
+    v.key(.Char { ch: '2' }, command, .ShowTab(TABS[1]))
+    v.key(.Char { ch: '3' }, command, .ShowTab(TABS[2]))
+    v.key(.Char { ch: '4' }, command, .ShowTab(TABS[3]))
+    v.key(.Char { ch: '5' }, command, .ShowTab(TABS[4]))
+    v.key(.Char { ch: '6' }, command, .ShowTab(TABS[5]))
+    v.key(.Char { ch: 'f' }, command, .FindSomething)
+    v.key(.Char { ch: 'r' }, command, .Again)
+    // The same keys as in other apps with sidebars. The menu of the Mac app has them too.
+    let both = ui.Mods { cmd: true, ctrl: true }
+    v.key(.Char { ch: 's' }, both, .Flip { edge: .Left, narrow: p.narrow })
+    if p.beside { v.key(.Char { ch: 'i' }, both, .Flip { edge: .Right, narrow: p.narrow }) }
+    if s.tab == .Changes {
+        if s.changes_shown() is .Some(c) { change_keys(mut v, s, c, p) }
+        return
+    }
+    if s.tab == .History { return history_keys(mut v, s, p) }
+    if s.tab == .Code { return code_keys(mut v, s, p) }
+    let room = if s.report() is .Some(r) { choose_room(s, r, p) } else { 0.0 }
+    // As in the Finder.
+    if s.focus is .Finding(i) && s.can_sweep(i) { v.key(.Backspace, command, .Sweep { findings: [i] }) }
+    if s.swept.len() > 0 { v.key(.Char { ch: 'z' }, command, .PutBack { findings: s.swept[s.swept.len() - 1].clone() }) }
+    v.key(.Down, ui.Mods {}, .Step { down: true, room })
+    v.key(.Up, ui.Mods {}, .Step { down: false, room })
+}
+
+/// The tabs in their order, which is also that of their keys.
+priv const TABS: [Tab; 6] = [Tab.Map, Tab.Changes, Tab.History, Tab.Binaries, Tab.Symbols, Tab.Code]
+
+/// The width of the text on the card in the middle of an empty window.
+priv const CARD: f32 = 464.0
+
+/// The wait, and what went wrong. The app is in the vessel now, and its blood flows for as long as there is work.
+priv fn waiting(mut v: ui.View<Msg>, s: State, k: Look, room: f32) {
+    let what = s.inputs.artifact ?? s.inputs.project ?? ""
+    let name = std.path.file_name(what) ?? what.clone()
+    v.col("wait", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+        if s.jobs.app.phase is .Failed { error, .. } {
+            let card = v.style(ui.Style { bg: .Some(k.panel), radius: 14.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.all(28.0) })
+            v.col("card", ui.Box { w: .Fixed { pt: CARD + 56.0 }, gap: 10.0, style: card }) { mut v =>
+                line(mut v, "title", fitted(mut v, "$name could not be analyzed", strong(17.0), CARD), .Fill, 26.0, strong(17.0), k.ink)
+                paragraph(mut v, "why", wrapped(mut v, error, plain(13.0), CARD, 6), plain(13.0), k.soft)
+                v.spacer("gap", .Fill, .Fixed { pt: 6.0 })
+                v.row("do", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                    main_button(mut v, "again", "Try again", k, .Again)
+                    button(mut v, "other", "Choose another app", false, k, .Pick(.Artifact))
+                    button(mut v, "dismiss", "Dismiss", true, k, .Dismiss)
+                }
+            }
+            return
+        }
+        // The start screen is another one.
+        if !(s.jobs.app.phase is .Analyzing { .. } | .Cancelling { .. }) { return }
+        let d = std.num.clamp(room - 60.0, 288.0, 440.0)
+        lumen(mut v, "vessel", k, d, false, 0.0, !s.calm) { mut v =>
+            let wide = d * 0.62
+            emblem(mut v)
+            v.spacer("below", .Fill, .Fixed { pt: 2.0 })
+            if s.jobs.app.phase is .Analyzing { .. } {
+                line(mut v, "title", "Analyzing", .Hug, 24.0, strong(17.0), k.ink)
+                line(mut v, "name", fitted(mut v, name, plain(13.0), wide), .Hug, 18.0, plain(13.0), k.ink)
+            } else {
+                line(mut v, "title", "Stopping…", .Hug, 24.0, strong(17.0), k.ink)
+            }
+            let why = wrapped(mut v, "Large asset catalogs take the longest: Apple's own tool reads them.", centered(11.5), wide * 0.86, 3)
+            v.col("note", ui.Box { w: .Fixed { pt: wide }, h: .Fixed { pt: why.len().to_f32() * LINE } }) { mut v => paragraph(mut v, "why", why, centered(11.5), k.soft) }
+        }
+    }
+}
+
+/// The app, what explains it, and the legend.
+priv fn left_side(mut v: ui.View<Msg>, s: State, r: view Report, k: Look, h: f32) {
+    let side = v.style(ui.Style { bg: .Some(k.panel) })
+    v.col("left", ui.Box { w: .Fixed { pt: LEFT }, h: .Fill, style: side }) { mut v =>
+        let wide = LEFT - 28.0
+        let used: f32 = 0.0
+        v.col("about", ui.Box { gap: 2.0, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: 10.0 } }) { mut v =>
+            if r.analysis.artifact is .Some(a) {
+                line(mut v, "app", fitted(mut v, a.name, strong(15.0), wide), .Fill, 20.0, strong(15.0), k.ink)
+                line(mut v, "id", fitted(mut v, a.bundle_id ?? "no bundle id", plain(11.0), wide), .Fill, 15.0, plain(11.0), k.soft)
+                let version = if a.version.is_none() && a.build.is_none() { "no version" } else { "${a.version ?? "no version"} (${a.build ?? "no build"})" }
+                line(mut v, "version", fitted(mut v, version, plain(11.0), wide), .Fill, 15.0, plain(11.0), k.soft)
+                line(mut v, "bytes", engine.size_text(a.install_bytes), .Fill, 38.0, strong(28.0), k.ink)
+                line(mut v, "packed", if a.download_bytes is .Some(n) { "installed, ${engine.size_text(n)} ${if a.download_bytes_estimated { "compressed, estimated" } else { "in the .ipa" }}" } else { "installed" }, .Fill, 16.0, plain(12.0), k.soft)
+                used = 146.0
+                // What two findings are about counts once, as on the map.
+                let most = r.spare[0]
+                if most > 0 {
+                    line(mut v, "saves", "Up to ${engine.size_text(most)} can go", .Fill, 20.0, strong(12.5), k.bright)
+                    tube(mut v, "tube", k, wide, r.spare_share(0))
+                    v.spacer("below-tube", .Fill, .Fixed { pt: 4.0 })
+                    used += 44.0
+                }
+                if r.saved > 0 {
+                    line(mut v, "saved", "The next build is ${engine.size_text(r.saved)} smaller", .Fill, 18.0, plain(12.0), k.ink)
+                    used += 20.0
+                }
+                if s.comparison() is .Some(c) {
+                    v.row("since", ui.Box { h: .Fixed { pt: 20.0 }, style: v.style(ui.Style { radius: 4.0, bg: .Some(k.panel), hover_bg: .Some(k.raised) }) }) { mut v =>
+                        v.on_click(.ShowTab(.Changes))
+                        line(mut v, "net", fitted(mut v, "${signed_text(c.install_delta)} vs. ${s.base_name()}", strong(12.5), wide), .Fill, 20.0, strong(12.5), k.ink)
+                    }
+                    used += 22.0
+                    if s.tab == .Changes && h >= 560.0 && c.download_delta is .Some(net) {
+                        line(mut v, "packed-net", "${signed_text(net)} in the .ipa", .Fill, 16.0, plain(12.0), k.soft)
+                        used += 18.0
+                    }
+                }
+            } else if r.analysis.project is .Some(p) {
+                line(mut v, "app", fitted(mut v, std.path.file_name(p.root_path) ?? p.root_path, strong(15.0), wide), .Fill, 20.0, strong(15.0), k.ink)
+                line(mut v, "id", "${counted(p.scanned_source_files, "source file")}, ${counted(p.scanned_xcassets, "catalog")}", .Fill, 15.0, plain(11.0), k.soft)
+                line(mut v, "version", "Add the built app to see what things cost", .Fill, 15.0, plain(11.0), k.soft)
+                used = 78.0
+            }
+        }
+        rule(mut v, "a", k)
+        v.col("inputs", ui.Box { pad: ui.Insets { left: 14.0, top: 6.0, right: 8.0, bottom: 6.0 } }) { mut v =>
+            if s.newest() is .Some(a) {
+                used += 24.0
+                // The same version again would not say that it is another build.
+                let what = if a.version.is_empty() || a.version == s.version() { "New from ${a.when}" } else { "New ${a.version}" }
+                // Beside this app, people read a size as the difference from it. So it is only there when
+                // that is true, and when all of it is.
+                let own: Option<u64> = if r.analysis.artifact is .Some(x) { .Some(x.install_bytes) } else { .None }
+                let whole = "$what, ${growth_text(a.bytes, a.before)}"
+                let fits = a.bytes.is_some() && a.before == own && v.measure_text(whole, plain(12.0)) <= LEFT - 60.0 - v.measure_text("Open", strong(12.0))
+                found_line(mut v, k, "new", if fits { whole } else { what }, "Open", .OpenFile { path: a.path.clone() })
+            }
+            for kind in [InputKind.Artifact, InputKind.Project, InputKind.Workspace, InputKind.LinkMap, InputKind.Owners, InputKind.Resolved, InputKind.Base, InputKind.BaseMap] {
+                // The app has the largest letters already.
+                if kind == .Artifact && r.analysis.artifact.is_some() { continue }
+                // Nothing can be compared with sources alone, and modules only with modules.
+                if kind == .Base && r.analysis.artifact.is_none() { continue }
+                if kind == .BaseMap && (s.inputs.base.is_none() || s.names(.LinkMap).is_empty()) { continue }
+                let given = s.names(kind).len() > 0
+                // Nobody has to look for a workspace. It is here when it helps, and goes with the project that is
+                // found with it.
+                if kind == .Workspace && !given && (s.found.workspace.is_none() || s.inputs.project.is_none() || s.found.project.is_some()) { continue }
+                used += 24.0
+                if !given && kind == .Base && s.suggested() is .Some(b) {
+                    // The version on screen would not say which other build that is.
+                    found_line(mut v, k, kind.label(), if b.title == s.version() && !b.when.is_empty() { "From ${b.when}" } else { "Found ${b.title}" }, "Compare", b.compare())
+                } else if !given && s.found.names(kind).len() > 0 {
+                    found_row(mut v, s, k, kind)
+                } else {
+                    input_row(mut v, s, k, kind)
+                }
+                if kind == .Project && given && s.found.project is .Some(folder) {
+                    used += 24.0
+                    found_line(mut v, k, "better", "Found project ${std.path.file_name(folder) ?? folder}", "Use", .Accept(.Project))
+                }
+                if kind == .Project && r.analysis.project is .Some(p) {
+                    if p.also_scanned.len() > 0 {
+                        used += 18.0
+                        let names = [std.path.file_name(folder) ?? folder.clone() for folder in p.also_scanned]
+                        line(mut v, "beside", names_text(mut v, "with", names, p.also_scanned_total, "folders", plain(11.0), LEFT - 28.0), .Fill, 18.0, plain(11.0), k.soft)
+                    }
+                    if p.other_apps.len() > 0 {
+                        used += 18.0
+                        line(mut v, "others", names_text(mut v, "without", p.other_apps, p.other_apps_total, "apps", plain(11.0), LEFT - 28.0), .Fill, 18.0, plain(11.0), k.soft)
+                    }
+                    if p.suggested_root_path is .Some(folder) {
+                        used += 24.0
+                        found_line(mut v, k, "whole", "Only a part of ${std.path.file_name(folder) ?? folder}", "Use all", .Give { files: [(.Project, folder.clone())] })
+                    }
+                }
+            }
+        }
+        rule(mut v, "b", k)
+        if r.analysis.artifact.is_none() { return }
+        // The colors of the chart are not those of the map.
+        if s.tab == .History { return history_legend(mut v, s, k) }
+        let comparing = s.tab == .Changes && s.comparison().is_some()
+        let owned = if comparing && s.comparison() is .Some(c) { c.owners.len() > 0 } else { r.tree.owners.len() > 0 }
+        v.row("by", ui.Box { pad: ui.Insets { left: 14.0, top: 10.0, right: 14.0, bottom: 6.0 } }) { mut v =>
+            if owned {
+                choice(mut v, "paint", ["Category", "Owner"], if s.color_by == .Category { 0 } else { 1 }, wide, k, false) { i => .PaintBy(if i == 0 { .Category } else { .Owner }) }
+            } else {
+                line(mut v, "title", if comparing { "What changed" } else { "What is in it" }, .Fill, 18.0, strong(12.0), k.soft)
+            }
+        }
+        let room = std.num.max(h - used - 14.0 - 48.0, 56.0)
+        if comparing && s.comparison() is .Some(c) { change_legend(mut v, s, c, k, room) } else { legend(mut v, s, r, k, room) }
+    }
+}
+
+priv fn rule(mut v: ui.View<Msg>, key: str, k: Look) { v.rect("rule-$key", ui.Box { h: .Fixed { pt: 1.0 }, style: v.style(ui.Style { bg: .Some(k.line) }) }) }
+
+priv fn input_row(mut v: ui.View<Msg>, s: State, k: Look, kind: InputKind) {
+    let given = s.names(kind)
+    v.row(kind.label(), ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        // The other build and its LinkMap would look like more files of this one.
+        let role = match kind { .Base => "vs. ", .BaseMap => "with ", _ => "" }
+        let known = given.is_empty() && ((kind == .LinkMap && s.report() is .Some(r) && r.analysis.modules.len() > 0) || (kind == .BaseMap && s.base() is .Some(b) && b.analysis.modules.len() > 0))
+        // What came by itself says where it is from.
+        let from_xcode = if kind is .LinkMap | .BaseMap && s.inputs.names(kind).is_empty() { " from Xcode" } else { "" }
+        let label = if given.len() == 0 { if known { "Modules from its snapshot" } else { kind.label() } } else if kind == .Base { if s.inputs.base_when.is_empty() { "$role${s.base_file()}" } else { "$role${s.inputs.base_when}" } } else if given.len() > 1 { "$role${given.len()} LinkMaps$from_xcode" } else if from_xcode.is_empty() { "$role${std.path.file_name(given[0]) ?? given[0].clone()}" } else { "$role${map_name(given[0])}$from_xcode" }
+        line(mut v, "what", fitted(mut v, label, plain(12.0), LEFT - 90.0), .Fill, 16.0, plain(12.0), if given.len() > 0 { k.ink } else { k.soft })
+        if given.len() == 0 || kind is .LinkMap | .BaseMap { link(mut v, "add", "Add", k, .Pick(kind)) }
+        // What came by itself comes for both builds, and goes with that of the app.
+        if (given.len() > 0 || known) && !(kind == .BaseMap && s.inputs.base_linkmaps.is_empty()) { link(mut v, "drop", "×", k, .Take { kind, name: if given.is_empty() { "" } else { given[given.len() - 1].clone() } }) }
+    }
+}
+
+/// The first ones of `total` things, as many of them by name as `w` points have room for: the folders that were
+/// read along, `with Kit, Look and 2 more`, or the apps that do not count, `without Ferry`. `what` says what
+/// they are when there is room for none.
+priv fn names_text(mut v: ui.View<Msg>, lead: str, names: [str], total: u64, what: str, font: ui.Font, w: f32) -> str {
+    let all = std.num.max(total, names.len())
+    for n in 1..names.len() + 1 {
+        let shown = names.len() + 1 - n
+        let last = if all > shown { "${engine.grouped(all - shown)} more" } else { names[shown - 1].clone() }
+        let first = names[0..if all > shown { shown } else { shown - 1 }].to_vec()
+        let text = "$lead ${std.text.join(first, ", ")}${if first.len() > 0 { " and " } else { "" }}$last"
+        if v.measure_text(text, font) <= w { return text }
+    }
+    if all == 1 { fitted(mut v, "$lead ${names[0]}", font, w) } else { "$lead ${engine.grouped(all)} more $what" }
+}
+
+/// The LinkMap at `path` in short. Those that Xcode writes are called alike, and what they are of
+/// comes first: `Nimbus-LinkMap-normal-arm64.txt`.
+priv fn map_name(path: str) -> str {
+    let file = std.path.file_name(path) ?? path.clone()
+    let end = file.find("-LinkMap-") ?? (return file)
+    "${file[0..end]} LinkMap"
+}
+
+/// A file that Xcode's folders led to, and that one click adds.
+priv fn found_row(mut v: ui.View<Msg>, s: State, k: Look, kind: InputKind) {
+    let names = s.found.names(kind)
+    let name = std.path.file_name(names[0]) ?? names[0].clone()
+    let what = if names.len() > 1 { "${names.len()} LinkMaps" } else if kind == .Project { "project $name" } else if kind == .Workspace { "workspace ${std.text.strip_suffix(name, ".xcworkspace") ?? name}" } else { map_name(names[0]) }
+    found_line(mut v, k, kind.label(), "Found $what", "Use", .Accept(kind))
+}
+
+/// An offer, and the word that takes it.
+priv fn found_line(mut v: ui.View<Msg>, k: Look, key: str, what: str, yes: str, move act: Msg) {
+    v.row(key, ui.Box { h: .Fixed { pt: 24.0 }, align: .Center, gap: 6.0 }) { mut v =>
+        v.rect("dot", ui.Box { w: .Fixed { pt: 6.0 }, h: .Fixed { pt: 6.0 }, style: v.style(ui.Style { bg: .Some(k.plasma), radius: 3.0 }) })
+        line(mut v, "what", fitted(mut v, what, plain(12.0), LEFT - 60.0 - v.measure_text(yes, strong(12.0))), .Fill, 16.0, plain(12.0), k.ink)
+        let style = v.style(ui.Style { pad: ui.Insets.xy(6.0, 3.0), radius: 5.0, bg: .Some(k.raised.with_alpha(0.0)), hover_bg: .Some(k.raised), color: .Some(k.ink), font: strong(12.0) })
+        v.button_styled("use", yes, style, act)
+    }
+}
+
+/// The legend, which is also the way to bring out one category or one owner, and the table that
+/// says in numbers what the map says in areas.
+priv fn legend(mut v: ui.View<Msg>, s: State, r: view Report, k: Look, h: f32) {
+    let whole = r.tree.nodes[0].bytes(s.size_by)
+    let kinds = categories(r.analysis, s.size_by)
+    rows(mut v, s, k, .Legend, "legend", LEFT, h) { mut v, i =>
+        let (name, bytes, color, focus) = if s.color_by == .Category {
+            (title_of(kinds[i].0), kinds[i].1, k.category(kinds[i].0), Focus.Category(kinds[i].0))
+        } else {
+            let o = r.analysis.owners[i]
+            (o.owner.clone(), if s.size_by == .Install { o.install_bytes } else { o.download_bytes ?? 0 }, k.owner(r.tree, i.to_u32()), Focus.Owner(i.to_u32()))
+        }
+        let chosen = s.focus == focus
+        let style = v.style(ui.Style { bg: if chosen { .Some(k.chosen) } else { .None }, hover_bg: .Some(if chosen { k.chosen } else { k.raised }) })
+        v.row_ix(i, ui.Box { h: .Fixed { pt: List.Legend.row() }, align: .Center, gap: 8.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 0.0 }, style }) { mut v =>
+            v.on_click(.Put(focus))
+            chip(mut v, "chip", k, color, 0.0)
+            line(mut v, "name", fitted(mut v, name, plain(12.0), LEFT - 158.0), .Fill, 16.0, plain(12.0), k.ink)
+            line(mut v, "bytes", engine.size_text(bytes), .Fixed { pt: 62.0 }, 16.0, digits(12.0), k.ink)
+            line(mut v, "share", share_text(bytes, whole), .Fixed { pt: 34.0 }, 16.0, digits(11.0), k.soft)
+        }
+    }
+}
+
+priv fn middle(mut v: ui.View<Msg>, s: State, r: view Report, k: Look, p: Plan) {
+    // The sources alone say which code nothing uses, and without an app that is all there is to draw.
+    if s.tab == .Code && (r.analysis.artifact.is_some() || s.dead().is_some()) { return code_tab(mut v, s, r, k, p) }
+    if r.analysis.artifact.is_none() {
+        v.col("none", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+            line(mut v, "title", "There is no app to draw yet", .Hug, 24.0, strong(17.0), k.ink)
+            line(mut v, "why", "The findings are about the sources alone. Add the built app to see what each of them costs.", .Hug, 18.0, plain(12.0), k.soft)
+            main_button(mut v, "add", "Choose the app", k, .Pick(.Artifact))
+        }
+        return
+    }
+    match s.tab {
+        .Map => map_tab(mut v, s, r.tree, k, p),
+        .Changes => changes_tab(mut v, s, r, k, p),
+        .History => history_tab(mut v, s, k, p),
+        .Binaries => binaries_tab(mut v, s, r, k, p),
+        .Symbols => symbols_tab(mut v, s, r, k, p),
+        .Code => {},
+    }
+}

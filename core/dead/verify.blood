@@ -1,0 +1,359 @@
+/// Whether what a patch took out is really gone: from the text of the project, and from the app that was built afterwards.
+/// A name that something still says was either never taken out, or somebody has begun to use it.
+namespace dead
+
+/// Names of what goes that are nowhere anymore once the files are as `edits` leave them, and those among them that a library or iOS has as well. Others in the project can have the
+/// same name, and those say nothing about whether this is gone.
+pub fn Found.vanished(f: Found, edits: [Edit], goes: [str]) -> (Vec<str>, Vec<str>) needs { ir.ProjectSource, std.tasks.Tasks } {
+    let c = f.code
+    let words = parsers.mentions.Words.new()
+    let (gone, shared): (Set<str>, Set<u64>) = (Set.new(), Set.new())
+    for id in goes { let _ = gone.insert(id.clone()) }
+    for i in 0..f.all.len() {
+        if !gone.contains(f.all[i].id) { continue }
+        let node = c.nodes[f.nodes[i]]
+        if node.sort is .File | .Nib { continue }
+        if pieces_of(plain_name(node.name)).get_cloned(0) is .Some(first) { if first.len() > 3 {
+            let w = words.add(first)
+            if f.shared[i] { let _ = shared.insert(w) }
+        } }
+    }
+    if words.len() == 0 { return ([], []) }
+    let after: Map<str, u64> = Map.new()
+    for i in 0..edits.len() { after.insert(edits[i].path.clone(), i) }
+    let places = [i for i in 0..c.files.len()]
+    let still = std.tasks.par_map_dynamic(places, 8) { i =>
+        let text = if after.lookup_str(c.files[i]) is .Some(k) { edits[k].after() } else { text_at(c.files[i]) }
+        names_in(c.files[i], text, words)
+    }
+    let found: Set<u64> = Set.new()
+    for all in still { for (w, _) in all { let _ = found.insert(w) } }
+    (tidy([words.text(w) for w in 0..words.len() if !found.contains(w)]), tidy([words.text(w) for w in 0..words.len() if !found.contains(w) && shared.contains(w)]))
+}
+
+/// The words that the code of others says.
+priv fn said_by_others(c: Code) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for (w, place) in c.aloud { if place & THEIR_TEXT != 0 || place & (THEIR_CODE | IN_HEADER) == THEIR_CODE { let _ = out.insert(w) } }
+    out
+}
+
+/// Whether a library, which says the words `others`, or iOS has the name of `n` as well.
+priv fn is_said_elsewhere(c: Code, n: u64, others: Set<u64>, system: Option<Names>) -> bool {
+    let name = c.nodes[n].short
+    let pieces = pieces_of(plain_name(c.nodes[n].name))
+    system is .Some(has) && (has.types.contains(name) || has.selectors.contains(name)) || pieces.len() > 0 && pieces.view_of().all({ x => c.words.find(std.bytes.of_str(x)) is .Some(w) && others.contains(w) })
+}
+
+/// Which of `words` are in the text of the file at `path`, each once, with where. Comments of code do not count.
+priv fn names_in(path: str, text: [u8], words: parsers.mentions.Words) -> Vec<(u64, u64)> {
+    let language: Option<parsers.lexer.Language> = if is_c(path) { .Some(.C) } else { code_language(path) }
+    let all = match language {
+        .Some(l) => parsers.mentions.in_code(text, l, parsers.outline.Outline {}, words),
+        .None => {
+            if !(parsers.refs.syntax_of(path).is_some() || may_use(path)) || std.bytes.count_byte(text[0..std.num.min(text.len(), 8_192)], 0) > 0 { return [] }
+            parsers.mentions.in_text(text, words)
+        },
+    }
+    let out: Vec<(u64, u64)> = []
+    for m in all { if !m.begins && !out.view_of().any({ o => o.0 == m.word.to_u64() }) { out.push((m.word.to_u64(), m.at.to_u64())) } }
+    out
+}
+
+/// Where `names` still are in the project with the files `files`. The list in which somebody agreed that they may go says them for good.
+pub fn leftovers(files: [str], names: [str]) -> Vec<ir.Leftover> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let words = parsers.mentions.Words.new()
+    for n in names { let _ = words.add(n) }
+    let found = provide { parsers.own.Unheard } { std.tasks.par_map_dynamic(files, 8) { path =>
+        let text = text_at(path)
+        [ir.Leftover { name: words.text(w), path: path.clone(), line: parsers.outline.line_of(text, at) } for (w, at) in names_in(path, text, words)]
+    } }
+    let out: Vec<ir.Leftover> = []
+    for all in found { out.append_cloned(all) }
+    out
+}
+
+/// Something that should be gone, by what an app has for it.
+priv struct Wanted {
+    /// The number of its name.
+    word: u64,
+    in_swift: bool = false,
+    is_type: bool = false,
+    /// In Swift, the type that it is in, or nothing.
+    around: str = "",
+    /// In C and Objective-C, its symbol: `LGBanner showBanner:`, `_OBJC_CLASS_$$_LGBanner`, or `_LGHelper`.
+    symbol: str = "",
+    /// What the app has for it without symbols too: the name of a type, or a selector.
+    plain: str = "",
+}
+
+/// What an app has for `item`, whose name has the number `word`. `.None` for what is in no app: another name for a type, and a file.
+priv fn wanted_for(item: ir.RemovedItem, word: u64) -> Option<Wanted> {
+    let plain = plain_name(item.name)
+    let front = item.name[0..item.name.find("(") ?? item.name.find(" ") ?? item.name.len()].clone()
+    let is_type: bool = item.kind is .Class | .Struct | .Enum | .Actor | .Protocol
+    if item.kind is .TypeAlias | .InterfaceFile | .SourceFile | .Other { return .None }
+    if item.places.view_of().any({ p => p.path.ends_with(".swift") }) { return .Some(Wanted { word, in_swift: true, is_type, around: last_name(front_of(front)), plain: if is_type { plain } else { "" } }) }
+    .Some(match item.kind {
+        // `-[LGBanner showBanner:]`
+        .Method => Wanted { word, symbol: "${front[std.num.min(2, front.len())..]} $plain", plain: plain.clone() },
+        .Property => Wanted { word, symbol: "${front_of(front)} $plain", plain: plain.clone() },
+        .Class => Wanted { word, is_type, symbol: "_OBJC_CLASS_$$_$plain", plain: plain.clone() },
+        .Protocol => Wanted { word, is_type, symbol: "__OBJC_PROTOCOL_$$_$plain", plain: plain.clone() },
+        _ => Wanted { word, symbol: "_$plain" },
+    })
+}
+
+/// All of these, with what it takes to find them.
+priv struct Search {
+    wanted: Vec<Wanted> = [],
+    /// The names, and by number what is called like that.
+    words: parsers.mentions.Words,
+    by_word: Map<u64, Vec<u64>> = Map.new(),
+    by_symbol: Map<str, u64> = Map.new(),
+    /// What stands in an app without symbols, each by the same number as in `of_plain`.
+    plain: parsers.mentions.Words,
+    of_plain: Vec<u64> = [],
+    /// What the modules of the project are called, each with whether they are made of a source that is here.
+    modules: Map<str, bool>,
+    /// The same names, and those of the app and of whatever else in it has an `Info.plist`. Each of these is in there all the same, so alone it says nothing about a type that is called so.
+    homes: Set<str> = Set.new(),
+    /// The folder is an archive of Xcode, and the app in one of its folders.
+    is_archive: bool = false,
+}
+
+/// What one file of an app says, by the numbers of names.
+@derive(Eq)
+priv struct Look {
+    /// It is code of the project.
+    is_own: bool = false,
+    /// What its symbols name, what something else is called in these, and what stands in there as a word of its own, where they say nothing.
+    named: Vec<u64> = [],
+    near: Vec<u64> = [],
+    said: Vec<u64> = [],
+    /// It names its functions, those of Swift and all others, or it is no code of the project.
+    tells_swift: bool = true,
+    tells_c: bool = true,
+    /// Nobody can read it.
+    is_closed: bool = false,
+}
+
+/// Whether the machine code at `path` in an app is that of the project: something that is called like one of its `modules`, the app or an extension of it, or a file for debuggers. What runs a pack of stickers
+/// is from Apple, and that module is made of no source.
+priv fn is_own_code(path: str, modules: Map<str, bool>) -> bool {
+    if modules.get_cloned(module_word(parsers.paths.base_name(path))) is .Some(is_made) { return is_made }
+    let folder = std.path.parent(path) ?? ""
+    folder.is_empty() || parsers.paths.has_ending(folder, [".app", ".appex", "/macos"]) || folder.contains(".dSYM/")
+}
+
+/// How long the name is that Swift puts behind one which a file keeps to itself: `_` and 32 digits.
+priv const HASH_LEN: u64 = 33
+
+/// The types of Swift itself have no name in a symbol, but for a few, and one or two letters behind an `S` in place of that: `$$sSa4ShopE5shakeyyF` is in `Array`.
+priv const TYPES_BY_LETTER: [(str, str); 63] = [
+    ("SA", "AutoreleasingUnsafeMutablePointer"), ("Sa", "Array"), ("SB", "BinaryFloatingPoint"), ("Sb", "Bool"), ("SD", "Dictionary"), ("Sd", "Double"), ("SE", "Encodable"), ("Se", "Decodable"), ("SF", "FloatingPoint"), ("Sf", "Float"), ("SG", "RandomNumberGenerator"),
+    ("SH", "Hashable"), ("Sh", "Set"), ("SI", "DefaultIndices"), ("Si", "Int"), ("SJ", "Character"), ("Sj", "Numeric"), ("SK", "BidirectionalCollection"), ("Sk", "RandomAccessCollection"), ("SL", "Comparable"), ("Sl", "Collection"), ("SM", "MutableCollection"),
+    ("Sm", "RangeReplaceableCollection"), ("SN", "ClosedRange"), ("Sn", "Range"), ("SO", "ObjectIdentifier"), ("SP", "UnsafePointer"), ("Sp", "UnsafeMutablePointer"), ("SQ", "Equatable"), ("Sq", "Optional"), ("SR", "UnsafeBufferPointer"), ("Sr", "UnsafeMutableBufferPointer"),
+    ("SS", "String"), ("Ss", "Substring"), ("ST", "Sequence"), ("St", "IteratorProtocol"), ("SU", "UnsignedInteger"), ("Su", "UInt"), ("SV", "UnsafeRawPointer"), ("Sv", "UnsafeMutableRawPointer"), ("SW", "UnsafeRawBufferPointer"), ("Sw", "UnsafeMutableRawBufferPointer"),
+    ("SX", "RangeExpression"), ("Sx", "Strideable"), ("SY", "RawRepresentable"), ("Sy", "StringProtocol"), ("SZ", "SignedInteger"), ("Sz", "BinaryInteger"), ("ScA", "Actor"), ("ScC", "CheckedContinuation"), ("Scc", "UnsafeContinuation"), ("ScE", "CancellationError"),
+    ("ScF", "Executor"), ("Scf", "SerialExecutor"), ("ScG", "TaskGroup"), ("Scg", "ThrowingTaskGroup"), ("ScI", "AsyncIteratorProtocol"), ("Sci", "AsyncSequence"), ("ScM", "MainActor"), ("ScP", "TaskPriority"), ("ScS", "AsyncStream"), ("Scs", "AsyncThrowingStream"), ("ScT", "Task"),
+]
+
+/// The type that the symbol `text` is about, when that is of something in an extension: `Lid` for `_$$s4Shop3BoxV3LidVA2A5OrderVRszlE4liftSiyF`. Behind it stands the module that has the extension, and then the
+/// condition, which can name any other type.
+priv fn extended_type(text: [u8], modules: Map<str, bool>) -> Vec<u8> {
+    for (letters, name) in TYPES_BY_LETTER { if text[3..].starts_with(letters) { return std.bytes.of_str(name) } }
+    // Its own module comes first, which one of iOS does not have: `So6UIViewC4ShopE5shakeyyF`.
+    let first: u64 = if std.text.is_ascii_digit(text[3]) { 1 } else { 0 }
+    let (out, count, goes_on): (Vec<u8>, u64, bool) = ([], 0, true)
+    parsers.mentions.each_name(text, 3, text.len(), text.len()) { from, name =>
+        // What stands right behind the kind of a type is in that one.
+        if count > first { goes_on = goes_on && text[from - 1] is 'C' | 'V' | 'O' && !modules.contains_bytes(name) }
+        if count >= first && goes_on { out = name.to_vec() }
+        count += 1
+    }
+    out
+}
+
+/// Whether the symbol `text` begins with a type that is called like its module, `name`, which is said once then: `_$$s6WalletAAOMa`.
+priv fn is_called_like_home(text: [u8], name: [u8]) -> bool {
+    let at = 3 + std.text.show(name.len()).len() + name.len()
+    at + 2 < text.len() && text[at] == 'A' && text[at + 1] == 'A' && text[at + 2] is 'C' | 'V' | 'O' | 'P'
+}
+
+/// Adds to `out` what the symbols between `from` and `to` in `data` name. One of Swift says where that is, `$$s4Case5OrderV7timeoutyyF`, so the `timeout` of a library is another one. What the project itself has in
+/// another type goes to `near`: Xcode writes an `ImageResource.timeout` for a picture of that name.
+priv fn note_symbols(data: [u8], from: u64, to: u64, s: Search, mut out: Set<u64>, mut near: Set<u64>) {
+    let at = from
+    let last: Vec<u8> = []
+    while at < to {
+        let end = std.num.min(data.find_byte(at, to, 0), to)
+        let text = data[at..end]
+        at = end + 1
+        if text.starts_with(b"_$s") {
+            let (count, is_ours, is_twice): (u64, bool, bool) = (0, false, false)
+            last.clear()
+            parsers.mentions.each_name(text, 3, text.len(), s.words.longest() + HASH_LEN) { from, name =>
+                if !(name.len() == HASH_LEN && name[0] == '_') {
+                    is_twice = is_twice || count == 0 && s.modules.contains_bytes(name) && is_called_like_home(text, name)
+                    if (is_ours || is_twice) && s.words.find(name) is .Some(w) {
+                        let in_module: bool = s.modules.contains_bytes(last)
+                        // In an extension, the module stands behind the type: `$$sSo12NSURLSessionC4CaseE7timeoutyyF`. What stands right behind the first module is at the top, however that one ends.
+                        let is_added: bool = count > 0 && text[from - 1] == 'E' && !(count == 1 && std.text.is_ascii_digit(text[3]))
+                        for k in s.by_word.get_cloned(w) ?? [] {
+                            let around = s.wanted[k].around
+                            if !s.wanted[k].in_swift { continue }
+                            let is_there: bool = if count == 0 { around.is_empty() && s.wanted[k].is_type } else if is_added { !around.is_empty() && extended_type(text, s.modules).view_of().ends_with(around) } else if around.is_empty() { count == 1 && in_module } else { last.view_of().eq(around) && (count > 1 || is_twice) }
+                            if is_there { let _ = out.insert(w) } else if in_module || count > 0 && text[from - 1] == 'E' { let _ = near.insert(w) }
+                        }
+                    }
+                    is_ours = is_ours || s.modules.contains_bytes(name)
+                    last = name.to_vec()
+                    count += 1
+                }
+            }
+            continue
+        }
+        // `-[LGBanner(Extra) showBanner:]` is a method of `LGBanner`.
+        let is_method: bool = text.len() > 3 && text[0] is '-' | '+' && text[1] == '[' && text[text.len() - 1] == ']'
+        let symbol = if is_method { text[2..text.len() - 1] } else { text }
+        let bracket = if is_method { std.bytes.find_byte(symbol, 0, symbol.len(), '(') } else { symbol.len() }
+        let found = if bracket < symbol.len() {
+            let whole = symbol[0..bracket].to_vec()
+            whole.push_bytes(symbol[std.bytes.find_byte(symbol, bracket, symbol.len(), ' ')..])
+            s.by_symbol.lookup_bytes(whole)
+        } else { s.by_symbol.lookup_bytes(symbol) }
+        if found is .Some(k) { let _ = out.insert(s.wanted[k].word) }
+    }
+}
+
+/// What the file at `path` of an app says.
+priv fn look_into(path: str, s: Search, needles: parsers.mentions.Needles, plain_needles: parsers.mentions.Needles) -> Look needs { ir.ProjectSource } {
+    let out = Look {}
+    let is_own: bool = is_own_code(path, s.modules)
+    let data = std.bytes.Bytes.new()
+    if (try ir.ProjectSource.read(path, MAX_SOURCE_BYTES, mut data)).is_err() {
+        // It is too large, for example. Code has no ending in its name.
+        if is_own && (std.path.extension(path) ?? "") is "" | "dylib" { return Look { is_own, tells_swift: false, tells_c: false, is_closed: true } }
+        return out
+    }
+    let .Some(tables) = parsers.macho.names_in(data) else {
+        // Interface files and models of Core Data can say names of code, and property lists those of types. Whatever else is in an app is as it is in the project.
+        let is_list: bool = path.ends_with(".plist")
+        // What Xcode says of an archive, and of a file for debuggers, is no part of the app.
+        if is_list && (path == ARCHIVE_LIST && s.is_archive || path.contains(".dSYM/")) || !is_list && !parsers.paths.has_ending(path, [".nib", ".mom", ".omo"]) { return out }
+        for w in parsers.mentions.in_binary(data, needles, s.words) {
+            let is_type: bool = (s.by_word.get_cloned(w) ?? []).view_of().any({ k => s.wanted[k].is_type })
+            // `$$(PRODUCT_NAME)` stands in every one of these.
+            if (is_type && !s.homes.contains(s.words.text(w)) || !is_list) && stands_alone(data, std.bytes.of_str(s.words.text(w)), false) { out.said.push(w) }
+        }
+        return out
+    }
+    out.is_own = is_own
+    let (named, near): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    for t in tables {
+        note_symbols(data, t.from, t.to, s, mut named, mut near)
+        if !is_own { continue }
+        out.tells_swift = out.tells_swift && (t.is_full && t.names_swift || !t.has_swift)
+        out.tells_c = out.tells_c && t.is_full
+        out.is_closed = out.is_closed || t.is_closed
+    }
+    out.named = tidy_numbers(named.items_view().to_vec())
+    out.near = tidy_numbers(near.items_view().to_vec())
+    if out.tells_swift && out.tells_c { return out }
+    for p in parsers.mentions.in_binary(data, plain_needles, s.plain) {
+        let w = s.wanted[s.of_plain[p]]
+        if (if w.in_swift { out.tells_swift } else { out.tells_c }) { continue }
+        if stands_alone(data, std.bytes.of_str(w.plain), true) { out.said.push(w.word) }
+        // The runtime of Objective-C has every class with its module: `_TtC6Wallet6Wallet`.
+        let twice = "${w.plain.len()}${w.plain}${w.plain.len()}${w.plain}"
+        if w.in_swift && w.is_type && s.homes.contains(w.plain) && stands_alone(data, std.bytes.of_str("_TtC$twice"), true) { out.named.push(w.word) }
+    }
+    out
+}
+
+/// What Xcode says about an archive as a whole, such as its scheme.
+priv const ARCHIVE_LIST: str = "Info.plist"
+
+/// What is still in a built app of all that a patch took out.
+pub struct InApp {
+    pub left: Vec<ir.Leftover> = [],
+    /// The names of which this app says nothing: nobody has left its functions their names, or something else in there has the same one, such as the app itself.
+    pub unseen: Vec<str> = [],
+}
+
+/// All files in the folder that the source is.
+priv fn files_of_app() -> Vec<str> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let files: Vec<str> = []
+    let level: Vec<str> = [""]
+    for _ in 0..MAX_LEVELS {
+        let lists = std.tasks.par_map_dynamic(level, 8) { folder => ir.ProjectSource.list(folder) ?? [] }
+        let next: Vec<str> = []
+        for i in 0..level.len() { for item in lists[i] { if item.kind == .Folder { next.push(parsers.tree.join(level[i], item.name)) } else if item.kind == .File { files.push(parsers.tree.join(level[i], item.name)) } } }
+        if next.is_empty() { break }
+        level = next
+    }
+    files.sort()
+    files
+}
+
+/// Which of all that `removed` says is still in the built app whose folder the source is: in its code, its interface files or its property lists. `modules` are those of the project, as [[Found.modules]] has them.
+pub fn leftovers_in_app(removed: ir.Removed, modules: Map<str, bool>) -> InApp needs { ir.ProjectSource, std.tasks.Tasks } {
+    let s = Search { words: parsers.mentions.Words.new(), plain: parsers.mentions.Words.new(), modules: modules.clone() }
+    for n in removed.names { let _ = s.words.add(n) }
+    for item in removed.items {
+        let word = s.words.find(std.bytes.of_str(pieces_of(plain_name(item.name)).get_cloned(0) ?? "")) ?? continue
+        let w = wanted_for(item, word) ?? continue
+        s.by_word.push_entry(word, s.wanted.len())
+        if !w.symbol.is_empty() { s.by_symbol.insert(w.symbol.clone(), s.wanted.len()) }
+        if !w.plain.is_empty() && s.plain.add(w.plain) == s.of_plain.len() { s.of_plain.push(s.wanted.len()) }
+        s.wanted.push(w)
+    }
+    let files = files_of_app()
+    s.is_archive = files.view_of().any({ f => f.starts_with("Products/") })
+    for m in modules.keys_view() { let _ = s.homes.insert(m.clone()) }
+    // `Wallet.app/Info.plist`, and on a Mac `Wallet.app/Contents/Info.plist`.
+    for f in files { if parsers.paths.base_name(f) == ARCHIVE_LIST { let _ = s.homes.insert(module_word(parsers.paths.stem(std.text.strip_suffix(std.path.parent(f) ?? "", "/Contents") ?? std.path.parent(f) ?? ""))) } }
+    let (needles, plain_needles) = (s.words.needles(), s.plain.needles())
+    let looks = std.tasks.par_map_dynamic(files, 2) { path => look_into(path, s, needles, plain_needles) }
+    // In an archive, a file for debuggers beside the app has the names that somebody took out of it: `dSYMs/Shop.app.dSYM/Contents/Resources/DWARF/Shop`.
+    let beside: Map<str, u64> = Map.new()
+    for i in 0..files.len() { if files[i].contains(".dSYM/") && looks[i].is_own { beside.insert(parsers.paths.base_name(files[i]), i) } }
+    let shared: Set<str> = Set.new()
+    for n in removed.shared_names { let _ = shared.insert(n.clone()) }
+    let out = InApp {}
+    let (left, unseen): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    // Where no code is, nobody can say anything.
+    let (tells_swift, tells_c, is_closed): (bool, bool, bool) = (true, true, !looks.view_of().any({ l => l.is_own }))
+    for i in 0..files.len() {
+        let all = looks[i].named.clone()
+        for w in looks[i].near { let _ = unseen.insert(w) }
+        let more = if beside.get_cloned(parsers.paths.base_name(files[i])) is .Some(k) { looks[k].clone() } else { looks[i].clone() }
+        let (in_swift, in_c): (bool, bool) = (looks[i].tells_swift || more.tells_swift, looks[i].tells_c || more.tells_c)
+        tells_swift = tells_swift && in_swift
+        tells_c = tells_c && in_c
+        is_closed = is_closed || looks[i].is_closed && !(in_swift && in_c)
+        if !(looks[i].is_own && in_swift && in_c) { for w in looks[i].said { if shared.contains(s.words.text(w)) || s.homes.contains(s.words.text(w)) { let _ = unseen.insert(w) } else { all.push(w) } } }
+        for w in tidy_numbers(all) {
+            let _ = left.insert(w)
+            out.left.push(ir.Leftover { name: s.words.text(w), path: files[i].clone(), line: 0 })
+        }
+    }
+    // What has no word of its own in an app is only in the names of functions.
+    for w in s.wanted { if is_closed || w.plain.is_empty() && !(if w.in_swift { tells_swift } else { tells_c }) { let _ = unseen.insert(w.word) } }
+    out.unseen = tidy([s.words.text(w) for w in unseen.items_view() if !left.contains(w)])
+    out
+}
+
+/// Whether `name` is somewhere in `data` with no letter on either side. In machine code, `is_code`, a text ends with a 0: `show:` is another selector than `show`, and `Shop.swift` a file for messages about mistakes.
+priv fn stands_alone(data: [u8], name: [u8], is_code: bool) -> bool {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(data, at, data.len(), name)
+        if at >= data.len() { return false }
+        let end = at + name.len()
+        let free_in_front: bool = at == 0 || !(std.text.is_ascii_alpha(data[at - 1]) || data[at - 1] == '_')
+        if free_in_front && (end == data.len() || (if is_code { data[end] == 0 } else { !(std.text.is_ascii_alnum(data[end]) || data[end] == '_') })) { return true }
+        at += 1
+    }
+}

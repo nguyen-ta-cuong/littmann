@@ -1,0 +1,1323 @@
+/// Which conditions hold in the code of the project: by what its settings say in every configuration of every target that compiles a file, by what the
+/// code in C defines itself, and by what a script or a job of CI hands to Xcode. Each of these builds is looked at for itself. What stands behind a condition counts as
+/// soon as one of them has it, or as soon as nobody can work that out. A source that is not here is missed by such a build, and a class that no build asks for is
+/// missed by nobody.
+namespace dead
+
+/// Where the code in C defines a macro, and what as.
+@derive(Eq, Show)
+priv struct Given {
+    /// The source that does.
+    file: u64 = NOWHERE_ELSE,
+    /// Others can have it from there: it is a header, somebody takes it in, or it stands above a header that it takes in itself: `#define LG_IMPLEMENTATION`.
+    is_shared: bool = false,
+    /// How much the source takes in above that.
+    at: u64 = 0,
+    /// It is certain that the source has it which asks.
+    is_sure: bool = true,
+    /// What it stands for, and the directives that are around it, from the outside: `ifdef LG_LITE`, `else`.
+    raw: str = "",
+    under: Vec<str> = [],
+    /// It only does so where nobody else has: `#ifndef LG_LITE`.
+    is_guarded: bool = false,
+    /// It takes it back, as far as somebody has given it: `#undef LG_LITE`.
+    is_undone: bool = false,
+    /// A condition above it in the same file asks for it already.
+    is_late: bool = false,
+}
+
+/// In place of what a macro stands for, when nobody can say it here: a text, or one with arguments.
+priv const NOT_KNOWN: str = "?"
+
+/// How many conditions around a definition are followed, how many branches these have together, and how long what it stands for can be.
+priv const MOST_AROUND: u64 = 16
+priv const MOST_BRANCHES: u64 = 64
+priv const LONGEST_NUMBER: u64 = 200
+
+/// How many conditions `src` has in it, `#if` and `#  elif`.
+priv fn count_conditions(src: [u8]) -> u64 {
+    let out: u64 = 0
+    let at = src.find_byte(0, src.len(), '#')
+    while at < src.len() {
+        let i = at + 1
+        while i < src.len() && src[i] is ' ' | '\t' { i += 1 }
+        if src[i..].starts_with(b"if") || src[i..].starts_with(b"el") { out += 1 }
+        at = src.find_byte(at + 1, src.len(), '#')
+    }
+    out
+}
+
+/// The words in the conditions of `src`, the headers that these ask for, `"Shop/LGMenu.h` for one with quotes and `<Kit/Kit.h`, and the modules, `@Kit`.
+priv fn words_of_conditions(src: [u8], language: parsers.lexer.Language) -> Vec<str> {
+    let out: Set<str> = Set.new()
+    if count_conditions(src) == 0 { return [] }
+    let l = parsers.lexer.lexer(src, 0, language)
+    let past: u64 = 0
+    let is_module: bool = false
+    // Where the version of a module stands that a line asks for: `canImport(SwiftUI, _version: 8.0.85)`.
+    if language == .Swift && has_text(src, "ersion:") { for (name, version) in versions_asked(src) { let _ = out.insert("@$name $version") } }
+    let (before, mark): (u8, u8) = (0, 0)
+    loop {
+        let t = l.next()
+        before = mark
+        mark = t.mark
+        if t.kind == .End { return out.items_view().to_vec() }
+        if t.mark == '#' && t.fresh && t.from >= past {
+            let word = l.next()
+            past = if word.kind == .Word && ["if", "ifdef", "ifndef", "elif", "elseif", "elifdef", "elifndef"][..].any({ w => src[word.from..word.to].eq(std.bytes.of_str(w)) }) { parsers.outline.end_of_condition(src, t.from, language) } else { 0 }
+            continue
+        }
+        if t.from >= past || t.to <= t.from { continue }
+        if t.kind == .Word {
+            let word = std.text.from_utf8_lossy(src[t.from..t.to])
+            if is_module { let _ = out.insert("@$word") }
+            is_module = word == "canImport"
+            let _ = out.insert(word)
+        }
+        // `$$AsyncAwait`
+        if t.mark == '$' && language == .Swift { let _ = out.insert("hasFeature") }
+        if t.kind == .Text && language == .C { let _ = out.insert("\"${std.text.trim_matches(std.text.from_utf8_lossy(src[t.from..t.to]), "\"")}") }
+        if t.mark == '<' && language == .C {
+            let end = src.find_byte(t.to, std.num.min(past, src.len()), '>')
+            let said = std.text.from_utf8_lossy(src[t.to..end]).trim().clone()
+            // `<filesystem>` has no ending, and a bracket in front of it, as nothing has that is less than something else.
+            if end < past && (said.contains(".") || before == '(') && !said.contains(" ") { let _ = out.insert("<$said") }
+        }
+    }
+}
+
+/// The modules in `src` that a condition asks for with a version, each with that.
+priv fn versions_asked(src: [u8]) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let word = "canImport("
+    let at = std.bytes.find(src, 0, src.len(), word)
+    while at < src.len() {
+        let from = at + word.len()
+        let end = src.find_byte(from, std.num.min(from + 200, src.len()), ')')
+        let said = std.text.from_utf8_lossy(src[from..end])
+        let version = parsers.conditions.version_asked(said)
+        if !version.is_empty() { out.push((said[0..std.num.min(said.find(",") ?? said.len(), said.find(".") ?? said.len())].trim().clone(), version)) }
+        at = std.bytes.find(src, from, src.len(), word)
+    }
+    out
+}
+
+/// The first word of the directive `line`, and what stands behind it.
+priv fn directive(line: str) -> (str, str) {
+    let end: u64 = 0
+    while end < line.len() && in_name(line.byte(end)) { end += 1 }
+    (line[0..end].clone(), line[end..].trim().clone())
+}
+
+/// Whether the condition `line` asks that nobody has defined `name` yet, as the one around a header does: `#ifndef LGShop_h`, `#if !defined(LGShop_h)`.
+priv fn asks_for_none(line: str, name: str) -> bool {
+    let (word, rest) = directive(line)
+    if word == "ifndef" { return directive(rest).0 == name }
+    word == "if" && rest.replace(" ", "").replace("(", "").replace(")", "") == "!defined$name"
+}
+
+/// What the directives of a source in C say.
+priv struct Directives {
+    /// The macros that it defines, each with what it stands for and with the directives around it.
+    gives: Vec<(str, Given)> = [],
+    /// What it takes in.
+    takes: Vec<Taken> = [],
+    /// The words that a condition asks for before the last of that, each with how much stands above the first one that does.
+    early: Vec<(str, u64)> = [],
+}
+
+/// Those of `levels`, the directives of each `#if` that is open, that are around a place. One that is there for a header to be read once says nothing, and of too many, nobody
+/// here knows whether they hold.
+priv fn around_it(levels: [Vec<str>]) -> Vec<str> {
+    let (out, n): (Vec<str>, u64) = ([], 0)
+    if levels.len() > MOST_AROUND { return ["if ?"] }
+    for all in levels { n += all.len() }
+    if n > MOST_BRANCHES { return ["if ?"] }
+    for all in levels { if !(all.len() == 1 && all[0] == "if 1") { out.append_cloned(all) } }
+    out
+}
+
+/// What the source `src` of C defines and takes in.
+priv fn directives_in(src: [u8]) -> Directives {
+    let out = Directives {}
+    if src.find_byte(0, src.len(), '#') >= src.len() && !has_text(src, "@import") { return out }
+    let l = parsers.lexer.lexer(src, 0, .C)
+    // The directives of each `#if` that is open, as many as are followed, and how many conditions stand above each of them.
+    let levels: Vec<Vec<str>> = []
+    let opened: Vec<u64> = []
+    let n: u64 = 0
+    // What was taken back and not given again since then, with the directives around each of these places.
+    let undone: Map<str, Vec<Vec<str>>> = Map.new()
+    // The words of all conditions so far, each with how much was taken in above the first one that has it, and how many conditions stand above that.
+    let asked: Map<str, (u64, u64)> = Map.new()
+    let past: u64 = 0
+    loop {
+        let t = l.next()
+        if t.kind == .End { break }
+        // `@import Kit.Look;`
+        if t.mark == '@' && t.from >= past && src[t.to..].starts_with(b"import") {
+            let _ = l.next()
+            let name = l.next()
+            if name.kind == .Word { out.takes.push(Taken { what: std.text.from_utf8_lossy(src[name.from..name.to]), is_module: true, under: around_it(levels) }) }
+            continue
+        }
+        if t.mark != '#' || !t.fresh || t.from < past { continue }
+        past = parsers.outline.end_of_directive(src, t.from)
+        let line: str = parsers.conditions.without_remarks(std.text.from_utf8_lossy(src[t.to..std.num.min(past, src.len())])).trim().clone()
+        let (word, rest) = directive(line)
+        if word is "if" | "ifdef" | "ifndef" | "elif" | "elifdef" | "elifndef" {
+            for x in identifiers_in(rest) { let _ = asked.ensure(x.clone(), (out.takes.len(), n)) }
+            n += 1
+        }
+        match word {
+            "if" | "ifdef" | "ifndef" => {
+                levels.push([line])
+                opened.push(n - 1)
+            },
+            "elif" | "else" | "elifdef" | "elifndef" => if levels.len() > 0 {
+                let k = levels.len() - 1
+                if levels[k].len() <= MOST_BRANCHES { levels[k].push(line) }
+            },
+            "endif" => if levels.len() > 0 {
+                levels.truncate(levels.len() - 1)
+                opened.truncate(opened.len() - 1)
+            },
+            "undef" => {
+                let (name, _) = directive(rest)
+                undone.push_entry(name, around_it(levels))
+            },
+            "import" | "include" | "include_next" => {
+                let closer: str = if rest.starts_with("<") { ">" } else { "\"" }
+                let is_said: bool = rest.starts_with("<") || rest.starts_with("\"")
+                let what = if is_said { rest[1..rest.find_from(closer, 1) ?? rest.len()].clone() } else { "" }
+                out.takes.push(Taken { what, quoted: closer != ">", under: around_it(levels) })
+            },
+            "define" => {
+                let end: u64 = 0
+                while end < rest.len() && in_name(rest.byte(end)) { end += 1 }
+                if end == 0 { continue }
+                let (name, raw) = (rest[0..end].clone(), rest[end..].trim().clone())
+                let _ = undone.remove(name)
+                // `#define LGMax(a, b)`, and `#define LG_KEY @"abc"`: whoever asks whether it is there hears yes.
+                if end < rest.len() && rest.byte(end) == '(' || !raw.is_empty() && raw.byte(0) is '@' | '"' | '{' || raw.len() > LONGEST_NUMBER { raw = NOT_KNOWN.clone() }
+                let is_guarded: bool = false
+                let above = asked.get_cloned(name)
+                for k in 0..std.num.min(levels.len(), MOST_AROUND) { if levels[k].len() == 1 && asks_for_none(levels[k][0], name) {
+                    levels[k] = ["if 1"]
+                    is_guarded = true
+                    if above is .Some(x) && x.1 == opened[k] { above = .None }
+                } }
+                out.gives.push((name, Given { at: out.takes.len(), raw, under: around_it(levels), is_guarded, is_late: above.is_some() }))
+            },
+            _ => {},
+        }
+    }
+    // `#ifdef LG_LITE` above the line that defines it: nobody knows here what came of that.
+    let late: Set<str> = Set.new()
+    for (name, g) in out.gives { if g.is_late { let _ = late.insert(name.clone()) } }
+    if late.len() > 0 { for (_, g) in mut out.gives { if g.under.view_of().any({ line => identifiers_in(line).view_of().any({ x => late.contains(x) }) }) { g.under.push("if ?") } } }
+    for (name, places) in undone.entries() { for under in places { out.gives.push((name.clone(), Given { under: under.clone(), is_undone: true })) } }
+    out.early = [(w.clone(), x.0) for (w, x) in asked.entries() if x.0 < out.takes.len()]
+    out
+}
+
+/// One way to build a target, as far as a condition of the code can ask for it.
+priv struct Way {
+    /// The flags for its code in Swift, and those for that in C with what each stands for, both in the order of their names.
+    swift: Vec<str> = [],
+    c: Vec<(str, str)> = [],
+    version: u64 = 0,
+    oldest: u64 = 0,
+    arc: Option<bool> = .None,
+    modules: Option<bool> = .None,
+    dialect: str = "",
+    /// The headers that every source in C begins with, and the one that Swift reads.
+    first: Vec<str> = [],
+    bridge: str = "",
+    /// It says itself whether a source is in C++, whatever its name is.
+    in_cpp: Option<bool> = .None,
+    in_simulator: Option<bool> = .None,
+    /// Another system than iOS, `watchOS`.
+    system: str = "",
+    /// Whether it has `DEBUG` for Swift, and whether it has it for C: each has a setting of its own.
+    debug_in_swift: Option<bool> = .None,
+    debug_in_c: Option<bool> = .None,
+    /// Flags of which nobody here knows whether it has them, in the order of their names.
+    maybe_in_swift: Vec<str> = [],
+    maybe_in_c: Vec<str> = [],
+    open_in_swift: bool = false,
+    open_in_c: bool = false,
+    /// The files of its target that a setting leaves out of it: `EXCLUDED_SOURCE_FILE_NAMES`.
+    without: Vec<u64> = [],
+    /// Where in [[Code.paths]] stands which steps such a build goes.
+    paths: u64 = NOWHERE_ELSE,
+}
+
+/// What two of them have in common that are the same for code in C, and what those have that are the same for all code.
+priv fn mark_in_c(w: Way) -> str { "${std.text.join(["${x.0}=${x.1}" for x in w.c], " ")}|${w.oldest}|${w.arc}|${w.modules}|${w.dialect}|${std.text.join(w.first, " ")}|${w.bridge}|${w.in_cpp}|${w.in_simulator}|${w.system}|${w.debug_in_c}|${std.text.join(w.maybe_in_c, " ")}|${w.open_in_c}" }
+
+priv fn mark_of_way(w: Way) -> str { "${mark_in_c(w)}|${std.text.join(w.swift, " ")}|${w.version}|${w.debug_in_swift}|${std.text.join(w.maybe_in_swift, " ")}|${w.open_in_swift}|${if w.without.is_empty() { "" } else { "${w.without}" }}" }
+
+/// What of `v` one of `asked` is about, for code in C or, when `in_cpp`, for that in C++.
+priv fn way_of(v: parsers.build.Variant, asked: Set<str>, in_cpp: bool) -> Way {
+    let has_own: bool = in_cpp && v.cpp.is_some()
+    let out = Way { swift: tidy([flag.clone() for flag in v.swift if asked.contains(flag)]), version: v.version, oldest: v.oldest, arc: v.arc, modules: v.modules, dialect: v.dialect.clone(), bridge: v.bridge.clone(), in_simulator: .Some(v.in_simulator), system: v.system.clone(), maybe_in_swift: tidy([flag.clone() for flag in v.maybe_in_swift if asked.contains(flag)]), maybe_in_c: tidy([flag.clone() for flag in v.maybe_in_c if asked.contains(flag)]), open_in_swift: v.open_in_swift, open_in_c: if has_own { v.open_in_cpp } else { v.open_in_c } }
+    if !v.prefix.is_empty() { out.first.push(v.prefix.clone()) }
+    take_flags(if in_cpp { v.cpp ?? v.c } else { v.c }, asked, mut out)
+    out
+}
+
+/// The files of the target with the index `t` that a setting leaves out of its build `v`, by their index.
+priv fn left_out_by(p: Input, t: u64, v: parsers.build.Variant) -> Vec<u64> {
+    if v.without.is_empty() { return [] }
+    let home = p.build.targets[t].home()
+    [m.file for m in p.build.compiled if m.target == t && parsers.variants.leaves_out(v, p.tree.files[m.file], home)]
+}
+
+/// The ways in which Swift reads the headers of a target with these `builds`, as far as somebody can tell them from those for its code in C: without its flags, and without its first header.
+priv fn ways_by_swift(builds: [parsers.build.Variant], asked: Set<str>) -> Vec<Way> {
+    let out: Vec<Way> = []
+    for v in builds {
+        if v.bridge.is_empty() { continue }
+        if v.in_headers is .Some(flags) {
+            let w = way_of(v, asked, false)
+            let mine = Way { c: [], first: [], arc: .Some(true), modules: .Some(true), in_cpp: .Some(false), open_in_c: false, ..w.clone() }
+            take_flags(flags, asked, mut mine)
+            if mine.c != w.c || mine.open_in_c != w.open_in_c { out.push(mine) }
+        }
+    }
+    out
+}
+
+/// Puts the `flags` for a compiler of C into the way `w`, on top of what it has: see [[parsers.variants.flags_of_c]]. Of several about one thing, the last one counts.
+priv fn take_flags(flags: [str], asked: Set<str>, mut w: Way) {
+    let mine: Map<str, str> = Map.new()
+    for (name, raw) in w.c { mine.insert(name.clone(), raw.clone()) }
+    for flag in flags {
+        let at = flag.find("=") ?? flag.len()
+        match flag {
+            "-fobjc-arc" => w.arc = .Some(true),
+            "-fno-objc-arc" => w.arc = .Some(false),
+            "-fmodules" => w.modules = .Some(true),
+            "-fno-modules" => w.modules = .Some(false),
+            // [[NOT_KNOWN]]
+            "?" => {
+                w.open_in_c = true
+                w.arc = .None
+            },
+            _ => if (try std.text.strip_prefix(flag, "-U")).ok() is .Some(name) { let _ = mine.remove(name) } else if (try std.text.strip_prefix(flag, "-include ")).ok() is .Some(path) { w.first.push(path.clone()) } else if (try std.text.strip_prefix(flag, "-x ")).ok() is .Some(name) { w.in_cpp = .Some(name.contains("++")) } else if (try std.text.strip_prefix(flag, "-std=")).ok() is .Some(name) { w.dialect = name.clone() } else if !flag.starts_with("-") && asked.contains(flag[0..at]) {
+                mine.insert(flag[0..at].clone(), if at == flag.len() { "1" } else { flag[at + 1..].clone() })
+            },
+        }
+    }
+    w.c = [(name.clone(), raw.clone()) for (name, raw) in mine.entries()]
+    w.c.sort_by { a, b => a.0.cmp(b.0) }
+}
+
+/// The way `w` for a source that has `flags` of its own.
+priv fn with_flags(c: Code, w: Way, flags: [str]) -> Way {
+    let out = w.clone()
+    take_flags(flags, c.asked_flags, mut out)
+    out.paths = c.paths_like.lookup_str(mark_of_paths(c, out)) ?? NOWHERE_ELSE
+    out
+}
+
+/// What two ways have in common in which the sources go the same steps. When there are more words than anybody follows, any flag can matter.
+priv fn mark_of_paths(c: Code, w: Way) -> str { mark_in_c(if c.is_cut_around { w.clone() } else { Way { first: w.first.clone(), bridge: w.bridge.clone(), ..what_matters(w, c.words_around, c.asked_around) } }) }
+
+/// Those of `all` that are different.
+priv fn ways_apart(all: [Way]) -> Vec<Way> {
+    let seen: Set<str> = Set.new()
+    [w.clone() for w in all if seen.insert(mark_of_way(w))]
+}
+
+/// Those of `all` that are different for whoever asks for nothing but `words`, in Swift or in C.
+priv fn ways_told_apart(all: [Way], words: [str], in_swift: bool) -> Vec<Way> {
+    let (asked, seen): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for w in words { let _ = asked.insert(w.clone()) }
+    [w.clone() for w in all if seen.insert(mark_of_way(Way { swift: [x.clone() for x in w.swift if in_swift && asked.contains(x)], c: [x.clone() for x in w.c if !in_swift && asked.contains(x.0)], maybe_in_swift: [x.clone() for x in w.maybe_in_swift if in_swift && asked.contains(x)], maybe_in_c: [x.clone() for x in w.maybe_in_c if !in_swift && asked.contains(x)], ..w.clone() }))]
+}
+
+/// The ways `all` to build a target, with what each is for whoever looks for mistakes. That is what the settings say, for Swift and for C each by itself. Where they say it for no
+/// build and no language at all, there is one with `DEBUG`, and one without. And when a script is `told` to set it, nobody knows about a language for which the settings never do.
+priv fn with_debug(all: [Way], told: bool) -> Vec<Way> {
+    let says = [(w.swift.contains("DEBUG"), w.c.view_of().any({ x => x.0 == "DEBUG" && x.1 != "0" })) for w in all]
+    let (swift_says, c_says): (bool, bool) = (says.view_of().any({ x => x.0 }), says.view_of().any({ x => x.1 }))
+    let is_said: bool = swift_says || c_says
+    let out: Vec<Way> = []
+    for i in 0..all.len() {
+        for on in if is_said { [false][..] } else { [true, false][..] } {
+            let (in_swift, in_c): (bool, bool) = (on || says[i].0, on || says[i].1)
+            // Settings that are not here can say it as well.
+            let (is_open, is_open_in_c): (bool, bool) = (!in_swift && (all[i].open_in_swift || all[i].maybe_in_swift.contains("DEBUG") || told && !swift_says), !in_c && (all[i].open_in_c || all[i].maybe_in_c.contains("DEBUG") || told && !c_says))
+            out.push(Way { debug_in_swift: if is_open { .None } else { .Some(in_swift) }, debug_in_c: if is_open_in_c { .None } else { .Some(in_c) }, ..all[i].clone() })
+        }
+    }
+    out
+}
+
+/// How many builds of one file are looked at, each for itself. How many macros stand for each other one after the other, as far as that is followed, how many words the
+/// conditions of a file can lead to beside their own, how many places can define one of these, and how many definitions are looked at for one file that has some itself. For how many places
+/// in a file it is worked out what stands above them, and how many conditions of it are read, each once for every build.
+priv const MOST_WAYS: u64 = 64
+priv const MOST_PASSES: u64 = 16
+priv const MOST_LEADS: u64 = 2_000
+priv const MOST_DEFINING: u64 = 64
+priv const MOST_WORK: u64 = 20_000
+priv const MOST_ABOVE: u64 = 64
+priv const MOST_BRANCHES_READ: u64 = 500_000
+
+/// How many lines around what the headers define are followed, for all builds together. The largest of 45 public projects takes 2.3 million.
+priv const MOST_LINES: u64 = 6_000_000
+
+/// The names in `text`.
+priv fn identifiers_in(text: str) -> Vec<str> {
+    let src = std.bytes.of_str(text)
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let end = i
+        while end < src.len() && in_name(src[end]) { end += 1 }
+        if end > i && !std.text.is_ascii_digit(src[i]) { out.push(std.text.from_utf8_lossy(src.view_of()[i..end])) }
+        i = std.num.max(end, i + 1)
+    }
+    out
+}
+
+/// The words in the directive `line`, and the headers that it asks for: see [[words_of_conditions]].
+priv fn words_of_directive(line: str) -> Vec<str> { words_of_conditions(std.bytes.of_str("#$line\n"), .C) }
+
+/// The header that the value `raw` of a macro is the path of, the way a condition asks for it: `<Kit/Kit.h` of `<Kit/Kit.h>`, and `"LGFlags.h` of one in quotes.
+priv fn header_said(raw: str) -> Option<str> {
+    let said = raw.trim()
+    if said.len() < 4 || !said.contains(".") || said.contains(" ") { return .None }
+    let (first, last) = (said.byte(0), said.byte(said.len() - 1))
+    if first == '<' && last == '>' || first == '"' && last == '"' { .Some(said[0..said.len() - 1].clone()) } else { .None }
+}
+
+/// What the value `raw` of a macro leads to: the words in it, and the header that it asks for, `__has_include(<Kit/Kit.h>)`, or is the path of.
+priv fn leads_of(raw: str) -> Vec<str> {
+    let out = identifiers_in(raw)
+    if raw.contains("__has_include") { out.append_move(words_of_directive("if $raw")) }
+    if header_said(raw) is .Some(x) { out.push(x) }
+    out
+}
+
+/// Whether what `g` defines is there for the file with the index `file`: it is in a header, or in that very file.
+priv fn is_for(g: Given, file: u64) -> bool { g.is_shared || g.file == file }
+
+/// The words to which the words `asked` lead in the file with the index `file`, one after the other: `LG_ADS` stands for `(LG_FREE && !LG_BETA)`. And whether there are more.
+priv fn led_to(c: Code, file: u64, asked: [str]) -> (Vec<str>, bool) {
+    let out: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    let left = asked.to_vec()
+    while (try left.pop()).ok() is .Some(w) {
+        if !seen.insert(w.clone()) { continue }
+        if out.len() == asked.len() + MOST_LEADS { return (out, true) }
+        let count: u64 = 0
+        if c.gives.get_view_str(w) is .Some(all) { for g in all.view_of() {
+            if !is_for(g, file) { continue }
+            count += 1
+            if count > MOST_DEFINING { break }
+            left.append_move(leads_of(g.raw))
+            for line in g.under { left.append_move(words_of_directive(line)) }
+        } }
+        left.append_move(c.stands_for.get_cloned(w) ?? [])
+        out.push(w)
+    }
+    (out, false)
+}
+
+/// What some words ask about a build, besides what flags it has.
+@derive(Copy)
+priv struct Interest { device: bool = false, system: bool = false, debug: bool = false, swift: bool = false, oldest: bool = false, arc: bool = false, modules: bool = false, dialect: bool = false }
+
+priv fn interest_in(words: [str]) -> Interest {
+    Interest {
+        device: words.any({ x => parsers.conditions.is_about_device(x) }), system: words.any({ x => parsers.conditions.is_about_system(x) || x.starts_with("<") || x.starts_with("\"") }), debug: words.any({ x => x == "DEBUG" }), swift: words.any({ x => x is "swift" | "hasFeature" }), oldest: words.any({ x => x == "__IPHONE_OS_VERSION_MIN_REQUIRED" }),
+        arc: words.any({ x => x.starts_with("objc_arc") }), modules: words.any({ x => x.ends_with("modules") }), dialect: words.any({ x => x.starts_with("c_") || x is "objc_c_static_assert" | "__STDC_VERSION__" }),
+    }
+}
+
+/// What of the way `w` matters to code in C whose conditions lead to `words`, which ask for `i`. Builds that differ in nothing else are one.
+priv fn what_matters(w: Way, words: Set<str>, i: Interest) -> Way {
+    Way { c: [x.clone() for x in w.c if words.contains(x.0)], maybe_in_c: [x.clone() for x in w.maybe_in_c if words.contains(x)], in_simulator: if i.device { w.in_simulator } else { .None }, system: if i.system { w.system.clone() } else { "" }, debug_in_c: if i.debug { w.debug_in_c } else { .None }, oldest: if i.oldest { w.oldest } else { 0 }, arc: if i.arc { w.arc } else { .None }, modules: if i.modules { w.modules } else { .None }, dialect: if i.dialect { w.dialect.clone() } else { "" }, in_cpp: w.in_cpp, open_in_c: w.open_in_c }
+}
+
+/// What is known about the conditions in the file with the index `file`, for each of the builds that have it: what the settings say, the macros that the code in C defines
+/// itself, and flags that something else sets, a script or a job of CI. Builds that are the same for all that the file asks are one.
+priv fn setups_of(c: Code, file: u64) -> Vec<parsers.conditions.Setup> {
+    let in_swift: bool = c.files[file].ends_with(".swift")
+    if c.conditions[file].is_empty() { return [parsers.conditions.Setup { in_c: !in_swift }] }
+    let all = ways_for(c, file)
+    if setups_among(c, file, all, false) is .Some(some) { return some }
+    // Of so many, nobody here says more than which systems they are for.
+    let systems: Set<str> = Set.new()
+    setups_among(c, file, [Way { system: w.system.clone(), open_in_swift: true, open_in_c: true } for w in all if systems.insert(w.system.clone())], true) ?? []
+}
+
+/// The ways to build the file with the index `file`. A header is there for code in C++ as well as for all other code, and nobody compiles it by itself: one of a package is there for
+/// whatever that is built for, and any other one for all that the project makes.
+priv fn ways_for(c: Code, file: u64) -> Vec<Way> {
+    let in_swift: bool = c.files[file].ends_with(".swift")
+    let makers: Vec<u64> = if file < c.makers_of.len() { c.makers_of[file].clone() } else { [] }
+    if makers.is_empty() { makers = [t for (folder, t) in c.homes_of_packages if parsers.tree.is_in(c.files[file], folder)] }
+    let out: Vec<Way> = []
+    for t in makers {
+        if t >= c.ways.len() { continue }
+        let mine: Vec<Way> = if in_swift { c.ways[t].clone() } else { ways_in_c(c, file, t) }
+        if c.not_in_all.contains(file) { mine.retain { w => !w.without.contains(file) } }
+        out.append_move(mine)
+    }
+    if out.is_empty() { out = c.every_way.clone() }
+    if !in_swift { out.append_cloned(c.ways_by_swift.get_cloned(file) ?? []) }
+    if out.is_empty() { out.push(Way {}) }
+    out
+}
+
+/// The ways in which the target `t` builds the source of C with the index `file`, which can have flags of its own. Swift knows none for a single file.
+priv fn ways_in_c(c: Code, file: u64, t: u64) -> Vec<Way> {
+    let out: Vec<Way> = match known_as_cpp(c.files[file]) { .Some(false) => c.ways[t].clone(), .Some(true) => c.ways_in_cpp[t].clone(), .None => in_both(c.ways[t], c.ways_in_cpp[t]) }
+    if c.singles.get_view_str("$file $t") is .Some(flags) { out = [with_flags(c, w, flags.view_of()) for w in out] }
+    out
+}
+
+/// The builds `some`, and those of `more` that are different for code in C.
+priv fn in_both(some: [Way], more: [Way]) -> Vec<Way> {
+    let (out, known): (Vec<Way>, Set<str>) = (some.to_vec(), Set.new())
+    for w in some { let _ = known.insert(mark_in_c(w)) }
+    for w in more { if known.insert(mark_in_c(w)) { out.push(w.clone()) } }
+    out
+}
+
+/// The same for the builds `all`, or nothing when they are too many. With `is_rest`, they are what is left of these.
+priv fn setups_among(c: Code, file: u64, all: [Way], is_rest: bool) -> Option<Vec<parsers.conditions.Setup>> {
+    let in_swift: bool = c.files[file].ends_with(".swift")
+    let asked = c.conditions[file].clone()
+    // The words of C lead to more of them, by what the headers define that the source gets.
+    let (words, is_cut) = if in_swift { (asked.clone(), false) } else { led_to(c, file, asked) }
+    // Of thousands of builds, most are the same for what this file asks for, or what that leads to.
+    let ways = if all.len() > MOST_WAYS && !is_cut { ways_told_apart(all, words, in_swift) } else { all.to_vec() }
+    let (every, givers): (Set<str>, Set<u64>) = (Set.new(), Set.new())
+    for w in words { let _ = every.insert(w.clone()) ; if !in_swift && c.gives.get_view_str(w) is .Some(some) { for g in some.view_of() { let _ = givers.insert(g.file) } } }
+    let is_own: bool = !in_swift && (givers.len() > 0 || words.view_of().any({ x => parsers.conditions.is_own_flag(x) }))
+    let (mine, theirs) = (interest_in(asked), interest_in(words))
+    let guards = [x.clone() for x in asked if c.gives.get_view_str(x) is .Some(some) && some.any({ g => g.file == file && g.is_guarded })]
+    let early = if in_swift { [] } else { [x.clone() for x in c.early.get_cloned(file) ?? [] if c.gives.contains(x.0)] }
+    let out: Vec<parsers.conditions.Setup> = []
+    let (seen, known): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for w in ways {
+        let reach = if is_own { reach_in(c, file, w, NOWHERE_ELSE) } else { Reach {} }
+        reach.is_blind = reach.is_blind || is_cut
+        // What a source takes in below a condition is not there for that.
+        let mark_above = ""
+        let at: Map<u64, (Set<u64>, Vec<Vec<u64>>)> = Map.new()
+        for (x, n) in early {
+            if !at.contains(n) && at.len() < MOST_ABOVE {
+                let r = reach_in(c, file, w, n)
+                at.insert(n, (r.sure, r.either))
+            }
+            let there = at.get_cloned(n) ?? (Set.new(), [])
+            mark_above.push("$x ${there.1} ${std.text.join([if there.0.contains(g.file) { "1" } else { "0" } for g in c.gives.get_cloned(x) ?? []], "")}")
+            reach.above.insert(x.clone(), there)
+        }
+        let way = if in_swift { w } else { what_matters(w, every, theirs) }
+        if !in_swift && !known.insert("${mark_in_c(way)}|${reach.any}|${reach.is_blind}|${reach.has_uikit}|${reach.either}|$mark_above|${std.text.join([if reach.sure.contains(g) { "1" } else if reach.maybe.contains(g) { "?" } else { "0" } for g in givers.items_view()], "")}") { continue }
+        let one = if in_swift { setup_in_swift(c, file, way, asked) } else { setup_in_c(c, file, way, words, reach) }
+        for x in guards { let _ = one.guards.insert(x.clone()) }
+        if !mine.device { one.in_simulator = .None }
+        if !mine.debug { one.is_debug = .None }
+        // `__has_include(LG_KIT_PATH)` asks for a header, which only some of the systems have.
+        if !mine.system && !asked.view_of().any({ x => one.paths.contains(x) }) { one.system = "" }
+        if !mine.swift { one.swift = 0 }
+        if !mine.oldest { one.oldest = 0 }
+        if !mine.arc { one.arc = .None }
+        if !mine.modules { one.modules_of_c = .None }
+        if !mine.dialect { one.dialect = "" }
+        if !seen.insert(mark_of_setup(one, asked)) { continue }
+        if !is_rest && (out.len() == MOST_WAYS || (out.len() + 1) * c.branches[file] > MOST_BRANCHES_READ && out.len() > 0) { return .None }
+        out.push(one)
+    }
+    .Some(out)
+}
+
+/// What `s` says about each of `asked`, in a text.
+priv fn mark_of_setup(s: parsers.conditions.Setup, asked: [str]) -> str {
+    let out = "${s.in_simulator} ${s.is_debug} ${s.system} ${s.swift} ${s.oldest} ${s.arc} ${s.modules_of_c} ${s.dialect} ${s.in_cpp} ${s.has_uikit} ${s.is_open}"
+    for w in asked {
+        out.push(if s.empty.contains(w) { " _" } else if s.numbers.lookup_str(w) is .Some(n) { " $n" } else if s.between.lookup_str(w) is .Some(r) { " ${r.0}-${r.1}${s.set.contains(w)}" } else if s.set.contains(w) { " +" } else if s.open.contains(w) { " ?" } else if s.headers.lookup_str(std.text.strip_prefix(w, "\"") ?? w) is .Some(here) { " $here" } else if (try std.text.strip_prefix(w, "@")).ok() is .Some(name) { " ${s.modules.lookup_str(name)}" } else { " -" })
+        // The path of a header is the same in all of them, and whether there is one is not.
+        if s.paths.lookup_str(w) is .Some(path) { out.push(" $path ${s.headers.lookup_str(std.text.strip_prefix(path, "\"") ?? path)}") }
+    }
+    out
+}
+
+/// What a build of that `way` says about `asked`, the words in the conditions of the source in Swift with the index `file`.
+priv fn setup_in_swift(c: Code, file: u64, way: Way, asked: [str]) -> parsers.conditions.Setup {
+    let out = parsers.conditions.Setup { is_open: way.open_in_swift, in_simulator: way.in_simulator, system: way.system.clone(), is_debug: way.debug_in_swift, swift: way.version, asks_swift: c.asks_swift, compiler: c.compiler, newest: c.newest }
+    for w in asked {
+        if (try std.text.strip_prefix(w, "@")).ok() is .Some(name) {
+            // A module of the project is only there for certain where the target of the file is built on it.
+            let here = is_there_on(c, way.system, w)
+            if here == .Some(true) && c.beyond.len() > 0 && c.makers_of[file].view_of().any({ t => c.beyond.contains("$t ${way.system} $w") }) { here = .None }
+            if here == .Some(true) && c.parts.get_view_str(name) is .Some(all) { here = if way.in_simulator is .Some(is_simulator) { .Some(has_part(all.view_of(), way.system, is_simulator)) } else { .None } }
+            if here is .Some(x) { out.modules.insert(name.clone(), x) }
+        } else if { let k = way.swift.view_of().partition_point { x => x.cmp(w) == .Less } ; k < way.swift.len() && way.swift[k] == w } {
+            // A script that hands other flags to Xcode in place of these builds without them.
+            let _ = if c.replaced_in_swift { out.open.insert(w.clone()) } else { out.set.insert(w.clone()) }
+        } else if c.flags_told.contains(w) || way.maybe_in_swift.contains(w) { let _ = out.open.insert(w.clone()) }
+    }
+    out
+}
+
+/// What the header maps of Xcode have: headers by their endings, and nothing else that a source can take in.
+priv const ON_MAPS: [str; 7] = [".h", ".H", ".hh", ".hpp", ".hxx", ".ipp", ".pch"]
+
+/// Whether the header `what` of `__has_include("Pro/LGFlags.h")` is there for the source with the index `file`. One beside it is, and so is one without a folder that the Xcode
+/// project of its targets knows: that finds its headers by their names. To any other one, a setting can lead, as long as its path ends like that.
+priv fn is_beside_it(c: Code, file: u64, what: str) -> Option<bool> {
+    let base = parsers.paths.base_name(what)
+    let (all, is_sure) = files_meant(c, c.files[file], Taken { what: what.clone(), quoted: true })
+    if is_sure && all.len() == 1 && std.text.ascii_lower_str(c.files[all[0]]) == std.text.ascii_lower_str(std.path.normalize(parsers.tree.join(std.path.parent(c.files[file]) ?? "", what))) { return .Some(true) }
+    // Xcode writes it, or it is one of a library.
+    if is_swift_header(c, base) || c.their_headers.contains(base) { return .None }
+    // What somebody writes while the app is built is nowhere before that.
+    let gone: Option<bool> = if c.made_headers.contains(base) { .None } else { .Some(false) }
+    if all.is_empty() { return gone }
+    if !what.contains("/") {
+        let homes = if file < c.makers_of.len() { [c.homes_of[t].clone() for t in c.makers_of[file] if t < c.homes_of.len()] } else { [] }
+        return if !homes.is_empty() && parsers.paths.has_ending(base, ON_MAPS[..]) && homes.view_of().all({ h => is_on_map(c, all, h) }) { .Some(true) } else { .None }
+    }
+    let folder = what[0..what.find("/") ?? 0].clone()
+    if folder == ".." || c.modules.contains(folder) || all.view_of().any({ i => "/${std.text.ascii_lower_str(c.files[i])}".ends_with("/${std.text.ascii_lower_str(what)}") }) { .None } else { gone }
+}
+
+/// Whether the Xcode project at `home` knows one of the files `all`, so that it finds that by its name.
+priv fn is_on_map(c: Code, all: [u64], home: str) -> bool { all.any({ i => c.on_map.contains("$i $home") }) }
+
+/// Whether what the condition `w` asks for, `@Kit` or `<Kit/Kit.h`, is there for a build for the system `system`: see [[there_for]].
+priv fn is_there_on(c: Code, system: str, w: str) -> Option<bool> { if system.is_empty() { c.there.lookup_str(w) } else { c.there.lookup_str("$system $w") } }
+
+/// Whether the source at `path` is in C++, when only one of both can be.
+priv fn known_as_cpp(path: str) -> Option<bool> { if is_cpp(path) { .Some(true) } else if parsers.paths.has_ending(path, [".m", ".c"]) { .Some(false) } else { .None } }
+
+/// The same for `asked`, all words to which code in C leads that gets the files in `reach`: that in the file with the index `file`, or, with [[NOWHERE_ELSE]] for that, any code.
+priv fn setup_in_c(c: Code, file: u64, way: Way, asked: [str], reach: Reach) -> parsers.conditions.Setup {
+    let out = parsers.conditions.Setup { in_c: true, in_cpp: if way.in_cpp.is_some() || file >= c.files.len() { way.in_cpp } else { known_as_cpp(c.files[file]) }, is_open: way.open_in_c || reach.is_blind, in_simulator: way.in_simulator, system: way.system.clone(), is_debug: way.debug_in_c, oldest: way.oldest, arc: way.arc, has_uikit: reach.has_uikit, modules_of_c: way.modules, dialect: way.dialect.clone(), compiler: c.compiler, newest: c.newest }
+    // What others take in is there for sources with other flags as well.
+    let is_taken: bool = file == NOWHERE_ELSE || c.steps.taken.contains(file)
+    if is_taken && (c.said_for_one.contains("-fobjc-arc") || c.said_for_one.contains("-fno-objc-arc")) { out.arc = .None }
+    let said: Map<str, str> = Map.new()
+    for (name, raw) in way.c { said.insert(name.clone(), raw.clone()) }
+    // The words that something here gives a value, each with all that does.
+    let left: Vec<(str, Vec<Given>)> = []
+    for w in asked {
+        if !w.is_empty() && w.byte(0) is '"' | '<' {
+            let here = is_there_on(c, way.system, w)
+            if here.is_none() && w.byte(0) == '"' && file < c.files.len() { here = is_beside_it(c, file, w[1..].clone()) }
+            if here.is_none() && is_there_on(c, way.system, "$w$IN_CPP").is_some() { here = out.in_cpp }
+            if here is .Some(x) { out.headers.insert(std.text.strip_prefix(w, "\"") ?? w.clone(), x) }
+            continue
+        }
+        // Whether it is a build for a simulator, or for somebody who looks for mistakes, the settings say. But the code can define `DEBUG` as well.
+        if c.either.contains(w) && !(w == "DEBUG" && c.gives.contains(w)) {
+            if said.lookup_str(w) is .Some(raw) && parsers.conditions.number_in(raw, out) is .Some(n) { out.numbers.insert(w.clone(), n) }
+            continue
+        }
+        let all: Vec<Given> = []
+        // How many places define it so far, and whether there are too many, or one of them leads to words that nobody has followed: see [[led_to]].
+        let (count, is_lost): (u64, bool) = (0, false)
+        if c.gives.get_view_str(w) is .Some(every) { for g in every.view_of() {
+            if is_for(g, file) { count += 1 }
+            // What stands in a header that the source never gets is nothing for it.
+            let is_sure: bool = if g.file == file { !g.is_late } else if reach.above.get_view_str(w) is .Some(x) { x.0.contains(g.file) } else { reach.sure.contains(g.file) }
+            if !is_sure && !reach.maybe.contains(g.file) && !(reach.any && g.is_shared) { continue }
+            all.push(Given { is_sure, ..g.clone() })
+            is_lost = all.len() > MOST_DEFINING || count > MOST_DEFINING && !(g.under.is_empty() && identifiers_in(g.raw).is_empty())
+            if is_lost { break }
+        } }
+        if c.flags_told.contains(w) || way.maybe_in_c.contains(w) && !said.contains(w) || is_taken && c.said_for_one.contains(w) || c.replaced_in_c && said.contains(w) || is_lost {
+            let _ = out.open.insert(w.clone())
+            continue
+        }
+        // `#ifndef LG_ENV` around the one in a header leaves it to the settings, and `#ifndef TARGET_OS_TV` to iOS. Of what iOS or a library only can have, nobody knows the number.
+        if said.contains(w) || parsers.conditions.is_there_anyway(w, out) { all.retain { g => !g.is_guarded } } else if parsers.conditions.is_like_theirs(w) || c.defined_beyond.contains(w) { for g in mut all { if g.is_guarded { g.raw = NOT_KNOWN.clone() } } }
+        if said.lookup_str(w) is .Some(raw) { all.push(Given { raw: raw.clone() }) } else if w == "DEBUG" && !all.is_empty() && way.debug_in_c != .Some(false) { all.push(Given { raw: "1", is_sure: way.debug_in_c == .Some(true) }) }
+        if all.is_empty() {
+            // A header of iOS or of a library defines it, and nobody knows here whether the file takes that in.
+            if c.defined_beyond.contains(w) { let _ = out.open.insert(w.clone()) }
+            continue
+        }
+        // `#define LG_KIT_PATH <Kit/Kit.h>` for `__has_include(LG_KIT_PATH)`
+        let paths = tidy([header_said(g.raw) ?? "" for g in all])
+        if paths.len() == 1 && !paths[0].is_empty() { out.paths.insert(w.clone(), paths[0].clone()) }
+        left.push((w.clone(), all))
+    }
+    let (work, lines): (u64, u64) = (0, 0)
+    // First, which of them something can define at all. What only stands behind a condition that asks for itself is never there: `#ifdef LG_OLD` around `#define LG_OLD 1`.
+    for n in 0..MOST_PASSES + 1 {
+        let is_new: bool = false
+        for (w, all) in left {
+            if out.open.contains(w) { continue }
+            work += all.len()
+            if file == NOWHERE_ELSE { for g in all { lines += 1 + g.under.len() } }
+            let is_over: bool = n == MOST_PASSES || file != NOWHERE_ELSE && work > MOST_WORK || lines > c.most_lines
+            if !is_over && all.view_of().all({ g => g.is_undone || parsers.conditions.is_left_out(opened_by(g.under, out)) }) { continue }
+            is_new = true
+            let _ = out.open.insert(w.clone())
+            if w == "DEBUG" { out.is_debug = .None }
+        }
+        if !is_new { break }
+    }
+    for _ in 0..MOST_PASSES {
+        let is_new: bool = false
+        for (w, all) in left {
+            if out.numbers.contains(w) || !out.open.contains(w) && !out.set.contains(w) { continue }
+            // Whatever is not known by then stays so.
+            work += all.len()
+            if file != NOWHERE_ELSE && work > MOST_WORK { return out }
+            if file == NOWHERE_ELSE { for g in all { lines += 1 + g.under.len() } }
+            if lines > c.most_lines { return out }
+            // What defines it in this build, the lowest and the highest number of these, and whether one of them is there for certain.
+            let (low, high, is_known, is_there, is_sure): (i64, i64, bool, bool, bool) = (parsers.conditions.BEYOND, 0 - parsers.conditions.BEYOND, true, false, false)
+            let is_empty: bool = true
+            // The files in which it is defined for certain, if the source has them. And whether one of the others takes it back, so that nobody knows what is left of it.
+            let held: Vec<u64> = []
+            let is_undone: bool = false
+            // The line around the only one there is asks for what the compiler or iOS says: `#if !TARGET_OS_OSX`.
+            let is_alone: bool = all.len() == 1 && out.open.remove(w)
+            for g in all {
+                let open = opened_by(g.under, out)
+                if parsers.conditions.is_left_out(open) { continue }
+                is_there = true
+                if g.is_undone {
+                    is_known = false
+                    is_undone = true
+                    continue
+                }
+                if parsers.conditions.is_sure(open) { held.push(g.file) }
+                is_sure = is_sure || g.is_sure && parsers.conditions.is_sure(open)
+                is_empty = is_empty && g.raw.is_empty()
+                // One that stands for nothing is 0 in `LG_LITE + 0`, and there for whoever only asks for that.
+                let span = if g.raw.is_empty() { Option<(i64, i64)>.Some((0, 1)) } else { parsers.conditions.span_in(g.raw, out) }
+                if span is .Some(r) {
+                    low = std.num.min(low, r.0)
+                    high = std.num.max(high, r.1)
+                } else { is_known = false }
+            }
+            if is_alone { let _ = out.open.insert(w.clone()) }
+            let either = if reach.above.get_view_str(w) is .Some(x) { x.1.view_of() } else { reach.either.view_of() }
+            is_sure = !is_undone && (is_sure || either.any({ all => all.view_of().all({ f => held.contains(f) }) }))
+            if !is_there {
+                is_new = true
+                let _ = out.open.remove(w)
+                if w == "DEBUG" { out.is_debug = way.debug_in_c }
+                continue
+            }
+            let _ = if is_empty { out.empty.insert(w.clone()) } else { out.empty.remove(w) }
+            // One that is only there now and then stands for 0 without that.
+            if !is_sure {
+                low = std.num.min(low, 0)
+                high = std.num.max(high, 0)
+            }
+            if is_sure && out.open.remove(w) {
+                is_new = true
+                let _ = out.set.insert(w.clone())
+            }
+            if !is_known || out.between.lookup_str(w) == .Some((low, high)) { continue }
+            is_new = true
+            if is_sure && low == high {
+                let _ = out.set.remove(w)
+                let _ = out.between.remove(w)
+                out.numbers.insert(w.clone(), low)
+            } else { out.between.insert(w.clone(), (low, high)) }
+        }
+        if !is_new { break }
+    }
+    out
+}
+
+/// The conditions around a place that has the directives `under` around it, for a build of which `with` is known.
+priv fn opened_by(under: [str], with: parsers.conditions.Setup) -> Vec<parsers.conditions.Open> {
+    let out: Vec<parsers.conditions.Open> = []
+    for line in under { parsers.conditions.follow_with(line, mut out, with) }
+    out
+}
+
+/// Whether the setting `said` can name the file at `path`: `$(SRCROOT)/Shop/Shop-Prefix.pch`.
+priv fn is_named_by(said: str, path: str) -> bool {
+    let end = std.text.trim_matches(said, "\" ")
+    let parts = [x.clone() for x in end.split("/") if !(x is "" | "." | ".." || x.contains("$") || x.contains("(") || x.contains("*"))]
+    !parts.is_empty() && "/$path".ends_with("/${std.text.join(parts, "/")}")
+}
+
+/// Whether a file with this name is the manifest of a package, for every compiler or for some: `Package@swift-6.1.swift`.
+priv fn is_manifest(name: str) -> bool { name == "Package.swift" || name.starts_with("Package@swift-") && name.ends_with(".swift") }
+
+/// Whether the file at `path` can say which flags an app is built with: a script, a job of CI, or what makes the Xcode project.
+priv fn can_set_flags(path: str) -> bool {
+    let name = parsers.paths.base_name(path)
+    is_recipe(path) || is_manifest(name) || name is "Project.swift" | "Workspace.swift" || path.contains("ProjectDescriptionHelpers/") || name.starts_with(".env") || parsers.paths.has_ending(name, [".podspec", ".env", ".bazelrc", ".groovy", ".xcscheme"]) || is_script(path) && !parsers.paths.has_ending(path, [".json", ".js", ".mjs", ".cjs", ".ts"])
+}
+
+/// What a text has in it that sets a flag for a compiler, in small letters.
+priv const SETS_FLAGS: [str; 8] = ["compilation_conditions", "compilationconditions", "preprocessor_definitions", "preprocessordefinitions", "swift_flags", "swiftflags", ".define(", "_cflags"]
+
+/// What a text has in it that asks Swift for something which it only does on request: a setting, a flag, or a manifest.
+priv const ON_REQUEST: [str; 10] = ["SWIFT_UPCOMING_FEATURE_", "SWIFT_STRICT_", "SWIFT_APPROACHABLE_", "SWIFT_ENABLE_", "BUILD_LIBRARY_FOR_DISTRIBUTION", "-feature", "-strict-", "-library-evolution", "Feature(", "strictMemorySafety("]
+
+/// Whether anything in the project asks Swift for such a thing, and does not switch it off: `SWIFT_STRICT_CONCURRENCY = complete`.
+priv fn asks_on_request(c: Code, p: Input) -> bool needs { ir.ProjectSource } {
+    if p.build.said.view_of().any({ s => is_request("${s.0} = ${s.1}") }) { return true }
+    for f in c.files {
+        if !(f.ends_with(".xcconfig") || can_set_flags(f)) || !((try ir.ProjectSource.size(f)).ok() is .Some(n) && n <= MAX_SCRIPT_BYTES) { continue }
+        for line in std.text.from_utf8_lossy(bytes_at(f)).lines() { if is_request(line) { return true } }
+    }
+    false
+}
+
+priv fn is_request(line: str) -> bool { ON_REQUEST[..].any({ x => line.contains(x) }) && !line.trim().ends_with("NO") }
+
+/// How many fronts of names are told apart, of settings that a variable is a part of.
+priv const MOST_FRONTS: u64 = 64
+
+/// The settings that lead into the flags of a compiler: `LG_FLAGS` for `$(inherited) $(LG_FLAGS)`, and all that begin like `LG_FLAGS_$(LG_BRAND)`.
+priv struct Leading {
+    keys: Set<str> = Set.new(),
+    /// Those of them that have whole flags in them, and not the number behind one: `LG_ID` of `ID=$(LG_ID)`.
+    whole: Set<str> = Set.new(),
+    fronts: Set<str> = Set.new(),
+    /// The variables in such a name, `LG_BRAND`, and the flags that the settings have whose names begin like that: whoever sets one of the first chooses among the others.
+    parts: Set<str> = Set.new(),
+    choices: Vec<str> = [],
+}
+
+/// Whether the setting `key` is one of them.
+priv fn Leading.has(l: Leading, key: str) -> bool { l.keys.contains(key) || l.is_made(key) }
+
+/// The variables that stand by themselves in the value of a setting, `LG_FLAGS` of `$(inherited) $(LG_FLAGS)`, or behind a `-D`.
+priv fn whole_ones(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in std.text.split_whitespace(value.replace("\"", " ").replace("'", " ")) {
+        let text = std.text.strip_prefix(word, "-D") ?? word
+        let inner = if text.starts_with("$$(") && text.ends_with(")") || text.starts_with("$${") && text.ends_with("}") { text[2..text.len() - 1].clone() } else { continue }
+        let name = inner[0..inner.find(":") ?? inner.len()].clone()
+        if !name.is_empty() && std.bytes.of_str(name).view_of().all({ b => in_name(b) }) && !parsers.variants.is_of_xcode(name) { out.push(name) }
+    }
+    out
+}
+
+/// Whether the setting `key` has whole flags in it.
+priv fn leads(l: Leading, key: str) -> bool { l.whole.contains(key) }
+
+/// Whether its name is one that begins like that.
+priv fn Leading.is_made(l: Leading, key: str) -> bool { l.fronts.len() > MOST_FRONTS || l.fronts.items_view().any({ x => key.starts_with(x) }) }
+
+/// Finds them among `settings`.
+priv fn leading_in(settings: [(str, str)]) -> Leading {
+    let out = Leading {}
+    for (k, _, _) in parsers.variants.KEYS {
+        let _ = out.keys.insert(k.clone())
+        let _ = out.whole.insert(k.clone())
+    }
+    for _ in 0..MOST_PASSES {
+        let before = out.keys.len() + out.fronts.len()
+        for (key, value) in settings {
+            if !value.contains("$$") || !out.has(key) { continue }
+            if out.whole.contains(key) { for name in whole_ones(value) { let _ = out.whole.insert(name.clone()) } }
+            let is_part: bool = false
+            for part in value.replace("{", "(").replace("}", ")").split("$").view_of()[1..] {
+                let name = identifiers_in(std.text.trim_matches(part, "(")).get_cloned(0) ?? ""
+                // `(LG_FLAGS_`, whose bracket is still open where the next variable begins.
+                let is_front: bool = part.starts_with("(") && !part.contains(")")
+                if !name.is_empty() && !parsers.variants.is_of_xcode(name) {
+                    let _ = if is_front { out.fronts.insert(name.clone()) } else { out.keys.insert(name.clone()) }
+                    if is_part { let _ = out.parts.insert(name) }
+                }
+                is_part = is_front
+            }
+        }
+        if out.keys.len() + out.fronts.len() == before { break }
+    }
+    out
+}
+
+/// Finds out which of `asked`, the words in the conditions of the code, something sets that is no part of the project's settings: a file with settings that somebody hands to Xcode, a
+/// script, or a job of CI. Only what stands in such a setting counts, or in a variable that is in one, and in a script what is not said to people. What the manifest of a package says is
+/// for its own code, and among the builds of that.
+priv fn hear_of_flags(mut c: Code, p: Input, asked: Set<str>) needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out: Set<str> = Set.new()
+    let left: Set<str> = Set.new()
+    for w in asked.items_view() { if parsers.conditions.is_own_flag(w) || w == "DEBUG" { let _ = left.insert(w.clone()) } }
+    let files = c.files.clone()
+    // In Swift, a flag is somebody's own whatever it is called: `ANDROID_LOOK` is how an app looks.
+    for i in 0..files.len() { if files[i].ends_with(".swift") { for w in c.conditions[i] { if w.contains("_") && parsers.conditions.read(w).never { let _ = left.insert(w.clone()) } } } }
+    if left.len() == 0 { return }
+    // What the project itself sets is known for each of its configurations.
+    let settings: Vec<(str, str)> = p.build.said.clone()
+    let own: Set<str> = Set.new()
+    for f in p.build.configs { let _ = own.insert(f.clone()) }
+    let others: Vec<(str, str)> = []
+    for f in files {
+        if !f.ends_with(".xcconfig") || !((try ir.ProjectSource.size(f)).ok() is .Some(n) && n <= MAX_SCRIPT_BYTES) { continue }
+        for s in parsers.xcconfig.settings_in(std.text.from_utf8_lossy(bytes_at(f))) { if own.contains(f) { settings.push((s.key.clone(), s.value.clone())) } else { others.push((s.key.clone(), s.value.clone())) } }
+    }
+    let all = settings.clone()
+    all.append_cloned(others)
+    let leading = leading_in(all)
+    let choices: Vec<str> = []
+    for (key, value) in all { if leading.is_made(key) { choices.append_move(flags_among(std.bytes.of_str(value), left)) } }
+    leading.choices = tidy(choices)
+    for (key, value) in others { if leading.has(key) { for w in flags_among(std.bytes.of_str(value), left) { let _ = out.insert(w.clone()) } } ; if leading.parts.contains(key) { for w in leading.choices { let _ = out.insert(w.clone()) } } }
+    // A source for tools that no target compiles can be a script as well.
+    let places = [files[i].clone() for i in 0..files.len() if (can_set_flags(files[i]) || files[i].ends_with(".swift") && is_for_tools(files[i]) && parsers.build.targets_of(p.build.compiled, i).is_empty()) && !is_manifest(parsers.paths.base_name(files[i]))]
+    let found = std.tasks.par_map_dynamic(places, 8) { path =>
+        let none: Vec<str> = []
+        if !((try ir.ProjectSource.size(path)).ok() is .Some(n) && n <= MAX_SCRIPT_BYTES) { return (none, (false, false), false) }
+        let text = if path.ends_with(".xcscheme") { std.bytes.of_str(told_by_scheme(bytes_at(path))) } else { bytes_at(path) }
+        let src = std.text.from_utf8_lossy(text)
+        (flags_said(path, text, left, leading), replaces_flags(path, src), hands_on(path, without_words_for_people(path, src), leading))
+    }
+    let handing: Set<str> = Set.new()
+    for k in 0..places.len() {
+        for w in found[k].0 { let _ = out.insert(w.clone()) }
+        c.replaced_in_swift = c.replaced_in_swift || found[k].1.0
+        c.replaced_in_c = c.replaced_in_c || found[k].1.1
+        if found[k].2 { let _ = handing.insert(places[k].clone()) }
+    }
+    // What a script gets from elsewhere is one of those whose names stand in another file, or, when there is none, any.
+    if handing.len() > 0 {
+        let others = [f.clone() for f in files if can_name_flags(f) && !handing.contains(f) && !own.contains(f)]
+        let named = std.tasks.par_map_dynamic(others, 8) { path =>
+            let none: Vec<str> = []
+            if (try ir.ProjectSource.size(path)).ok() is .Some(n) && n <= MAX_SCRIPT_BYTES { flags_among(std.bytes.of_str(std.text.join(without_words_for_people(path, std.text.from_utf8_lossy(bytes_at(path))), "\n")), left) } else { none }
+        }
+        let all: Vec<str> = []
+        for some in named { all.append_move([w.clone() for w in some if w != "DEBUG"]) }
+        for w in if all.is_empty() { left.items_view() } else { all.view_of() } { if w != "DEBUG" { let _ = out.insert(w.clone()) } }
+    }
+    c.flags_told = out
+}
+
+/// Whether the script `src` at `path` hands flags for Swift, and such for C, to Xcode in place of those that the settings have: `SWIFT_ACTIVE_COMPILATION_CONDITIONS=BETA`, without an
+/// `$(inherited)` on that line.
+priv fn replaces_flags(path: str, src: str) -> (bool, bool) {
+    let (in_swift, in_c): (bool, bool) = (false, false)
+    if !is_recipe(path) && !is_script(path) { return (in_swift, in_c) }
+    for line in without_words_for_people(path, src) {
+        if line.contains("inherited") { continue }
+        for (key, is_plain, is_swift) in parsers.variants.KEYS {
+            let .Some(at) = (try line.find(key)).ok() else { continue }
+            let end: str = line[at + key.len()..].clone()
+            let rest = std.text.trim_matches(end, "\\\"' ")
+            if !is_plain || !rest.starts_with("=") || rest.starts_with("==") { continue }
+            if is_swift { in_swift = true } else { in_c = true }
+        }
+    }
+    (in_swift, in_c)
+}
+
+/// The script `src` at `path` without what it says to people, line by line.
+priv fn without_words_for_people(path: str, src: str) -> Vec<str> {
+    let sign: str = if path.ends_with(".swift") { "//" } else { "#" }
+    let out: Vec<str> = []
+    for line in src.split("\n") {
+        let end = line.len()
+        let at: u64 = 0
+        while (try line.find_from(sign, at)).ok() is .Some(i) {
+            // `echo "#1"` has no comment in it, and neither has `"$(inherited) #{flags}"` of Ruby.
+            if (i == 0 || line.byte(i - 1) is ' ' | '\t') && !(i + 1 < line.len() && line.byte(i + 1) == '{') {
+                end = i
+                break
+            }
+            at = i + 1
+        }
+        out.push(line[0..end].clone())
+    }
+    out
+}
+
+/// Whether `src` has a `-D` with a name behind it.
+priv fn has_define(src: [u8]) -> bool {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(src, at, src.len(), "-D")
+        if at >= src.len() { return false }
+        if (at == 0 || !in_name(src[at - 1]) && src[at - 1] != '-') && (at + 2 >= src.len() || in_name(src[at + 2]) || src[at + 2] is ' ' | '$' | '#' | '"' | '\'' | '{') { return true }
+        at += 2
+    }
+}
+
+/// Which of `asked` the file at `path` with the text `src` can set, when it sets flags at all, or one of the settings `leading` to them.
+priv fn flags_said(path: str, src: [u8], asked: Set<str>, leading: Leading) -> Vec<str> {
+    let lines = without_words_for_people(path, std.text.from_utf8_lossy(src))
+    let text = std.text.join(lines, "\n")
+    let low = std.text.ascii_lower_str(text)
+    // What stands in a file like `.env.beta` is for whatever script asks for it.
+    let sets: bool = parsers.paths.base_name(path).starts_with(".env") || SETS_FLAGS[..].any({ w => low.contains(w) }) || low.contains("define ") || low.contains("defines") || has_define(std.bytes.of_str(text)) || identifiers_in(text).view_of().any({ w => leading.has(w) })
+    let out = if sets { flags_among(std.bytes.of_str(text), asked) } else { [] }
+    // `-DSCHEMA_$version` is any of those that begin like that.
+    if sets { for x in made_in_script(std.bytes.of_str(text), Map.new()) { for w in asked.items_view() { if parsers.refs.can_be(x, w) || x.starts_with("D") && parsers.refs.can_be(x[1..], w) { out.push(w.clone()) } } } }
+    if leading.parts.len() > 0 && identifiers_in(text).view_of().any({ w => leading.parts.contains(w) }) { out.append_cloned(leading.choices) }
+    out
+}
+
+/// Which of `asked` stand in `src`, `SHOP` of `-DSHOP` among them, but for `SHOP=0`, which switches nothing on.
+priv fn flags_among(src: [u8], asked: Set<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < src.len() {
+        let end = i
+        while end < src.len() && in_name(src[end]) { end += 1 }
+        if end == i {
+            i += 1
+            continue
+        }
+        let value = src[end..std.num.min(end + 5, src.len())]
+        let is_off: bool = ["=0", "=NO", "=YES", "=\\0"][..].any({ v => value.starts_with(std.bytes.of_str(v)) && (v.len() >= value.len() || !in_name(value[v.len()])) })
+        if !is_off { for from in [i, i + 1] { if (from == i || src[i] == 'D' && i > 0 && src[i - 1] == '-') && from < end && asked.contains_bytes(src[from..end]) { out.push(std.text.from_utf8_lossy(src[from..end])) } } }
+        i = end
+    }
+    tidy(out)
+}
+
+/// The systems of Apple with the names of their SDKs: one for the devices, and one for the simulator.
+priv const SDKS: [(str, str, str); 6] = [("", "iPhoneOS", "iPhoneSimulator"), ("macOS", "MacOSX", ""), ("macCatalyst", "MacOSX", ""), ("watchOS", "WatchOS", "WatchSimulator"), ("tvOS", "AppleTVOS", "AppleTVSimulator"), ("visionOS", "XROS", "XRSimulator")]
+
+/// The SDKs that a build of the project for the system `system` can have, with that of the simulator beside that of a device. Nothing when this Mac has none.
+priv fn sdks_beside(p: Input, system: str) -> Vec<str> needs { ir.ProjectSource } {
+    let out: Vec<str> = []
+    for (name, device, simulator) in SDKS {
+        if name != system { continue }
+        for sdk in p.sdks {
+            // Xcode has that of another system only when somebody has fetched it.
+            if !parsers.paths.base_name(sdk).starts_with(device) || (try ir.ProjectSource.list(sdk)).is_err() { continue }
+            out.push(sdk.clone())
+            let other = sdk.replace(device, simulator)
+            if !simulator.is_empty() && (try ir.ProjectSource.list(other)).is_ok() { out.push(other) }
+        }
+    }
+    out
+}
+
+/// The version that the module `name` in the SDK at `sdk` has, as its interface says it (`-user-module-version 8.0.85`), or nothing.
+priv fn version_there(sdk: str, name: str) -> str needs { ir.ProjectSource } {
+    for folder in ["$sdk/System/Library/Frameworks/$name.framework/Modules/$name.swiftmodule", "$sdk/usr/lib/swift/$name.swiftmodule"] {
+        let one = [x.name.clone() for x in ir.ProjectSource.list(folder) ?? [] if x.name.ends_with(".swiftinterface") && x.name.starts_with("arm64")].get_cloned(0) ?? continue
+        let data = bytes_at(parsers.tree.join(folder, one))
+        let head = std.text.from_utf8_lossy(data.view_of()[0..std.num.min(data.len(), 4_096)])
+        let sign = "-user-module-version "
+        let at = head.find(sign) ?? (return "")
+        return std.text.split_whitespace(head[at + sign.len()..]).get_cloned(0) ?? ""
+    }
+    ""
+}
+
+/// Whether the version `have` is as new as `asked`, part by part: `8.0.85` and `8.0`. Nothing when one of them is no version.
+priv fn is_as_new(have: str, asked: str) -> Option<bool> {
+    let (mine, theirs) = (have.split("."), asked.split("."))
+    if have.is_empty() || asked.is_empty() { return .None }
+    for i in 0..std.num.max(mine.len(), theirs.len()) {
+        let a = (try std.num.parse_u64(mine.get_cloned(i) ?? "0")).ok() ?? (return .None)
+        let b = (try std.num.parse_u64(theirs.get_cloned(i) ?? "0")).ok() ?? (return .None)
+        if a != b { return .Some(a > b) }
+    }
+    .Some(true)
+}
+
+/// Which of `asked` one of the `headers` of others defines, one of the C library in the SDKs at `sdks`, or one of the `frameworks` that the project takes in and of those that these take in:
+/// `SQLITE_VERSION_NUMBER`, `GL_ES_VERSION_3_0`, and the guard of a header, `_SYSTEMCONFIGURATION_H`.
+priv fn defined_beyond(sdks: [str], headers: [str], frameworks: [str], asked: Set<str>) -> Set<str> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let (out, seen): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    if asked.len() == 0 { return out }
+    let files = headers.to_vec()
+    files.append_move(headers_below([parsers.tree.join(sdk, "usr/include") for sdk in sdks]))
+    let left = frameworks.to_vec()
+    loop {
+        let places: Vec<str> = []
+        for name in left { if seen.insert(name.clone()) { for sdk in sdks { for folder in ["Frameworks", "SubFrameworks"] { places.push("$sdk/System/Library/$folder/$name.framework") } } } }
+        files.append_move(headers_below(places))
+        if files.is_empty() { return out }
+        let found = std.tasks.par_map_dynamic(files, 16) { path =>
+            let data = bytes_at(path)
+            (defined_in(data, asked), frameworks_in(data))
+        }
+        files.clear()
+        left.clear()
+        for (words, names) in found {
+            for w in words { let _ = out.insert(w.clone()) }
+            left.append_cloned(names)
+        }
+    }
+}
+
+/// The headers in the `folders`, and in those below them. Some frameworks are links to where the system keeps them.
+priv fn headers_below(folders: [str]) -> Vec<str> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    let level = folders.to_vec()
+    for _ in 0..MAX_LEVELS {
+        if level.is_empty() { break }
+        let lists = std.tasks.par_map_dynamic(level, 8) { folder => ir.ProjectSource.list(folder) ?? [] }
+        let next: Vec<str> = []
+        for i in 0..level.len() { for item in lists[i] {
+            let is_folder: bool = item.kind == .Folder || item.kind == .Link && (item.name.ends_with(".framework") || item.name is "Headers" | "Frameworks")
+            if is_folder && is_told(item.name) && !item.name.ends_with(".swiftmodule") { next.push(parsers.tree.join(level[i], item.name)) } else if item.name.ends_with(".h") { out.push(parsers.tree.join(level[i], item.name)) }
+        } }
+        level = next
+    }
+    out
+}
+
+/// The frameworks from which the header `src` takes something in: `CoreGraphics` of `#import <CoreGraphics/CGBase.h>`, and of `@import CoreGraphics;`.
+priv fn frameworks_in(src: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    for word in ["import", "include"] {
+        let at = std.bytes.find(src, 0, src.len(), word)
+        while at < src.len() {
+            let from = at + word.len()
+            while from < src.len() && src[from] is ' ' | '\t' { from += 1 }
+            let is_path: bool = from < src.len() && src[from] == '<'
+            if is_path { from += 1 }
+            let end = from
+            while end < src.len() && in_name(src[end]) { end += 1 }
+            if end > from && end < src.len() && (is_path && src[end] == '/' || !is_path && at > 0 && src[at - 1] == '@') { out.push(std.text.from_utf8_lossy(src[from..end])) }
+            at = std.bytes.find(src, at + word.len(), src.len(), word)
+        }
+    }
+    tidy(out)
+}
+
+/// Which of `asked` the header `src` of others can define for one of Apple's systems.
+priv fn defined_in(src: [u8], asked: Set<str>) -> Vec<str> {
+    let out: Set<str> = Set.new()
+    let at = std.bytes.find(src, 0, src.len(), "define")
+    while at < src.len() {
+        let from = at + "define".len()
+        let end = from
+        while end < src.len() && src[end] is ' ' | '\t' { end += 1 }
+        let begin = end
+        while end < src.len() && in_name(src[end]) { end += 1 }
+        if begin > from && end > begin && asked.contains_bytes(src[begin..end]) { let _ = out.insert(std.text.from_utf8_lossy(src[begin..end])) }
+        at = std.bytes.find(src, from, src.len(), "define")
+    }
+    if out.len() == 0 { return [] }
+    // Most have none of them, so only now it matters whether that is a remark, or for Windows.
+    tidy([name.clone() for (name, g) in directives_in(src).gives if out.contains(name) && !g.is_undone && SDKS[..].any({ s => !parsers.conditions.is_left_out(opened_by(g.under, parsers.conditions.Setup { in_c: true, is_open: true, system: s.0.clone() })) })])
+}
+
+/// Which of `asked` are modules or headers that a build of the project for the system `system` has, and which are none that any has: `canImport(Kit)`, `__has_include(<Kit/Kit.h>)`. Nothing
+/// about one of which nobody can say it here: a header that git ignores by its name, one that Xcode or a script writes, what only one of the SDKs has, or only a test. And nothing about what is only
+/// called like that: `here` are the headers of the project, to which a setting can lead, and `told` the modules that a module map in there declares, for whoever has a setting for it, or, with a `false`, only a
+/// manifest. A module of the project is there where one of its targets makes it for that system, by the `systems` of each.
+priv fn there_for(c: Code, p: Input, theirs: Theirs, here: Here, told: Map<str, bool>, asked: Set<str>, system: str, systems: [Vec<str>]) -> Map<str, bool> needs { ir.ProjectSource } {
+    let out: Map<str, bool> = Map.new()
+    let sdks = sdks_beside(p, system)
+    // The modules of C that have no folder, as the SDKs name them.
+    let maps: Vec<Option<Set<str>>> = [.None for _ in sdks]
+    for w in asked.items_view() {
+        if w.is_empty() || !(w.byte(0) is '"' | '<' | '@') { continue }
+        let key: str = if system.is_empty() { w.clone() } else { "$system $w" }
+        let is_file: bool = w.byte(0) != '@'
+        let path = w[1..].clone()
+        // What tests are made with is there for them, and not for an app.
+        if path is "XCTest" | "Testing" | "StoreKitTest" | "XCUIAutomation" { continue }
+        let name = parsers.paths.base_name(path)
+        let is_open: bool = false
+        let is_made: Option<bool> = if is_file { .None } else { is_made_for(c, path, system, systems) }
+        if w.byte(0) == '"' {
+            // Where one is that no SDK has, each source finds for itself: see [[is_beside_it]].
+            is_open = true
+        } else if is_file {
+            // Of a library that is here, whichever of its folders has the header.
+            let folder = path[0..path.find("/") ?? 0].clone()
+            if (theirs.names.contains(name) || c.their_headers.contains(name)) && (folder.is_empty() || theirs.names.contains(folder)) {
+                out.insert(key, true)
+                continue
+            }
+            // `<Kit/Kit.h>` of a target of the project can be one that a build writes, and what is in a library that nobody can read is not known either. A setting can lead to `Pods/VisionKit/include/vision/vision.hpp`.
+            is_open = c.made_headers.contains(name) || c.their_headers.contains(name) && theirs.headers.view_of().any({ f => f.ends_with("/$path") }) || is_header_here(here, parsers.outline.Import { what: path.clone(), from: 0, to: 0 }) || c.modules.contains(folder) || theirs.names.contains(folder) && !theirs.closed.is_empty()
+        } else if (try path.find(" ")).ok() is .Some(at) {
+            // `canImport(SwiftUI, _version: 8.0.85)`
+            let said = [is_as_new(version_there(sdk, path[0..at].clone()), path[at + 1..].clone()) for sdk in sdks]
+            if said.len() > 0 && said.view_of().all({ x => x == said[0] }) && said[0] is .Some(is_new) { out.insert(key, is_new) }
+            continue
+        } else if theirs.modules.contains(path) && !is_asked_elsewhere(p, path, system) || is_made == .Some(true) {
+            out.insert(key, true)
+            continue
+        } else { is_open = theirs.names.contains(path) || is_part_of_theirs(theirs, path) || if is_made == .Some(false) { told.lookup_str(path) == .Some(true) } else { c.modules.contains(path) || told.contains(path) } }
+        // How many have it, and how many have it for C++ alone: `<filesystem>`.
+        let (found, in_cpp): (u64, u64) = (0, 0)
+        for k in 0..sdks.len() {
+            let sdk = sdks[k].clone()
+            // An app that comes from iOS has the frameworks of iOS on the Mac in a folder of their own.
+            let more = if system == "macCatalyst" { "$sdk/System/iOSSupport" } else { "" }
+            if is_file { if is_of_clang(c, path) || is_header_of(sdk, path) || !more.is_empty() && is_header_of(more, path) { found += 1 } else if is_header_of_cpp(sdk, path) { in_cpp += 1 } ; continue }
+            if is_module_of(sdk, path) || !more.is_empty() && is_module_of(more, path) {
+                found += 1
+                continue
+            }
+            if maps[k].is_none() { maps[k] = .Some(modules_of_c(sdk)) }
+            if maps[k] is .Some(all) && all.contains(path) { found += 1 }
+        }
+        if found == sdks.len() && found > 0 { out.insert(key, true) } else if in_cpp == sdks.len() && in_cpp > 0 { out.insert("$key$IN_CPP", true) } else if found + in_cpp == 0 && !sdks.is_empty() && !is_open { out.insert(key, false) }
+    }
+    out
+}
+
+/// The folders of each library of others that is a set of several, `Vendor.xcframework`, with one for each kind of build: `ios-arm64`, `ios-arm64_x86_64-simulator`. That is told apart where only a
+/// setting leads to it. When a target links it, or it is a pod, whoever builds the app has a part of it.
+priv fn parts_apart(p: Input, theirs: Theirs, asked: Set<str>) -> Map<str, Vec<str>> needs { ir.ProjectSource } {
+    let (places, out): (Map<str, Vec<str>>, Map<str, Vec<str>>) = (Map.new(), Map.new())
+    for f in theirs.files { for ending in [".xcframework", ".framework"] { if (try f.find("$ending/")).ok() is .Some(at) {
+        let place: str = f[0..at + ending.len()].clone()
+        let name = parsers.paths.stem(place)
+        if asked.contains("@$name") && !(places.get_cloned(name) ?? []).contains(place) { places.push_entry(name, place) }
+        break
+    } } }
+    for (name, all) in places.entries() {
+        if all.len() > 1 || !all[0].ends_with(".xcframework") || "/${all[0]}".contains("/Pods/") || p.build.linked.view_of().any({ x => parsers.tree.is_in(x.path, all[0]) }) { continue }
+        let parts = [i.name.clone() for i in ir.ProjectSource.list(all[0]) ?? [] if i.kind == .Folder && !i.name.starts_with("_")]
+        if parts.view_of().all({ x => PARTS[..].any({ y => x.starts_with("${y.1}-") }) }) { out.insert(name.clone(), parts) }
+    }
+    out
+}
+
+/// How the folders in such a set begin for each system.
+priv const PARTS: [(str, str); 6] = [("", "ios"), ("macOS", "macos"), ("macCatalyst", "ios"), ("watchOS", "watchos"), ("tvOS", "tvos"), ("visionOS", "xros")]
+
+/// Whether one of the `parts` of a library is for a build for `system`, in the simulator or on a device.
+priv fn has_part(parts: [str], system: str, in_simulator: bool) -> bool {
+    parts.any({ x => PARTS[..].any({ y => y.0 == system && x.starts_with("${y.1}-") }) && x.ends_with("-simulator") == in_simulator && x.ends_with("-maccatalyst") == (system == "macCatalyst") })
+}
+
+/// Whether all that is built on the product `name` of a package says that this is for other systems than `system`, or for some that nobody here knows.
+priv fn is_asked_elsewhere(p: Input, name: str, system: str) -> bool {
+    let all: Vec<bool> = []
+    for t in p.build.targets { for u in t.uses { if module_word(u.product) == name { all.push(u.on is .Some(some) && !some.contains(system)) } } }
+    !all.is_empty() && all.view_of().all({ x => x })
+}
+
+/// Whether a library that is here can have the module `name` because it is called much like that: `Lottie` of the pod `lottie-ios`, whose own settings say it.
+priv fn is_part_of_theirs(theirs: Theirs, name: str) -> bool {
+    let low = plainly(name)
+    low.len() > 3 && theirs.names.items_view().any({ n => plainly(n).contains(low) })
+}
+
+/// Whether the SDK at `sdk` has a module `name` with a folder of its own. `IOKit` has one with nothing but headers in it, so that nobody can import it.
+priv fn is_module_of(sdk: str, name: str) -> bool needs { ir.ProjectSource } { ["System/Library/Frameworks/$name.framework/Modules", "System/Library/SubFrameworks/$name.framework/Modules", "usr/lib/swift/$name.swiftmodule"][..].any({ x => (try ir.ProjectSource.list("$sdk/$x")).is_ok() }) }
+
+/// What stands behind a header in the answers of [[there_for]] that is only there for C++.
+priv const IN_CPP: str = " in C++"
+
+/// Whether the library of C++ in the SDK at `sdk` has the header at `path`.
+priv fn is_header_of_cpp(sdk: str, path: str) -> bool needs { ir.ProjectSource } { (try ir.ProjectSource.size("$sdk/usr/include/c++/v1/$path")).is_ok() }
+
+/// Whether it has the header at `path`: `UIKit/UIKit.h`, or `sqlite3.h`.
+priv fn is_header_of(sdk: str, path: str) -> bool needs { ir.ProjectSource } {
+    if (try ir.ProjectSource.size("$sdk/usr/include/$path")).is_ok() { return true }
+    let at = path.find("/") ?? (return false)
+    ["Frameworks", "SubFrameworks"][..].any({ folder => (try ir.ProjectSource.size("$sdk/System/Library/$folder/${path[0..at]}.framework/Headers/${path[at + 1..]}")).is_ok() })
+}
+
+/// The modules of C in the SDK at `sdk`, by the files that say what is in them, and those of the compiler.
+priv fn modules_of_c(sdk: str) -> Set<str> needs { ir.ProjectSource } {
+    let out: Set<str> = Set.new()
+    for m in C_MODULES { let _ = out.insert(m.clone()) }
+    for m in ["_Concurrency", "_StringProcessing", "RegexBuilder", "Distributed"] { let _ = out.insert(m.clone()) }
+    // Those that a manifest imports, one of Windows, and folders of headers are none for the code of an app.
+    for m in ["PackageDescription", "PackagePlugin", "XcodeProjectPlugin", "AppleProductTypes", "CompilerPluginSupport", "ProjectDescription", "ucrt", "DarwinFoundation", "sys", "objc"] { let _ = out.remove(m) }
+    for item in ir.ProjectSource.list("$sdk/usr/include") ?? [] { if item.name.ends_with(".modulemap") { for m in modules_told(item.name, std.text.from_utf8_lossy(text_at("$sdk/usr/include/${item.name}"))) { let _ = out.insert(m.clone()) } } }
+    out
+}
+
+/// What a macro of C does with one of its arguments.
+priv struct Argument {
+    /// It makes a text of it, `#x`.
+    quotes: bool = false,
+    /// It uses it in another way, as code.
+    says: bool = false,
+    /// It hands it on to these, each with the place that it has there.
+    hands: Vec<(str, u64)> = [],
+}
+
+/// The macros with arguments that the source `src` of C defines, each with what it does with these, `#define JS(...) @#__VA_ARGS__`, or with nothing when it uses all of
+/// them as code. `#define LGTrace(...)` leaves its arguments out, and with that nobody has to have what they say.
+priv fn quoting_in(src: [u8]) -> Vec<(str, Vec<Argument>)> {
+    let out: Vec<(str, Vec<Argument>)> = []
+    let at = std.bytes.find(src, 0, src.len(), "define")
+    while at < src.len() {
+        let end = std.num.min(parsers.outline.end_of_directive(src, at), src.len())
+        let l = parsers.lexer.lexer(src[..end], at + "define".len(), .C)
+        let name = l.next()
+        if name.kind == .Word && name.to < end && src[name.to] == '(' && src[parsers.outline.line_start(src, at)..at].all({ b => b is '#' | ' ' | '\t' }) {
+            let _ = l.next()
+            let names: Vec<str> = []
+            loop {
+                let t = l.next()
+                if t.kind == .End || t.mark == ')' { break }
+                if t.kind == .Word { names.push(std.text.from_utf8_lossy(src[t.from..t.to])) }
+                if t.mark == '.' && !names.contains("__VA_ARGS__") { names.push("__VA_ARGS__") }
+            }
+            let all = arguments_in(src[..end], l, names)
+            if !names.is_empty() { out.push((std.text.from_utf8_lossy(src[name.from..name.to]), if all.view_of().any({ a => !a.says }) { all } else { [] })) }
+        }
+        at = std.bytes.find(src, std.num.max(end, at + 1), src.len(), "define")
+    }
+    out
+}
+
+/// What the body of a macro, which begins at `from` and ends with `src`, does with the arguments `names`.
+priv fn arguments_in(src: [u8], from: parsers.lexer.Lexer, names: [str]) -> Vec<Argument> {
+    let out: Vec<Argument> = [Argument {} for _ in names]
+    let places: Map<str, u64> = Map.new()
+    for k in 0..names.len() { places.insert(names[k].clone(), k) }
+    let l = from
+    // The brackets that are open, each with what stands in front of it, and which argument is read there.
+    let open: Vec<(str, u64)> = []
+    let (before, earlier): (parsers.lexer.Token, parsers.lexer.Token) = (parsers.lexer.Token { kind: .End, from: 0, to: 0 }, parsers.lexer.Token { kind: .End, from: 0, to: 0 })
+    let t = l.next()
+    while t.kind != .End {
+        let next = l.next()
+        if t.kind == .Word && t.to > t.from && places.lookup_str(std.text.from_utf8_lossy(src[t.from..t.to])) is .Some(k) {
+            let is_pasted: bool = before.mark == '#' && earlier.mark == '#' || next.mark == '#'
+            if before.mark == '#' && !is_pasted { out[k].quotes = true } else if !is_pasted && before.mark is '(' | ',' && next.mark is ')' | ',' && open.len() > 0 && !open[open.len() - 1].0.is_empty() { out[k].hands.push(open[open.len() - 1].clone()) } else { out[k].says = true }
+        }
+        if t.mark == '(' { open.push((if before.kind == .Word && before.to == t.from { std.text.from_utf8_lossy(src[before.from..before.to]) } else { "" }, 0)) } else if t.mark == ')' && open.len() > 0 { open.truncate(open.len() - 1) } else if t.mark == ',' && open.len() > 0 { let k = open.len() - 1 ; open[k].1 += 1 }
+        earlier = before
+        before = t
+        t = next
+    }
+    out
+}
+
+/// By the macros among `all`, for each argument whether it only makes a text of that, itself or through another one. What comes behind the last argument is a part
+/// of it.
+priv fn quoting_ones(all: [(str, Vec<Argument>)]) -> Map<str, Vec<bool>> {
+    let out: Map<str, Vec<bool>> = Map.new()
+    // Some that come with iOS, or with a library that many have.
+    for x in ["__STRING", "OS_STRINGIFY", "NS_SWIFT_NAME", "CF_SWIFT_NAME", "NS_SWIFT_ASYNC_NAME", "metamacro_stringify", "metamacro_stringify_"] { out.insert(x.clone(), [true]) }
+    // One name can have two forms, and nobody knows here which one is meant: each of them has to make a text of it.
+    let forms: Map<str, Vec<u64>> = Map.new()
+    for i in 0..all.len() { forms.push_entry(all[i].0.clone(), i) }
+    for _ in 0..MOST_PASSES {
+        let before = out.len()
+        for (name, places) in forms.entries() {
+            if out.contains(name) || places.any({ i => all[i].1.is_empty() }) { continue }
+            let now: Vec<bool> = [true for _ in all[places[0]].1]
+            for i in places { for k in 0..now.len() { now[k] = now[k] && is_only_text(all[i].1[std.num.min(k, all[i].1.len() - 1)], out) } }
+            if now.view_of().any({ x => x }) { out.insert(name.clone(), now) }
+        }
+        if out.len() == before { break }
+    }
+    out
+}
+
+/// Whether nothing but a text comes of the argument `a`, or nothing at all, as far as the macros `known` say it.
+priv fn is_only_text(a: Argument, known: Map<str, Vec<bool>>) -> bool {
+    if a.says { return false }
+    for (name, place) in a.hands {
+        let all = known.get_cloned(name) ?? (return false)
+        if all.is_empty() || !all[std.num.min(place, all.len() - 1)] { return false }
+    }
+    true
+}

@@ -1,0 +1,156 @@
+/// What the page tells the window, and what the window wants of the page.
+namespace site.demo
+
+/// Changes the window from outside, and has it drawn again.
+@inline
+priv fn change(handle: u64, how: (mut Page) -> ()) {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return }
+    how(mut p)
+    p.surface.win.invalidate()
+    std.hot.box_put<Page>(handle, move p)
+}
+
+/// Does one thing as if the visitor had done it.
+priv fn tell(mut p: Page, move msg: viewer.Msg) {
+    let cmds = ui.Cmds.new<viewer.Msg>()
+    viewer.update(mut p.state, move msg, mut cmds)
+}
+
+/// Where the two builds would be.
+priv const APP: str = "/Archives/2026-12-26/Nimbus.xcarchive"
+priv const BASE: str = "/Archives/2026-12-18/Nimbus 7.3.2.xcarchive"
+priv const LINKMAP: str = "Nimbus-LinkMap-normal-arm64.txt"
+
+/// The report in a snapshot, with its symbols if there are any.
+priv fn report_in(snapshot: [u8], symbols: [u8]) -> Option<viewer.Report> needs { std.tasks.Tasks } {
+    try {
+        let saved = engine.read_snapshot(std.text.from_utf8_lossy(snapshot))?
+        .Some(viewer.Report.of(saved.snapshot.analysis, [b for b in symbols])?)
+    } catch {
+        engine.SnapshotError.NotASnapshot | engine.SnapshotError.Version { .. } | engine.SnapshotError.Unknown { .. } => .None,
+        parsers.symbols.Error.NotASymbolFile | parsers.symbols.Error.Damaged => .None,
+    }
+}
+
+/// A build in the history, from a line with its version, its number, when it was made, and its bytes.
+priv fn build_of(line: str) -> Option<viewer.Place> {
+    let p = line.split("\t")
+    if p.len() != 4 { return .None }
+    let (version, number) = (p[0].clone(), p[1].clone())
+    .Some(viewer.Place {
+        inputs: viewer.Inputs { artifact: .Some(if number == "4120" { APP } else { "/Archives/Nimbus $number.xcarchive" }) },
+        title: "$version ($number)", about: "Archive from Xcode", when: p[2].clone(), version, bytes: (try { std.num.parse_u64(p[3])? }).ok(),
+    })
+}
+
+/// Answers with what the files say that the window wants to show, as far as they are here.
+priv fn give_code(mut p: Page) {
+    let left: Vec<viewer.Order> = []
+    for o in std.mem.take(mut p.state.orders) {
+        let .ReadCode { paths } = o else {
+            left.push(o.clone())
+            continue
+        }
+        for path in paths { tell(mut p, .HaveCode { path: path.clone(), text: p.code.get_cloned(path) }) }
+    }
+    p.state.orders.append_move(left)
+}
+
+/// Shows the app of the snapshot `app` beside the one of `base`, with all builds that are in `history`, and the files in `code`, as
+/// JSON by their paths. Answers whether it could read them. When not, the window stays as it was.
+priv fn show(mut p: Page, app: [u8], symbols: [u8], base: [u8], history: [u8], code: [u8]) -> bool needs { std.tasks.Tasks } {
+    let .Some(report) = report_in(app, symbols) else { return false }
+    let .Some(before) = report_in(base, []) else { return false }
+    p.code = (try std.json.decode<Map<str, str>>(std.text.from_utf8_lossy(code))).ok() ?? Map.new()
+    let tab = p.state.tab
+    let s = viewer.State.new(p.state.dark)
+    s.calm = p.state.calm
+    s.inputs = viewer.Inputs { artifact: .Some(APP), project: .Some("/nimbus-ios"), linkmaps: [LINKMAP] }
+    let _ = s.jobs.on(.Analyze { compare: false })
+    s.answer(1, .Done { report })
+    p.state = move s
+    tell(mut p, .Compare { base: BASE, linkmaps: ["Nimbus-7.3.2-$LINKMAP"] })
+    p.state.answer_base(1, .Done { report: before })
+    let builds: Vec<viewer.Place> = [b for line in std.text.from_utf8_lossy(history).lines() if build_of(line) is .Some(b)]
+    tell(mut p, .OfferHistory { artifact: APP, history: builds })
+    // Whoever had it shown again stays where they were.
+    tell(mut p, .ShowTab(tab))
+    give_code(mut p)
+    p.state.orders.clear()
+    true
+}
+
+@export("demo_show")
+pub fn demo_show(handle: u64, app: [u8], symbols: [u8], base: [u8], history: [u8], code: [u8]) -> bool {
+    let shown = false
+    change(handle) { mut p => provide { std.tasks.PoolTasks } { shown = show(mut p, app, symbols, base, history, code) } }
+    shown
+}
+
+@export("demo_theme")
+pub fn demo_theme(handle: u64, dark: bool) { change(handle) { mut p => p.state.dark = dark } }
+
+priv const TABS: [viewer.Tab; 6] = [viewer.Tab.Map, viewer.Tab.Changes, viewer.Tab.History, viewer.Tab.Binaries, viewer.Tab.Symbols, viewer.Tab.Code]
+
+/// Shows a tab by its number, from 0 on.
+@export("demo_tab")
+pub fn demo_tab(handle: u64, tab: u32) { change(handle) { mut p => if tab.to_u64() < TABS.len() { tell(mut p, .ShowTab(TABS[tab.to_u64()])) } } }
+
+/// The number of the tab on screen.
+@export("demo_shown")
+pub fn demo_shown(handle: u64) -> u32 {
+    let at: u32 = 0
+    change(handle) { mut p => for i in 0..TABS.len() { if TABS[i] == p.state.tab { at = i.to_u32() } } }
+    at
+}
+
+/// Shows the finding at a position of the list, on the map.
+@export("demo_finding")
+pub fn demo_finding(handle: u64, finding: u32) {
+    change(handle) { mut p =>
+        tell(mut p, .ShowTab(.Map))
+        tell(mut p, .ShowSide(.Findings))
+        tell(mut p, .Choose { finding: finding.to_u64(), room: 500.0 })
+    }
+}
+
+/// What the page is to do.
+@derive(std.Json)
+priv struct Wish {
+    /// `copy` with a text, `open` for another app, `finder`, `work` for the two builds that are here, `other` for one
+    /// that is not, or `stop`.
+    what: str,
+    text: str = "",
+}
+
+/// Nobody works for a page. It has to show the builds again after a moment.
+priv fn wish_of(s: viewer.State, o: viewer.Order) -> Option<Wish> {
+    match o {
+        .Job(.Start { .. }) => .Some(Wish { what: if s.inputs.artifact == .Some(APP) { "work" } else { "other" } }),
+        .Base(.Start { .. }) => .Some(Wish { what: if s.inputs.base == .Some(BASE) { "work" } else { "other" } }),
+        .Job(.Stop { .. }) | .Base(.Stop { .. }) => .Some(Wish { what: "stop" }),
+        .Copy { text } => .Some(Wish { what: "copy", text: text.clone() }),
+        .Pick(_) | .Open { .. } => .Some(Wish { what: "open" }),
+        .Reveal { path, .. } => .Some(Wish { what: "finder", text: path.clone() }),
+        _ => .None,
+    }
+}
+
+/// What the window ordered since the last call, as a JSON list. Answers how long that is. When it is
+/// longer than `out`, nothing was written and nothing is lost.
+@export("demo_wishes")
+pub fn demo_wishes(handle: u64, mut out: [u8]) -> u32 {
+    let .Some(p) = std.hot.try_box_take<Page>(handle) else { return 0 }
+    defer { std.hot.box_put<Page>(handle, move p) }
+    if p.state.orders.view_of().any({ o => o is .ReadCode { .. } }) {
+        give_code(mut p)
+        p.surface.win.invalidate()
+    }
+    if p.state.orders.is_empty() { return 0 }
+    let wishes: Vec<Wish> = [w for o in p.state.orders if wish_of(p.state, o) is .Some(w)]
+    let text = std.bytes.of_str(std.json.encode(wishes))
+    if text.len() > out.len() { return text.len().to_u32() }
+    let _ = std.slice.copy_bytes(mut out, text)
+    p.state.orders.clear()
+    text.len().to_u32()
+}

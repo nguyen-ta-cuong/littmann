@@ -1,0 +1,254 @@
+/// How `query` and `diff` print: one line of JSON for agents, or Markdown tables for people.
+namespace littmann
+
+/// `doc` as one line of JSON.
+priv fn json_line<T: std.Json>(doc: T) -> str {
+    let text = std.json.encode(doc)
+    text.push("\n")
+    text
+}
+
+/// `n` with its sign, and a comma between every three digits.
+priv fn signed(n: i64) -> str {
+    let size = engine.grouped(ir.signed_size(n))
+    if n > 0 { "+$size" } else if n < 0 { "-$size" } else { size }
+}
+
+/// One value of a row as the text of a table cell. An object shows its first member, which is the
+/// one that names it.
+priv fn cell(value: std.json.Cursor) -> str fails { std.json.Bad } {
+    match value.kind()? {
+        .Null => "",
+        .Bool => if value.as_bool()? { "yes" } else { "no" },
+        .Number => engine.grouped(value.as_u64()?),
+        .Str => prose(value.as_str()?),
+        .Array => std.text.join(items(value)?, ", "),
+        .Object => {
+            let members = value
+            if members.next_field()? is .Some(f) { cell(f.value)? } else { "" }
+        },
+    }
+}
+
+/// The elements of the array `value`, each as the text of a cell.
+priv fn items(value: std.json.Cursor) -> Vec<str> fails { std.json.Bad } {
+    let list = value
+    let out: Vec<str> = []
+    while list.next_elem()? is .Some(item) { out.push(cell(item)?) }
+    out
+}
+
+/// The rows of `r` as a table whose columns are the members of a row. Only the sizes of files have none: they stand
+/// after their paths, in the column before.
+priv fn rows_table(r: ir.QueryReport) -> str fails { std.json.Bad } {
+    let out = ""
+    let list = std.json.Cursor.new(r.rows)
+    while list.next_elem()? is .Some(row) {
+        let names: Vec<str> = []
+        let marks: Vec<str> = []
+        let cells: Vec<str> = []
+        let members = row
+        // What the column before has, when that is a list.
+        let listed: Vec<str> = []
+        while members.next_field()? is .Some(f) {
+            if f.key_str()? == "source_paths_install_bytes" {
+                let sizes: Vec<u64> = []
+                let numbers = f.value
+                while numbers.next_elem()? is .Some(n) { sizes.push(n.as_u64()?) }
+                cells[cells.len() - 1] = std.text.join(["${listed[i]}${size_after(sizes, i)}" for i in 0..listed.len()], ", ")
+                continue
+            }
+            listed = if f.value.kind()? is .Array { items(f.value)? } else { [] }
+            names.push(f.key_str()?)
+            marks.push(if f.value.kind()? is .Number || f.key_str()?.ends_with("_bytes") { "---:" } else { ":---" })
+            cells.push(cell(f.value)?)
+        }
+        if out.is_empty() { out.push("\n| ${std.text.join(names, " | ")} |\n| ${std.text.join(marks, " | ")} |\n") }
+        out.push("| ${std.text.join(cells, " | ")} |\n")
+    }
+    out
+}
+
+/// One page of a snapshot as Markdown.
+priv fn query_markdown(r: ir.QueryReport) -> str {
+    let match_text = if r.rows_total == 1 { "1 row matches" } else { "${engine.grouped(r.rows_total)} rows match" }
+    let out = "# ${r.kind.name()}\n\n$match_text, ordered by ${r.sort.name()}.\n"
+    out.push(rows_table(r) ?? "")
+    if r.next_cursor is .Some(c) { out.push("\nNext page: `--cursor $c`\n") }
+    push_warnings(mut out, r.warnings)
+    out
+}
+
+/// One dimension of a diff as a table, or nothing when nothing in it changed.
+priv fn push_changes(mut out: str, title: str, changes: Option<ir.Changes>) {
+    let .Some(c) = changes else { return }
+    if c.changed == 0 { return }
+    out.push("\n## $title\n\n| Name | Base | Head | Change |\n| :--- | ---: | ---: | ---: |\n")
+    for r in c.rows {
+        let place = if r.bundle_path is .Some(p) { " in ${prose(p)}" } else { "" }
+        let was = if r.change == .Added { "" } else { engine.grouped(r.base_install_bytes) }
+        let now = if r.change == .Removed { "" } else { engine.grouped(r.head_install_bytes) }
+        out.push("| ${prose(r.name)}$place | $was | $now | ${signed(r.install_delta)} |\n")
+    }
+    let hidden = c.changed - c.rows.len()
+    if hidden > 0 { out.push("\n$hidden more not shown. Raise --top-n to see them.\n") }
+}
+
+priv fn push_duplicates(mut out: str, title: str, more: bool, rows: [ir.DuplicateChange], total: u64, bytes: u64) {
+    if total == 0 { return }
+    out.push("\n## $title\n\n$total, ${engine.grouped(bytes)} bytes together.\n\n")
+    for d in rows {
+        out.push("- ${engine.grouped(d.waste_install_bytes)} bytes: ${d.copies} ${if more { "more " } else { "" }}${if d.copies == 1 { "copy" } else { "copies" }}${if more { "" } else { " less" }} of a file with ${engine.grouped(d.unit_install_bytes)} bytes, ${if more { "now" } else { "before" }} at\n")
+        for p in d.paths { out.push("  - `${plain(p)}`\n") }
+        let hidden = d.paths_total - d.paths.len()
+        if hidden > 0 { out.push("  - and $hidden more\n") }
+    }
+}
+
+priv fn push_findings(mut out: str, title: str, rows: [ir.FindingRow], total: u64) {
+    if total == 0 { return }
+    out.push("\n## $title\n\n")
+    for i in 0..rows.len() { push_finding(mut out, i + 1, rows[i]) }
+    if total > rows.len() { out.push("\n${total - rows.len()} more not shown. Raise --top-n to see them.\n") }
+}
+
+priv fn version_cell(s: ir.DiffSide) -> str { "${prose(s.version ?? "unknown")} (${prose(s.build ?? "unknown")})" }
+
+/// The diff as Markdown.
+priv fn diff_markdown(d: ir.DiffReport) -> str {
+    let out = "# ${prose(d.base.source)} to ${prose(d.head.source)}\n\n| | Base | Head | Change |\n| :--- | ---: | ---: | ---: |\n"
+    out.push("| Version | ${version_cell(d.base)} | ${version_cell(d.head)} | |\n")
+    if d.install_delta is .Some(n) { out.push("| Install bytes | ${size_cell(d.base.install_bytes)} | ${size_cell(d.head.install_bytes)} | ${signed(n)} |\n") }
+    if d.download_delta is .Some(n) { out.push("| Download bytes | ${size_cell(d.base.download_bytes)} | ${size_cell(d.head.download_bytes)} | ${signed(n)} |\n") }
+    if d.budgets.len() > 0 { out.push("\n## Budgets\n\n| Budget | Limit | Actual | |\n| :--- | ---: | ---: | :--- |\n") }
+    for b in d.budgets { out.push("| `${b.budget}` | ${signed(b.limit)} | ${signed(b.actual)} | ${if b.kept { "kept" } else { "**broken**" }} |\n") }
+    push_changes(mut out, "Categories", d.categories)
+    push_changes(mut out, "Files", d.files)
+    push_changes(mut out, "Modules", d.modules)
+    push_changes(mut out, "Assets", d.assets)
+    push_changes(mut out, "Owners", d.owners)
+    push_duplicates(mut out, "New duplicates", true, d.new_duplicates, d.new_duplicates_total, d.new_duplicate_bytes)
+    push_duplicates(mut out, "Resolved duplicates", false, d.resolved_duplicates, d.resolved_duplicates_total, d.resolved_duplicate_bytes)
+    push_findings(mut out, "New findings", d.new_findings, d.new_findings_total)
+    push_findings(mut out, "Resolved findings", d.resolved_findings, d.resolved_findings_total)
+    push_warnings(mut out, d.warnings)
+    out
+}
+
+/// Where something is: `App/LGBanner.m:12-40`.
+priv fn place_text(p: ir.CodePlace) -> str { if p.line == p.end_line { "${plain(p.path)}:${p.line}" } else { "${plain(p.path)}:${p.line}-${p.end_line}" } }
+
+/// One declaration that somebody asked about, for people.
+priv fn about_text(x: ir.About) -> str {
+    let out = "- `${plain(x.name)}` (${plain(ir.wire_name(x.kind).replace("_", " "))}) is ${match x.in_use { .Some(true) => "in use", .Some(false) => "not in use", .None => "of a kind that is not followed" }}: ${prose(x.because)}.\n"
+    if x.also_called.len() > 0 { out.push("  - also called ${std.text.join(["`${plain(y)}`" for y in x.also_called], ", ")}\n") }
+    // Where nobody can say what declares it, the place can be one that only says the name.
+    for p in x.places { out.push("  - ${if x.in_use.is_some() { "declared" } else { "stands" }} at `${place_text(p)}`\n") }
+    if x.places_total > x.places.len() { out.push("  - and at ${x.places_total - x.places.len()} more places\n") }
+    for u in x.used_by { out.push("  - `${plain(u.path)}:${u.line}`${if u.inside.is_empty() { "" } else { " in `${plain(u.inside)}`${if x.in_use == .Some(false) { ", which nothing uses" } else { "" }}" }}${if u.quoted { ", in a text" } else { "" }}\n") }
+    if x.used_by_total > x.used_by.len() { out.push("  - and ${x.used_by_total - x.used_by.len()} more places\n") }
+    if x.id is .Some(id) { out.push("  - in the list as `$id`${if x.confidence is .Some(c) { ", ${ir.wire_name(c)}" } else { "" }}${if x.check is .Some(c) { ". ${prose(c)}" } else { "" }}\n") }
+    out
+}
+
+/// What a comparison with another state of the project comes to, for people. Who reads it in the summary of a job wants that first.
+priv fn push_gate(mut out: str, g: ir.DeadGate) {
+    let level = ir.wire_name(g.level)
+    out.push("# ${verdict_on_new(g)}\n")
+    if g.failed { out.push("\nThis run fails because of that: what is new and `$level`${if g.level == .High { "" } else { " or more certain" }} counts. Take it out, use it, or write `// littmann:keep` above it, and why it has to stay. For a file, put its name under `keep` in `.littmann-dead-code.json`.\n") }
+}
+
+/// What is new and counts for less, and the places that are new and can hide more.
+priv fn push_less(mut out: str, r: ir.DeadCodeReport, g: ir.DeadGate) {
+    if g.less_certain_total > 0 {
+        out.push("\n## ${counted(g.less_certain_total, "other")} to look at\n\nNew as well, and less certain than `${ir.wire_name(g.level)}`, so this run says nothing against ${if g.less_certain_total == 1 { "it" } else { "them" }}.\n\n")
+        for x in g.less_certain { out.push("- `${plain(x.name)}`${if x.place is .Some(p) { " at `${place_text(p)}`" } else { "" }}${match x.cause { .Added => "", .UnusedSince => ", which was in use before", .KeptBefore => ", which somebody has kept until now" }}\n") }
+        if g.less_certain_total > g.less_certain.len() { out.push("- and ${g.less_certain_total - g.less_certain.len()} more\n") }
+    }
+}
+
+/// What a verification says, for people.
+priv fn push_verification(mut out: str, v: ir.Verification) {
+    let verdict = verdict_on_gone(v)
+    out.push("\n## Verification\n\n${if !v.passed { "**$verdict.**" } else if v.unseen_names_total > 0 { "$verdict." } else { "$verdict: ${counted(v.names_checked, "name")} looked for, and none found." }}\n\n")
+    for f in v.unpatched_files { out.push("- `${plain(f)}` is as it was before the patch, or still there\n") }
+    if v.unpatched_files_total > v.unpatched_files.len() { out.push("- and ${v.unpatched_files_total - v.unpatched_files.len()} more files\n") }
+    for l in v.leftovers { out.push("- `${plain(l.name)}` is still in `${plain(l.path)}${if l.line > 0 { ":${l.line}" } else { "" }}`\n") }
+    if v.leftovers_total > v.leftovers.len() { out.push("- and ${v.leftovers_total - v.leftovers.len()} more\n") }
+    if v.unseen_names_total > 0 { out.push("- the app does not say whether it still has ${named(["`${plain(n)}`" for n in v.unseen_names], v.unseen_names_total, ", ")}\n") }
+    for f in v.other_files { out.push("- `${plain(f)}` was changed since then, which is no trouble\n") }
+    if v.other_files_total > v.other_files.len() { out.push("- and ${v.other_files_total - v.other_files.len()} more files that were\n") }
+}
+
+/// What the scan had to go by, and how much there is in all.
+priv fn push_scope(mut out: str, r: ir.DeadCodeReport) {
+    let i = r.inputs
+    out.push("\n${counted(i.read_files, "file")} with code ${if i.read_files == 1 { "was" } else { "were" }} read${if i.skipped_files > 0 { ", of which ${i.skipped_files} could not be understood, so everything in them counts as used" } else { "" }}${if i.foreign_files > 0 { ", and ${counted(i.foreign_files, "file")} of others searched for names" } else { "" }}. ")
+    out.push(if i.sdk is .Some(sdk) { "Names were looked up in the SDK ${prose(sdk)}.\n" } else { "There was no iOS SDK to look names up in, so nothing that the system could call is certain.\n" })
+    if r.complete { out.push("Everything that the project refers to is here.\n") } else { out.push("\n**Something is missing that could use some of it**, so less is certain than could be. The ${if !r.doubts.view_of().any({ d => d.kind is .MissingLibrary | .MissingSource }) { "warnings below" } else if r.gate.is_some() { "doubts above" } else { "doubts below" }} say what.\n") }
+}
+
+/// One entry of the list.
+priv fn push_dead_row(mut out: str, d: ir.DeadCodeRow) {
+    out.push("- `${plain(d.name)}` (${plain(ir.wire_name(d.kind).replace("_", " "))}, ${counted(d.lines, "line")}, ${ir.wire_name(d.confidence)}${if d.clear && d.confidence != .High { ", clear" } else { "" }}, `${d.id}`)\n  ")
+    if d.cause is .Some(cause) { out.push(match cause { .Added => "It is new. ", .UnusedSince => "It was in use before. ", .KeptBefore => "Somebody has kept it until now. " }) }
+    out.push("${prose(ir.as_sentence(d.reason))}${if d.check is .Some(c) { " ${prose(ir.as_sentence(c))}" } else { "" }}${if d.agreed is .Some(why) { " **Somebody has agreed that it may go${if why.is_empty() { "" } else { ": ${prose(why)}" }}.**" } else { "" }}${if d.removable { "" } else { " No patch takes it out: leave it in, and name it in your report." }}\n")
+    if d.also_called.len() > 0 { out.push("  - also called ${std.text.join(["`${plain(x)}`" for x in d.also_called], ", ")}\n") }
+    for p in d.places { out.push("  - `${place_text(p)}`\n") }
+    if d.places_total > d.places.len() { out.push("  - and ${counted(d.places_total - d.places.len(), "more place")}\n") }
+    for p in d.previews { out.push("  - `${place_text(p)}`, a preview, goes along\n") }
+    if d.previews_total > d.previews.len() { out.push("  - and ${counted(d.previews_total - d.previews.len(), "more preview")}\n") }
+    if d.needs_total > 0 { out.push("  - goes together with ${counted(d.needs_total, "other")}: ${std.text.join(["`${plain(n.name)}` (${n.id})" for n in d.needs], ", ")}${if d.needs_total > d.needs.len() { ", ..." } else { "" }}\n") }
+    if d.owner is .Some(o) { out.push("  - owner: ${prose(o)}\n") }
+}
+
+/// The places that make some of it uncertain, and what to do about them.
+priv fn push_doubts(mut out: str, r: ir.DeadCodeReport) {
+    if r.doubts.is_empty() { return }
+    out.push("\n## ${if r.gate.is_some() { "New places that make things uncertain, and can hide more" } else { "What makes some of it uncertain" }}\n\n")
+    if r.doubts.view_of().any({ d => d.kind is .MissingLibrary | .MissingSource }) { out.push("Something that is not here can use any of it, and nobody can answer for that. Fetch it first (pods, packages, submodules, Git LFS), and look again.\n\n") }
+    if r.doubts.view_of().any({ d => !(d.kind is .MissingLibrary | .MissingSource) }) { out.push("Whoever has looked at a place that asks for names can say which: `--settle doubt:ID=none`, or the names in place of `none`.\n\n") }
+    for d in r.doubts { out.push("- `${d.id}` ${prose(d.path)}${if d.line > 0 { ":${d.line}" } else { "" }}, ${counted(d.touches, "declaration")}, ${d.alone} of them with nothing else in the project against them: `${plain(d.text)}`\n") }
+    // The last page of a list that was asked for has what is left of it.
+    if r.doubts_total > r.doubts.len() && r.next_cursor.is_none() && !r.rows.is_empty() { out.push("- and ${r.doubts_total - r.doubts.len()} more, which `--doubts` lists\n") }
+}
+
+/// A page of dead code for people: what is certain, what has to be looked at, and what the patch does.
+priv fn dead_markdown(r: ir.DeadCodeReport) -> str {
+    let out = ""
+    if r.gate is .Some(g) { push_gate(mut out, g) } else { out.push(if r.root_path is "." | "./" { "# Dead code\n" } else { "# Dead code in ${prose(r.root_path)}\n" }) }
+    // Who asks about one thing has seen the rest, and who asks what is new wants that first.
+    if r.about.is_none() && r.gate.is_none() {
+        out.push("\n| Confidence | Declarations | Lines |\n| :--- | ---: | ---: |\n")
+        for (name, c) in [("Certain (high)", r.totals.high), ("Check first (medium)", r.totals.medium), ("Doubtful (low)", r.totals.low)] { out.push("| $name | ${engine.grouped(c.declarations)} | ${engine.grouped(c.lines)} |\n") }
+    }
+    if r.gate.is_none() { push_scope(mut out, r) }
+    if r.about is .Some(all) {
+        out.push("\n## What was asked\n\n")
+        if all.is_empty() { out.push("The project declares nothing of that name.\n") }
+        for x in all { out.push(about_text(x)) }
+        if r.rows_total > all.len() { out.push("- and ${r.rows_total - all.len()} more of that name, all in use or like these\n") }
+    }
+    if r.verification is .Some(v) { push_verification(mut out, v) }
+    if r.patch is .Some(p) {
+        out.push("\n## Patch\n\n`${plain(p.path)}` takes out ${counted(p.declarations, "declaration")} and ${counted(p.lines_removed, "line")}: ${counted(p.files_changed, "file")} changed, ${p.files_deleted} deleted. Nothing in the project was touched. This applies it:\n\n```sh\n${p.apply_cmd}\n```\n")
+        for x in p.left_out { out.push("- `${plain(x.id)}` stays: ${prose(x.reason)}\n") }
+        if p.left_out_total > p.left_out.len() { out.push("- and ${p.left_out_total - p.left_out.len()} more\n") }
+        for x in p.along { out.push("- `${plain(x.id)}` goes along: ${prose(x.reason)}\n") }
+        if p.along_total > p.along.len() { out.push("- and ${p.along_total - p.along.len()} more\n") }
+        for x in p.emptied { out.push("- `${plain(x.path)}` stays, with nothing declared in it anymore: ${prose(x.reason)}\n") }
+        if p.emptied_total > p.emptied.len() { out.push("- and ${p.emptied_total - p.emptied.len()} more files like that\n") }
+    }
+    if r.rows.len() > 0 { out.push(if r.gate.is_some() { "\n" } else { "\n## ${engine.grouped(r.rows_total)} in this list\n\n" }) }
+    for d in r.rows { push_dead_row(mut out, d) }
+    if r.gate is .Some(g) { push_less(mut out, r, g) }
+    push_doubts(mut out, r)
+    if r.next_cursor is .Some(c) { out.push("\nMore with `--cursor $c`.\n") }
+    if r.gate.is_some() {
+        let t = r.totals
+        out.push("\n## In all\n\nNothing uses ${counted(t.high.declarations + t.medium.declarations + t.low.declarations, "declaration")} of this project, new and old: ${engine.grouped(t.high.declarations)} certain, ${engine.grouped(t.medium.declarations)} to check first, ${engine.grouped(t.low.declarations)} doubtful.\n")
+        push_scope(mut out, r)
+    }
+    push_warnings(mut out, r.warnings)
+    out
+}

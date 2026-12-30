@@ -1,0 +1,320 @@
+/// What a header brings to whoever imports it, and where a line for that can stand instead. With a header that nobody needs goes the
+/// `#import` of it, and some file may live on what came along.
+namespace dead
+
+/// The module that an import brings along: `MapKit` for `@import MapKit;` as for `#import <MapKit/MapKit.h>`. `.None` for a file of the
+/// project.
+priv fn module_of(x: parsers.outline.Import) -> Option<str> {
+    if !x.is_file { return .Some(x.what.clone()) }
+    let slash = x.what.find("/") ?? (return .None)
+    if x.what[0..slash] is "." | ".." { return .None }
+    .Some(x.what[0..slash].clone())
+}
+
+/// The module that a target is linked with because of `x`. `"Model/LGCart.h"` is in a folder of the project, and `"MapKit/MapKit.h"` is a framework all the same.
+priv fn linked_by(x: parsers.outline.Import) -> Option<str> { if x.quoted && parsers.paths.stem(x.what) != x.what[0..x.what.find("/") ?? 0] { .None } else { module_of(x) } }
+
+/// Whether `x` takes in a header of the project, however it says that: `<Kit/KitView.h>` is one in a framework of its own.
+priv fn is_ours(headers: Map<str, u64>, x: parsers.outline.Import) -> bool { x.quoted || x.is_file && headers.contains(parsers.paths.base_name(x.what)) }
+
+/// The modules that the file with the index `file` imports itself, whatever the target is built for.
+priv fn modules_for_all(c: Code, file: u64) -> Vec<str> { tidy([y.clone() for x in c.imports[file] if !x.conditional && linked_by(x) is .Some(y)]) }
+
+/// Who imports what in the project, by names in small letters, as no Mac tells these from capitals.
+priv struct Takers {
+    /// All files that have a name.
+    named: Map<str, Vec<u64>> = Map.new(),
+    /// The files that import something of that name.
+    importers: Map<str, Vec<u64>> = Map.new(),
+}
+
+/// The last part of `path` in small letters.
+priv fn low_name(path: str) -> str { std.text.ascii_lower_str(parsers.paths.base_name(path)) }
+
+priv fn takers(c: Code) -> Takers {
+    let out = Takers {}
+    for i in 0..c.files.len() {
+        out.named.push_entry(low_name(c.files[i]), i)
+        for w in tidy([low_name(x.what) for x in c.imports[i] if x.is_file]) { out.importers.push_entry(w.clone(), i) }
+    }
+    out
+}
+
+/// The files that import the header with the index `file`, or perhaps do: one of several with that name.
+priv fn importers_of(c: Code, by: Takers, file: u64) -> Vec<u64> {
+    let low = low_name(c.files[file])
+    [i for i in by.importers.lookup_str(low) ?? [] if c.imports[i].view_of().any({ x => x.is_file && low_name(x.what) == low && can_mean(c, x.what, c.files[file]) != .No })]
+}
+
+/// The files that get what `importers` import from a header that goes: these, and whoever imports one of them that can go as well, which are the
+/// headers among `empty`.
+priv fn receivers(c: Code, by: Takers, importers: [u64], empty: Set<u64>) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let left = importers.to_vec()
+    while (try left.pop()).ok() is .Some(i) { if out.insert(i) && c.files[i].ends_with(".h") && empty.contains(i) { left.append_move(importers_of(c, by, i)) } }
+    out
+}
+
+/// The targets that the file with the index `file` is compiled for, by itself or with whoever takes it in.
+priv fn built_in(c: Code, p: Input, by: Takers, file: u64) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let seen: Set<u64> = Set.new()
+    let left: Vec<u64> = [file]
+    while (try left.pop()).ok() is .Some(i) {
+        if !seen.insert(i) { continue }
+        for t in c.makers_of[i] { let _ = out.insert(t) }
+        if !c.files[i].ends_with(".h") { continue }
+        left.append_move(importers_of(c, by, i))
+        // Two settings take a header in for all of a target.
+        let name = parsers.paths.base_name(c.files[i])
+        for t in 0..p.build.targets.len() {
+            let target = p.build.targets[t]
+            if !target.levels.is_empty() && ["SWIFT_OBJC_BRIDGING_HEADER", "GCC_PREFIX_HEADER"][..].any({ key => parsers.paths.base_name(target.setting(key, "")) == name }) { let _ = out.insert(t) }
+        }
+    }
+    out
+}
+
+/// Whether Xcode makes a map of all headers for the target `t`, and the header with the index `file` is in that, as the project has it. Then its name
+/// leads to it from every folder.
+priv fn is_mapped(c: Code, p: Input, t: u64, file: u64) -> bool {
+    let target = p.build.targets[t]
+    if !target.defined_in.ends_with(".pbxproj") || target.levels.view_of().any({ l => l.settings.view_of().any({ s => s.key.contains("HEADERMAP") && s.value != "YES" }) }) { return false }
+    p.build.listed.view_of().any({ x => x.file == file && p.build.lists[x.by] == target.defined_in }) || p.build.whole.view_of().any({ w => w.target < p.build.targets.len() && p.build.targets[w.target].defined_in == target.defined_in && parsers.tree.is_in(c.files[file], w.path) })
+}
+
+/// Whether the file with the index `i` is what `what` leads to from `folder`.
+priv fn lies_at(c: Code, folder: str, what: str, i: u64) -> bool { std.text.ascii_lower_str(c.files[i]) == std.text.ascii_lower_str(std.path.normalize(parsers.tree.join(folder, what))) }
+
+/// Whether `#import "what"` in the file with the index `to` means what it does in the header with the index `from`. A name in quotes is looked for in
+/// the folder of the file that says it, and then wherever its target looks for headers.
+priv fn means_the_same(c: Code, p: Input, by: Takers, from: u64, what: str, to: u64) -> bool {
+    let (here, there) = (std.path.parent(c.files[from]) ?? "", std.path.parent(c.files[to]) ?? "")
+    if here == there { return true }
+    let all = by.named.lookup_str(low_name(what)) ?? []
+    if all.view_of().any({ i => lies_at(c, there, what, i) }) { return false }
+    let beside = [i for i in all if lies_at(c, here, what, i)]
+    // The target knows where it is. Whoever gets the line has that header now, and so it is built for the same ones.
+    if beside.is_empty() { return true }
+    if all.len() != 1 || what.contains("/") { return false }
+    let targets = built_in(c, p, by, to)
+    let home = std.path.parent(c.files[beside[0]]) ?? ""
+    targets.len() > 0 && targets.items_view().all({ t => is_mapped(c, p, t, beside[0]) || (by.importers.lookup_str(low_name(what)) ?? []).view_of().any({ i => c.makers_of[i].contains(t) && (std.path.parent(c.files[i]) ?? "") != home && c.imports[i].view_of().any({ x => x.quoted && x.what == what }) }) })
+}
+
+/// Whether what the header with the index `file` imports can stand in each of the files `to` instead, and means the same there.
+priv fn can_be_carried(c: Code, p: Input, by: Takers, file: u64, to: Set<u64>) -> bool {
+    for x in c.imports[file] {
+        if x.conditional || x.exported { return false }
+        if x.quoted && !to.items_view().all({ i => means_the_same(c, p, by, file, x.what, i) }) { return false }
+    }
+    true
+}
+
+/// The modules that the files `from` get through headers of the project, whatever the target is built for. Of several headers with one name, all count when
+/// it is `wide`, and none otherwise, unless it lies beside the file.
+priv fn modules_through(c: Code, by: Takers, from: [u64], wide: bool) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let seen: Set<u64> = Set.new()
+    let left: Vec<u64> = []
+    for f in from { if !c.files[f].ends_with(".swift") { left.append_move(taken_in(c, by, f, wide)) } }
+    while (try left.pop()).ok() is .Some(i) { if seen.insert(i) {
+        for m in modules_for_all(c, i) { let _ = out.insert(m.clone()) }
+        left.append_move(taken_in(c, by, i, wide))
+    } }
+    out
+}
+
+/// `modules` with those that some of them bring along, as far as a file is often the only one that asks for these itself: whoever links UIKit has
+/// Foundation.
+priv fn with_theirs(move modules: Vec<str>) -> Vec<str> {
+    let has_ui: bool = modules.view_of().any({ m => m is "UIKit" | "AppKit" | "SwiftUI" })
+    if has_ui { modules.append_move(["CoreFoundation", "CoreGraphics", "QuartzCore"]) }
+    if has_ui || modules.view_of().any({ m => m is "CoreData" | "WebKit" | "MapKit" | "AVFoundation" | "CoreLocation" | "StoreKit" | "UserNotifications" | "Photos" | "Combine" | "Security" | "WatchKit" | "Intents" | "CloudKit" | "Contacts" }) { modules.push("Foundation") }
+    tidy(modules)
+}
+
+/// The headers of the project that the file with the index `file` imports, whatever the target is built for.
+priv fn taken_in(c: Code, by: Takers, file: u64, wide: bool) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in c.imports[file] {
+        if !x.is_file || x.conditional { continue }
+        let all = [i for i in by.named.lookup_str(low_name(x.what)) ?? [] if can_mean(c, x.what, c.files[i]) == .Yes]
+        let home = std.path.parent(c.files[file]) ?? ""
+        let beside = [i for i in all if (std.path.parent(c.files[i]) ?? "") == home]
+        if beside.len() == 1 { out.push(beside[0]) } else if wide || all.len() == 1 { out.append_move(all) }
+    }
+    out
+}
+
+/// What stands in a header for others beside its declarations: what it imports, and what it announces.
+priv struct Carried {
+    /// What is imported, or the names that are announced, and the line for it.
+    what: str,
+    line: Vec<u8>,
+    /// It is a header of the project, which can live on what stands above it.
+    ours: bool = false,
+}
+
+/// All that the header with the index `file` brings to whoever imports it, when it and `gone` are not there anymore, in the order in which it does.
+priv fn carried_by(c: Code, headers: Map<str, u64>, file: u64, gone: Set<u64>, names: Set<str>, mut seen: Set<u64>) -> Vec<Carried> needs { ir.ProjectSource } {
+    if !seen.insert(file) { return [] }
+    let src = text_at(c.files[file])
+    let s = c.source_of[file]
+    // What each import and each announcement brings, by its place.
+    let rows: Vec<(u64, Vec<Carried>)> = []
+    for x in c.imports[file] {
+        if x.is_file && header_of(c, x.what, gone) is .Some(other) {
+            rows.push((x.from, carried_by(c, headers, other, gone, names, mut seen)))
+        } else if x.to <= src.len() {
+            // Without a guard, a header that several take in with an `#include` would be there twice.
+            let line = src.view_of()[x.from..x.to].to_vec()
+            if x.is_file && x.quoted && line.view_of().starts_with(b"#include") { line = std.bytes.of_str("#import${std.text.from_utf8_lossy(line.view_of()["#include".len()..])}") }
+            rows.push((x.from, [Carried { what: x.what.clone(), line, ours: is_ours(headers, x) }]))
+        }
+    }
+    if s != NOWHERE_ELSE {
+        for f in c.sources[s].outline.forwards {
+            if f.to > src.len() { continue }
+            let word = if src.view_of()[f.from..f.to].starts_with(b"@protocol") { "@protocol" } else { "@class" }
+            rows.push((f.from, [Carried { what: "$word ${f.names[i]}", line: std.bytes.of_str("$word ${f.said.get_cloned(i) ?? f.names[i].clone()};") } for i in 0..f.names.len() if !names.contains(f.names[i])]))
+        }
+    }
+    rows.sort_by { a, b => a.0.cmp(b.0) }
+    let out: Vec<Carried> = []
+    for (_, some) in rows { for y in some { out.push(y.clone()) } }
+    out
+}
+
+/// Which of the files `gone` is meant by `#import "what"`.
+priv fn header_of(c: Code, what: str, gone: Set<u64>) -> Option<u64> {
+    let name = parsers.paths.base_name(what)
+    for f in gone.items_view() { if c.files[f].ends_with(".h") && parsers.paths.base_name(c.files[f]) == name && can_mean(c, what, c.files[f]) == .Yes { return .Some(f) } }
+    .None
+}
+
+/// Whether an import means a header.
+@derive(Eq, Copy)
+priv enum Meant { Yes, No, Perhaps }
+
+/// Whether `#import <what>` can mean the header of the project at `path`, which has the same name: `<Contacts/Contacts.h>` is one of iOS, whoever
+/// else has a `Contacts.h`.
+priv fn can_mean(c: Code, what: str, path: str) -> Meant {
+    let folder = std.path.parent(what) ?? ""
+    // `../Theme.h`, and `Theme.h`
+    while folder.starts_with("../") || folder.starts_with("./") { folder = folder[folder.find("/") ?? 0..].clone() ; folder = folder[1..].clone() }
+    if folder.is_empty() || folder is "." | ".." { return .Yes }
+    let last = parsers.paths.base_name(folder)
+    if "/$path".ends_with("/$folder/${parsers.paths.base_name(path)}") { return .Yes }
+    if c.system_modules.contains(last) || c.their_folders.contains(last) { return .No }
+    // A module has its headers in any folder.
+    if c.modules.contains(module_word(last)) || "/$path".contains("/$last/") { .Yes } else { .Perhaps }
+}
+
+/// The headers of the project by their names, with [[NOWHERE_ELSE]] for a name that several have.
+priv fn headers_by_name(c: Code) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    for i in 0..c.files.len() {
+        if !c.files[i].ends_with(".h") { continue }
+        let name = parsers.paths.base_name(c.files[i])
+        if out.contains(name) { out.insert(name, NOWHERE_ELSE) } else { out.insert(name, i) }
+    }
+    out
+}
+
+/// The headers that lead to the file with the index `file`, themselves or through another one. Of several with one name, each can be meant. While that is read, one of these may be on its way
+/// already, and brings nothing more.
+priv fn leading_to(c: Code, by: Takers, file: u64) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    if !c.files[file].ends_with(".h") { return out }
+    let importers: Map<u64, Vec<u64>> = Map.new()
+    for i in 0..c.files.len() {
+        if !c.files[i].ends_with(".h") { continue }
+        for x in c.imports[i] { if x.is_file { for h in by.named.lookup_str(low_name(x.what)) ?? [] { importers.push_entry(h, i) } } }
+    }
+    let left: Vec<u64> = [file]
+    while (try left.pop()).ok() is .Some(h) { if out.insert(h) { left.append_move(importers.get_cloned(h) ?? []) } }
+    out
+}
+
+/// Whether `import x` has all that `import what` brings: `@import UIKit;` is `#import <UIKit/UIKit.h>`, which has all of Foundation.
+priv fn brings(x: str, what: str) -> bool {
+    if x == what { return true }
+    let (mine, wanted) = (as_module(x), as_module(what))
+    mine == wanted || wanted == "Foundation" && mine is "UIKit" | "AppKit"
+}
+
+/// `UIKit` for `UIKit/UIKit.h`, and anything else as it is.
+priv fn as_module(what: str) -> str {
+    let slash = what.find("/") ?? (return what.clone())
+    if what[slash + 1..] == "${what[0..slash]}.h" { what[0..slash].clone() } else { what.clone() }
+}
+
+/// What the headers of the project say of the names that those which go announce: each file and each of the names is asked for many times.
+priv struct Announced {
+    /// By header, those of them that it says anywhere.
+    said: Map<u64, Set<str>> = Map.new(),
+    /// By announcement, `@class LGTheme`, the headers that declare that in every build.
+    declared: Map<str, Set<u64>> = Map.new(),
+}
+
+/// Reads all headers for the names that those among `gone` announce.
+priv fn announcements(c: Code, gone: Set<u64>) -> Announced needs { ir.ProjectSource, std.tasks.Tasks } {
+    let out = Announced {}
+    let names: Set<str> = Set.new()
+    for f in gone.items_view() { if c.source_of[f] != NOWHERE_ELSE { for x in c.sources[c.source_of[f]].outline.forwards { for n in x.names { let _ = names.insert(n.clone()) } } } }
+    if names.len() == 0 { return out }
+    let heads = [i for i in 0..c.files.len() if (is_taken_in(c, c.files[i]) || parsers.paths.has_ending(c.files[i], [".inc", ".def"])) && !gone.contains(i)]
+    let said = std.tasks.par_map_dynamic(heads, 16) { i =>
+        let mine: Set<str> = Set.new()
+        note_words(text_at(c.files[i]), .C, names, mut mine)
+        mine.items_view().to_vec()
+    }
+    for k in 0..heads.len() {
+        if said[k].is_empty() { continue }
+        let mine: Set<str> = Set.new()
+        for n in said[k] { let _ = mine.insert(n.clone()) }
+        out.said.insert(heads[k], mine)
+        if c.source_of[heads[k]] == NOWHERE_ELSE { continue }
+        for x in c.sources[c.source_of[heads[k]]].outline.parts {
+            if !(x.kind is .Interface | .ObjcProtocol) || x.traits.conditional || !names.contains(x.name) { continue }
+            let i = out.declared.ensure("${if x.kind == .ObjcProtocol { "@protocol" } else { "@class" }} ${x.name}", Set.new())
+            out.declared.with_value_mut(i) { mut all => { let _ = all.insert(heads[k]) } }
+        }
+    }
+    out
+}
+
+/// The announced names that the headers `through` say, and those that they take in. Of several with one name, all count.
+priv fn announced_in(c: Code, by: Takers, gone: Set<u64>, told: Announced, through: [str]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    let seen: Set<u64> = Set.new()
+    let left = through.to_vec()
+    while (try left.pop()).ok() is .Some(what) {
+        for h in by.named.lookup_str(low_name(what)) ?? [] {
+            if gone.contains(h) || !seen.insert(h) { continue }
+            if told.said.get_view(h) is .Some(all) { for n in all.items_view() { let _ = out.insert(n.clone()) } }
+            for x in c.imports[h] { if x.is_file { left.push(x.what.clone()) } }
+        }
+    }
+    out
+}
+
+/// Whether a file that imports `through` has `what` from one of those, which are headers of the project that stay: an import of that, or the class behind
+/// `@class LGTheme`. Those of `circle` count for nothing.
+priv fn comes_along(c: Code, headers: Map<str, u64>, gone: Set<u64>, circle: Set<u64>, told: Announced, through: [str], what: str) -> bool {
+    if (what.starts_with("@class ") || what.starts_with("@protocol ")) && !told.declared.contains(what) { return false }
+    let seen: Set<u64> = Set.new()
+    let left = through.to_vec()
+    while (try left.pop()).ok() is .Some(name) {
+        let h = headers.lookup_str(parsers.paths.base_name(name)) ?? NOWHERE_ELSE
+        if h == NOWHERE_ELSE || gone.contains(h) || circle.contains(h) || can_mean(c, name, c.files[h]) != .Yes || !seen.insert(h) { continue }
+        if told.declared.get_view(what) is .Some(all) && all.contains(h) { return true }
+        for x in c.imports[h] {
+            if x.conditional { continue }
+            if brings(x.what, what) { return true }
+            if x.is_file { left.push(x.what.clone()) }
+        }
+    }
+    false
+}

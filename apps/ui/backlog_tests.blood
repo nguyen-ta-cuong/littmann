@@ -1,0 +1,215 @@
+/// The rules for archives that are analyzed by themselves, proven by walking through
+/// every order of events: three archives, a user who opens two apps and changes their mind twice, and
+/// a worker that answers whenever it likes.
+namespace viewer
+
+priv const ARCHIVES: u64 = 3
+priv const OPENED: u64 = 2
+priv const SWITCHED: u64 = 2
+
+/// The backlog, and what is true about the Mac around it.
+@derive(Eq, Hash)
+priv struct Yard {
+    b: Backlog = Backlog {},
+    came: u64 = 0,
+    /// For each archive, how often it was analyzed by itself to the end, whether the user had it
+    /// analyzed, and whether it came or was waiting while nobody wanted this.
+    whole: [u8; 4] = [0; 4],
+    seen: [bool; 4] = [false; 4],
+    dropped: [bool; 4] = [false; 4],
+    /// The archive that the worker has, or 0, and whether it was told to stop.
+    has: u64 = 0,
+    told: bool = false,
+    /// What the user waits for: an archive, `ARCHIVES + 1` for something else, or 0 for nothing.
+    waits: u64 = 0,
+    opened: u64 = 0,
+    switched: u64 = 0,
+    /// Whether an archive was started while the user waits, or does not want it.
+    meddled: bool = false,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Turn {
+    Come,
+    Open { what: u64 },
+    /// The analysis that the user waits for is there, or failed.
+    Shown,
+    Failed,
+    Finish,
+    /// The worker sees that it was told to stop.
+    Notice,
+    Switch,
+}
+
+/// The backlog as it is, or with one thing wrong around it.
+@derive(Eq, Copy)
+priv enum Fault {
+    None,
+    /// The host loses the order to stop.
+    LosesStop,
+    /// A worker that stopped says that it is done.
+    SaysDone,
+    /// Nobody says what the user has on screen.
+    HidesSeen,
+    /// Nobody says that the user waits no longer.
+    StaysBusy,
+    /// Nobody says that the user waits.
+    NeverBusy,
+    /// Somebody says that the user waits no longer while they still do.
+    RestsEarly,
+    /// The host answers for a worker that has not stopped yet.
+    AnswersEarly,
+}
+
+@derive(Copy)
+priv struct YardModel { fault: Fault = Fault.None }
+
+/// `y` after the backlog moved on by `event` and the host did what it was asked.
+priv fn tended(y: Yard, event: BacklogEvent, fault: Fault) -> Yard {
+    let next = y.clone()
+    for order in next.b.on(event) {
+        match order {
+            .Start { archive } => {
+                if next.waits != 0 || !next.b.wanted { next.meddled = true }
+                next.has = archive
+                next.told = false
+            },
+            .Stop => if fault == .AnswersEarly { return tended(next, .Answer { whole: false }, fault) } else if fault != .LosesStop { next.told = true },
+        }
+    }
+    next
+}
+
+/// The user waits no longer. Then an analysis is on screen, or there is none.
+priv fn rested(y: Yard, shown: bool, fault: Fault) -> Yard {
+    let next = y.clone()
+    next.waits = 0
+    if shown && y.waits <= ARCHIVES {
+        next.seen[y.waits] = true
+        if fault != .HidesSeen { next = tended(next, .Seen { archive: y.waits }, fault) }
+    }
+    if fault == .StaysBusy { next } else { tended(next, .Busy { yes: false }, fault) }
+}
+
+impl verify.Model<Yard, Turn> for YardModel {
+    fn init(_m: Self, mut out: Vec<Yard>) { out.push(Yard {}) }
+
+    fn actions(_m: Self, y: Yard, mut out: Vec<Turn>) {
+        if y.came < ARCHIVES { out.push(.Come) }
+        if y.opened < OPENED && y.waits == 0 {
+            for what in 1..y.came + 1 { out.push(.Open { what }) }
+            out.push(.Open { what: ARCHIVES + 1 })
+        }
+        if y.waits != 0 {
+            out.push(.Shown)
+            out.push(.Failed)
+        }
+        if y.has != 0 { out.push(.Finish) }
+        if y.has != 0 && y.told { out.push(.Notice) }
+        if y.switched < SWITCHED { out.push(.Switch) }
+    }
+
+    fn step(m: Self, y: Yard, a: Turn) -> Option<Yard> {
+        let next = y.clone()
+        .Some(match a {
+            .Come => {
+                next.came += 1
+                next.dropped[next.came] = !next.b.wanted
+                tended(next, .Came { archive: next.came }, m.fault)
+            },
+            .Open { what } => {
+                next.opened += 1
+                next.waits = what
+                if m.fault == .NeverBusy { return .Some(next) }
+                next = tended(next, .Busy { yes: true }, m.fault)
+                if m.fault == .RestsEarly { tended(next, .Busy { yes: false }, m.fault) } else { next }
+            },
+            .Shown => rested(y, true, m.fault),
+            .Failed => rested(y, false, m.fault),
+            .Finish => {
+                next.whole[y.has] += 1
+                next.has = 0
+                tended(next, .Answer { whole: true }, m.fault)
+            },
+            .Notice => {
+                next.has = 0
+                tended(next, .Answer { whole: m.fault == .SaysDone }, m.fault)
+            },
+            .Switch => {
+                next.switched += 1
+                let yes = !next.b.wanted
+                // Whatever waits now was not wanted for a while.
+                for k in 1..y.came + 1 { if !yes && y.whole[k] == 0 && !y.seen[k] { next.dropped[k] = true } }
+                tended(next, .Want { yes }, m.fault)
+            },
+        })
+    }
+
+    fn check(_m: Self, y: Yard, mut broken: Vec<verify.FailureId>) {
+        let fails: Vec<str> = []
+        if y.meddled { fails.push("meddles") }
+        // Both sides agree on what the worker has, so it never has two.
+        if (y.b.now ?? 0) != y.has { fails.push("silence") }
+        // Whoever is in the way of the user, or not wanted, was told.
+        if y.has != 0 && (y.waits != 0 || !y.b.wanted) && !y.told { fails.push("orphan") }
+        // Nobody waits for nothing.
+        if y.b.wanted && y.waits == 0 && y.has == 0 && y.b.waiting.len() > 0 { fails.push("idle") }
+        for k in 1..y.came + 1 {
+            let held = y.b.waiting.contains(k) || y.has == k
+            // An archive is analyzed, by itself or by the user, or has its turn before it.
+            if y.whole[k] == 0 && !y.seen[k] && !y.dropped[k] && !held { fails.push("lost") }
+            if y.whole[k] > 1 || (y.b.waiting.contains(k) && (y.whole[k] > 0 || y.seen[k])) { fails.push("twice") }
+        }
+        for what in fails { broken.push(verify.FailureId.invariant(what, verify.FailureKind.Custom(what.clone()))) }
+    }
+}
+
+impl verify.Named<Turn> for YardModel {
+    fn action_name(_m: Self, a: Turn) -> str {
+        match a { .Come => "come", .Open { what } => "open $what", .Shown => "shown", .Failed => "failed", .Finish => "finish", .Notice => "notice", .Switch => "switch" }
+    }
+}
+
+/// Which invariant catches `fault`.
+priv fn caught_by(fault: Fault) -> str {
+    let spec = verify.spec<YardModel, Yard, Turn>(YardModel { fault })
+    if spec.try_explore(.{ name: "backlog" }).verdict is .Violated { id, .. } { return id.op.clone() }
+    "nothing"
+}
+
+test "every archive has its turn, alone and never in the way of the user, whatever happens in between" {
+    let spec = verify.spec<YardModel, Yard, Turn>(YardModel {})
+    let space = spec.explore(.{ name: "backlog" })
+    // All there are. A change that makes the model see less would prove less.
+    assert space.states_len() == 4_231
+}
+
+test "each rule about new archives can fail: with one thing wrong around them it is broken" {
+    assert caught_by(.None) == "nothing"
+    assert caught_by(.LosesStop) == "orphan"
+    assert caught_by(.SaysDone) == "lost"
+    assert caught_by(.HidesSeen) == "twice"
+    assert caught_by(.StaysBusy) == "idle"
+    assert caught_by(.NeverBusy) == "orphan"
+    assert caught_by(.RestsEarly) == "meddles"
+    assert caught_by(.AnswersEarly) == "silence"
+}
+
+/// The orders of `b` about `event` in words.
+priv fn asked(mut b: Backlog, event: BacklogEvent) -> str { std.text.join([match o { .Start { archive } => "start $archive", .Stop => "stop" } for o in b.on(event)], " ") }
+
+test "a new archive waits while the user does, and starts again where it was stopped" {
+    let b = Backlog {}
+    assert asked(mut b, .Came { archive: 1 }) == "start 1" && asked(mut b, .Came { archive: 2 }) == "" && asked(mut b, .Came { archive: 2 }) == ""
+    assert asked(mut b, .Busy { yes: true }) == "stop" && asked(mut b, .Busy { yes: true }) == ""
+    assert asked(mut b, .Answer { whole: false }) == "" && b.waiting == [1, 2]
+    // The user opened the second one, so only the first is left.
+    assert asked(mut b, .Seen { archive: 2 }) == "" && asked(mut b, .Busy { yes: false }) == "start 1"
+    assert asked(mut b, .Answer { whole: true }) == "" && b.now.is_none() && b.waiting.is_empty()
+    // One that was in time counts, also when it was told to stop.
+    assert asked(mut b, .Came { archive: 3 }) == "start 3" && asked(mut b, .Busy { yes: true }) == "stop" && asked(mut b, .Answer { whole: true }) == "" && asked(mut b, .Busy { yes: false }) == ""
+    // Switched off, everything ends, and nothing of it comes back.
+    assert asked(mut b, .Came { archive: 4 }) == "start 4" && asked(mut b, .Came { archive: 5 }) == "" && asked(mut b, .Want { yes: false }) == "stop"
+    assert asked(mut b, .Answer { whole: false }) == "" && asked(mut b, .Came { archive: 6 }) == "" && asked(mut b, .Want { yes: true }) == "" && b.waiting.is_empty()
+    assert asked(mut b, .Came { archive: 7 }) == "start 7"
+}

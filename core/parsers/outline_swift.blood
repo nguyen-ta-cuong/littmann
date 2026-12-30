@@ -1,0 +1,775 @@
+/// The outline of a Swift file. Only declarations can stand in a type, and outside of `main.swift` in a file as well, so one
+/// without a bracket at its end goes on until the next one begins.
+namespace parsers.outline
+
+/// Words that can stand in front of a declaration, and that are names anywhere else.
+priv const MODIFIERS: [str; 29] = [
+    "public", "private", "internal", "fileprivate", "open", "package", "final", "static", "override", "mutating", "nonmutating", "lazy", "weak", "unowned",
+    "required", "convenience", "optional", "dynamic", "indirect", "prefix", "postfix", "infix", "nonisolated", "isolated", "distributed", "consuming", "borrowing", "__consuming", "_const",
+]
+
+/// Words that nothing else can be called, each of which begins a declaration.
+priv const BEGINNINGS: [str; 17] = [
+    "class", "struct", "enum", "protocol", "extension", "func", "var", "let", "init", "deinit", "subscript", "typealias", "associatedtype", "case", "import", "operator", "precedencegroup",
+]
+
+/// Words that begin a declaration when a name follows, also in the next line or between backticks.
+priv const MAYBE_BEGINNINGS: [str; 2] = ["actor", "macro"]
+
+/// Whether a declaration begins at `now`, as far as nothing but declarations can stand there.
+priv fn begins_declaration(src: [u8], r: Reader) -> bool {
+    if r.now.mark == '@' { return r.next.kind == .Word && r.next.from == r.now.to }
+    if is_one_of(src, r.now, BEGINNINGS[..]) { return true }
+    if is_one_of(src, r.now, MAYBE_BEGINNINGS[..]) { return r.next.kind == .Word || r.next.mark == '`' }
+    is_one_of(src, r.now, MODIFIERS[..]) && (r.next.kind == .Word || r.next.mark is '@' | '(')
+}
+
+/// Whether the slash at `at` closes a regular expression on its line, `= /[0-9]+/`, and is no operator.
+priv fn ends_regex(src: [u8], at: u64) -> bool {
+    if at == 0 || std.bytes.is_space(src[at - 1]) { return false }
+    let i = line_start(src, at)
+    while i < at {
+        if src[i] == '/' && (i == 0 || std.bytes.is_space(src[i - 1]) || src[i - 1] is '=' | '(' | '[' | ',' | ':') && i + 1 < at && !std.bytes.is_space(src[i + 1]) && !(src[i + 1] is '/' | '*') { return true }
+        i += 1
+    }
+    false
+}
+
+/// Whether more has to come after what was read last: nothing ends with `=` or `->`. For Swift, an operator with room in front of it stands
+/// between two values, `Int("1") ??`, and one without behind its value, `5*` and `Error??`. A `>` ends the types of `Dictionary<`, also on a line
+/// of its own. Where it is an operator all the same, the file is not understood, and nobody is wrong.
+priv fn is_unfinished(src: [u8], r: Reader) -> bool {
+    if r.done == 0 { return false }
+    let last = src[r.done - 1]
+    let .Some(from) = r.signs else { return last is ',' | ':' | '(' }
+    if last is '=' | '<' || (last == '>' && r.done > 1 && src[r.done - 2] == '-') { return true }
+    r.apart && src[from] != '>' && !(last == '/' && ends_regex(src, r.done - 1))
+}
+
+/// Whether the one before ends at `now`, because something else begins there.
+priv fn is_over(src: [u8], r: Reader) -> bool {
+    if r.now.kind == .End || r.now.mark is '}' | ';' { return true }
+    r.now.fresh && ((r.now.mark == '#' && !is_expression(src, r.next)) || begins_declaration(src, r)) && !is_unfinished(src, r)
+}
+
+/// Whether the word behind a `#` is part of an expression.
+priv fn is_expression(src: [u8], t: parsers.lexer.Token) -> bool {
+    is_one_of(src, t, ["selector", "keyPath", "colorLiteral", "imageLiteral", "fileLiteral", "file", "fileID", "filePath", "line", "column", "function", "dsohandle", "available", "unavailable", "externalMacro"])
+}
+
+/// Goes past all that belongs to the declaration at hand.
+priv fn past_rest(src: [u8], mut r: Reader, mut out: Outline) {
+    while !is_over(src, r) {
+        if is_open(r.now.mark) {
+            if !past_group(src, mut r) { return doubt(mut out, r, "a bracket is never closed") }
+        } else {
+            step(mut r)
+        }
+    }
+}
+
+/// Goes past `<...>`. An arrow in it closes nothing.
+priv fn past_generics(src: [u8], mut r: Reader, mut out: Outline) {
+    let deep: u64 = 0
+    let arrow: bool = false
+    loop {
+        if r.now.kind == .End || r.now.mark is '{' | '}' | ')' | ']' { return doubt(mut out, r, "the types in angle brackets do not end") }
+        if r.now.mark is '(' | '[' {
+            if !past_group(src, mut r) { return doubt(mut out, r, "a bracket is never closed") }
+            arrow = false
+            continue
+        }
+        if r.now.mark == '<' { deep += 1 }
+        let closes: bool = r.now.mark == '>' && !arrow
+        arrow = r.now.mark == '-'
+        step(mut r)
+        if closes {
+            deep -= 1
+            if deep == 0 { return }
+        }
+    }
+}
+
+/// Reads the name at `now`, which can stand between backticks. Answers `.None` when that is no name that code can hold as one
+/// word: an operator, or one of the raw names with spaces in them.
+priv fn name_here(src: [u8], mut r: Reader, mut out: Outline) -> Option<str> {
+    if r.now.kind == .Word {
+        let name = text_of(src, r.now)
+        out.silent.push(r.now.from)
+        step(mut r)
+        return .Some(name)
+    }
+    if r.now.mark != '`' { return .None }
+    // One with room or signs in it.
+    if r.now.to > r.now.from + 1 {
+        step(mut r)
+        return .None
+    }
+    let from = r.now.to
+    let end = src.find_byte(from, src.len(), '`')
+    if end >= src.len() || src.find_byte(from, end, '\n') < end {
+        doubt(mut out, r, "a name in backticks does not end")
+        step(mut r)
+        return .None
+    }
+    let plain = parsers.lexer.word_end(src, from) == end && end > from
+    if plain { out.silent.push(from) }
+    jump(src, mut r, end + 1)
+    r.done = end + 1
+    if plain { .Some(std.text.from_utf8_lossy(src[from..end])) } else { .None }
+}
+
+/// Whether `::` is at `now`. It has the module in front that a name is from: `Foundation::Notification`.
+priv fn at_module_end(r: Reader) -> bool { r.now.mark == ':' && r.next.mark == ':' && r.next.from == r.now.to }
+
+/// What stands in front of a declaration.
+priv struct Front {
+    from: u64,
+    traits: Traits,
+    attributes: Vec<str> = [],
+    also: Vec<str> = [],
+    /// It says itself who can see it. Without that, a declaration in an extension has what that says.
+    has_level: bool = false,
+}
+
+/// Reads the attributes and the words in front of a declaration.
+priv fn read_front(src: [u8], mut r: Reader, mut out: Outline, conditional: bool) -> Front {
+    let f = Front { from: r.now.from, traits: Traits { conditional } }
+    loop {
+        if r.now.mark == '@' && r.next.kind == .Word {
+            step(mut r)
+            let name = text_of(src, r.now)
+            step(mut r)
+            while (r.now.mark == '.' && r.next.kind == .Word || at_module_end(r)) && r.now.from == r.done {
+                if r.now.mark == ':' { step(mut r) }
+                step(mut r)
+                name = text_of(src, r.now)
+                step(mut r)
+            }
+            if r.now.mark == '<' && r.now.from == r.done { past_generics(src, mut r, mut out) }
+            // Older code has a space there: `@objc (LGBanner) class Banner`.
+            if r.now.mark == '(' && !r.now.fresh {
+                let open = r.now.to
+                if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+                if name == "objc" { f.also.push(std.text.from_utf8_lossy(src[open..std.num.max(open, r.done - 1)]).trim()) }
+            }
+            if name is "objc" | "IBAction" | "IBSegueAction" { f.traits.exposed = true }
+            f.attributes.push(name)
+            continue
+        }
+        let is_class = says(src, r.now, b"class") && (is_one_of(src, r.next, MODIFIERS[..]) || is_one_of(src, r.next, ["func", "var", "let", "subscript"]))
+        if !is_class && !(is_one_of(src, r.now, MODIFIERS[..]) && (r.next.kind == .Word || r.next.mark is '@' | '(')) { return f }
+        let word = text_of(src, r.now)
+        step(mut r)
+        // `private(set)` is about who can change it, and not about who sees it.
+        let partly: bool = r.now.mark == '('
+        if partly && !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+        if word is "private" | "fileprivate" | "internal" | "package" | "public" | "open" && !partly { f.has_level = true }
+        match word {
+            "private" => f.traits.hidden = f.traits.hidden || !partly,
+            "fileprivate" => f.traits.local = f.traits.local || !partly,
+            "public" | "open" => f.traits.offered = f.traits.offered || !partly,
+            "package" => f.traits.packaged = f.traits.packaged || !partly,
+            "override" => f.traits.overrides = true,
+            "static" | "class" => f.traits.shared = true,
+            "dynamic" | "distributed" => f.traits.exposed = true,
+            _ => {},
+        }
+    }
+}
+
+/// Adds a part that begins with `f`, and answers its index.
+priv fn add(mut out: Outline, f: Front, kind: Kind, name: str, outer: u64) -> u64 {
+    let traits = f.traits
+    // `public extension Banner` makes public what is in it, and of a private one all is known in its file alone.
+    if !f.has_level && outer != TOP && out.parts[outer].kind == .Extension {
+        let around = out.parts[outer].traits
+        traits.offered = around.offered
+        traits.packaged = around.packaged
+        traits.local = around.hidden || around.local
+    }
+    out.parts.push(Part { kind, name: name.clone(), outer, from: f.from, to: f.from, traits, attributes: f.attributes.clone(), also: f.also.clone() })
+    out.parts.len() - 1
+}
+
+/// Reads a Swift file from the beginning, where `r` is. Answers whether it met a slash that can be two things, and a string without an end.
+priv fn read_swift(src: [u8], move r: Reader, mut out: Outline) -> (bool, bool) {
+    // The parts that are open, and how many `#if` are in each of them, with those of the file at the beginning.
+    let open: Vec<u64> = []
+    let conditions: Vec<u64> = [0]
+    // The first line of a script.
+    if src.len() > 2 && src[0] == '#' && src[1] == '!' {
+        out.is_script = true
+        let end = src.find_byte(0, src.len(), '\n')
+        jump(src, mut r, end)
+    }
+    while r.now.kind != .End {
+        if r.now.mark == '}' {
+            if open.is_empty() {
+                doubt(mut out, r, "a bracket closes that nothing opened")
+            } else {
+                out.parts[open[open.len() - 1]].to = r.now.to
+                open.truncate(open.len() - 1)
+                if conditions[conditions.len() - 1] > 0 { doubt(mut out, r, "an #if begins in a declaration and ends outside of it") }
+                conditions.truncate(conditions.len() - 1)
+            }
+            step(mut r)
+            continue
+        }
+        let outer = if open.is_empty() { TOP } else { open[open.len() - 1] }
+        if r.now.mark == '#' {
+            read_pound(src, mut r, mut out, outer, mut conditions)
+        } else if begins_declaration(src, r) {
+            let conditional = conditions.view_of().any({ n => n > 0 })
+            if read_declaration(src, mut r, mut out, outer, conditional) is .Some(i) {
+                if open.len() >= MAX_DEPTH {
+                    doubt(mut out, r, "too many declarations are inside of each other")
+                    break
+                }
+                open.push(i)
+                conditions.push(0)
+            }
+        } else if r.now.mark == ';' {
+            step(mut r)
+        } else {
+            // Only a script has anything else, and only outside of its types.
+            if open.is_empty() { out.is_script = true } else { doubt(mut out, r, "something in a type is no declaration") }
+            step(mut r)
+            past_rest(src, mut r, mut out)
+        }
+    }
+    if open.len() > 0 || conditions[0] > 0 { doubt(mut out, r, "something is still open at its end") }
+    (r.l.torn, r.l.broken)
+}
+
+/// Reads a macro that stands for declarations, `#Preview { ... }`, whose attributes begin at `from`.
+priv fn read_macro_call(src: [u8], mut r: Reader, mut out: Outline, from: u64, outer: u64) {
+    step(mut r)
+    let name = if r.now.kind == .Word { "#${text_of(src, r.now)}" } else { "#" }
+    out.macros.push(Macro { name: name.clone(), part: outer })
+    // What it is given, and the closures behind that.
+    step(mut r)
+    past_rest(src, mut r, mut out)
+    out.parts.push(Part { kind: .Other, name, outer, from, to: r.done })
+}
+
+/// Reads what begins with `#`: a condition, or a macro.
+priv fn read_pound(src: [u8], mut r: Reader, mut out: Outline, outer: u64, mut conditions: Vec<u64>) {
+    let last = conditions.len() - 1
+    let word = if r.next.kind == .Word { text_of(src, r.next) } else { "" }
+    match word {
+        "if" => conditions[last] += 1,
+        "endif" => if conditions[last] > 0 { conditions[last] -= 1 } else { doubt(mut out, r, "an #endif has no #if") },
+        "elseif" | "else" | "sourceLocation" | "warning" | "error" => {},
+        _ => {
+            let from = r.now.from
+            return read_macro_call(src, mut r, mut out, from, outer)
+        },
+    }
+    let end = end_of_condition(src, r.now.from, .Swift)
+    step(mut r)
+    while r.now.kind != .End && (!r.now.fresh || r.now.from < end) { step(mut r) }
+}
+
+/// Reads the declaration at `now`. Answers its index when it has a body with declarations of its own, which is open then.
+priv fn read_declaration(src: [u8], mut r: Reader, mut out: Outline, outer: u64, conditional: bool) -> Option<u64> {
+    let f = read_front(src, mut r, mut out, conditional)
+    let word = if r.now.kind == .Word { text_of(src, r.now) } else { "" }
+    let kind: Option<Kind> = match word {
+        "class" => .Some(.Class),
+        "struct" => .Some(.Struct),
+        "enum" => .Some(.Enum),
+        "actor" => .Some(.Actor),
+        "protocol" => .Some(.Protocol),
+        "extension" => .Some(.Extension),
+        _ => .None,
+    }
+    if word.is_empty() {
+        if r.now.mark == '#' && r.next.kind == .Word && !is_one_of(src, r.next, ["if", "else", "elseif", "endif"]) {
+            // `@available(iOS 17, *) #Preview { ... }`
+            read_macro_call(src, mut r, mut out, f.from, outer)
+            return .None
+        }
+        doubt(mut out, r, "an attribute stands in front of nothing")
+        step(mut r)
+        return .None
+    }
+    step(mut r)
+    if kind is .Some(k) { return read_type(src, mut r, mut out, f, k, outer) }
+    match word {
+        "import" => read_module(src, mut r, mut out, f),
+        "func" => read_function(src, mut r, mut out, f, outer),
+        "var" | "let" => read_property(src, mut r, mut out, f, outer),
+        "typealias" => {
+            let name = name_here(src, mut r, mut out)
+            let i = add(mut out, f, if name.is_some() { .Alias } else { .Other }, name ?? "", outer)
+            let from = r.now.from
+            past_rest(src, mut r, mut out)
+            out.parts[i].to = r.done
+            if r.done > from { out.parts[i].supers = stands_for(src[..r.done], from) }
+        },
+        "operator" => {
+            // Its name is made of signs, and ends with its line, or with the group that it is in.
+            let name = if r.now.kind == .Word && !r.now.fresh { name_here(src, mut r, mut out) ?? "" } else { "" }
+            let i = add(mut out, f, .Other, name, outer)
+            while r.now.kind != .End && !r.now.fresh && !(r.now.mark is ':' | ';' | '{' | '}') { step(mut r) }
+            if r.now.mark == ':' || r.now.mark == '{' && !r.now.fresh { past_rest(src, mut r, mut out) }
+            out.parts[i].to = r.done
+        },
+        "case" => read_cases(src, mut r, mut out, f, outer),
+        "init" | "deinit" | "subscript" => {
+            let i = add(mut out, f, .Other, word, outer)
+            out.parts[i].body = past_body(src, mut r, mut out)
+            out.parts[i].to = r.done
+        },
+        _ => {
+            // A group of operators, a macro, or an associated type.
+            let name = name_here(src, mut r, mut out) ?? ""
+            let i = add(mut out, f, .Other, name, outer)
+            past_rest(src, mut r, mut out)
+            out.parts[i].to = r.done
+        },
+    }
+    .None
+}
+
+/// The names behind the `=` of a `typealias` that goes on at `at`: `Kit.Banner` and `Codable` of `= Kit.Banner & Codable`, and `Array` of
+/// `= [Banner]`. Nothing when it stands for something that has no name, such as a function. The brackets of `= (Banner)` say nothing.
+priv fn stands_for(src: [u8], at: u64) -> Vec<str> {
+    let plain = names_behind(src, at)
+    let eq = src.find_byte(at, src.len(), '=')
+    if !plain.is_empty() || eq >= src.len() { return plain }
+    let l = parsers.lexer.lexer(src, eq + 1, .Swift)
+    let first = l.next()
+    if first.mark != '(' { return [] }
+    let (open, end): (u64, u64) = (1, first.to)
+    while open > 0 {
+        let t = l.next()
+        if t.kind == .End || t.mark == ',' && open == 1 { return [] }
+        if is_open(t.mark) { open += 1 } else if is_close(t.mark) { open -= 1 }
+        end = t.from
+    }
+    if l.next().kind != .End { return [] }
+    let inner = std.bytes.of_str("= ${std.text.from_utf8_lossy(src[first.to..end])}")
+    stands_for(inner, 0)
+}
+
+priv fn names_behind(src: [u8], at: u64) -> Vec<str> {
+    let found: Vec<str> = []
+    let l = parsers.lexer.lexer(src, at, .Swift)
+    let (deep, begun): (u64, bool) = (0, false)
+    let name = ""
+    let before: u8 = 0
+    loop {
+        let t = l.next()
+        if t.kind == .End { break }
+        let mark = t.mark
+        // `` LGEvent.`Type` `` has a word of the language for a name.
+        if mark == '`' { continue }
+        if mark == '<' { deep += 1 } else if mark == '>' { if before == '-' || deep == 0 { return [] } else { deep -= 1 } } else if deep == 0 && !begun {
+            if mark == '=' { begun = true }
+        } else if deep == 0 && mark == '&' {
+            found.push(name)
+            name = ""
+        } else if deep == 0 && t.kind == .Word {
+            let word = text_of(src, t)
+            if word == "where" { break }
+            // `any Named` and `Banner` have one word after the other only there.
+            if word is "any" | "some" { return [] }
+            name = if before == '.' { "$name.$word" } else { word }
+        } else if deep == 0 && mark == '[' && name.is_empty() {
+            // `[Banner]?` is no array.
+            let inner: u64 = 1
+            let end = t.to
+            while inner > 0 {
+                let x = l.next()
+                if x.kind == .End { return [] }
+                if is_open(x.mark) { inner += 1 } else if x.mark is ')' | ']' | '}' { inner -= 1 }
+                end = x.to
+            }
+            return if l.next().kind == .End { [sugar(src, t.to, end)] } else { [] }
+        } else if deep == 0 && !(mark is '.' | ':') {
+            return []
+        }
+        before = mark
+    }
+    found.push(name)
+    if found.view_of().any({ n => n.is_empty() }) { [] } else { found }
+}
+
+/// Reads `import UIKit`, `import struct Kit.Banner`.
+priv fn read_module(src: [u8], mut r: Reader, mut out: Outline, f: Front) {
+    let narrow: bool = f.traits.hidden || f.attributes.contains("_implementationOnly")
+    if is_one_of(src, r.now, ["struct", "class", "enum", "protocol", "func", "var", "let", "typealias", "actor"]) && r.next.kind == .Word && !r.next.fresh {
+        narrow = true
+        step(mut r)
+    }
+    if r.now.kind != .Word { return doubt(mut out, r, "an import names nothing") }
+    let what = text_of(src, r.now)
+    let member = ""
+    step(mut r)
+    while r.now.mark == '.' && r.next.kind == .Word {
+        step(mut r)
+        member = text_of(src, r.now)
+        step(mut r)
+    }
+    out.imports.push(Import { what, from: f.from, to: r.done, conditional: f.traits.conditional, exported: f.attributes.contains("_exported") || f.traits.offered, handed_on: f.attributes.contains("_exported"), testable: f.attributes.contains("testable"), member, narrow })
+}
+
+/// What Swift calls the type in square brackets at `now`.
+priv fn sugar_name(src: [u8], mut r: Reader, mut out: Outline) -> str {
+    let from = r.now.to
+    if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+    sugar(src, from, r.done)
+}
+
+/// The same for the one whose inside begins at `from`, and that ends before `end`.
+priv fn sugar(src: [u8], from: u64, end: u64) -> str {
+    let l = parsers.lexer.lexer(src[..std.num.max(from, std.num.max(end, 1) - 1)], from, .Swift)
+    let deep: u64 = 0
+    loop {
+        let t = l.next()
+        if t.kind == .End { return "Array" }
+        if is_open(t.mark) || t.mark == '<' { deep += 1 } else if t.mark is ')' | ']' | '}' | '>' { if deep > 0 { deep -= 1 } } else if t.mark == ':' && deep == 0 { return "Dictionary" }
+    }
+}
+
+/// Reads the beginning of a type, and opens its body.
+priv fn read_type(src: [u8], mut r: Reader, mut out: Outline, f: Front, kind: Kind, outer: u64) -> Option<u64> {
+    // `extension [Banner]` is one of `Array`, and `extension [str: Banner]` one of `Dictionary`.
+    let of_several: str = if kind == .Extension && r.now.mark == '[' { sugar_name(src, mut r, mut out) } else { "" }
+    let name = if of_several.is_empty() { name_here(src, mut r, mut out) ?? "" } else { of_several }
+    let front = ""
+    while kind == .Extension {
+        if at_module_end(r) {
+            step(mut r)
+            step(mut r)
+            name = "$front${name_here(src, mut r, mut out) ?? ""}"
+        } else if r.now.mark == '.' && (r.next.kind == .Word || r.next.mark == '`') {
+            step(mut r)
+            front = "$name."
+            name = "$front${name_here(src, mut r, mut out) ?? ""}"
+        } else if r.now.mark == '<' {
+            // `extension Box<Int>.Rows`
+            past_generics(src, mut r, mut out)
+        } else if r.now.mark is '?' | '!' {
+            // `extension Theme?` is one of `Optional`.
+            step(mut r)
+            name = "Optional"
+        } else {
+            break
+        }
+    }
+    let i = add(mut out, f, if name.is_empty() && kind != .Extension { .Other } else { kind }, name, outer)
+    out.parts[i].traits.defined = true
+    if r.now.mark == '<' { past_generics(src, mut r, mut out) }
+    if r.now.mark == ':' {
+        step(mut r)
+        out.parts[i].supers = read_supers(src, mut r, mut out)
+    }
+    if kind == .Protocol && says(src, r.now, b"where") { out.parts[i].supers.append_move(read_own_kinds(src, mut r, mut out)) }
+    if kind == .Extension && says(src, r.now, b"where") { out.parts[i].bounds = read_own_kinds(src, mut r, mut out) }
+    while r.now.mark != '{' {
+        if r.now.kind == .End || r.now.mark == '}' {
+            doubt(mut out, r, "a type has no body")
+            out.parts[i].to = r.done
+            return .None
+        }
+        if r.now.mark is '(' | '[' { if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") } } else { step(mut r) }
+    }
+    out.parts[i].body = r.now.from
+    step(mut r)
+    .Some(i)
+}
+
+/// Reads what a type inherits from and conforms to, up to its body or to what it asks of its types, each with the module or the type in front
+/// that is written there: `Kit.Banner`.
+priv fn read_supers(src: [u8], mut r: Reader, mut out: Outline) -> Vec<str> {
+    let found: Vec<str> = []
+    let name = ""
+    let goes_on: bool = false
+    loop {
+        if r.now.kind == .End || r.now.mark is '{' | '}' || says(src, r.now, b"where") { break }
+        if r.now.mark == '<' {
+            past_generics(src, mut r, mut out)
+            continue
+        }
+        if r.now.mark == '[' {
+            if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+            continue
+        }
+        // `struct Row: Shown, (Sorted)`
+        if r.now.mark is '(' | ')' {
+            step(mut r)
+            continue
+        }
+        if r.now.mark == '@' {
+            // `@unchecked Sendable`, `@isolated(any)`
+            step(mut r)
+            if r.next.mark == '(' {
+                step(mut r)
+                if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+                continue
+            }
+        } else if r.now.mark == '~' {
+            // It says what a type is not.
+            step(mut r)
+        } else if r.now.mark is ',' | '&' {
+            if !name.is_empty() { found.push(name) }
+            name = ""
+        } else if r.now.kind == .Word && !is_one_of(src, r.now, ["class", "any", "nonisolated"]) {
+            name = if goes_on && !name.is_empty() { "$name.${text_of(src, r.now)}" } else { text_of(src, r.now) }
+        }
+        goes_on = r.now.mark is '.' | ':'
+        step(mut r)
+    }
+    if !name.is_empty() { found.push(name) }
+    found
+}
+
+/// Reads what a protocol asks for behind `where`, up to its body, and answers what stands behind `Self:`. `protocol Pill where Self: ButtonStyle`
+/// says the same as `protocol Pill: ButtonStyle`.
+priv fn read_own_kinds(src: [u8], mut r: Reader, mut out: Outline) -> Vec<str> {
+    let found: Vec<str> = []
+    loop {
+        // Past `where`, or the comma in front of the next one.
+        step(mut r)
+        let is_own: bool = says(src, r.now, b"Self") && r.next.mark == ':'
+        let name = ""
+        let goes_on: bool = false
+        while !(r.now.kind == .End || r.now.mark is '{' | '}' | ',') {
+            if r.now.mark == '<' {
+                past_generics(src, mut r, mut out)
+                continue
+            }
+            if r.now.mark is '(' | '[' {
+                if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+                continue
+            }
+            if r.now.mark == '&' {
+                if !name.is_empty() { found.push(name) }
+                name = ""
+            } else if is_own && r.now.kind == .Word && !is_one_of(src, r.now, ["Self", "class", "any"]) {
+                name = if goes_on && !name.is_empty() { "$name.${text_of(src, r.now)}" } else { text_of(src, r.now) }
+            }
+            goes_on = r.now.mark == '.'
+            step(mut r)
+        }
+        if !name.is_empty() { found.push(name) }
+        if r.now.mark != ',' { return found }
+    }
+}
+
+/// Goes past what is behind the arguments of a function, and its body when it has one. Answers where that begins, or 0.
+priv fn past_body(src: [u8], mut r: Reader, mut out: Outline) -> u64 {
+    loop {
+        if r.now.mark == '{' {
+            let body = r.now.from
+            if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+            return body
+        }
+        if is_over(src, r) { return 0 }
+        if is_open(r.now.mark) {
+            if !past_group(src, mut r) {
+                doubt(mut out, r, "a bracket is never closed")
+                return 0
+            }
+        } else {
+            step(mut r)
+        }
+    }
+}
+
+/// Reads a function.
+priv fn read_function(src: [u8], mut r: Reader, mut out: Outline, f: Front, outer: u64) {
+    let name = name_here(src, mut r, mut out)
+    let i = add(mut out, f, if name.is_some() { .Function } else { .Other }, name ?? "", outer)
+    // Of an operator, nobody can tell where it ends and where the types in angle brackets begin: `func ==<T>(a: T, b: T)`.
+    if name.is_none() {
+        let begins = r.now.from
+        while r.now.kind != .End && r.now.mark != '(' && !(r.now.mark is '{' | '}') { step(mut r) }
+        if r.done > begins { out.parts[i].declares = [std.text.from_utf8_lossy(std.bytes.trim_ascii(src[begins..r.done]))] }
+    }
+    if r.now.mark == '<' { past_generics(src, mut r, mut out) }
+    let opens = r.now.from
+    if r.now.mark == '(' { out.parts[i].labels = read_labels(src, mut r, mut out) } else { doubt(mut out, r, "a function has no arguments in brackets") }
+    let behind = r.done
+    if name.is_none() { out.parts[i].types = types_between(src, opens, behind) }
+    out.parts[i].body = past_body(src, mut r, mut out)
+    let head = std.num.min(if out.parts[i].body > behind { out.parts[i].body } else { r.done }, src.len())
+    if behind < head && std.bytes.find(src, behind, head, "->") >= head { out.parts[i].answers = "void" }
+    out.parts[i].traits.defined = out.parts[i].body > 0
+    out.parts[i].to = r.done
+}
+
+/// The words with a capital between `from` and `to`, which are the types of what an operator takes.
+priv fn types_between(src: [u8], from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if to <= from { return out }
+    let l = parsers.lexer.lexer(src[..to], from, .Swift)
+    loop {
+        let t = l.next()
+        if t.kind == .End { return out }
+        if t.kind != .Word || !std.text.is_ascii_upper(src[t.from]) { continue }
+        let word = std.text.from_utf8_lossy(src[t.from..t.to])
+        if !out.contains(word) { out.push(word) }
+    }
+}
+
+/// Reads the arguments of a function, and answers what callers write in front of each.
+priv fn read_labels(src: [u8], mut r: Reader, mut out: Outline) -> Vec<str> {
+    let found: Vec<str> = []
+    step(mut r)
+    let begins: bool = true
+    loop {
+        if r.now.kind == .End {
+            doubt(mut out, r, "a bracket is never closed")
+            return found
+        }
+        if r.now.mark == ')' {
+            step(mut r)
+            return found
+        }
+        if is_open(r.now.mark) {
+            if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+            begins = false
+            continue
+        }
+        // The comma in `Signal<Banner, Never>` begins no argument. Between two values, a `<` has spaces around it, and in `0..<10` no name in front.
+        if r.now.mark == '<' && r.now.from == r.done && r.signs.is_none() && !begins {
+            past_generics(src, mut r, mut out)
+            continue
+        }
+        if begins && r.now.kind == .Word {
+            found.push(text_of(src, r.now))
+            begins = false
+        } else if begins && r.now.mark == '`' {
+            // `for`, which is a word of the language otherwise.
+            let is_raw: bool = r.now.to > r.now.from + 1
+            step(mut r)
+            if is_raw { found.push("_") } else if r.now.kind == .Word { found.push(text_of(src, r.now)) }
+            if is_raw {
+                begins = false
+                continue
+            }
+            begins = false
+        } else if begins && r.now.mark == '@' {
+            // An attribute of the argument, as in `@ViewBuilder content: () -> Content`.
+            step(mut r)
+        }
+        if r.now.mark == ',' { begins = true }
+        step(mut r)
+    }
+}
+
+/// The names for Objective-C that stand in front of the `get` and the `set` of the block that begins at `from`: `@objc(movePlayheadTo:) set`.
+priv fn accessor_names(src: [u8], from: u64, mut into: Vec<str>) {
+    let l = parsers.lexer.lexer(src, from, .Swift)
+    let deep: u64 = 0
+    loop {
+        let t = l.next()
+        if t.kind == .End { return }
+        if is_open(t.mark) { deep += 1 } else if t.mark is ')' | ']' | '}' {
+            deep -= 1
+            if deep == 0 { return }
+        }
+        if t.mark != '@' || deep != 1 { continue }
+        let name = l.next()
+        if !says(src, name, b"objc") { continue }
+        let open = l.next()
+        if open.mark != '(' {
+            if is_open(open.mark) { deep += 1 }
+            continue
+        }
+        let end = src.find_byte(open.to, src.len(), ')')
+        into.push(std.text.from_utf8_lossy(src[open.to..end]).trim())
+        l = parsers.lexer.lexer(src, std.num.min(end + 1, src.len()), .Swift)
+    }
+}
+
+/// Whether the block at `now` watches a stored value, instead of working one out.
+priv fn is_observed(src: [u8], r: Reader) -> bool { is_one_of(src, r.next, ["willSet", "didSet"]) }
+
+/// Reads `var` and `let`.
+priv fn read_property(src: [u8], mut r: Reader, mut out: Outline, f: Front, outer: u64) {
+    let name = if r.now.kind == .Word || r.now.mark == '`' { name_here(src, mut r, mut out) } else { Option<str>.None }
+    let i = add(mut out, f, .Other, name ?? "", outer)
+    let (assigned, several, computed, angles): (bool, bool, bool, bool) = (false, false, false, false)
+    // `let (first, second) = both`
+    if name.is_none() && r.now.mark == '(' { out.parts[i].declares = names_in_pattern(src, r.now.to) }
+    while !is_over(src, r) {
+        if r.now.mark == '{' && !assigned {
+            computed = !is_observed(src, r)
+            out.parts[i].body = r.now.from
+            if computed { accessor_names(src, r.now.from, mut out.parts[i].also) }
+            if !past_group(src, mut r) {
+                doubt(mut out, r, "a bracket is never closed")
+                break
+            }
+            if r.now.mark != ',' { break }
+            continue
+        }
+        if is_open(r.now.mark) {
+            if !past_group(src, mut r) {
+                doubt(mut out, r, "a bracket is never closed")
+                break
+            }
+            continue
+        }
+        if r.now.mark == ',' {
+            several = true
+            assigned = false
+            step(mut r)
+            // `var a = 1, b = 2`, and not `var a: Signal<Int, String, Never>`.
+            if r.now.kind == .Word && (r.next.mark is ':' | '=' || r.next.mark == ',' && !angles) { out.parts[i].declares.push(text_of(src, r.now)) }
+            continue
+        }
+        if r.now.mark == '=' { assigned = true } else if r.now.mark == '<' { angles = true }
+        step(mut r)
+    }
+    out.parts[i].to = r.done
+    out.parts[i].traits.defined = true
+    if name.is_some() && !several && (computed || f.traits.shared || outer == TOP) { out.parts[i].kind = .Property }
+}
+
+/// The names that a pattern gives to the parts of a tuple, whose bracket opens in front of `from`: `first` and `last` of `(first, _, (from: last, at: _))`.
+priv fn names_in_pattern(src: [u8], from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let l = parsers.lexer.lexer(src, from, .Swift)
+    let deep: u64 = 1
+    let t = l.next()
+    for _ in 0..MOST_IN_PATTERN {
+        if t.kind == .End { return out }
+        let next = l.next()
+        if t.kind == .Word && next.mark is ',' | ')' && !src[t.from..t.to].eq(b"_") { out.push(text_of(src, t)) }
+        if t.mark == '(' { deep += 1 } else if t.mark == ')' {
+            deep -= 1
+            if deep == 0 { return out }
+        }
+        t = next
+    }
+    out
+}
+
+/// So many words and signs of a pattern are read.
+priv const MOST_IN_PATTERN: u64 = 200
+
+/// Reads the cases of an enum, each of which is a part by its name.
+priv fn read_cases(src: [u8], mut r: Reader, mut out: Outline, f: Front, outer: u64) {
+    let first = out.parts.len()
+    loop {
+        let name = name_here(src, mut r, mut out)
+        let i = add(mut out, f, .Other, name ?? "", outer)
+        out.parts[i].traits.shared = true
+        while !is_over(src, r) && r.now.mark != ',' {
+            if is_open(r.now.mark) {
+                if !past_group(src, mut r) { return doubt(mut out, r, "a bracket is never closed") }
+            } else {
+                step(mut r)
+            }
+        }
+        if r.now.mark != ',' { break }
+        step(mut r)
+    }
+    for k in first..out.parts.len() { out.parts[k].to = r.done }
+}

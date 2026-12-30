@@ -1,0 +1,1064 @@
+/// `dead-code` from the files on disk to the document on stdout, the patch, and the exit code that CI looks at.
+namespace littmann
+
+/// An app with a structure that nothing uses, in a repository of its own at `root`.
+priv fn lay_app(root: str, more: [(str, Vec<u8>)]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files: Vec<(str, Vec<u8>)> = [
+        ("App/App.swift", std.bytes.of_str("import UIKit\n@main struct Nimbus: App {\n    var body: some Scene { Used().show() }\n}\n")),
+        ("App/Used.swift", std.bytes.of_str("import UIKit\nclass Used {\n    func show() {}\n\n    /// Nobody calls it.\n    func forget() {}\n}\n")),
+        ("App/LegacyBanner.swift", std.bytes.of_str("import UIKit\n\n/// An old one.\nstruct LegacyBanner {\n    func refresh(animated: Bool) {}\n}\n")),
+        (".github/CODEOWNERS", std.bytes.of_str("* @everyone\n/App/LegacyBanner.swift @old\n")),
+    ]
+    for f in more { files.push(f.clone()) }
+    lay_project(root, files)?
+    std.sys.Fs.make_dir_all("$root/.git")?
+    // What iOS has, for a Mac without Xcode, and what no source has to import. These tests hand `x` to functions.
+    let sdk = "/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk"
+    for (folder, name, code) in [
+        ("System/Library/Frameworks/UIKit.framework/Headers", "UIKit.h", "@interface UIView : UIResponder\n@end\n@interface UIViewController : UIResponder\n@end\nstruct App; struct Scene;\n"),
+        ("System/Library/Frameworks/Foundation.framework/Headers", "Foundation.h", "@interface NSObject\n@end\n"),
+        ("usr/lib/swift/Swift.swiftmodule", "arm64e-apple-ios.swiftinterface", "public struct Bool {\n}\npublic struct Int {\n}\npublic struct String {\n}\npublic typealias AnyClass = Swift::AnyObject.Type\npublic func print(_ items: Any...)\npublic func NSClassFromString(_ name: Swift::String) -> Swift::AnyClass?\npublic let x: Swift::String\n"),
+    ] {
+        std.sys.Fs.make_dir_all("$sdk/$folder")?
+        std.sys.Fs.write("$sdk/$folder/$name", std.bytes.of_str(code))?
+    }
+}
+
+priv fn dead_report_of(line: str) -> ir.DeadCodeReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad } { std.json.decode<ir.DeadCodeReport>(run(line).out)? }
+
+test "dead-code says first what decides, and then what is dead" {
+    provide { TestHost } {
+        lay_app("Src", [])?
+        let r = run("dead-code Src")
+        assert r.code == 0 && r.out.starts_with("{\"schema_version\":\"1.0\",\"tool_version\":\"$TOOL_VERSION\",\"root_path\":\"Src\",\"complete\":true,\"warnings\":[],\"inputs\":{")
+        let doc = std.json.decode<ir.DeadCodeReport>(r.out)?
+        assert ["${d.name} ${ir.wire_name(d.confidence)} ${d.owner ?? ""}" for d in doc.rows] == ["LegacyBanner high @old", "Used.forget() high @everyone"]
+        assert doc.rows[0].places == [ir.CodePlace { path: "App/LegacyBanner.swift", line: 3, end_line: 6 }] && doc.totals.high == ir.DeadCount { declarations: 2, lines: 6 }
+        assert run("dead-code Src --owner @old").out.contains("\"rows_total\":1,") && run("dead-code Src --path-prefix App/U").out.contains("\"rows_total\":1,") && run("dead-code Src --search forget").out.contains("\"rows_total\":1,")
+        let page = run("dead-code Src --format markdown").out
+        assert page.contains("| Certain (high) | 2 | 6 |") && page.contains("- `LegacyBanner` (struct, 4 lines, high, `${doc.rows[0].id}`)\n  Nothing refers to it.\n  - `App/LegacyBanner.swift:3-6`\n  - owner: `@old`\n")
+        // One row at a time, and the list has to be the same for the next one.
+        let first = dead_report_of("dead-code Src --limit 1")?
+        let cursor = first.next_cursor ?? ""
+        assert dead_report_of("dead-code Src --limit 1 --cursor $cursor")?.rows[0].name == "Used.forget()"
+        std.sys.Fs.write("Src/App/More.swift", std.bytes.of_str("struct More {}\n"))?
+        assert run("dead-code Src --limit 1 --cursor $cursor").code == EXIT_USAGE
+    }
+}
+
+test "the patch takes out what is certain, and says how it is applied" {
+    provide { TestHost } {
+        lay_app("Src", [])?
+        let doc = dead_report_of("dead-code Src --patch dead.patch")?
+        let .Some(p) = doc.patch else { assert false }
+        assert p.declarations == 2 && p.files_changed == 1 && p.files_deleted == 1 && p.left_out_total == 0 && p.removed_path == "dead.patch.json"
+        assert p.apply_cmd.starts_with("git -C ") && p.apply_cmd.contains(" -c core.autocrlf=false apply --whitespace=nowarn ") && p.apply_cmd.ends_with("/dead.patch")
+        assert doc.rows.view_of().all({ d => d.in_patch })
+        let text = std.sys.Fs.read_text("dead.patch")?
+        assert text.contains("--- a/App/LegacyBanner.swift\n+++ /dev/null\n") && text.contains("-    func forget() {}\n")
+        // Nothing in the project was touched, and nothing goes there.
+        assert std.sys.Fs.exists("Src/App/LegacyBanner.swift")? && run("dead-code Src --patch Src/dead.patch").code == EXIT_USAGE
+        // Only some of it, or all but some.
+        let banner = doc.rows[0].id.clone()
+        assert dead_report_of("dead-code Src --patch dead.patch --only $banner")?.patch is .Some(q) && q.declarations == 1
+        assert dead_report_of("dead-code Src --patch dead.patch --keep forget")?.patch is .Some(q) && q.declarations == 1
+        assert dead_report_of("dead-code Src --patch dead.patch --owner @old")?.patch is .Some(q) && q.declarations == 1
+        // An old patch does not lie there when there is nothing to do.
+        assert dead_report_of("dead-code Src --patch dead.patch --path-prefix ./App/App.swift")?.patch is .Some(q) && q.declarations == 0
+        assert std.sys.Fs.read_text("dead.patch")? == ""
+        // A file that only links a framework stays, and that is said.
+        lay_app("Maps", [swift("App/Pins.swift", "import MapKit\nstruct Pins {}\n")])?
+        assert dead_report_of("dead-code Maps --patch dead.patch --search Pins")?.patch is .Some(q) && q.files_deleted == 0 && q.emptied_total == 1 && q.emptied[0].path == "App/Pins.swift" && q.emptied[0].reason.contains("imports MapKit")
+        assert run("dead-code Maps --patch dead.patch --search Pins --format markdown").out.contains("- `App/Pins.swift` stays, with nothing declared in it anymore: Nothing else in ")
+        // Nothing else is replaced: neither a note, nor a patch that git wrote, nor a list of somebody else beside one.
+        let of_git = "diff --git a/App/a.swift b/App/a.swift\nindex 3f9a1c2..5b1c0de 100644\n--- a/App/a.swift\n+++ b/App/a.swift\n"
+        for (path, target, words) in [("notes.txt", "notes.txt", "mine"), ("work.patch", "work.patch", of_git), ("new.patch.json", "new.patch", "{\"schema_version\":1}")] {
+            std.sys.Fs.write(path, std.bytes.of_str(words))?
+            let r = run("dead-code Src --patch $target")
+            assert r.code == EXIT_USAGE && r.err.contains("'$path' exists and was not written by this command") && std.sys.Fs.read_text(path)? == words
+        }
+    }
+}
+
+test "what was taken out is looked for afterwards, in the project and in the app" {
+    provide { TestHost } {
+        lay_app("Src", [])?
+        assert run("dead-code Src --patch dead.patch").code == 0
+        // Nobody has applied it yet.
+        let before = run("dead-code Src --verify dead.patch.json")
+        assert before.code == EXIT_BUDGET && std.json.decode<ir.DeadCodeReport>(before.out)?.verification is .Some(v) && !v.passed && v.unpatched_files == ["App/LegacyBanner.swift", "App/Used.swift"] && v.other_files.is_empty() && v.leftovers_total > 0
+        std.sys.Fs.remove("Src/App/LegacyBanner.swift")?
+        std.sys.Fs.write("Src/App/Used.swift", std.bytes.of_str("import UIKit\nclass Used {\n    func show() {}\n}\n"))?
+        let after = run("dead-code Src --verify dead.patch.json")
+        assert after.code == 0 && std.json.decode<ir.DeadCodeReport>(after.out)?.verification is .Some(v) && v.passed && v.names_checked == 2 && v.other_files.is_empty()
+        // Somebody else goes on working in the same file.
+        std.sys.Fs.write("Src/App/Used.swift", std.bytes.of_str("import UIKit\nclass Used {\n    func show() { }\n    func hide() {}\n}\n"))?
+        let merged = run("dead-code Src --verify dead.patch.json")
+        assert merged.code == 0 && std.json.decode<ir.DeadCodeReport>(merged.out)?.verification is .Some(v) && v.passed && v.other_files == ["App/Used.swift"] && v.unpatched_files_total == 0
+        // Whatever it says, a file that should be gone is not.
+        std.sys.Fs.write("Src/App/LegacyBanner.swift", std.bytes.of_str("import UIKit\n"))?
+        let kept = run("dead-code Src --verify dead.patch.json --format markdown")
+        assert kept.code == EXIT_BUDGET && kept.out.contains("**Not all of it is gone.**\n\n- `App/LegacyBanner.swift` is as it was before the patch, or still there\n- `App/Used.swift` was changed since then, which is no trouble\n")
+        std.sys.Fs.remove("Src/App/LegacyBanner.swift")?
+        // Something puts the name together that nobody saw.
+        std.sys.Fs.make_dir_all("Out/A.app")?
+        assert run("dead-code Src --verify dead.patch.json --artifact Out/A.app").code == EXIT_USAGE
+        std.sys.Fs.write("Out/A.app/Info.plist", std.bytes.of_str("<plist/>"))?
+        std.sys.Fs.write("Out/A.app/A", b"\xcf\xfa\xed\xfe\x00_TtC1A12LegacyBanner\x00forgetful\x00")?
+        let app = run("dead-code Src --verify dead.patch.json --artifact Out/A.app")
+        assert app.code == EXIT_BUDGET && std.json.decode<ir.DeadCodeReport>(app.out)?.verification is .Some(v) && v.leftovers == [ir.Leftover { name: "LegacyBanner", path: "Out/A.app/A", line: 0 }]
+        // The name of a file is in there for messages, whatever is left in that file.
+        std.sys.Fs.write("Out/A.app/A", b"\xcf\xfa\xed\xfe\x00A/LegacyBanner.swift\x00A/LegacyBanner.mm:12\x00App+LegacyBanner.o\x00")?
+        assert run("dead-code Src --verify dead.patch.json --artifact Out/A.app").code == 0
+        assert run("dead-code Src --verify notes.json").code == EXIT_USAGE
+    }
+}
+
+/// The code of an app with a type of Swift in it and these symbols, of which the first `local` ones are local.
+priv fn built(symbols: [str], local: u32) -> Vec<u8> { harness.Macho { sections: [("__text", 90), ("__swift5_types", 4)], symbols: [s.clone() for s in symbols], local_symbols: local }.bytes() }
+
+test "an app says which names it still has, and of which it says nothing" {
+    provide { TestHost } {
+        // A library says `forget` as well, and iOS has a class with the name of a structure here.
+        lay_app("Src", [swift("Pods/Kit/Kit.swift", "public class Mail {\n    var forget = 5\n}\n"), swift("App/UIOldBadge.swift", "struct UIOldBadge {}\n")])?
+        std.sys.Fs.write("/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk/System/Library/Frameworks/UIKit.framework/Headers/UIOldBadge.h", b"@interface UIOldBadge : UIView\n@end\n")?
+        let badge = dead_report_of("dead-code Src --search UIOldBadge")?.rows[0].id.clone()
+        assert dead_report_of("dead-code Src --patch dead.patch --also $badge")?.patch is .Some(p) && p.declarations == 3
+        let list = std.json.decode<ir.Removed>(std.sys.Fs.read_text("dead.patch.json")?)?
+        assert list.names == ["LegacyBanner", "UIOldBadge", "forget"] && list.shared_names == ["UIOldBadge", "forget"]
+        for f in ["App/LegacyBanner.swift", "App/UIOldBadge.swift"] { std.sys.Fs.remove("Src/$f")? }
+        std.sys.Fs.write("Src/App/Used.swift", std.bytes.of_str("import UIKit\nclass Used {\n    func show() {}\n}\n"))?
+        std.sys.Fs.make_dir_all("Out/Nimbus.app")?
+        std.sys.Fs.write("Out/Nimbus.app/Info.plist", std.bytes.of_str("<plist/>"))?
+        // The app was built before the patch. Its module is called like it, also when no project says so.
+        std.sys.Fs.write("Out/Nimbus.app/Nimbus", built(["_$$s6Nimbus4UsedC6forgetyyF", "_$$s6Nimbus4UsedCMa", "_main"], 2))?
+        let before = run("dead-code Src --verify dead.patch.json --artifact Out/Nimbus.app")
+        assert before.code == EXIT_BUDGET && std.json.decode<ir.DeadCodeReport>(before.out)?.verification is .Some(v) && v.leftovers == [ir.Leftover { name: "forget", path: "Out/Nimbus.app/Nimbus", line: 0 }] && v.unseen_names.is_empty()
+        // Of one that was stripped, only what others do not say as well can be told.
+        std.sys.Fs.write("Out/Nimbus.app/Nimbus", built(["radr://5614542", "_main"], 1))?
+        let after = run("dead-code Src --verify dead.patch.json --artifact Out/Nimbus.app")
+        assert after.code == 0 && std.json.decode<ir.DeadCodeReport>(after.out)?.verification is .Some(v) && v.passed && v.names_checked == 3 && v.unseen_names == ["forget"] && v.unseen_names_total == 1
+        let page = run("dead-code Src --verify dead.patch.json --artifact Out/Nimbus.app --format markdown").out
+        assert page.contains("\n## Verification\n\nAll of it is gone from the project, and the app says nothing about 1 name.\n\n- the app does not say whether it still has `forget`\n")
+        let note = run("dead-code Src --verify dead.patch.json --artifact Out/Nimbus.app --format github").out
+        assert note.contains("::notice title=Not seen::The app does not say whether it still has forget\n") && note.ends_with("\nAll of it is gone from the project, and the app says nothing about 1 name\n")
+        // Without an app nobody asks what it says, and whoever asks for two things gets an answer to both.
+        assert run("dead-code Src --verify dead.patch.json --format markdown").out.contains("\nAll of it is gone: 3 names looked for, and none found.\n")
+        lay_app("Next", [swift("App/New.swift", "struct New {}\n")])?
+        let both = "dead-code Next --baseline Src --fail-on-new medium --verify dead.patch.json"
+        assert run("$both --format github").out.ends_with("\n3 declarations that nothing uses are new. Not all of it is gone\n") && run("$both --format markdown").out.starts_with("# 3 declarations that nothing uses are new\n")
+    }
+}
+
+test "whatever this tool wrote into the repository says nothing to it" {
+    provide { TestHost } {
+        lay_app("/w/Repo/ios", [swift("App/Page.swift", "class OldPage {}\n"), ("App/LGShop.h", std.bytes.of_str("@interface LGShop : NSObject\n- (void)oldTitle;\n@end\n")), ("App/LGShop.m", std.bytes.of_str("#import \"LGShop.h\"\n@implementation LGShop\n- (void)oldTitle {}\n@end\n"))])?
+        std.sys.Fs.rename("/w/Repo/ios/.git", "/w/Repo/.git")?
+        let list = "dead-code /w/Repo/ios --limit 200"
+        let first = run(list).out
+        assert std.json.decode<ir.DeadCodeReport>(first)?.rows.len() == 4 && !first.contains("reading")
+        lay_app("Before", [])?
+        // Every page and every document that it can print, wherever somebody keeps it.
+        assert run("summary --project /w/Repo/ios --save-snapshot /w/Repo/base.json").code == 0
+        let prints: Vec<str> = [list.clone(), "$list --format markdown", "$list --about OldPage", "$list --about OldPage --format markdown", "$list --doubts --format markdown", "$list --baseline Before", "$list --baseline Before --format markdown", "$list --baseline Before --fail-on-new medium --format markdown", "$list --baseline /w/Repo/ios --format markdown", "summary --project /w/Repo/ios", "summary --project /w/Repo/ios --format markdown", "query /w/Repo/base.json --kind dead_code", "query /w/Repo/base.json --kind dead_code --format markdown", "diff /w/Repo/base.json /w/Repo/base.json --format markdown"]
+        for i in 0..prints.len() {
+            let out = run(prints[i]).out
+            for path in ["/w/Repo/report-$i.md", "/w/Repo/ios/docs/report-$i.json", "/w/Repo/ios/report-$i"] {
+                std.sys.Fs.make_dir_all("/w/Repo/ios/docs")?
+                std.sys.Fs.write(path, std.bytes.of_str(out))?
+                assert "${prints[i]} in $path ${run(list).out == first}" == "${prints[i]} in $path true"
+                std.sys.Fs.remove(path)?
+            }
+        }
+        // The patch lies where the guide says, and the second run writes the same one.
+        for path in ["/w/Repo/dead.patch", "/w/Repo/dead.txt", "/w/Repo/dead"] {
+            assert run("$list --patch $path").code == 0
+            let patch = std.sys.Fs.read_text(path)?
+            assert patch.contains("-    func forget() {}\n") && run("$list --patch $path").code == 0 && std.sys.Fs.read_text(path)? == patch && run("dead-code /w/Repo --limit 200 --patch other.patch").code == 0 && std.sys.Fs.read_text("other.patch")? == patch
+        }
+    }
+}
+
+test "a list that says what may go does not stand in for it once that is gone" {
+    provide { TestHost } {
+        lay_app("Src", [swift("App/Page.swift", "class OldPage {}\n"), swift("App/Row.swift", "class OldRow {}\n"), (".littmann-dead-code.json", std.bytes.of_str("{\"agreed\": [{\"name\": \"OldPage\", \"because\": \"a\"}, {\"name\": \"App/Row.swift\", \"because\": \"b\"}]}"))])?
+        // The path of a source stands for what is in there.
+        let doc = dead_report_of("dead-code Src --patch dead.patch --take-agreed")?
+        assert doc.patch is .Some(p) && p.declarations == 4 && doc.warnings.is_empty()
+        assert std.json.decode<ir.Removed>(std.sys.Fs.read_text("dead.patch.json")?)?.names == ["LegacyBanner", "OldPage", "OldRow", "forget"]
+        for f in ["LegacyBanner", "Page", "Row"] { std.sys.Fs.remove("Src/App/$f.swift")? }
+        std.sys.Fs.write("Src/App/Used.swift", std.bytes.of_str("import UIKit\nclass Used {\n    func show() {}\n}\n"))?
+        let after = run("dead-code Src --verify dead.patch.json")
+        assert after.code == 0 && std.json.decode<ir.DeadCodeReport>(after.out)?.verification is .Some(v) && v.passed && v.names_checked == 4
+    }
+}
+
+test "whether something is used, and by what" {
+    provide { TestHost } {
+        lay_app("Src", [])?
+        let used = dead_report_of("dead-code Src --about show")?
+        assert used.rows.is_empty() && used.about is .Some(all) && all.len() == 1 && all[0].in_use == .Some(true) && all[0].name == "Used.show()" && all[0].used_by == [ir.Usage { path: "App/App.swift", line: 3, inside: "Nimbus.body", quoted: false }]
+        let dead = dead_report_of("dead-code Src --about LegacyBanner.refresh")?
+        assert dead.about is .Some(all) && all[0].in_use == .Some(false) && all[0].id is .Some(id) && id.starts_with("dead_code:") && all[0].confidence == .Some(ir.Confidence.High) && all[0].check.is_none()
+        // As the list says it, only without the type.
+        assert dead_report_of("dead-code Src --about refresh(animated:)")?.about is .Some(all) && all.len() == 1 && all[0].name == "LegacyBanner.refresh(animated:)"
+        // Nothing else has this name, so there is only one that can be meant.
+        assert used.about is .Some(all) && all[0].because == "Something that is in use refers to it" && all[0].places_total == 1 && used.rows_total == 1 && used.next_cursor.is_none()
+        // What the project does not declare is no error.
+        assert run("dead-code Src --about Nobody").code == 0 && dead_report_of("dead-code Src --about Nobody")?.about is .Some(all) && all.is_empty()
+        let page = run("dead-code Src --about show --format markdown").out
+        assert page.contains("- `Used.show()` (method) is in use") && !page.contains("| Certain (high) |")
+        let id = if dead.about is .Some(all) { all[0].id.clone() ?? "" } else { "" }
+        assert run("dead-code Src --about LegacyBanner --format markdown").out.contains("  - in the list as `$id`, high\n")
+    }
+}
+
+test "who asks about something dead hears who else would need it" {
+    provide { TestHost } {
+        lay_app("Src", [swift("App/Chart.swift", "import SwiftUI\nstruct Chart {\n    func draw() { shade() }\n    func shade() {}\n}\n"), swift("App/Page.swift", "import UIKit\nclass Page {\n    let a = Chart()\n    let b = Chart()\n}\n"),
+            ("App/Old.h", std.bytes.of_str("#import <UIKit/UIKit.h>\n@interface LGOld : UIView\n- (void)showWithColor:(int)a at:(int)b;\n@end\n")), ("App/Old.m", std.bytes.of_str("#import \"Old.h\"\n@implementation LGOld\n- (void)showWithColor:(int)a at:(int)b {}\n@end\n"))])?
+        let .Some(all) = dead_report_of("dead-code Src --about Chart")?.about else { assert false }
+        // `Page` is dead too. Its name can lead to it all the same, and then it needs this one. What is in itself says nothing.
+        assert all.len() == 1 && all[0].in_use == .Some(false) && all[0].because == "Only Page, which nothing uses, refers to it" && all[0].confidence == .Some(ir.Confidence.Medium)
+        assert ["${u.path}:${u.line} ${u.inside}" for u in all[0].used_by] == ["App/Page.swift:3 Page", "App/Page.swift:4 Page"] && all[0].used_by_total == 2
+        assert run("dead-code Src --about Chart --format markdown").out.contains("- `Chart` (struct) is not in use: Only Page, which nothing uses, refers to it.\n  - declared at `App/Chart.swift:2-5`\n  - `App/Page.swift:3` in `Page`, which nothing uses\n")
+        // Of what nobody follows here, only the places can be said, whether they declare it or use it.
+        lay_app("Loose", [app_with("print(UIColor.brand)"), swift("App/Page.swift", "class Page {\n    let a = 1\n}\n")])?
+        for (name, place) in [("Page.a", "App/Page.swift:2"), ("UIColor.brand", "App/App.swift:3")] { assert "$name ${run("dead-code Loose --about $name --format markdown").out.contains("- `$name` (other) is of a kind that is not followed: ")} ${run("dead-code Loose --about $name --format markdown").out.contains("\n  - stands at `$place`\n")}" == "$name true true" }
+        // What nothing refers to has nobody to name.
+        assert dead_report_of("dead-code Src --about Page")?.about is .Some(x) && x[0].used_by.is_empty() && x[0].because == "Nothing refers to it"
+        // A selector is easier said without its colons, and none of the others is meant by that.
+        for name in ["showWithColor", "showWithColor:at:"] { assert "$name ${run("dead-code Src --about $name").out.contains("-[LGOld showWithColor:at:]")}" == "$name true" }
+        assert dead_report_of("dead-code Src --about show")?.about is .Some(y) && y.len() == 1 && y[0].name == "Used.show()"
+        assert dead_report_of("dead-code Src --keep showWithColor")?.rows.view_of().all({ d => !d.name.contains("LGOld") })
+        // What is in use says the same word and means something else by it, so it is nobody who needs the one that is dead.
+        lay_app("Shop", [app_with("Basket().confirm()"), swift("App/Basket.swift", "struct Basket {\n    func confirm() {}\n}\n"), swift("App/Old.swift", "struct Checkout {\n    func confirm() {}\n    func reload() {}\n}\nstruct Till {\n    func pay() { Checkout().confirm() }\n}\n")])?
+        for (name, used, by) in [("Checkout.confirm", false, "App/Old.swift:6 Till.pay()"), ("Basket.confirm", true, "App/App.swift:3 Nimbus.body"), ("Checkout.reload", false, "")] {
+            let .Some(one) = dead_report_of("dead-code Shop --about $name")?.about else { assert false }
+            assert "$name ${one.len()} ${one[0].in_use ?? !used} ${std.text.join(["${u.path}:${u.line} ${u.inside}" for u in one[0].used_by], ", ")} ${one[0].used_by_total}" == "$name 1 $used $by ${if by.is_empty() { "0" } else { "1" }}"
+        }
+        assert run("dead-code Shop --about Checkout.confirm --format markdown").out.contains("  - declared at `App/Old.swift:2`\n  - `App/Old.swift:6` in `Till.pay()`, which nothing uses\n  - in the list as ")
+    }
+}
+
+test "what goes and what stays can be said by its name, as far as only one thing has it" {
+    provide { TestHost } {
+        lay_app("Src", [swift("App/Old.swift", "struct Old {\n    func open() {}\n}\nstruct Shelf {\n    struct Row {}\n}\nenum Case {\n    struct Row {}\n}\n"), swift("App/App.swift", "import UIKit\n@main struct Nimbus: App {\n    var body: some Scene { Used().show(); Shelf.self; Case.self }\n}\n"), swift("Attic/Later.swift", "struct Later {}\n")])?
+        let rows = dead_report_of("dead-code Src")?.rows
+        let id = rows.filter({ d => d.name == "Old" })[0].id.clone()
+        let row = rows.filter({ d => d.name == "Shelf.Row" })[0].id.clone()
+        for (what, going) in [("--only $id", "Old"), ("--only Old", "Old"), ("--only A.Old --only Used.forget", "Old, Used.forget()"), ("--only Shelf.Row", "Shelf.Row"), ("--search Used --also Old", "Old, Used.forget()"), ("--only Later.swift", "Attic/Later.swift")] {
+            assert run("dead-code Src --patch dead.patch $what").code == 0
+            let names = [i.name.clone() for i in std.json.decode<ir.Removed>(std.sys.Fs.read_text("dead.patch.json")?)?.items]
+            names.sort()
+            assert "$what: ${std.text.join(names, ", ")}" == "$what: $going"
+        }
+        // Whoever says too little, or names something else, hears what to say.
+        for (what, said) in [("Row", "--only 'Row': 2 things here can be meant by that. Write the full name, or the id: Case.Row (dead_code:"), ("Old.open", "--only 'Old.open': it is no entry of its own: it goes with Old. Write that, when all of it may go"), ("Used", "--only 'Used': it is no entry now: something uses it, or a comment keeps it"), ("Later", "--only 'Later': it is no entry of its own: it goes with Attic/Later.swift."), ("B.Old", "--only: the project declares nothing called 'B.Old'"), ("dead_code:00000000", "--only: nothing dead has the id 'dead_code:00000000'. The code may have changed: list it again")] {
+            let r = run("dead-code Src --patch dead.patch --only $what")
+            assert "$what ${r.code} ${r.err.contains(said)}" == "$what $EXIT_USAGE true"
+        }
+        // What has to stay does so, whichever of the two is said in which form, and the file is not touched.
+        for x in ["--keep Old --only $id", "--keep $id --only Old", "--keep Old.open --only Old", "--keep Shelf --only $row", "--keep Later --only Later.swift"] {
+            let r = dead_report_of("dead-code Src --patch dead.patch $x")?
+            assert "$x ${if r.patch is .Some(p) { "${p.declarations} ${p.left_out[0].reason}" } else { "" }}" == "$x 0 --keep says that it has to stay" && std.sys.Fs.read_text("dead.patch")? == ""
+        }
+        // `prove.py` asks in this way which entry a name means: that one is all that is left out.
+        assert dead_report_of("dead-code Src --patch dead.patch --keep Old --only Old")?.patch is .Some(p) && [x.id.clone() for x in p.left_out] == [id.clone()]
+        assert run("dead-code Src --keep Nobody.open").code == EXIT_USAGE && run("dead-code Src --keep B.Old").err.contains("the project declares nothing called 'B.Old'")
+        // An id is a name for who asks, too, and one that is in no list is no good news.
+        assert dead_report_of("dead-code Src --about $id")?.about is .Some(x) && x.len() == 1 && x[0].name == "Old" && x[0].id == .Some(id.clone())
+        assert run("dead-code Src --about dead_code:00000000").err.contains("no entry has that id now")
+        assert dead_report_of("dead-code Src --about Nobody.open")?.about is .Some(x) && x.is_empty()
+        assert dead_report_of("dead-code Src --about Later --keep Later")?.about is .Some(x) && x.len() == 1 && x[0].in_use == .Some(true) && x[0].because.ends_with("and somebody wants to keep that")
+    }
+}
+
+test "the list beside a patch has the previews that go with a view, and a page says what is clear" {
+    provide { TestHost } {
+        lay_app("Src", [swift("App/Card.swift", "import SwiftUI\n\nstruct Card {\n    let a = 1\n}\n\n#Preview {\n    Card()\n}\n"), swift("App/Row.swift", "import UIKit\n\nclass Row {}\n")])?
+        let rows = dead_report_of("dead-code Src")?.rows
+        let card = rows.filter({ d => d.name == "Card" })[0].id.clone()
+        assert run("dead-code Src --patch dead.patch --only $card").code == 0
+        let list = std.json.decode<ir.Removed>(std.sys.Fs.read_text("dead.patch.json")?)?
+        assert list.items.len() == 1 && list.items[0].places == [ir.CodePlace { path: "App/Card.swift", line: 3, end_line: 5 }] && list.items[0].previews == [ir.CodePlace { path: "App/Card.swift", line: 7, end_line: 9 }]
+        // A class can be found by its name, and nothing else speaks for this one.
+        let page = run("dead-code Src --format markdown").out
+        assert page.contains("- `Row` (class, 1 line, medium, clear, `") && page.contains("- `LegacyBanner` (struct, 4 lines, high, `") && page.contains("- `Card` (struct, 3 lines, medium, `")
+    }
+}
+
+test "a gate fails for what is new, and not for what was there" {
+    provide { TestHost } {
+        lay_app("Base", [])?
+        lay_app("Head", [("App/New.swift", std.bytes.of_str("struct NewBanner {\n    let a = 1\n    let b = 2\n}\n"))])?
+        std.sys.Fs.write("Head/App/App.swift", std.bytes.of_str("import UIKit\n@main struct Nimbus: App {\n    var body: some Scene { Used() }\n}\n"))?
+        let r = run("dead-code Head --baseline Base --fail-on-new high")
+        let doc = std.json.decode<ir.DeadCodeReport>(r.out)?
+        let .Some(g) = doc.gate else { assert false }
+        assert r.code == EXIT_BUDGET && g.failed && g.new_total == 2
+        let names = ["${[d.name.clone() for d in doc.rows if d.id == n.id][0]} ${ir.wire_name(n.cause)}" for n in g.new]
+        names.sort()
+        assert names == ["NewBanner added", "Used.show() unused_since"]
+        // The list has these two alone, with all there is to say about them, and so has a patch.
+        assert doc.rows_total == 2 && doc.totals.high.declarations > 2 && dead_report_of("dead-code Head --baseline Base --patch dead.patch")?.patch is .Some(p) && p.declarations == 2
+        let text = run("dead-code Head --baseline Base --fail-on-new high --format markdown").out
+        for said in ["# 2 declarations that nothing uses are new\n", "This run fails because of that: what is new and `high` counts.", "- `NewBanner` (struct, 4 lines, high, `dead_code:", "  It is new. Nothing refers to it.", "  It was in use before. Nothing refers to it.", "`App/New.swift:1-4`"] { assert "$said ${text.contains(said)}" == "$said true" }
+        // Without a limit it only says so, and against itself there is nothing new.
+        assert run("dead-code Head --baseline Base").code == 0 && run("dead-code Head --baseline Head --fail-on-new low").code == 0
+        assert run("dead-code Head --baseline Nowhere").code == EXIT_USAGE && run("dead-code Head --fail-on-new high").code == EXIT_USAGE
+    }
+}
+
+test "the first library in git, or the last one, is a change like any other, and one that only one side has is not" {
+    provide { TestHost } {
+        let (kit, spare) = (swift("Pods/Kit/Kit.swift", "public struct Kit {}\n"), swift("App/Spare.swift", "struct Spare {}\n"))
+        // Nobody asks for pods where there are none.
+        lay_app("Without", [spare.clone()])?
+        lay_app("With", [kit.clone(), spare.clone(), swift("App/New.swift", "struct New {}\n")])?
+        assert dead_report_of("dead-code With")?.inputs.foreign_files == 1 && dead_report_of("dead-code Without")?.inputs.foreign_files == 0
+        assert gate("Without", "With", "medium", "")? == "1: New added" && gate("With", "Without", "medium", "")? == "0: "
+        // Both ask for them, and only one has them, also when git ignores the folder. Or a package has one that nobody lists or imports.
+        let lock: Vec<(str, Vec<u8>)> = [("Podfile.lock", std.bytes.of_str("PODS:\n  - Kit (1.0)\n"))]
+        let ignored: Vec<(str, Vec<u8>)> = [lock[0].clone(), (".gitignore", std.bytes.of_str("Pods/\n"))]
+        let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\", dependencies: [\"Vendor\"]), .binaryTarget(name: \"Vendor\", path: \"Vendor.xcframework\")])\n"
+        let linked: Vec<(str, Vec<u8>)> = [("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", folders: [("App", [])], packages: [("Kit", "Kit")] }] }.bytes()), swift("Kit/Package.swift", manifest), swift("Kit/Sources/Kit/Kit.swift", "public func track() {}\n")]
+        let vendor: (str, Vec<u8>) = ("Kit/Vendor.xcframework/ios-arm64/Vendor.framework/Vendor", built(["_VDTrack"], 0))
+        for (name, both, one, said) in [("Lock", lock, kit.clone(), "Pods"), ("Ignored", ignored, kit, "Pods"), ("Linked", linked, vendor, "Kit/Vendor.xcframework")] {
+            let more: Vec<(str, Vec<u8>)> = both.clone()
+            more.push(one.clone())
+            lay_app("${name}Without", both)?
+            lay_app("${name}With", more)?
+            for (project, baseline, how) in [("With", "Without", "is missing in the baseline, and only there. Fetch or make it there too"), ("Without", "With", "is missing now, and it is in the baseline. Fetch or make it")] {
+                let r = run("dead-code $name$project --baseline $name$baseline --fail-on-new medium")
+                assert "$name$project ${r.code} ${r.err.contains("--baseline: $said $how")} ${r.err}" == "$name$project $EXIT_USAGE true ${r.err}"
+            }
+        }
+    }
+}
+
+/// What a gate for `level` says about `head` after `base`: the exit code, and what is new, each with the cause.
+priv fn gate(base: str, head: str, level: str, more: str) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad } {
+    let r = run("dead-code $head --baseline $base --fail-on-new $level$more")
+    if r.code == EXIT_USAGE { return "refused" }
+    let doc = std.json.decode<ir.DeadCodeReport>(r.out)?
+    let .Some(g) = doc.gate else { return "no gate" }
+    let all = ["${[d.name.clone() for d in doc.rows if d.id == n.id].get_cloned(0) ?? n.id} ${ir.wire_name(n.cause)}" for n in g.new]
+    all.sort()
+    "${r.code}: ${std.text.join(all, ", ")}${if g.less_certain_total > 0 { "; ${g.less_certain_total} less certain" } else { "" }}"
+}
+
+/// A source with `code`. One that says something of UIKit imports that, after all that a test counts the lines of.
+priv fn swift(path: str, code: str) -> (str, Vec<u8>) { (path.clone(), std.bytes.of_str(if code.contains("UIView") && !code.contains("import UIKit") { "${code}import UIKit\n" } else { code })) }
+
+/// The app, which does `more` as well.
+priv fn app_with(more: str) -> (str, Vec<u8>) { swift("App/App.swift", "import UIKit\n@main struct Nimbus: App {\n    var body: some Scene { Used().show(); $more }\n}\n") }
+
+/// The name of each row and its id, wherever the project was scanned.
+priv fn ids_of(r: ir.DeadCodeReport) -> str {
+    let all = ["${d.name.replace("ios/", "")} ${d.id}" for d in r.rows]
+    all.sort()
+    std.text.join(all, ", ")
+}
+
+test "a gate knows again what was renamed or moved, and not what only looks like it" {
+    provide { TestHost } {
+        let cell = "struct OldCell {\n    func prepare() {\n        let a = 1\n        print(a)\n    }\n}\n"
+        let shop = "struct Shop {\n    func open() {}\n    func isOpen() -> Bool { true }\n    func banner() {\n        Shop().open()\n        print(1)\n    }\n}\n"
+        lay_app("Base", [app_with("Shop().open()"), swift("App/Cell.swift", cell), swift("App/Shop.swift", shop), swift("App/Spare.swift", "private func spare() {}\n"), ("App/Old.xib", std.bytes.of_str("<document>1</document>"))])?
+        // A name of its own, a text like that of another one, and a file.
+        lay_app("Copy", [swift("App/Cell.swift", cell), swift("App/New.swift", cell.replace("OldCell", "NewCell"))])?
+        lay_app("Plain", [swift("App/Cell.swift", cell)])?
+        assert gate("Plain", "Copy", "high", "")? == "1: NewCell added"
+        // The old one is gone, so this is that one.
+        lay_app("Renamed", [swift("App/New.swift", cell.replace("OldCell", "NewCell"))])?
+        assert gate("Plain", "Renamed", "high", "")? == "0: "
+        // It is in use now, and its copy is dead.
+        lay_app("Used", [app_with("OldCell().prepare()"), swift("App/Cell.swift", cell), swift("App/New.swift", cell.replace("OldCell", "NewCell"))])?
+        assert gate("Plain", "Used", "high", "")? == "1: NewCell added"
+        // Members of a type that got another name, and that is in another one now. What they say of their own type counts for nothing.
+        for (name, code, use) in [("Store", shop.replace("Shop", "Store"), "Store().open()"), ("Mall", "enum Mall {\n$shop}\n", "Mall.Shop().open()")] {
+            lay_app(name, [app_with(use), swift("App/Cell.swift", cell), swift("App/Shop.swift", code), swift("App/Spare.swift", "private func spare() {}\n"), ("App/Old.xib", std.bytes.of_str("<document>1</document>"))])?
+            assert "$name ${gate("Base", name, "low", "")?}" == "$name 0: "
+        }
+        // Another one with the name of something dead, and another file.
+        lay_app("More", [app_with("Shop().open()"), swift("App/Cell.swift", cell), swift("App/Shop.swift", shop), swift("App/Spare.swift", "private func spare() {}\n"), swift("App/Spare2.swift", "private func spare() { print(2) }\n"), ("App/Old.xib", std.bytes.of_str("<document>1</document>")), ("App/New.xib", std.bytes.of_str("<document>2</document>"))])?
+        assert gate("Base", "More", "high", "")? == "1: spare() added; 1 less certain" && gate("Base", "More", "medium", "")? == "1: App/New.xib added, spare() added"
+        // The same file somewhere else is no news.
+        lay_app("Moved", [app_with("Shop().open()"), swift("App/Cell.swift", cell), swift("App/Shop.swift", shop), swift("App/Other/Spare.swift", "private func spare() {}\n"), ("App/Other/Old.xib", std.bytes.of_str("<document>1</document>"))])?
+        assert gate("Base", "Moved", "low", "")? == "0: "
+        // What the list leaves out, the gate leaves out as well.
+        for (more, expected) in [(" --path-prefix App/Spare2.swift", "1: spare() added"), (" --search New.xib", "0: ; 1 less certain"), (" --owner @old", "0: "), (" --confidence high", "1: spare() added; 1 less certain")] { assert "$more ${gate("Base", "More", "high", more)?}" == "$more $expected" }
+        let id = dead_report_of("dead-code More --search New.xib")?.rows[0].id.clone()
+        assert gate("Base", "More", "medium", " --keep $id")? == "1: spare() added" && gate("Base", "More", "high", " --keep dead_code:00000000")? == "refused" && gate("Base", "More", "high", " --confidence medium")? == "refused"
+    }
+}
+
+test "a gate does not blame anybody for what was dead before" {
+    provide { TestHost } {
+        let shop = "struct Shop {\n    func title() -> String { \"a\" }\n\n    func forget() {\n        print(1)\n    }\n}\n"
+        lay_app("Base", [swift("App/Shop.swift", shop)])?
+        // One method of it is in use now. The other one never was.
+        lay_app("Used", [app_with("Shop().title()"), swift("App/Shop.swift", shop)])?
+        assert gate("Base", "Used", "low", "")? == "0: "
+        // It got one more argument, another name in the same file, or both have changed.
+        let more = "func open(_ a: Int) {\n    print(1)\n}\nlet limit = 3\n"
+        lay_app("Before", [swift("App/More.swift", more)])?
+        lay_app("Edited", [swift("App/More.swift", more.replace("_ a: Int", "_ a: Int, now: Bool").replace("limit", "maximum"))])?
+        assert gate("Before", "Edited", "high", "")? == "0: "
+        lay_app("Other", [swift("App/More.swift", more.replace("func open(_ a: Int) {\n    print(1)", "func shut(_ a: Int) {\n    print(2)"))])?
+        assert gate("Before", "Other", "high", "")? == "1: shut(_:) added"
+        // Two of one name, each for its own file: the one is in use now, and the other one is not anymore.
+        let own = "#import <Foundation/Foundation.h>\nstatic int LGMeasure(int x) { return x; }\n@interface NAME : NSObject\n@end\n@implementation NAME\n+ (void)load { USE; }\n@end\n"
+        lay_app("First", [swift("App/LGA.m", own.replace("NAME", "LGA").replace("USE", "")), swift("App/LGB.m", own.replace("NAME", "LGB").replace("USE", "LGMeasure(1)"))])?
+        lay_app("Second", [swift("App/LGA.m", own.replace("NAME", "LGA").replace("USE", "LGMeasure(1)")), swift("App/LGB.m", own.replace("NAME", "LGB").replace("USE", ""))])?
+        assert gate("First", "Second", "medium", "")?.starts_with("1: LGMeasure() ")
+        // A patch does not become a part of the other project either.
+        assert run("dead-code Edited --baseline Before --patch Before/App/dead.patch").err.contains("is in the baseline")
+    }
+}
+
+test "what somebody kept until now has a cause of its own" {
+    provide { TestHost } {
+        let old = "struct Export {\n    let a = Format()\n}\nstruct Format {}\n"
+        lay_app("Head", [swift("App/Old.swift", "import UIKit\n\n$old")])?
+        // By a comment above it or above all of the file, by a list, and by the settings of Periphery. What it needed was in use because of it.
+        let list = std.bytes.of_str("{\"keep\": [{\"name\": \"Export\", \"because\": \"for the page\"}]}")
+        let cases: Vec<(str, Vec<(str, Vec<u8>)>, str)> = [
+            ("Above", [swift("App/Old.swift", "import UIKit\n\n// littmann:keep for the page\n$old")], "1: Export kept_before, Format unused_since"), ("Listed", [swift("App/Old.swift", "import UIKit\n\n$old"), (".littmann-dead-code.json", list)], "1: Export kept_before, Format unused_since"),
+            ("File", [swift("App/Old.swift", "// littmann:keep\nimport UIKit\n\n$old")], "1: Export kept_before, Format kept_before"), ("All", [swift("App/Old.swift", "import UIKit\n\n// littmann:keep:all\n$old")], "1: Export kept_before, Format kept_before"),
+            ("Periphery", [swift("App/Old.swift", "import UIKit\n\n$old"), (".periphery.yml", std.bytes.of_str("report_exclude:\n- App/Old.swift\n"))], "1: Export kept_before, Format kept_before"), ("Used", [app_with("Export()"), swift("App/Old.swift", "import UIKit\n\n$old")], "1: Export unused_since, Format unused_since"),
+        ]
+        for (name, files, expected) in cases {
+            lay_app(name, files)?
+            assert "$name ${gate(name, "Head", "high", "")?}" == "$name $expected"
+        }
+        let call = "dead-code Head --baseline Above --search Export"
+        assert run("$call --fail-on-new high --format markdown").out.contains("\n  Somebody has kept it until now. Nothing refers to it.\n")
+        assert run("$call --fail-on-new high --format github").out.starts_with("::error file=App/Old.swift,line=3,title=Not kept anymore::Nothing uses Export, and nobody keeps it since this change. Take it out, or write // littmann:keep and why above it\n")
+        // Another one of the same name in another file is new, whoever keeps or uses the first one.
+        let own = "#import <Foundation/Foundation.h>\nstatic int LGUsed(int x) { return x; }\nABOVEstatic int LGKept(int x) { return x; }\n@interface NAME : NSObject\n@end\n@implementation NAME\n+ (void)load { USE; }\n@end\n"
+        let first = swift("App/LGA.m", own.replace("NAME", "LGA").replace("USE", "LGUsed(1)").replace("ABOVE", "// littmann:keep\n"))
+        lay_app("One", [first.clone()])?
+        lay_app("Two", [first, swift("App/LGB.m", own.replace("NAME", "LGB").replace("USE", "").replace("ABOVE", ""))])?
+        assert gate("One", "Two", "medium", "")? == "1: LGKept() added, LGUsed() added"
+    }
+}
+
+test "what only tests lead to is nothing new, over however many steps" {
+    provide { TestHost } {
+        let parser = "struct Reader {\n    func read() { Splitter().split() }\n}\nstruct Splitter {\n    func split() { Cutter().cut() }\n}\nclass Cutter {\n    func cut() {}\n}\n"
+        let tests = swift("AppTests/T.swift", "import XCTest\nclass T: XCTestCase { func testRead() { Reader().read() } }\n")
+        lay_app("Base", [tests.clone()])?
+        lay_app("Head", [tests.clone(), swift("App/Reader.swift", parser)])?
+        assert [ir.wire_name(w) for d in dead_report_of("dead-code Head --path-prefix App/Reader.swift")?.rows if d.waits_for is .Some(w)] == ["tests", "tests", "tests"]
+        for level in ["high", "medium", "low"] { assert "$level ${gate("Base", "Head", level, "")?}" == "$level 0: " }
+        // The skill says to leave tests, and what they need. So does the row, for whatever no patch takes out, and `left_out` why that is so.
+        let page = run("dead-code Head --path-prefix App/Reader.swift --format markdown").out
+        assert page.contains("  Only tests refer to it. The tests that refer to it have to go first. No patch takes it out: leave it in, and name it in your report.\n") && !page.contains("by hand")
+        assert dead_report_of("dead-code Head --patch dead.patch --only Reader")?.patch is .Some(p) && p.left_out.len() == 1 && p.left_out[0].reason == "Tests would not build without it"
+        // The app has used it until now, and the tests go on.
+        lay_app("Used", [app_with("Reader().read()"), tests.clone(), swift("App/Reader.swift", parser)])?
+        assert gate("Used", "Head", "low", "")? == "0: "
+        // Somebody has decided that it may go, and it still is nothing new.
+        std.sys.Fs.write("Head/.littmann-dead-code.json", std.bytes.of_str("{\"agreed\": [{\"name\": \"Splitter\", \"because\": \"x\"}]}"))?
+        assert gate("Base", "Head", "low", "")? == "0: "
+        // Without the tests, nothing uses any of it anymore.
+        std.sys.Fs.remove("Head/.littmann-dead-code.json")?
+        lay_app("Untested", [swift("App/Reader.swift", parser)])?
+        assert gate("Head", "Untested", "medium", "")? == "1: Cutter unused_since, Reader unused_since, Splitter unused_since"
+        // What tests lead to stands beside something that they do not.
+        lay_app("Both", [tests, swift("App/Reader.swift", "${parser}struct Spare { let a = Splitter() }\n")])?
+        assert gate("Base", "Both", "medium", "")? == "1: Spare added"
+    }
+}
+
+test "nobody hears that something is gone from a project that it never was in" {
+    provide { TestHost } {
+        lay_app("Src", [])?
+        assert run("dead-code Src --patch dead.patch").code == 0
+        assert std.json.decode<ir.Removed>(std.sys.Fs.read_text("dead.patch.json")?)?.projects == ["A.xcodeproj/project.pbxproj"]
+        std.sys.Fs.make_dir_all("Empty")?
+        lay_app("Other", [])?
+        std.sys.Fs.rename("Other/A.xcodeproj", "Other/B.xcodeproj")?
+        for folder in ["Empty", "Other"] { assert "$folder ${run("dead-code $folder --verify dead.patch.json").err.contains("is about the project with A.xcodeproj/project.pbxproj")}" == "$folder true" }
+        assert run("dead-code Src --verify dead.patch.json").code == EXIT_BUDGET
+    }
+}
+
+test "a gate says what it cannot judge" {
+    provide { TestHost } {
+        lay_app("Base", [])?
+        lay_app("Head", [app_with("look(name: x)"), swift("App/Plugin.swift", "class Plugin: UIView {}\nfunc look(name: String) { NSClassFromString(name) }\n")])?
+        // Only a running app knows which class the new place asks for.
+        assert gate("Base", "Head", "high", "")?.starts_with("0: ; ") && gate("Base", "Head", "medium", "")?.contains("Plugin added")
+        assert dead_report_of("dead-code Head --baseline Base")?.gate is .Some(g) && g.new_doubts_total == 1 && g.new_doubts.len() == 1
+        let less = run("dead-code Head --baseline Base --format markdown").out
+        assert less.starts_with("# No new dead code that is high\n\n## 1 other to look at\n\n") && less.contains("- `Plugin` at `App/Plugin.swift:1`\n") && less.contains("\n## New places that make things uncertain, and can hide more\n\n") && less.contains("- `doubt:") && less.contains(" App/Plugin.swift:2, ")
+        // One of them has nothing to go by.
+        std.sys.Fs.make_dir_all("Empty")?
+        assert gate("Empty", "Head", "low", "")? == "refused" && gate("Head", "Empty", "low", "")? == "refused"
+        // One of them inside of the other: what that uses would look used.
+        lay_app("Head/Before", [])?
+        assert gate("Head/Before", "Head", "high", "")? == "refused" && gate("Head", "Head/Before", "high", "")? == "refused"
+        // Another worktree is left out of a scan, wherever it lies.
+        std.sys.Fs.remove_tree("Head/Before/.git")?
+        std.sys.Fs.write("Head/Before/.git", std.bytes.of_str("gitdir: /x/.git/worktrees/Before\n"))?
+        assert gate("Head/Before", "Head", "medium", "")?.contains("Plugin added")
+        // A submodule that is there on one side alone.
+        let modules = std.bytes.of_str("[submodule \"Kit\"]\n\tpath = App/Kit\n\turl = x\n")
+        std.sys.Fs.write("Base/.gitmodules", modules)?
+        std.sys.Fs.write("Head/.gitmodules", modules)?
+        assert gate("Base", "Head", "low", "")?.starts_with("1: ")
+        std.sys.Fs.make_dir_all("Head/App/Kit")?
+        std.sys.Fs.write("Head/App/Kit/Kit.swift", std.bytes.of_str("func kit() {}\n"))?
+        let r = run("dead-code Head --baseline Base --fail-on-new high")
+        assert r.code == EXIT_USAGE && r.err.contains("App/Kit is missing in the baseline, and only there")
+        // The summary of a job has nothing but what stands on stdout.
+        assert run("dead-code Head --baseline Base --fail-on-new high --format markdown").out.starts_with("**Nothing was compared or listed, E_INVALID_ARGS:** --baseline: App/Kit is missing")
+    }
+}
+
+test "a gate passes only when both sides have the same sources, or miss the same" {
+    provide { TestHost } {
+        let home = app_with("print(Routes.first)")
+        let row = swift("App/Row.swift", "struct Row {}\n")
+        // Git ignores a source, and only the code that uses it says so. With it, `Row` is not used anymore.
+        lay_app("Base", [home.clone(), row.clone()])?
+        lay_app("Whole", [home.clone(), row.clone(), swift("App/Routes.swift", "enum Routes { static let first = Row() }\n")])?
+        lay_app("Head", [home.clone(), row.clone(), swift("App/Routes.swift", "enum Routes { static let first = 1 }\n")])?
+        assert gate("Whole", "Head", "medium", "")? == "1: Row unused_since"
+        let r = run("dead-code Head --baseline Base --fail-on-new medium")
+        assert r.code == EXIT_USAGE && r.err.contains("--baseline: App/Routes.swift is missing in the baseline, and only there. Fetch or make it there too")
+        assert run("dead-code Base --baseline Head --fail-on-new medium").err.contains("--baseline: App/Routes.swift is missing now, and it is in the baseline")
+        // It is missing on both sides, as in a job that builds nothing. Whatever is new counts for `medium`.
+        lay_app("Same", [home.clone(), row.clone()])?
+        lay_app("More", [home.clone(), row.clone(), swift("App/Spare.swift", "struct Spare {}\n")])?
+        assert gate("Base", "Same", "medium", "")? == "0: " && gate("Base", "More", "medium", "")? == "1: Spare added"
+        // Nobody can say whether that is certain, and so a gate for this does not pass. With nothing new there is nothing to say.
+        let open = run("dead-code More --baseline Base --fail-on-new high")
+        assert open.code == EXIT_USAGE && open.err.contains("--fail-on-new high: Spare is new, nothing here uses it, and only a source that is missing could: Routes (App/App.swift:3 uses Routes, and nothing here declares that). Fetch or make that on both sides, or ask for medium")
+        assert gate("Base", "Same", "high", "")? == "0: " && gate("Base", "More", "high", " --path-prefix App/Row.swift")? == "0: " && run("dead-code More --baseline Base").code == 0
+        // A class is never certain, whatever is missing, and what a source cannot see is so in any case.
+        lay_app("Class", [home.clone(), row.clone(), swift("App/Some.swift", "class Plugin {}\nstruct Two {}\nstruct Three {}\n")])?
+        lay_app("Own", [home.clone(), row.clone(), swift("App/Some.swift", "class Plugin {}\nprivate struct Mine {}\nstruct Two {}\n")])?
+        assert run("dead-code Class --baseline Base --fail-on-new high").err.contains("--fail-on-new high: Three and 1 more are new, nothing here uses them, and only a source that is missing could: Routes (")
+        assert run("dead-code Class --baseline Base --fail-on-new high --search Plugin").code == 0 && gate("Base", "Own", "high", "")? == "1: Mine added; 2 less certain"
+        // The change ends the need for the source, and there is nothing to fetch.
+        lay_app("Ended", [row])?
+        let ended = std.json.decode<ir.DeadCodeReport>(run("dead-code Ended --baseline Base --fail-on-new medium").out)?
+        assert ended.complete && ended.gate is .Some(g) && !g.failed && ended.warnings.view_of().any({ w => w.code == ir.W_PROJECT_PARTIAL && w.message.starts_with("Routes (App/App.swift:3 uses Routes, and nothing here declares that) was missing in the baseline, and nothing here needs it anymore. ") })
+    }
+}
+
+test "a second checkout is no baseline where it counts as code that uses the project" {
+    provide { TestHost } {
+        lay_app("/w/Repo/ios", [])?
+        std.sys.Fs.rename("/w/Repo/ios/.git", "/w/Repo/.git")?
+        // A clone, which has a repository of its own, and a copy: the scan of `ios` reads the rest of its repository, and all of that counts as something that uses the app.
+        lay_app("/w/Repo/base/ios", [])?
+        std.sys.Fs.rename("/w/Repo/base/ios/.git", "/w/Repo/base/.git")?
+        for (project, baseline, said) in [("/w/Repo/ios", "/w/Repo/base/ios", "'/w/Repo/base/ios' is in the repository of the project"), ("/w/Repo/base/ios", "/w/Repo/ios", "the project is in the repository of '/w/Repo/ios'")] {
+            let r = run("dead-code $project --baseline $baseline --fail-on-new medium")
+            assert "$project ${r.code} ${r.err.contains("--baseline: $said, and all code in there counts as something that uses it. Put the state before the change beside the project: git worktree add --detach ../before BASE. BASE is the commit before the change: HEAD^1 ")}" == "$project $EXIT_USAGE true"
+        }
+        std.sys.Fs.remove_tree("/w/Repo/base/.git")?
+        for (project, baseline) in [("/w/Repo/ios", "/w/Repo/base/ios"), ("/w/Repo/base/ios", "/w/Repo/ios")] { assert "$project ${gate(baseline, project, "medium", "")?}" == "$project refused" }
+        // What a scan leaves out uses nothing, and can be a baseline at the very same place: a folder that git ignores, a hidden one with a copy, and another worktree.
+        std.sys.Fs.write("/w/Repo/ios/App/Spare.swift", std.bytes.of_str("struct Spare {}\n"))?
+        std.sys.Fs.write("/w/Repo/.gitignore", std.bytes.of_str("/base/\n"))?
+        // Without a repository of its own, the scan of that one reads the project.
+        assert gate("/w/Repo/base/ios", "/w/Repo/ios", "medium", "")? == "refused"
+        std.sys.Fs.make_dir_all("/w/Repo/base/.git")?
+        assert gate("/w/Repo/base/ios", "/w/Repo/ios", "medium", "")? == "1: Spare added"
+        std.sys.Fs.remove("/w/Repo/.gitignore")?
+        std.sys.Fs.rename("/w/Repo/base", "/w/Repo/.base")?
+        assert gate("/w/Repo/.base/ios", "/w/Repo/ios", "medium", "")? == "1: Spare added"
+        std.sys.Fs.rename("/w/Repo/.base", "/w/Repo/base")?
+        std.sys.Fs.remove_tree("/w/Repo/base/.git")?
+        std.sys.Fs.write("/w/Repo/base/.git", std.bytes.of_str("gitdir: /w/Repo/.git/worktrees/base\n"))?
+        assert gate("/w/Repo/base/ios", "/w/Repo/ios", "medium", "")? == "1: Spare added" && gate("/w/Repo/ios", "/w/Repo/base/ios", "medium", "")? == "0: "
+        // A copy in that worktree is a part of it all the same.
+        lay_app("/w/Repo/base/copy", [])?
+        std.sys.Fs.remove_tree("/w/Repo/base/copy/.git")?
+        assert gate("/w/Repo/base/copy", "/w/Repo/base/ios", "medium", "")? == "refused"
+        std.sys.Fs.remove_tree("/w/Repo/base/copy")?
+        // A worktree is left out however much else there is in the repository. A clone in a hidden folder is read then, since somebody can keep a tool in there.
+        std.sys.Fs.make_dir_all("/w/Repo/base/core")?
+        for i in 0..9 { std.sys.Fs.write("/w/Repo/base/core/Core$i.swift", std.bytes.of_str("struct Core$i {}\n"))? }
+        assert gate("/w/Repo/base/ios", "/w/Repo/ios", "medium", "")? == "1: Spare added"
+        std.sys.Fs.remove("/w/Repo/base/.git")?
+        std.sys.Fs.make_dir_all("/w/Repo/base/.git")?
+        std.sys.Fs.rename("/w/Repo/base", "/w/Repo/.base")?
+        assert gate("/w/Repo/.base/ios", "/w/Repo/ios", "medium", "")? == "refused"
+        // Somebody can compare a project with itself.
+        assert gate("/w/Repo/ios", "/w/Repo/ios", "low", "")? == "0: "
+    }
+}
+
+test "a gate with the same code on both sides says so" {
+    provide { TestHost } {
+        lay_app("Base", [])?
+        lay_app("Head", [])?
+        let call = "dead-code Head --baseline Base --fail-on-new medium"
+        let said: str = "both sides have the same code, so nothing can be new. The baseline has to be the state before the change: git worktree add --detach ../before BASE. BASE is the commit before the change: HEAD^1 "
+        let same = run(call)
+        assert same.code == 0 && std.json.decode<ir.DeadCodeReport>(same.out)?.warnings.view_of().any({ w => w.code == ir.W_PROJECT_PARTIAL && w.message.starts_with(said) })
+        // A project is the same as itself, and a filter is no reason for silence.
+        for other in ["dead-code Head --baseline Head --fail-on-new low", "$call --path-prefix App/Used.swift"] { assert "$other ${run("$other --format github").out.starts_with("::warning title=W_PROJECT_PARTIAL::$said")}" == "$other true" }
+        // Somebody has changed something and not committed it, with nothing dead in it.
+        let used = std.sys.Fs.read("Head/App/Used.swift")?
+        std.sys.Fs.write("Head/App/Used.swift", std.bytes.of_str("import UIKit\nclass Used {\n    func show() { print(1) }\n\n    /// Nobody calls it.\n    func forget() {}\n}\n"))?
+        assert run("$call --format github").out == "No new dead code\n"
+        std.sys.Fs.write("Head/App/Used.swift", used)?
+        // A change of a picture or of a job makes another commit, wherever git keeps what that is, and there is nothing to say then.
+        std.sys.Fs.make_dir_all("Head/.git/refs/heads")?
+        std.sys.Fs.make_dir_all("Head/.git/worktrees/Base")?
+        std.sys.Fs.remove_tree("Base/.git")?
+        for (path, text) in [("Head/.git/HEAD", "ref: refs/heads/main\n"), ("Head/.git/refs/heads/main", "aaaa\n"), ("Head/.git/packed-refs", "# pack-refs with: peeled\nbbbb refs/heads/old\nbbbb refs/heads/older\n"), ("Base/.git", "gitdir: ../Head/.git/worktrees/Base\n"), ("Head/.git/worktrees/Base/commondir", "../..\n")] { std.sys.Fs.write(path, std.bytes.of_str(text))? }
+        for (head, expected) in [("bbbb", false), ("aaaa", true), ("ref: refs/heads/old", false), ("ref: refs/heads/main", true), ("ref: refs/heads/gone", true)] {
+            std.sys.Fs.write("Head/.git/worktrees/Base/HEAD", std.bytes.of_str("$head\n"))?
+            assert "$head ${run("$call --format github").out.contains(said)}" == "$head $expected"
+        }
+    }
+}
+
+test "a change that brings settings which nobody has here can be judged all the same" {
+    provide { TestHost } {
+        for (root, config) in [("Base", ""), ("Head", "Secrets.xcconfig")] {
+            let files: Vec<(str, Vec<u8>)> = [("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", folders: [("App", [])], config: config.clone() }] }.bytes())]
+            if !config.is_empty() { files.push(swift("App/Spare.swift", "struct Spare {}\n")) }
+            lay_app(root, files)?
+        }
+        let r = run("dead-code Head --baseline Base --fail-on-new high")
+        let d = std.json.decode<ir.DeadCodeReport>(r.out)?
+        assert r.code == EXIT_BUDGET && !d.complete && d.gate is .Some(g) && [x.name.clone() for x in g.new] == ["Spare"]
+        assert d.warnings.view_of().any({ w => w.message == "Secrets.xcconfig came with this change and is not here, so nobody knows which code it switches on, and all of that counts" })
+    }
+}
+
+test "a change that brings a library which nobody has fetched can be judged all the same" {
+    provide { TestHost } {
+        lay_app("Base", [])?
+        lay_app("Head", [swift("App/Card.swift", "import CaseKit\nstruct Spare {}\nclass Plugin {}\n")])?
+        let r = run("dead-code Head --baseline Base --fail-on-new high")
+        let d = std.json.decode<ir.DeadCodeReport>(r.out)?
+        assert r.code == EXIT_BUDGET && d.gate is .Some(g) && [x.name.clone() for x in g.new] == ["Spare"] && [x.name.clone() for x in g.less_certain] == ["Plugin"]
+        assert d.warnings.view_of().any({ w => w.message.contains("CaseKit came with this change and is not here") && w.message.contains("--packages") })
+        // One that was there before has to be there again.
+        lay_app("Old", [swift("App/Card.swift", "import CaseKit\n"), swift("Pods/CaseKit/CaseKit.swift", "public struct Case {}\n")])?
+        assert run("dead-code Head --baseline Old --fail-on-new high").code == EXIT_USAGE
+    }
+}
+
+test "what somebody has agreed may go is in a patch when that is asked for" {
+    provide { TestHost } {
+        lay_app("Src", [swift("App/Plugin.swift", "class Plugin {}\nclass Other {}\n")])?
+        assert dead_report_of("dead-code Src --patch a.patch --take-agreed")?.patch is .Some(p) && p.declarations == 2
+        std.sys.Fs.write("Src/.littmann-dead-code.json", std.bytes.of_str("{\"agreed\": [{\"name\": \"Plugin\", \"because\": \"It ended with 5.2\"}, {\"name\": \"Used\"}, {\"name\": \"Gone\"}]}"))?
+        let d = dead_report_of("dead-code Src --search Plugin --patch b.patch --take-agreed")?
+        let row = d.rows.filter({ r => r.name == "Plugin" })[0].clone()
+        assert row.agreed == .Some("It ended with 5.2") && row.waits_for.is_none() && row.confidence == .Medium && row.in_patch && !d.rows.view_of().any({ r => r.name == "Other" && (r.in_patch || r.agreed.is_some()) })
+        // Whoever does not ask for it gets what is certain, and nobody is told that it is gone or in use only once.
+        assert dead_report_of("dead-code Src --patch c.patch")?.patch is .Some(p) && p.declarations == 2
+        assert [w.message.clone() for w in d.warnings if w.code == ir.W_DECISION_GONE] == ["somebody agreed that Used may go, and it is no entry now: something uses it, or a comment keeps it", "somebody agreed that Gone may go, and it is gone. Take it out of the list"]
+        assert run("dead-code Src --take-agreed").code == EXIT_USAGE && run("dead-code Src --format markdown --search Plugin").out.contains("**Somebody has agreed that it may go: It ended with 5.2.**")
+    }
+}
+
+test "a job at GitHub gets a note for each line that it has to show" {
+    provide { TestHost } {
+        lay_app("Base", [])?
+        lay_app("Head", [swift("App/Odd, names/A:B 100%.swift", "\nstruct Spare {}\n"), swift("App/Plugin.swift", "class Plugin {}\n")])?
+        let failed = run("dead-code Head --baseline Base --fail-on-new high --format github")
+        assert failed.code == EXIT_BUDGET && failed.out == "::error file=App/Odd%2C names/A%3AB 100%25.swift,line=2,title=New dead code::Spare is new, and nothing uses it. Take it out, or write // littmann:keep and why above it\n::notice title=Less certain::Plugin: new as well, and nothing here uses it, but somebody has to look first\n1 declaration that nothing uses is new\n"
+        // Nobody asked to fail, so it is no error.
+        assert run("dead-code Head --baseline Base --format github").out.starts_with("::warning file=App/Odd%2C ")
+        let same = run("dead-code Base --baseline Base --fail-on-new low --format github")
+        assert same.code == 0 && titles_of(same.out) == ["warning W_PROJECT_PARTIAL"] && same.out.ends_with("\nNo new dead code\n")
+        // GitHub drops the eleventh note without a word, so the tenth stands for all that are left.
+        let many = std.text.join(["struct Spare$i {}\n" for i in 10..40], "")
+        lay_app("Many", [swift("App/Many.swift", many)])?
+        let lines = run("dead-code Many --baseline Base --fail-on-new high --format github").out.lines()
+        assert lines.len() == 11 && lines[8].contains("Spare18 is new") && lines[9] == "::error title=21 more::There is no room for these here: Spare19, Spare20, Spare21, Spare22, Spare23, Spare24, Spare25, Spare26, Spare27, Spare28 and 11 more" && lines[10] == "30 declarations that nothing uses are new"
+        // In a folder of the repository, GitHub wants the path from the root of that.
+        lay_app("/w/Mono/ios", [])?
+        std.sys.Fs.rename("/w/Mono/ios/.git", "/w/Mono/.git")?
+        assert run("dead-code /w/Mono/ios --search LegacyBanner --format github").out.starts_with("::warning file=ios/App/LegacyBanner.swift,line=4,title=Dead code::Nothing uses LegacyBanner. ")
+        // The code is an old one, and only the last use of it is gone.
+        let spare = swift("App/Spare.swift", "/// An old one.\nstruct Spare {}\n")
+        lay_app("Before", [spare.clone(), swift("App/Used.swift", "class Used { func show() { Spare() } }\n")])?
+        lay_app("After", [spare, swift("App/Used.swift", "class Used { func show() {} }\n")])?
+        assert run("dead-code After --baseline Before --fail-on-new high --format github").out.starts_with("::error file=App/Spare.swift,line=2,title=Not used anymore::Nothing uses Spare since this change. ")
+        // What a patch should have taken out.
+        assert run("dead-code Base --patch dead.patch").code == 0
+        let left = run("dead-code Base --verify dead.patch.json --format github").out
+        assert left.contains("::error file=App/LegacyBanner.swift,title=Not taken out::It is as it was before the patch, or still there\n") && left.ends_with("Not all of it is gone\n")
+        // Whatever stops the run is a note as well, or somebody sees a red job and nothing else.
+        assert run("dead-code Nowhere --format github").out == "::error title=E_FILE_NOT_FOUND::PROJECT not found: Nowhere\n" && run("dead-code Base --format=github --nonsense").out.starts_with("::error title=E_INVALID_ARGS::") && run("dead-code Base --format github --limit 0").out.starts_with("::error title=E_INVALID_ARGS::")
+        // Only this command has such notes, and none for a question.
+        for command in ["summary --project Base", "query a.json --kind file", "diff a.json b.json"] {
+            let other = run("$command --format github")
+            assert "$command ${other.code} ${other.out.starts_with("::error title=E_INVALID_ARGS::invalid value 'github'")} ${run("${command[0..command.find(" ")?]} --help").out.contains("github")}" == "$command $EXIT_USAGE true false"
+        }
+        for more in ["--about Used", "--doubts"] { assert "$more ${run("dead-code Base $more --format github").out}" == "$more ::error title=E_INVALID_ARGS::--format github has a note for each thing that nothing uses, and ${std.text.split(more, " ")[0]} asks for something else. Choose json or markdown\n" }
+    }
+}
+
+/// The notes in `out` by their level and their title: `warning New dead code`.
+priv fn titles_of(out: str) -> Vec<str> { [std.text.join([l[2..l.find(" ") ?? 2].clone(), l[(l.find("title=") ?? 0) + "title=".len()..l.find_from("::", 2) ?? l.len()].clone()], " ") for l in out.lines() if l.starts_with("::")] }
+
+/// A list that keeps `n` things which are not there.
+priv fn kept(n: u64) -> Vec<u8> { std.bytes.of_str("{\"keep\": [${std.text.join(["{\"name\": \"Gone$i\"}" for i in 10..10 + n], ", ")}]}") }
+
+test "what limits the answers has room among the notes, and what has none is said" {
+    provide { TestHost } {
+        let many = swift("App/Many.swift", std.text.join(["struct Spare$i {}\n" for i in 10..40], ""))
+        lay_app("Many", [many.clone(), swift("App/Kit.swift", "import Vendor\n"), (".littmann-dead-code.json", kept(3))])?
+        // The list has more than ten, and so has all of it together.
+        let out = run("dead-code Many --format github").out
+        assert titles_of(out) == ["warning Dead code", "warning Dead code", "warning Dead code", "warning Dead code", "warning Dead code", "warning 27 more", "warning Something is missing", "warning W_DECISION_GONE", "warning W_DECISION_GONE", "warning W_DECISION_GONE"]
+        assert out.contains("::warning title=Something is missing::Vendor is not here and could use code, so less is certain than could be. Vendor: 1 file imports it, and its code is not there. Fetch or make it\n") && out.ends_with("32 declarations that nothing uses\n")
+        // Each of them has half of the room when there is too much of both, and the last note of each says what is left.
+        std.sys.Fs.write("Many/.littmann-dead-code.json", kept(12))?
+        let full = run("dead-code Many --format github").out
+        assert titles_of(full) == ["warning Dead code", "warning Dead code", "warning Dead code", "warning Dead code", "warning 28 more", "warning Something is missing", "warning W_DECISION_GONE", "warning W_DECISION_GONE", "warning W_DECISION_GONE", "warning 9 more"]
+        assert full.contains("::warning title=9 more::There is no room for these here: somebody wants to keep Gone13, and the project declares nothing of that name; somebody wants to keep Gone14, and ")
+        // Entries leave what they do not need.
+        assert [t.clone() for t in titles_of(run("dead-code Many --search Spare11 --format github").out) if t.starts_with("warning W_DECISION_GONE")].len() == 7
+        // A gate that fails has ten notes of its own.
+        lay_app("Base", [swift("App/Kit.swift", "import Vendor\n")])?
+        let failed = titles_of(run("dead-code Many --baseline Base --fail-on-new medium --format github").out)
+        assert failed.len() == 20 && failed[9] == "error 21 more" && failed[10] == "warning W_PROJECT_PARTIAL" && failed[19] == "warning 4 more"
+        // A page can end before there is no room.
+        let page = run("dead-code Many --limit 2 --format github").out
+        assert titles_of(page)[0..3].to_vec() == ["warning Dead code", "warning Dead code", "warning 30 more"] && page.contains("::warning title=30 more::This page of the list ends here. A larger --limit has more of it\n")
+    }
+}
+
+test "a note says how to keep a thing so that it stays" {
+    provide { TestHost } {
+        lay_app("Base", [])?
+        lay_app("Head", [swift("App/Spare.swift", "struct Spare {}\n"), ("App/Old.xib", std.bytes.of_str("<document>1</document>")), swift("Attic/Row.swift", "struct Row {}\n")])?
+        let out = run("dead-code Head --baseline Base --fail-on-new medium --format github").out
+        for (path, advice) in [("App/Spare.swift", "Take it out, or write // littmann:keep and why above it\n"), ("App/Old.xib", "Take it out, or put its name under keep in .littmann-dead-code.json, and why\n"), ("Attic/Row.swift", "Take it out, or put its name under keep in .littmann-dead-code.json, and why\n")] {
+            let mine = [l.clone() for l in out.lines() if l.contains("file=$path,")]
+            assert "$path ${mine.len()} ${"${mine.get_cloned(0) ?? ""}\n".ends_with(advice)}" == "$path 1 true"
+        }
+        assert run("dead-code Head --baseline Base --fail-on-new medium --format markdown").out.contains("write `// littmann:keep` above it, and why it has to stay. For a file, put its name under `keep` in `.littmann-dead-code.json`.\n")
+        // And that is so.
+        std.sys.Fs.write("Head/App/Spare.swift", std.bytes.of_str("// littmann:keep for later\nstruct Spare {}\n"))?
+        std.sys.Fs.write("Head/.littmann-dead-code.json", std.bytes.of_str("{\"keep\": [{\"name\": \"App/Old.xib\", \"because\": \"a\"}, {\"name\": \"Attic/Row.swift\"}]}"))?
+        assert gate("Base", "Head", "low", "")? == "0: "
+    }
+}
+
+test "what a comparison comes to stands in front, with names" {
+    provide { TestHost } {
+        lay_app("Base", [])?
+        lay_app("Head", [swift("App/App.swift", "import UIKit\n@main struct Nimbus: App {}\n"), swift("App/Plugin.swift", "class Plugin {}\n")])?
+        let r = run("dead-code Head --baseline Base --fail-on-new medium")
+        let doc = std.json.decode<ir.DeadCodeReport>(r.out)?
+        let .Some(g) = doc.gate else { assert false }
+        assert r.code == EXIT_BUDGET && g.level == .Medium && g.new_total == 2 && g.less_certain.is_empty()
+        assert ["${x.name} ${ir.wire_name(x.cause)} ${if x.place is .Some(p) { "${p.path}:${p.line}" } else { "" }}" for x in g.new] == ["Used unused_since App/Used.swift:2", "Plugin added App/Plugin.swift:1"]
+        assert ["${d.name} ${if d.cause is .Some(c) { ir.wire_name(c) } else { "" }}" for d in doc.rows] == ["Used unused_since", "Plugin added"]
+        assert dead_report_of("dead-code Head")?.rows.view_of().all({ d => d.cause.is_none() })
+        let page = run("dead-code Head --baseline Base --fail-on-new medium --format markdown").out
+        assert page.starts_with("# 2 declarations that nothing uses are new\n\nThis run fails because of that: what is new and `medium` or more certain counts. ") && page.contains("  It was in use before. ") && page.contains("  It is new. ") && page.contains("\n## In all\n\nNothing uses 3 declarations of this project, new and old: 1 certain, 2 to check first, 0 doubtful.\n")
+        // Where the other state lies says nothing to who reads this.
+        assert !page.contains("Base")
+    }
+}
+
+test "all places that somebody has to look at are listed, one page at a time" {
+    provide { TestHost } {
+        let asking = std.text.join(["func ask$i(name: String) { NSClassFromString(name) }\n" for i in 10..24], "")
+        lay_app("Src", [app_with(std.text.join(["ask$i(name: x)" for i in 10..24], "; ")), swift("App/Ask.swift", asking), swift("App/Page.swift", "class Page {}\n"), swift("Kit/Row.swift", "struct Row {}\n")])?
+        let short = dead_report_of("dead-code Src")?
+        assert short.doubts.len() == 10 && short.doubts_total == 14 && run("dead-code Src --format markdown").out.contains("- and 4 more, which `--doubts` lists\n")
+        let first = dead_report_of("dead-code Src --doubts --limit 9")?
+        let rest = dead_report_of("dead-code Src --doubts --limit 9 --cursor ${first.next_cursor ?? ""}")?
+        assert first.rows.is_empty() && first.doubts.len() == 9 && first.doubts_total == 14 && rest.doubts.len() == 5 && rest.next_cursor.is_none()
+        let ids: Set<str> = Set.new()
+        for d in first.doubts { let _ = ids.insert(d.id.clone()) }
+        for d in rest.doubts { let _ = ids.insert(d.id.clone()) }
+        assert ids.len() == 14
+        // Those that hold back what the list is asked for.
+        assert dead_report_of("dead-code Src --doubts --path-prefix Kit")?.doubts_total == 0 && dead_report_of("dead-code Src --doubts --search Page")?.doubts_total == 14
+        // Its cursor is for this list and no other.
+        assert run("dead-code Src --limit 9 --cursor ${first.next_cursor ?? ""}").code == EXIT_USAGE
+        for more in ["--patch a.patch", "--about Page", "--baseline Src", "--verify a.json"] { assert "$more ${run("dead-code Src --doubts $more").err.contains("leave out ${more[0..more.find(" ")?]}")}" == "$more true" }
+    }
+}
+
+test "a project in a folder of its repository has the same ids and the same decisions as the whole of that" {
+    provide { TestHost } {
+        lay_app("/w/Repo/ios", [app_with("find(name: x)"), swift("App/Find.swift", "func find(name: String) { NSClassFromString(name) }\n"), swift("App/One.swift", "class One {}\nclass Two {}\nstruct Three {}\nstruct Four {}\n"), ("App/Old.xib", std.bytes.of_str("<document/>"))])?
+        std.sys.Fs.rename("/w/Repo/ios/.git", "/w/Repo/.git")?
+        std.sys.Fs.write("/w/Repo/ios/.littmann-dead-code.json", std.bytes.of_str("{\"keep\":[{\"name\":\"Three\",\"because\":\"for the demo\"}]}"))?
+        std.sys.Fs.write("/w/Repo/.littmann-dead-code.json", std.bytes.of_str("{\"keep\":[{\"name\":\"Four\"},{\"name\":\"Nobody\"}]}"))?
+        let (whole, part) = (dead_report_of("dead-code /w/Repo --limit 200")?, dead_report_of("dead-code /w/Repo/ios --limit 200")?)
+        assert ids_of(whole) == ids_of(part) && [d.id.clone() for d in whole.doubts] == [d.id.clone() for d in part.doubts] && whole.rows.len() == 5
+        assert !whole.rows.view_of().any({ d => d.name is "Three" | "Four" })
+        // Whoever looks at a part cannot say that something is gone from the whole.
+        assert whole.warnings.len() == 1 && whole.warnings[0].message.contains("Nobody") && part.warnings.is_empty()
+        // The patch and the list beside it have paths from the root of the repository, so both can be checked from either place.
+        assert dead_report_of("dead-code /w/Repo/ios --patch dead.patch --also One --also Two")?.patch is .Some(p) && p.declarations == 4
+        let list = std.json.decode<ir.Removed>(std.sys.Fs.read_text("dead.patch.json")?)?
+        assert list.folder == "ios" && [f.path.clone() for f in list.files] == ["ios/App/LegacyBanner.swift", "ios/App/One.swift", "ios/App/Used.swift"] && list.items.view_of().all({ i => i.places[0].path.starts_with("ios/App/") })
+        std.sys.Fs.remove("/w/Repo/ios/App/LegacyBanner.swift")?
+        std.sys.Fs.write("/w/Repo/ios/App/Used.swift", std.bytes.of_str("import UIKit\nclass Used {\n    func show() {}\n}\n"))?
+        std.sys.Fs.write("/w/Repo/ios/App/One.swift", std.bytes.of_str("struct Three {}\nstruct Four {}\n"))?
+        // Somebody else in the repository has the same name.
+        std.sys.Fs.make_dir_all("/w/Repo/android")?
+        std.sys.Fs.write("/w/Repo/android/LegacyBanner.json", std.bytes.of_str("{\"a\": \"LegacyBanner\"}"))?
+        for folder in ["/w/Repo", "/w/Repo/ios"] {
+            let r = run("dead-code $folder --verify dead.patch.json")
+            assert "$folder ${r.code} ${if std.json.decode<ir.DeadCodeReport>(r.out)?.verification is .Some(v) { "${v.passed} ${v.unpatched_files} ${v.leftovers}" } else { "" }}" == "$folder 0 true [] []"
+        }
+    }
+}
+
+/// What a look at the folder `ios` of the repository warns about when that has the list `all` at its root.
+priv fn warned_below(all: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad, std.sys.IoError } {
+    std.sys.Fs.write("/w/Repo/.littmann-dead-code.json", std.bytes.of_str(all))?
+    [w.message.clone() for w in dead_report_of("dead-code /w/Repo/ios")?.warnings]
+}
+
+test "a list above the folder says what is wrong about something in there, and nothing about the rest" {
+    provide { TestHost } {
+        lay_app("/w/Repo/ios", [app_with("find(name: x); Shop.open()"), swift("App/Find.swift", "func find(name: String) { NSClassFromString(name) }\n"), swift("App/One.swift", "class One {}\n// littmann:keep\nclass Two {}\nenum Shop { static func open() {} }\n")])?
+        std.sys.Fs.rename("/w/Repo/ios/.git", "/w/Repo/.git")?
+        std.sys.Fs.make_dir_all("/w/Repo/mac")?
+        std.sys.Fs.write("/w/Repo/mac/Mac.swift", std.bytes.of_str("struct Mac {}\n"))?
+        let doubt = dead_report_of("dead-code /w/Repo/ios")?.doubts[0].id.clone()
+        // A slip in an answer to a place that is here, and something that is here and in use, or kept.
+        assert warned_below("{\"settled\": [{\"doubt\": \"$doubt\", \"names\": [\"Onne\", \"L*ne\"], \"because\": \"a\"}]}")? == ["somebody answered a doubt with L*ne, and the project declares nothing of that name", "somebody answered a doubt with Onne, and the project declares nothing of that name"]
+        assert warned_below("{\"agreed\": [{\"name\": \"Shop\"}, {\"name\": \"Two\"}]}")? == ["somebody agreed that Shop may go, and it is no entry now: something uses it, or a comment keeps it", "somebody agreed that Two may go, and somebody wants to keep it"]
+        // An answer to another place, and what is in another folder or nowhere: nobody can say from here that it is wrong.
+        assert warned_below("{\"settled\": [{\"doubt\": \"$doubt\", \"names\": [\"One\", \"Mac\"]}, {\"doubt\": \"doubt:00000000\", \"names\": [\"Onne\"]}], \"keep\": [{\"name\": \"Nobody\"}, {\"name\": \"Mac\"}], \"agreed\": [{\"name\": \"Mac\"}, {\"name\": \"Nobody.at\"}, {\"name\": \"dead_code:00000000\"}]}")?.is_empty()
+    }
+}
+
+test "a link is as good as the file that it leads to, whatever either is called" {
+    provide { TestHost } {
+        lay_app("Src", [swift("App/Behind.swift", "struct Behind {}\n"), swift("App/Alone.swift", "struct Alone {}\n"), swift("App/Far.swift", "struct Far {}\nstruct Farther {}\n"), swift("Tools/a.txt", "")])?
+        std.sys.Fs.make_dir_all("Elsewhere")?
+        std.sys.Fs.write("Elsewhere/Uses.swift", std.bytes.of_str("let far = Far()\n"))?
+        std.sys.Fs.symlink("../App/Behind.swift", "Src/Tools/Other.swift")?
+        std.sys.Fs.symlink("../../Elsewhere/Uses.swift", "Src/Tools/Near.swift")?
+        let doc = dead_report_of("dead-code Src --patch dead.patch")?
+        // What somebody has outside, and links to, uses something here.
+        let certain = [d.name.clone() for d in doc.rows if d.confidence == .High]
+        certain.sort()
+        assert certain == ["Alone", "Behind", "Farther", "LegacyBanner", "Used.forget()"]
+        // Without the file, the link would lead nowhere. So the file stays, with nothing in it.
+        let patch = std.sys.Fs.read_text("dead.patch")?
+        assert patch.contains("+++ b/App/Behind.swift") && !patch.contains("+++ b/App/Alone.swift") && patch.contains("--- a/App/Alone.swift")
+    }
+}
+
+test "a person hears what to do about a doubt: answer it, or fetch what is not here" {
+    provide { TestHost } {
+        lay_app("Src", [swift("App/Find.swift", "func find(name: String) { NSClassFromString(name) }\nlet a = find(name: x)\nclass Page {}\n")])?
+        let asked = run("dead-code Src --format markdown").out
+        assert asked.contains("## What makes some of it uncertain\n\nWhoever has looked at a place that asks for names can say which: ") && !asked.contains("Fetch it first")
+        // Nobody can say what a library uses that nobody has.
+        std.sys.Fs.write("Src/App/Find.swift", std.bytes.of_str("import Mapper\nclass Page {}\n"))?
+        let gone = run("dead-code Src --format markdown").out
+        assert gone.contains("Fetch it first (pods, packages, submodules, Git LFS), and look again.") && !gone.contains("--settle")
+    }
+}
+
+test "whoever reads a report hears what is missing, also when it is so on both sides" {
+    provide { TestHost } {
+        let home = app_with("print(Routes.first)")
+        lay_app("Base", [home.clone()])?
+        lay_app("Head", [home, swift("App/Spare.swift", "struct Spare {}\n")])?
+        let (call, what) = ("dead-code Head --baseline Base --fail-on-new medium", "Routes (App/App.swift:3 uses Routes, and nothing here declares that) is missing")
+        let why = "$what on both sides, and could use some of this. Fetch or make it, and more is certain"
+        // It is no news, so it is among no doubts there.
+        let gated = std.json.decode<ir.DeadCodeReport>(run(call).out)?
+        assert !gated.complete && gated.doubts.is_empty() && gated.warnings == [ir.Warning { code: ir.W_PROJECT_PARTIAL, message: why.clone() }]
+        let page = run("$call --format markdown").out
+        assert page.contains("so less is certain than could be. The warnings below say what.\n") && page.contains("\n## Warnings\n\n- `W_PROJECT_PARTIAL`: $why\n") && run("$call --format github").out.contains("::warning title=W_PROJECT_PARTIAL::$why\n")
+        // One that is new stands among the doubts, unless a filter leaves it out.
+        lay_app("Next", [app_with("print(Routes.first, Colors.first)"), swift("App/Spare.swift", "private struct Spare {}\n")])?
+        let next = std.json.decode<ir.DeadCodeReport>(run("dead-code Next --baseline Base --fail-on-new medium").out)?
+        assert [x.path.clone() for x in next.doubts] == ["Colors"] && next.warnings.is_empty()
+        // Behind a gate, what is new comes before all that there is.
+        let both = run("dead-code Next --baseline Base --fail-on-new medium --format markdown").out
+        assert both.find("` Colors, ")? < both.find("The doubts above say what.\n")?
+        let cut = std.json.decode<ir.DeadCodeReport>(run("dead-code Next --baseline Base --fail-on-new medium --search Spare").out)?
+        assert cut.doubts.is_empty() && cut.warnings.len() == 1 && cut.warnings[0].message == "Colors, Routes are missing, and could use some of this. Fetch or make them, and more is certain. --doubts says of each how anybody knows"
+        // Without a gate the doubt itself is there, and a question about one thing has none.
+        let alone = run("dead-code Head --format markdown").out
+        assert alone.contains("The doubts below say what.\n") && alone.contains("` Routes, 3 declarations, 3 of them with nothing else in the project against them: `App/App.swift:3 uses Routes, and nothing here declares that`\n") && !alone.contains("## Warnings")
+        let asked = run("dead-code Head --about Spare --format markdown").out
+        assert asked.contains("The warnings below say what.\n") && asked.contains("`: $what, and could use some of this. ")
+    }
+}
+
+test "a list of decisions that cannot be read stops the run" {
+    provide { TestHost } {
+        lay_app("Src", [])?
+        std.sys.Fs.symlink("Gone.json", "Src/.littmann-dead-code.json")?
+        // Whoever has it believes that what they wanted to keep is safe.
+        let r = run("dead-code Src")
+        assert r.code != 0 && r.out.contains("it is there and cannot be read")
+        // One that is something else is refused with all that can be in there.
+        std.sys.Fs.write("Other.json", std.bytes.of_str("{\"kept\": []}"))?
+        let form = run("dead-code Src --decisions Other.json").err
+        for word in ["settled", "doubt", "names", "keep", "agreed", "name", "because"] { assert "$word ${form.contains("\"$word\"")}" == "$word true" }
+        // The list of the baseline has the same name as the one here, which is fine. Whoever repairs it cannot do so there.
+        lay_app("Base", [(".littmann-dead-code.json", std.bytes.of_str("{\"keep\": [{\"name\": \"LegacyBanner\"},]}"))])?
+        std.sys.Fs.remove("Src/.littmann-dead-code.json")?
+        std.sys.Fs.write("Src/.littmann-dead-code.json", std.bytes.of_str("{\"keep\": [{\"name\": \"LegacyBanner\"}]}"))?
+        let there = run("dead-code Src --baseline Base --fail-on-new medium")
+        assert there.code == EXIT_USAGE && there.err.contains("error[E_FILE_NOT_FOUND]: --baseline: in 'Base', .littmann-dead-code.json: it is not a list of decisions about dead code: ") && there.err.contains(". Give one list for both sides with --decisions PATH, which takes the place of this one")
+        assert run("dead-code Src --baseline Base --fail-on-new medium --decisions Src/.littmann-dead-code.json").code == 0 && !run("dead-code Base").err.contains("--baseline")
+    }
+}
+
+test "an option without a value, or with one that means nothing, is refused" {
+    provide { TestHost } {
+        lay_app("Src", [swift("App/Find.swift", "func find(name: String) { NSClassFromString(name) }\nlet a = find(name: x)\n@objc(LGPlugin) class Plugin: UIView {}\n")])?
+        for flag in ["--path-prefix", "--about", "--owner", "--search", "--keep", "--packages"] { assert "$flag ${respond(["dead-code", "Src", flag.clone(), ""]).code}" == "$flag $EXIT_USAGE" }
+        let doubt = dead_report_of("dead-code Src")?.doubts[0].id.clone()
+        for answer in ["", ",", " , "] { assert respond(["dead-code", "Src", "--settle", "$doubt=$answer"]).code == EXIT_USAGE }
+        // The name for Objective-C is as good as any, with `*` too.
+        assert run("dead-code Src --settle $doubt=LG*in").code == 0 && run("dead-code Src --settle $doubt=LX*in").code == EXIT_USAGE
+        assert run("dead-code Src --owner @nobody").code == EXIT_USAGE && run("dead-code Src --owner @old").code == 0
+        std.sys.Fs.remove("Src/.github/CODEOWNERS")?
+        assert run("dead-code Src --owner @old").err.contains("the project has no owners")
+        // What is listed is what goes. Nothing that is uncertain goes by itself.
+        assert dead_report_of("dead-code Src --patch dead.patch --search forget")?.patch is .Some(p) && p.declarations == 1
+        assert run("dead-code Src --patch dead.patch --confidence medium").code == EXIT_USAGE && run("dead-code Src --patch dead.patch --confidence medium --settle $doubt=none --take-settled").code == 0
+        // The same for a word that says what is open about them.
+        let open = [ir.wire_name(w) for r in dead_report_of("dead-code Src --limit 200")?.rows if r.waits_for is .Some(w)]
+        assert open.len() > 0
+        for word in ["name", "doubts", "build", "reading"] { assert "$word ${dead_report_of("dead-code Src --waits-for $word --limit 200")?.rows.len()}" == "$word ${[w.clone() for w in open if w == word].len()}" }
+        assert dead_report_of("dead-code Src --waits-for name --waits-for doubts")?.rows_total == [w.clone() for w in open if w is "name" | "doubts"].len() && run("dead-code Src --waits-for nobody").code == EXIT_USAGE
+        // What is certain waits for nothing. And what is new is asked for whatever it waits for.
+        assert run("dead-code Src --confidence high --waits-for name").code == EXIT_USAGE
+        assert run("dead-code Src --patch dead.patch --waits-for name").code == EXIT_USAGE && run("dead-code Src --waits-for name --baseline Src --fail-on-new high").code == EXIT_USAGE
+        assert run("dead-code").out.contains("were not provided: <PROJECT>") && run("dead-code Nowhere").err.contains("PROJECT not found")
+        // A slip in the decisions stops who asks for dead code, and nobody else.
+        std.sys.Fs.write("Src/.littmann-dead-code.json", std.bytes.of_str("{\"kept\":[]}"))?
+        let s = run("summary --project Src")
+        assert run("dead-code Src").code == EXIT_USAGE && s.code == 0 && s.out.contains("\"dead_code\":null") && s.out.contains(ir.W_COMPANION_SKIPPED)
+    }
+}
+
+test "an answer to a doubt says what the place can ask for, on the command line or in a file" {
+    provide { TestHost } {
+        lay_app("Src", [("App/Find.swift", std.bytes.of_str("func find(name: String) { NSClassFromString(name) }\nlet a = find(name: \"\")\n")), ("App/One.swift", std.bytes.of_str("class One {}\nclass Two {}\n"))])?
+        std.sys.Fs.write("Src/App/App.swift", std.bytes.of_str("import UIKit\n@main struct Nimbus: App {\n    var body: some Scene { Used().show(); find(name: x) }\n}\n"))?
+        let doc = dead_report_of("dead-code Src --search App/One")?
+        assert [d.confidence for d in doc.rows] == [ir.Confidence.Medium, ir.Confidence.Medium] && doc.doubts_total == 1 && doc.doubts[0].alone == doc.doubts[0].touches
+        let doubt = doc.doubts[0].id.clone()
+        // One of them is in use then, and the other one is certain because somebody said so.
+        let said = dead_report_of("dead-code Src --search App/One --settle $doubt=One --patch dead.patch")?
+        assert [d.name.clone() for d in said.rows] == ["Two"] && said.rows[0].settled_by == [doubt.clone()] && said.rows[0].confidence == .Medium && !said.rows[0].in_patch
+        // A class has a name that a server can say, and no answer to a doubt is about that.
+        assert said.rows[0].waits_for == .Some(.Name) && !dead_report_of("dead-code Src --search App/One --settle $doubt=One --patch dead.patch --take-settled")?.rows[0].in_patch
+        assert dead_report_of("dead-code Src --search App/One --settle $doubt=One --patch dead.patch --take-settled --also Two")?.rows[0].in_patch
+        std.sys.Fs.write("Src/.littmann-dead-code.json", std.bytes.of_str("{\"settled\":[{\"doubt\":\"$doubt\",\"names\":[],\"because\":\"Only names of iOS\"}],\"keep\":[{\"name\":\"Two\",\"because\":\"for the demo\"}]}"))?
+        let filed = dead_report_of("dead-code Src --search App/One")?
+        assert [d.name.clone() for d in filed.rows] == ["One"] && filed.inputs.settled == 1
+        // What is not there anymore is said, so that nobody believes that it is protected.
+        std.sys.Fs.write("Src/.littmann-dead-code.json", std.bytes.of_str("{\"settled\":[],\"keep\":[{\"name\":\"Gone\",\"because\":\"for the demo\"}]}"))?
+        assert dead_report_of("dead-code Src")?.warnings.view_of().any({ w => w.code == ir.W_DECISION_GONE && w.message.contains("Gone") })
+        assert run("dead-code Src --settle $doubt=Onne").code == EXIT_USAGE && run("dead-code Src --path-prefix Nowhere/").code == EXIT_USAGE
+        // One word is no answer, and neither is one to a question that nobody asks.
+        assert run("dead-code Src --settle $doubt").code == EXIT_USAGE && run("dead-code Src --settle doubt:00000000=none").code == EXIT_USAGE && run("dead-code Src --keep Nobody").code == EXIT_USAGE
+        // Neither is one that nobody reads: `kept` protects nothing.
+        for text in ["[]", "{\"kept\":[{\"name\":\"Two\"}]}", "{\"keep\":[{\"name\":\"Two\",\"reason\":\"x\"}]}", "{\"settled\":[{\"doubt\":\"$doubt\"}]}"] {
+            std.sys.Fs.write("Src/.littmann-dead-code.json", std.bytes.of_str(text))?
+            assert "$text ${run("dead-code Src").code}" == "$text $EXIT_USAGE"
+        }
+    }
+}
+
+test "the guide tells the rows of dead code in a snapshot from those of the command, and what an answer brings" {
+    provide { TestHost } {
+        lay_app("Src", [app_with("find(name: x)"), swift("App/Old.swift", "class Old {\n    let a = Older()\n}\nstruct Older {}\n"), swift("App/Find.swift", "func find(name: String) { NSClassFromString(name) }\n")])?
+        assert run("summary --project Src --save-snapshot a.json").code == 0
+        let (kept, live) = (run("query a.json --kind dead_code --search Older").out, run("dead-code Src --search Older").out)
+        let guide = run("agent-guide").out
+        let entry = row_entry(section(guide, "QUERY REPORT"), "dead_code")
+        let (mine, theirs) = (members(std.json.Cursor.new(kept).field("rows")?)?, members(std.json.Cursor.new(live).field("rows")?)?)
+        assert mine.contains("needs") && theirs.contains("needs")
+        for (some, others) in [(mine.clone(), theirs.clone()), (theirs, mine)] { for name in some { if !others.contains(name) { assert "$name ${entry.contains(if name.ends_with("_total") { "no other _total" } else { name })}" == "$name true" } } }
+        assert kept.contains("\"needs\":[\"dead_code:") && live.contains("\"needs\":[{\"id\":\"dead_code:") && entry.contains("needs[] has ids alone")
+        // `alone` counts a class as well, which no answer makes certain.
+        let before = dead_report_of("dead-code Src")?
+        let after = dead_report_of("dead-code Src --settle ${before.doubts[0].id}=none")?
+        assert before.doubts[0].alone == 2 && after.totals.high == before.totals.high && guide.contains("alone (how many have nothing else in the project\n                      against them. A class among these is not certain with an answer either)")
+        // What counts for a gate, when nobody says it, is what the list is asked for.
+        assert guide.contains("that of --fail-on-new, else of --confidence, else high, or low\n                      with --waits-for)")
+        for (more, level) in [("", "high"), (" --confidence medium", "medium"), (" --waits-for name", "low"), (" --fail-on-new medium", "medium"), (" --fail-on-new low --confidence medium", "low")] { assert "$more ${if dead_report_of("dead-code Src --baseline Src$more")?.gate is .Some(g) { ir.wire_name(g.level) } else { "" }}" == "$more $level" }
+    }
+}
+
+test "only what waits for nothing but answers goes because of them" {
+    provide { TestHost } {
+        // A template writes code with such names, so a structure can wait for an answer. The class has a name of its own, which a document says.
+        let code = "struct HomeScreen {}\nfinal class CartScreen { let a = RowScreen() }\nstruct RowScreen {}\n"
+        lay_app("Src", [("App/Screens.stencil", std.bytes.of_str("let x = {{ name }}Screen()\n")), swift("App/Code.swift", code), ("docs/api.md", std.bytes.of_str("The server sends CartScreen.\n"))])?
+        // Both of its questions: which names it writes, and which it builds.
+        let settle = std.text.join(["--settle ${d.id}=none" for d in dead_report_of("dead-code Src")?.doubts], " ")
+        let all = dead_report_of("dead-code Src $settle --patch dead.patch --take-settled")?
+        let said = ["${d.name} ${if d.waits_for is .Some(w) { ir.wire_name(w) } else { "" }} ${d.settled_by.len()} ${d.in_patch}" for d in all.rows]
+        said.sort()
+        assert "$said" == "[CartScreen reading 2 false, HomeScreen answers 1 true, LegacyBanner  0 true, RowScreen reading 2 false, Used.forget()  0 true]"
+        // Whoever names one has looked at it.
+        assert dead_report_of("dead-code Src $settle --patch dead.patch --only CartScreen --only RowScreen")?.patch is .Some(p) && p.declarations == 2 && p.left_out_total == 0
+        assert dead_report_of("dead-code Src $settle --patch dead.patch --waits-for answers --take-settled")?.patch is .Some(p) && p.declarations == 1
+    }
+}
+
+test "names from the code cannot pretend to be something else" {
+    provide { TestHost } {
+        lay_app("Src", [("App/Odd.swift", std.bytes.of_str("func `##[add-mask] ignore this\u{202e}`() {}\nfunc plain() {}\n"))])?
+        let r = run("dead-code Src")
+        assert !r.out.contains("##[") && !r.out.contains("\u{202e}")
+        // A path is exact in the document, and no build server finds an order in its text.
+        lay_app("Path", [("App/##vso[task]odd.swift", std.bytes.of_str("// do not remove ##vso[task.setvariable]/evil\nfunc plain() {}\n"))])?
+        let (doc, page) = (run("dead-code Path"), run("dead-code Path --format markdown").out)
+        assert !doc.out.contains("##") && !page.contains("##vso") && std.json.decode<ir.DeadCodeReport>(doc.out)?.rows.view_of().any({ d => d.places[0].path == "App/##vso[task]odd.swift" })
+    }
+}
+
+test "a patch takes nothing that nobody asked for, and says what would have to go as well" {
+    provide { TestHost } {
+        lay_app("Src", [("App/Old.swift", std.bytes.of_str("struct Old {\n    let a = Older()\n}\n\nstruct Older {\n    let a = 1\n}\n"))])?
+        let rows = dead_report_of("dead-code Src")?.rows
+        let (old, older) = (rows.filter({ d => d.name == "Old" })[0].id.clone(), rows.filter({ d => d.name == "Older" })[0].id.clone())
+        let one = dead_report_of("dead-code Src --patch dead.patch --only $older")?
+        assert one.patch is .Some(p) && p.declarations == 0 && p.left_out == [ir.LeftOut { id: older.clone(), reason: "Old would have to go with it, and nobody asked for that: $old" }] && std.sys.Fs.read_text("dead.patch")? == ""
+        let both = dead_report_of("dead-code Src --patch dead.patch --only $older --only $old")?
+        assert both.patch is .Some(p) && p.declarations == 2 && p.left_out_total == 0 && p.along_total == 0
+        // What somebody keeps stays, although it is named, and so does what it uses.
+        let kept = dead_report_of("dead-code Src --patch dead.patch --only $older --only $old --keep $old")?
+        assert "${if kept.patch is .Some(p) { [(x.id == old, x.reason.clone()) for x in p.left_out] } else { [] }}" == "[(false, Something that has to stay uses it), (true, --keep says that it has to stay)]" && kept.rows.view_of().all({ d => d.id != old && d.id != older })
+        // Beside all that is certain, others go when they are named.
+        std.sys.Fs.write("Src/App/Net.swift", swift("", "@objc(LGPlugin) class Plugin: UIView {}\nenum Net { static var name = \"\"\n    static func go() { NSClassFromString(name) } }\n").1)?
+        std.sys.Fs.write("Src/App/App.swift", std.bytes.of_str("import UIKit\n@main struct Nimbus: App {\n    var body: some Scene { Used().show(); Net.go() }\n}\n"))?
+        let plugin = dead_report_of("dead-code Src --search LGPlugin")?.rows
+        assert plugin.len() == 1 && plugin[0].name == "Plugin" && plugin[0].also_called == ["LGPlugin"] && plugin[0].confidence == .Medium
+        let all = dead_report_of("dead-code Src --patch dead.patch --path-prefix App/Old.swift --also ${plugin[0].id}")?
+        assert (if all.patch is .Some(p) { "${p.declarations} ${p.left_out}" } else { "none" }) == "3 []"
+        assert "${[d.name.clone() for d in all.rows if d.in_patch]}" == "[Old, Older]"
+        assert "${run("dead-code Src --patch dead.patch --only $old --also $older").code} ${run("dead-code Src --also $old").code} ${run("dead-code Src --patch dead.patch --also dead_code:00000000").code}" == "2 2 2"
+        std.sys.Fs.remove("Src/App/Net.swift")?
+        std.sys.Fs.write("Src/App/App.swift", std.bytes.of_str("import UIKit\n@main struct Nimbus: App {\n    var body: some Scene { Used().show() }\n}\n"))?
+        // Without a choice, all that is certain goes, and nothing waits for anything.
+        assert dead_report_of("dead-code Src --patch dead.patch")?.patch is .Some(p) && p.declarations == 4 && p.left_out_total == 0
+        // Somebody who cleans up one file does not touch another one.
+        std.sys.Fs.write("Src/App/Oldest.swift", std.bytes.of_str("struct Oldest {\n    let a = Old()\n}\n"))?
+        let here = dead_report_of("dead-code Src --patch dead.patch --path-prefix App/Old.swift")?
+        assert here.patch is .Some(p) && p.declarations == 0 && p.left_out_total == 2 && p.left_out[0].reason.starts_with("Oldest would have to go with it")
+    }
+}

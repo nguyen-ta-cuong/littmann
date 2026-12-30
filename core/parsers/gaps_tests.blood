@@ -1,0 +1,223 @@
+/// Every way in which a project says that a part of it is elsewhere, and what looks like it and is not.
+namespace parsers.gaps
+
+priv fn text(s: str) -> Vec<u8> { std.bytes.of_str(s) }
+
+/// What is missing of `project`, whose folder also holds `files`. A name without a place has a `?` before it.
+priv fn missing(project: harness.XcodeProject, move files: Vec<(str, Vec<u8>)>) -> Vec<str> {
+    files.push(("A.xcodeproj/project.pbxproj", project.bytes()))
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let b = parsers.build.Build {}
+        for f in tree.files {
+            if f.ends_with(".xcodeproj/project.pbxproj") { parsers.xcode.read(f, tree, mut b) }
+            if f.ends_with("Package.swift") { parsers.swiftpm.read(f, tree, mut b) }
+            if f.ends_with(".xcworkspacedata") { parsers.xcode.read_workspace(f, tree, mut b) }
+            if f.ends_with("Podfile.lock") { parsers.pods.read(f, tree, mut b) }
+        }
+        b.finish()
+        ["${if p.placed { "" } else { "?" }}${p.name}" for p in find(b, tree)]
+    }
+}
+
+priv fn app(move target: harness.XcodeTarget) -> harness.XcodeProject { harness.XcodeProject { targets: [target] } }
+
+/// An app that uses the products of local packages, of which the project says no more than their names.
+priv fn using(products: [str]) -> harness.XcodeTarget { harness.XcodeTarget { name: "A", packages: [(p.clone(), "") for p in products] } }
+
+/// A workspace that puts the places `inside` together.
+priv fn workspace(inside: str) -> (str, Vec<u8>) { ("All.xcworkspace/contents.xcworkspacedata", text("<?xml version=\"1.0\"?>\n<Workspace version = \"1.0\">\n$inside\n</Workspace>")) }
+
+priv fn manifest(products: str, more: str) -> Vec<u8> { text("let package = Package(name: \"P\", products: $products, targets: [.target(name: \"P\", path: \"S\")]$more)") }
+
+test "files and folders of a target that lie outside of the folder" {
+    let target = harness.XcodeTarget {
+        name: "A",
+        sources: ["App/a.swift", "../Shared/UI/b.swift", "../Shared/c.m", "../main.swift"],
+        resources: ["../Data/list.json", "../Look/M.xcassets", "../Site", "../LICENSE", "../README.md", "../Type/f.ttf", "../Up/en.lproj/L.strings"],
+        folders: [("../Common/Views", []), ("App", [])],
+        lent: [("../Lent", ["x.swift"]), ("../../Far", ["y.swift"])],
+    }
+    // What lies together there is one part. A license or a font uses nothing.
+    assert missing(app(target), [("App/a.swift", b"")]) == ["../../Far", "../Common", "../Data", "../Lent", "../Look", "../Shared", "../Site", "../Up", "../main.swift"]
+    // Tests and tools do not ship, and what is only shown in Xcode is in nothing.
+    let tests = harness.XcodeTarget { name: "T", kind: "bundle.unit-test", sources: ["../Shared/t.swift"], packages: [("Mocks", "")], links: ["Mocks.framework"] }
+    assert missing(harness.XcodeProject { targets: [harness.XcodeTarget { name: "A" }, tests], shown: [("text", "../notes.md"), ("sourcecode.swift", "../old.swift"), ("wrapper", "../Elsewhere"), ("folder", "../docs")] }, []).is_empty()
+}
+
+test "a local package is missing in whatever form the project names it" {
+    let packages: Vec<(harness.XcodeProject, Vec<(str, Vec<u8>)>, str)> = [
+        (app(harness.XcodeTarget { name: "A", packages: [("Kit", "../Kit")] }), [], "../Kit"),
+        (harness.XcodeProject { targets: [using(["KitUI"])], shown: [("wrapper", "../Kit"), ("folder", "../docs")] }, [], "../Kit"),
+        (harness.XcodeProject { targets: [using(["Kit"])], shown: [("folder", "../docs"), ("folder", "../kit")] }, [], "../kit"),
+        (harness.XcodeProject { targets: [using(["Kit"])], shown: [("folder", ".."), ("folder", "Docs")] }, [], ".."),
+        (harness.XcodeProject { targets: [using(["Kit"])], shown: [("folder", "Docs")] }, [], "?Kit"),
+        (app(using(["Kit", "Core"])), [workspace("<FileRef location = \"group:A.xcodeproj\"></FileRef><Group location = \"container:../Packages\" name = \"P\"><FileRef\n location = \"group:Kit\"></FileRef></Group><FileRef location = \"group:../plan.xctestplan\"/><FileRef location = \"group:../Core\"></FileRef>")], "../Core ../Packages/Kit"),
+        (app(using(["Kit", "Look"])), [workspace("<Group location = \"group:../Packages\"><FileRef location = \"group:Kit\"></FileRef><FileRef location = \"group:Look\"></FileRef></Group>")], "../Packages/Kit ../Packages/Look"),
+        // Nothing says where it is, and one that should be here is not.
+        (app(using(["Kit"])), [], "?Kit"),
+        (app(harness.XcodeTarget { name: "A", packages: [("Kit", "Packages/Kit")] }), [("Packages/Other/Package.swift", manifest("[.library(name: \"Other\", targets: [\"P\"])]", ""))], "Packages/Kit"),
+    ]
+    for (project, files, expected) in packages { assert std.text.join(missing(project, files.clone()), " ") == expected }
+}
+
+test "a package that is here, or on a server, is not missing" {
+    let here: Vec<(str, Vec<u8>)> = [("Packages/Kit/Package.swift", manifest("[.library(name: \"Kit\", targets: [\"P\"])]", ""))]
+    assert missing(app(harness.XcodeTarget { name: "A", packages: [("Kit", "Packages/Kit"), ("P", "")] }), here.clone()).is_empty()
+    assert missing(harness.XcodeProject { targets: [using(["Kit"])], shown: [("wrapper", "Packages/Kit")] }, here.clone()).is_empty()
+    // A manifest that computes its products may offer any.
+    for products in ["Support.products", "[.library(name: \"X\", targets: [])] + more", "names.map { .library(name: $$0, targets: [$$0]) }", "[kit]"] {
+        assert missing(app(using(["Kit"])), [("Kit/Package.swift", manifest(products, ""))]).is_empty()
+    }
+    assert missing(app(using(["Kit"])), [("Kit/Package.swift", manifest("[]", ""))]) == ["?Kit"]
+    let served = harness.XcodeTarget { name: "A", packages: [("Lottie", "https://x.test/lottie-ios"), ("plugin:Lint", "")] }
+    assert missing(app(served.clone()), []).is_empty()
+    // One target says where the product is from, and that holds for the others.
+    let second = harness.XcodeTarget { name: "B", kind: "app-extension", packages: [("Lottie", "")] }
+    served.embeds = ["B"]
+    assert missing(harness.XcodeProject { targets: [served, second] }, []).is_empty()
+}
+
+test "a package that uses one from another folder" {
+    let kit = harness.XcodeTarget { name: "A", packages: [("P", "")] }
+    let source = "let package = Package(name: \"P\", products: [.library(name: \"P\", targets: [\"P\"])], dependencies: [.package(path: \"../../Core\"), .package(name: \"Look\", path: \"../../../Design\"), .package(path: \"../../Mocks\"), .package(path: \"../Near\"), .package(url: \"https://x.test/nio\", from: \"1.0.0\")], targets: [.target(name: \"P\", dependencies: [\"Core\", \"NIO\", .product(name: \"Colors\", package: \"Look\"), .product(name: \"Near\", package: \"near\")]), .testTarget(name: \"PT\", dependencies: [\"P\", \"Mocks\"])])"
+    let files: Vec<(str, Vec<u8>)> = [("Packages/P/Package.swift", text(source)), ("Packages/Near/Package.swift", manifest("[]", ""))]
+    assert missing(app(kit.clone()), files.clone()) == ["../Design", "Core"]
+    files.push(("Core/Package.swift", manifest("[]", "")))
+    assert missing(app(kit.clone()), files.clone()) == ["../Design"]
+    // One that is only known by its folder, as in the examples of a library.
+    let example = "let package = Package(name: \"P\", products: [.library(name: \"P\", targets: [\"P\"])], dependencies: [.package(path: \"..\"), .package(url: \"https://x.test/swift-nio.git\", from: \"1.0.0\")], targets: [.target(name: \"P\", dependencies: [WANTS])])"
+    for (wants, expected) in [(".product(name: \"Kit\", package: \"swift-kit\")", ".."), (".product(name: \"NIO\", package: \"swift-nio\")", ""), ("\"Kit\"", "")] {
+        assert std.text.join(missing(app(kit.clone()), [("Package.swift", text(example.replace("WANTS", wants)))]), " ") == expected
+    }
+    // With a place that is computed, it may be that one.
+    let computed = example.replace("WANTS", ".product(name: \"Kit\", package: \"swift-kit\")").replace("url: \"https://x.test/swift-nio.git\"", "url: base + \"nio\"")
+    assert missing(app(kit.clone()), [("Package.swift", text(computed))]).is_empty()
+    // A package that no app uses does not count.
+    assert missing(app(harness.XcodeTarget { name: "A" }), move files).is_empty()
+}
+
+test "a framework that another project makes" {
+    let linking = harness.XcodeTarget { name: "A", links: ["Kit.framework"] }
+    let kit = harness.XcodeProject { targets: [harness.XcodeTarget { name: "Kit", kind: "framework" }] }.bytes()
+    assert missing(app(linking.clone()), []) == ["?Kit.framework"]
+    assert missing(harness.XcodeProject { targets: [linking.clone()], shown: [("wrapper.pb-project", "../Kit/Kit.xcodeproj")] }, []) == ["../Kit/Kit.xcodeproj"]
+    assert missing(app(linking.clone()), [workspace("<FileRef location = \"group:A.xcodeproj\"></FileRef><FileRef location = \"group:../Kit/Kit.xcodeproj\"></FileRef><FileRef location = \"group:Pods/Pods.xcodeproj\"></FileRef>")]) == ["../Kit/Kit.xcodeproj"]
+    // CocoaPods knows the names of what it makes, and this is not one of them.
+    assert missing(app(linking.clone()), [workspace("<FileRef location = \"group:Pods/Pods.xcodeproj\"></FileRef>")]) == ["?Kit.framework"]
+    // It is here, or from one of the tools that bring projects along.
+    assert missing(app(linking.clone()), [("Kit/Kit.xcodeproj/project.pbxproj", kit)]).is_empty()
+    let renamed = harness.XcodeProject { targets: [harness.XcodeTarget { name: "KitTarget", kind: "framework", settings: [("PRODUCT_NAME", "Kit")] }] }.bytes()
+    assert missing(app(linking.clone()), [("Kit/Kit.xcodeproj/project.pbxproj", renamed)]).is_empty()
+    assert missing(app(linking.clone()), [workspace("<FileRef location = \"group:Carthage/Checkouts/K/K.xcodeproj\"></FileRef>")]).is_empty()
+    let listed = workspace("<FileRef location = \"group:Kit/Kit.xcodeproj\"></FileRef>")
+    assert missing(app(linking.clone()), [listed.clone()]) == ["Kit/Kit.xcodeproj"] && missing(app(linking.clone()), [listed, ("Kit/project.yml", b""), ("Kit/k.swift", b"")]).is_empty()
+    assert missing(app(linking), [("Podfile.lock", text("PODS:\n  - \"Kit (1.0)\":\n    - Core\n  - Other (2.0)\n"))]).is_empty()
+    let usual = harness.XcodeTarget { name: "A", links: ["Pods_A.framework", "libPods-A.a", "../Secrets/Key.swift"], embeds: ["B"] }
+    assert missing(harness.XcodeProject { targets: [usual, harness.XcodeTarget { name: "B", kind: "app-extension", settings: [("PRODUCT_NAME", "Other")] }] }, []).is_empty()
+}
+
+test "pods from a folder outside, and not those that npm brings" {
+    let lock = "PODS:\n  - Kit (1.0)\n\nEXTERNAL SOURCES:\n  Kit:\n    :path: \"../Modules/Kit\"\n  React:\n    :path: \"../node_modules/react-native/\"\n  Near:\n    :path: Modules/Near\n  Flutter:\n    :path: \".symlinks/x\"\n  Git:\n    :git: https://x.test/g\n\nSPEC CHECKSUMS:\n  :path: \"../no\"\n"
+    assert missing(app(harness.XcodeTarget { name: "A" }), [("Podfile.lock", text(lock))]) == ["../Modules/Kit"]
+    assert missing(app(harness.XcodeTarget { name: "Mac", settings: [("SDKROOT", "macosx")] }), [("Podfile.lock", text(lock))]).is_empty()
+}
+
+test "a workspace that is cut or strange adds what it can" {
+    for (inside, expected) in [("<FileRef location = \"group:../Kit", ""), ("</Group></Group><FileRef location=\"group:../Kit\"/>", "../Kit"), ("<Group location = \"self:\"><FileRef location = \"group:../Kit\"/></Group>", ""), ("<FileRef location = \"absolute:/work/Kit\"/><FileRef/><FileRef location = \"\"/>", "/work/Kit")] {
+        assert std.text.join(missing(app(using(["Kit"])), [workspace(inside)]), " ") == (if expected.is_empty() { "?Kit" } else { expected })
+    }
+}
+
+/// What there is to read for each part of `project`, with the file that has to be there, and a `?` before what
+/// is only one of several places that it could be.
+priv fn leads(project: harness.XcodeProject, move files: Vec<(str, Vec<u8>)>) -> str {
+    files.push(("A.xcodeproj/project.pbxproj", project.bytes()))
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let b = parsers.build.Build {}
+        parsers.xcode.read("A.xcodeproj/project.pbxproj", tree, mut b)
+        if tree.index_of("Podfile.lock").is_some() { parsers.pods.read("Podfile.lock", tree, mut b) }
+        if tree.index_of("P/Package.swift").is_some() { parsers.swiftpm.read("P/Package.swift", tree, mut b) }
+        b.finish()
+        let out: Vec<str> = []
+        for p in find(b, tree) { out.push("${p.name}: ${std.text.join(["${if l.fit == .Sure { "" } else { "?" }}${l.place}${if l.sign.is_empty() { "" } else { " ${l.sign}" }}" for l in p.leads], ", ")}") }
+        std.text.join(out, "; ")
+    }
+}
+
+test "every part leads to what is to be read for it, and to nothing around it" {
+    let own = harness.XcodeTarget { name: "A", sources: ["../Common/UI/b.swift", "../Common/a.swift", "../Common/a.swift", "../../far/Tools/c.swift"], resources: ["../Common/Look.xcassets", "../LICENSE"], folders: [("../Common/Views", [])] }
+    assert leads(app(own), []) == "../../far: ../../far/Tools/c.swift; ../Common: ../Common/Look.xcassets, ../Common/UI/b.swift, ../Common/Views, ../Common/a.swift"
+    // Whatever a package or a project is called, only its own file says what it makes.
+    let shown = harness.XcodeProject { targets: [using(["Kit"])], shown: [("wrapper", "../kit"), ("wrapper", "../Other")] }
+    assert leads(shown, []) == "../Other: ?../Other ../Other/Package.swift; ../kit: ?../kit ../kit/Package.swift"
+    let linking = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", links: ["Kit.framework"] }], shown: [("wrapper.pb-project", "../Kit/ios/Kit.xcodeproj"), ("wrapper.pb-project", "../Core.xcodeproj")] }
+    assert leads(linking, []) == "../Core.xcodeproj: ?../Core.xcodeproj ../Core.xcodeproj/project.pbxproj; ../Kit/ios/Kit.xcodeproj: ?../Kit/ios ../Kit/ios/Kit.xcodeproj/project.pbxproj"
+    // A pod has no such file, and a manifest says exactly where its packages are.
+    assert leads(app(harness.XcodeTarget { name: "A" }), [("Podfile.lock", text("EXTERNAL SOURCES:\n  Kit:\n    :path: ../Pods-own/Kit\n"))]) == "../Pods-own/Kit: ../Pods-own/Kit"
+    let manifest = "let package = Package(name: \"P\", products: [.library(name: \"P\", targets: [\"P\"])], dependencies: [.package(path: \"../../Core\")], targets: [.target(name: \"P\", dependencies: [\"Core\"])])"
+    assert leads(app(harness.XcodeTarget { name: "A", packages: [("P", "")] }), [("P/Package.swift", text(manifest))]) == "../Core: ../Core ../Core/Package.swift"
+    // Nothing says where that one is.
+    assert leads(app(using(["Kit"])), []) == "Kit: "
+}
+
+/// The parts of `project` once `files` were looked at, which are where the scan does not go, and what stands in
+/// for packages from a server.
+priv fn after_a_look(project: harness.XcodeProject, move files: Vec<(str, Vec<u8>)>) -> str {
+    files.push(("A.xcodeproj/project.pbxproj", project.bytes()))
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let b = parsers.build.Build {}
+        parsers.xcode.read("A.xcodeproj/project.pbxproj", tree, mut b)
+        b.finish()
+        let parts = find(b, tree)
+        parts.append_move(stand_ins(b, tree))
+        for p in parts { for l in p.leads { if l.fit == .Unknown && (try ir.ProjectSource.size(l.sign)).is_ok() { tree.peeks.push(peek(p.name, l, tree)) } } }
+        let known = ["${p.name}${if p.leads.is_empty() { " ?" } else if p.leads[0].fit != .Sure { " ~" } else { "" }}" for p in find(b, tree)]
+        let beside = [p.name.clone() for p in stand_ins(b, tree)]
+        "${std.text.join(known, ", ")} | ${std.text.join(beside, ", ")}"
+    }
+}
+
+test "a look at its own file tells which package or project it is" {
+    let shown = [("wrapper", "../Box"), ("folder", "../Kit"), ("wrapper", "../Vague")]
+    let app = harness.XcodeProject { targets: [using(["Kit"])], shown: shown.to_vec() }
+    let (kit, other, vague) = (manifest("[.library(name: \"Kit\", targets: [\"P\"])]", ""), manifest("[.library(name: \"Other\", targets: [\"P\"])]", ""), manifest("Support.products", ""))
+    let cases: Vec<(Vec<(str, Vec<u8>)>, str)> = [
+        // The one with the right name has something else, and of one that is not there nobody knows.
+        ([("../Box/Package.swift", kit.clone()), ("../Kit/Package.swift", other.clone())], "../Box, ../Vague ~ | "),
+        // What computes its products may be it.
+        ([("../Box/Package.swift", other.clone()), ("../Kit/Package.swift", other.clone()), ("../Vague/Package.swift", vague.clone())], "../Vague ~ | "),
+        ([("../Box/Package.swift", other.clone()), ("../Kit/Package.swift", other.clone()), ("../Vague/Package.swift", other.clone())], "Kit ? | "),
+    ]
+    for (files, expected) in cases { assert after_a_look(app, files.clone()) == expected }
+    let linking = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", links: ["Kit.framework"] }], shown: [("wrapper.pb-project", "../Kit/Kit.xcodeproj"), ("wrapper.pb-project", "../Box/Box.xcodeproj")] }
+    let named = harness.XcodeProject { targets: [harness.XcodeTarget { name: "Kit", kind: "framework" }] }.bytes()
+    let renamed = harness.XcodeProject { targets: [harness.XcodeTarget { name: "BoxKit", kind: "framework", settings: [("PRODUCT_NAME", "Kit")] }] }.bytes()
+    let demo = harness.XcodeProject { targets: [harness.XcodeTarget { name: "Demo" }] }.bytes()
+    assert after_a_look(linking, [("../Kit/Kit.xcodeproj/project.pbxproj", demo.clone()), ("../Box/Box.xcodeproj/project.pbxproj", renamed)]) == "../Box/Box.xcodeproj | "
+    assert after_a_look(linking, [("../Kit/Kit.xcodeproj/project.pbxproj", named), ("../Box/Box.xcodeproj/project.pbxproj", demo.clone())]) == "../Kit/Kit.xcodeproj | "
+    assert after_a_look(linking, [("../Kit/Kit.xcodeproj/project.pbxproj", demo.clone()), ("../Box/Box.xcodeproj/project.pbxproj", demo)]) == "Kit.framework ? | "
+    // Only the project itself knows the name of a library, which is no bundle.
+    let library = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", links: ["libKit.a"] }], shown: [("wrapper.pb-project", "../Kit/Kit.xcodeproj")] }
+    assert after_a_look(library, [("../Kit/Kit.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [harness.XcodeTarget { name: "Kit", kind: "library.static" }] }.bytes())]) == "../Kit/Kit.xcodeproj | "
+    // Of a file with conflict markers, nobody knows what else it makes.
+    assert after_a_look(linking, [("../Kit/Kit.xcodeproj/project.pbxproj", b"<<<<<<< HEAD"), ("../Box/Box.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [] }.bytes())]) == "../Kit/Kit.xcodeproj ~ | "
+}
+
+test "a package from a server that is on this disk as well is the one that Xcode builds" {
+    let kit = manifest("[.library(name: \"KitUI\", targets: [\"P\"])]", "")
+    let target = harness.XcodeTarget { name: "A", packages: [("KitUI", "https://x.test/Kit.git"), ("Lottie", "https://x.test/airbnb/lottie-ios.git")] }
+    for (kind, path, files, expected) in [
+        ("wrapper", "../kit", [("../kit/Package.swift", kit.clone())], " | ../kit"), ("folder", "../far/Kit", [("../far/Kit/Package.swift", kit.clone())], " | ../far/Kit"),
+        // It has another name, or other products, or is here anyway.
+        ("wrapper", "../Kit-fork", [("../Kit-fork/Package.swift", kit.clone())], " | "), ("wrapper", "../Kit", [("../Kit/Package.swift", manifest("[]", ""))], " | "), ("wrapper", "Kit", [("Kit/Package.swift", kit.clone())], " | "),
+        // Without a list of products, the name is enough.
+        ("wrapper", "../Kit", [("../Kit/Package.swift", manifest("Support.products", ""))], " | ../Kit"),
+    ] { assert after_a_look(harness.XcodeProject { targets: [target.clone()], shown: [(kind.clone(), path.clone())] }, files.to_vec()) == expected }
+    // Tests do not ship, and what is not on this disk is missing to nobody.
+    let tests = harness.XcodeTarget { name: "T", kind: "bundle.unit-test", ..target.clone() }
+    assert after_a_look(harness.XcodeProject { targets: [harness.XcodeTarget { name: "A" }, tests], shown: [("wrapper", "../Kit")] }, [("../Kit/Package.swift", kit)]) == " | "
+    assert missing(harness.XcodeProject { targets: [target], shown: [("wrapper", "../Kit")] }, []).is_empty()
+}

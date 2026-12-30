@@ -1,0 +1,200 @@
+/// The asset catalogs of a project: every image and data set, the name
+/// code asks for it by, and the files it holds.
+namespace parsers.xcassets
+
+/// The longest `Contents.json` worth reading.
+priv const MAX_CONTENTS_BYTES: u64 = 4_194_304
+
+/// One file of a set.
+@derive(Eq, Show)
+pub struct AssetFile {
+    pub path: str,
+    pub bytes: u64,
+    /// 1, 2 or 3 for a bitmap made for one scale, and 0 when it says none.
+    pub scale: u64,
+    pub idiom: str,
+    /// `Contents.json` names it. Xcode leaves out a file that it does not.
+    pub listed: bool,
+}
+
+/// One `.imageset` or `.dataset`.
+@derive(Eq, Show)
+pub struct AssetSet {
+    /// Path of its folder.
+    pub path: str,
+    pub catalog: str,
+    /// The name code asks for, with the folders that provide a namespace: `Icons/close`.
+    pub name: str,
+    pub is_data: bool,
+    pub files: Vec<AssetFile>,
+    /// The `compression-type` in effect: its own, or the one of the nearest folder above that has
+    /// one, or nothing.
+    pub compression: str,
+    /// The sprite atlas it is in, or nothing. Code can ask for the atlas by name instead.
+    pub atlas: str,
+}
+
+/// Total length of its files.
+pub fn AssetSet.bytes(s: AssetSet) -> u64 {
+    let total: u64 = 0
+    for f in s.files { total = std.u64.saturating_add(total, f.bytes) }
+    total
+}
+
+/// What the `properties` of a `Contents.json` say.
+priv struct Properties {
+    /// Its name is part of the names below it.
+    named: bool = false,
+    compression: str = "",
+}
+
+/// One file a set lists.
+priv struct Entry {
+    file: str,
+    scale: u64,
+    idiom: str,
+}
+
+/// Where the files of a set are in the tree.
+priv struct Found {
+    path: str,
+    catalog: str,
+    from: u64,
+    to: u64,
+}
+
+/// Folders of a catalog that use the images in them as parts of something else, so that no code
+/// asks for those by name.
+priv const COMPOSED: [str; 14] = [
+    ".brandassets", ".imagestack", ".imagestacklayer", ".solidimagestack", ".solidimagestacklayer", ".complicationset", ".stickerpack", ".stickersiconset", ".sticksequence",
+    ".cubetextureset", ".mipmapset", ".textureset", ".arresourcegroup", ".watchface",
+]
+
+priv fn is_set(folder: str) -> bool { folder.ends_with(".imageset") || folder.ends_with(".dataset") }
+
+priv fn is_composed(folder: str) -> bool {
+    for c in COMPOSED {
+        if folder.contains("$c/") { return true }
+    }
+    false
+}
+
+/// Every image and data set in the catalogs of the project folder, by path.
+pub fn read(tree: parsers.tree.Tree) -> Vec<AssetSet> needs { ir.ProjectSource, std.tasks.Tasks } { read_among(tree, 0, tree.own()) }
+
+/// The same for its annexes.
+pub fn read_borrowed(tree: parsers.tree.Tree) -> Vec<AssetSet> needs { ir.ProjectSource, std.tasks.Tasks } { read_among(tree, tree.own(), tree.files.len()) }
+
+/// The sets among the tree's files from `first` up to `end`.
+priv fn read_among(tree: parsers.tree.Tree, first: u64, end: u64) -> Vec<AssetSet> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let sets: Vec<Found> = []
+    let folders: Vec<str> = []
+    for i in first..end {
+        let path = tree.files[i]
+        let .Some(catalog) = parsers.build.catalog_of(path) else { continue }
+        let .Some(folder) = std.path.parent_view_in(.Posix, path) else { continue }
+        if is_set(folder.to_owned()) {
+            let last = sets.len()
+            if last > 0 && sets[last - 1].path == folder {
+                sets[last - 1].to = i + 1
+            } else if !is_composed(folder.to_owned()) {
+                sets.push(Found { path: folder.to_owned(), catalog: catalog.to_owned(), from: i, to: i + 1 })
+            }
+        } else if path.ends_with("/Contents.json") {
+            folders.push(folder.to_owned())
+        }
+    }
+    let says = std.tasks.par_map_dynamic(folders, 8) { f => folder_properties(f) }
+    let properties: Map<str, Properties> = Map.with_capacity(folders.len())
+    for i in 0..folders.len() {
+        if says[i].named || !says[i].compression.is_empty() { properties.insert(folders[i].clone(), says[i].clone()) }
+    }
+    std.tasks.par_map_dynamic(sets, 8) { found => read_set(found, tree, properties) }
+}
+
+priv fn folder_properties(folder: str) -> Properties needs { ir.ProjectSource } {
+    let data = std.bytes.Bytes.new()
+    if (try ir.ProjectSource.read("$folder/Contents.json", MAX_CONTENTS_BYTES, mut data)).is_err() { return Properties {} }
+    match try parse(data) {
+        .Ok(found) => found.1.clone(),
+        .Err(_) => Properties {},
+    }
+}
+
+/// What a `Contents.json` lists, and its properties.
+priv fn parse(data: [u8]) -> (Vec<Entry>, Properties) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(data)
+    let entries: Vec<Entry> = []
+    for key in ["images", "data"] {
+        let .Some(list) = c.opt_field(key)? else { continue }
+        while list.next_elem()? is .Some(item) {
+            let file = item.str_or("filename", "")?
+            let scale: u64 = match item.str_or("scale", "")? {
+                "1x" => 1,
+                "2x" => 2,
+                "3x" => 3,
+                _ => 0,
+            }
+            if !file.is_empty() { entries.push(Entry { file, scale, idiom: item.str_or("idiom", "")? }) }
+        }
+    }
+    let properties = if c.opt_field("properties")? is .Some(p) {
+        Properties { named: p.bool_or("provides-namespace", false)?, compression: p.str_or("compression-type", "")? }
+    } else {
+        Properties {}
+    }
+    (entries, properties)
+}
+
+priv fn read_set(found: Found, tree: parsers.tree.Tree, folders: Map<str, Properties>) -> AssetSet needs { ir.ProjectSource } {
+    let data = std.bytes.Bytes.new()
+    let entries: Vec<Entry> = []
+    let compression = ""
+    if (try ir.ProjectSource.read("${found.path}/Contents.json", MAX_CONTENTS_BYTES, mut data)).is_ok() {
+        if (try parse(data)).ok() is .Some(contents) {
+            entries = contents.0
+            compression = contents.1.compression
+        }
+    }
+    let files: Vec<AssetFile> = []
+    for i in found.from..found.to {
+        let path = tree.files[i]
+        let name: view str = path[found.path.len() + 1..]
+        if name == "Contents.json" { continue }
+        let file = AssetFile { path: path.clone(), bytes: ir.ProjectSource.size(path) ?? 0, scale: 0, idiom: "", listed: false }
+        for e in entries {
+            if e.file == name {
+                file.scale = e.scale
+                file.idiom = e.idiom.clone()
+                file.listed = true
+            }
+        }
+        files.push(file)
+    }
+    // From the catalog down to the set: names are joined, and the innermost compression wins.
+    let base = std.path.file_name(found.path) ?? ""
+    let is_data = base.ends_with(".dataset")
+    let name: str = ""
+    let atlas: str = ""
+    let inherited: str = ""
+    let at = found.catalog.len()
+    while at < found.path.len() {
+        let folder: view str = found.path[0..at]
+        if folders.get_view_str(folder) is .Some(p) {
+            if p.named && at > found.catalog.len() { name.push("${std.path.file_name(folder.to_owned()) ?? ""}/") }
+            if !p.compression.is_empty() { inherited = p.compression.clone() }
+        }
+        if folder.ends_with(".spriteatlas") { atlas = std.path.file_name(folder.to_owned()) ?? "" }
+        at = std.text.find_byte_in(found.path, at + 1, found.path.len(), '/')
+    }
+    name.push(base[0..base.len() - if is_data { ".dataset".len() } else { ".imageset".len() }])
+    AssetSet {
+        path: found.path.clone(),
+        catalog: found.catalog.clone(),
+        name,
+        is_data,
+        files,
+        compression: if compression.is_empty() { inherited } else { compression },
+        atlas: std.text.strip_suffix(atlas, ".spriteatlas") ?? "",
+    }
+}

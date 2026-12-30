@@ -1,0 +1,383 @@
+/// Whether one thing is used, and by what: the question that people and agents ask before they take something out.
+namespace dead
+
+/// How many places an answer lists, of the declaration and of what uses it.
+priv const MOST_USES: u64 = 5
+
+/// How many declarations of one name are looked at. Of a name like `title`, there can be thousands.
+priv const MOST_ANSWERS: u64 = 25
+
+/// The declarations called `name`, each with what keeps it in use, and how many there are. Nothing, when the project declares nothing of that
+/// name. The dead ones come first: they are what somebody can act on.
+pub fn Found.about(f: Found, name: str) -> (Vec<ir.About>, u64) needs { ir.ProjectSource, std.tasks.Tasks } {
+    let c = f.code
+    let s = in_parts(name)
+    let asked = [f.nodes[i] for i in 0..f.all.len() if f.all[i].id == s.whole]
+    if asked.is_empty() { asked = [x.0 for x in nodes_meant(c, by_last_word(c), s) if !(c.nodes[x.0].sort is .Outside | .Carried | .Preview)] }
+    let apart = f.uncompiled(s)
+    apart.append_move(f.closed_ones(s))
+    let total = asked.len() + apart.len()
+    if total == 0 {
+        let other = f.other_ones(s)
+        return if other is .Some(x) { ([x.clone()], 1) } else { ([], 0) }
+    }
+    asked.sort_by { a, b => f.alive[a].cmp(f.alive[b]).then(c.nodes[a].name.cmp(c.nodes[b].name)).then(a.cmp(b)) }
+    asked.truncate(MOST_ANSWERS)
+    // The first word of each name says where to look. Of a selector with several, whoever has that one has the others.
+    let words = parsers.mentions.Words.new()
+    for n in asked { for group in c.nodes[n].asks { for a in group { let _ = words.add(c.words.text(a.word)) } } }
+    let places = [i for i in 0..c.files.len() if c.roles[i] != .Silent || is_c(c.files[i])]
+    let heard = std.tasks.par_map_dynamic(places, 8) { i => uses_in(c, i, words) }
+    let row_of: Map<u64, u64> = Map.new()
+    for i in 0..f.nodes.len() { row_of.insert(f.nodes[i], i) }
+    let out: Vec<ir.About> = []
+    for n in asked {
+        let node = c.nodes[n]
+        let (mine, dead_ones): (Vec<ir.Usage>, Vec<ir.Usage>) = ([], [])
+        let first = node.asks.get_cloned(0) ?? []
+        let whole = whole_of(c, f.alive, n)
+        // `Banner(title:)` is `+bannerWithTitle:`, and whoever says only the name of the class may mean that.
+        let owner = if node.outer == NOWHERE_ELSE { "" } else { c.nodes[node.outer].short.clone() }
+        let by_class: bool = true
+        for k in 0..places.len() {
+            for (word, place, by, usage) in heard[k] {
+                if by == n || !first.view_of().any({ a => c.words.text(a.word) == word && a.places & place != 0 }) { continue }
+                // Whoever says only the beginning of `editor:didAttach:` may mean `editor:didClose:`.
+                if node.asks.len() > 1 && !node.asks.view_of()[1..].all({ group => heard[k].view_of().any({ x => x.2 == by && group.view_of().any({ a => c.words.text(a.word) == x.0 && a.places & x.1 != 0 }) }) }) { continue }
+                if by != NOWHERE_ELSE && !f.alive[by] {
+                    if !f.alive[n] && whole_of(c, f.alive, by) != whole { dead_ones.push(usage.clone()) }
+                    continue
+                }
+                mine.push(usage.clone())
+                by_class = by_class && word == owner
+            }
+        }
+        let row = if f.alive[n] { Option<u64>.None } else { row_of.get_cloned(whole) }
+        let because = if f.alive[n] && mine.len() > 0 && by_class && node.sort == .Member && !node.is_root { "Swift code that is in use names $owner, and by that alone it can call a method of the class like this one: Banner(title:) is +bannerWithTitle:" } else if row is .Some(r) && whole == n { f.all[r].reason.clone() } else { because_of(c, n, f.alive[n], mine.len()) }
+        // Nothing in use refers to something dead: whatever says its name there means something else. But other code that is dead may, and that may be found by its name.
+        if !f.alive[n] { mine = dead_ones }
+        let spots = node.spots.clone()
+        spots.sort_by { a, b => rank_of(c, a).cmp(rank_of(c, b)) }
+        let where_it_is: Vec<ir.CodePlace> = []
+        for s in spots {
+            let src = text_at(c.files[c.sources[s.source].file])
+            where_it_is.push(locate_part(c, s.source, s.part, src, page_of(src, c.sources[s.source].outline, [])).place.clone())
+        }
+        for file in node.files { where_it_is.push(ir.CodePlace { path: c.files[file].clone(), line: 1, end_line: 1 }) }
+        out.push(ir.About {
+            name: node.name.clone(),
+            also_called: also_called(c, n),
+            kind: kind_of(c, n),
+            places_total: where_it_is.len(),
+            places: where_it_is.view_of()[0..std.num.min(MOST_USES, where_it_is.len())].to_vec(),
+            in_use: .Some(f.alive[n]),
+            because,
+            used_by: mine.view_of()[0..std.num.min(MOST_USES, mine.len())].to_vec(),
+            used_by_total: mine.len(),
+            id: if row is .Some(r) { .Some(f.all[r].id.clone()) } else { .None },
+            confidence: if row is .Some(r) { .Some(f.all[r].confidence) } else { .None },
+            check: if row is .Some(r) && !f.all[r].check.is_empty() { .Some(f.all[r].check.clone()) } else { .None },
+        })
+    }
+    for x in apart { if out.len() < MOST_ANSWERS { out.push(x.clone()) } }
+    (out, total)
+}
+
+/// The answer for a name that the code has, although nothing is declared by it that is followed here: where it is declared all the same, such as what an object
+/// stores, or else the first places that have it. With a type in front, only what stands right behind that counts.
+priv fn Found.other_ones(f: Found, s: NameParts) -> Option<ir.About> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let c = f.code
+    let all: Vec<ir.CodePlace> = []
+    let declared = [(c.sources[x.source].file, c.sources[x.source].outline.parts[x.part].from) for x in parts_without(c, [s.clone()])[0]]
+    for (file, o) in c.closed { for i in 0..o.parts.len() { if is_part_meant(c, file, o, i, s) { declared.push((file, o.parts[i].from)) } } }
+    let total: u64 = declared.len()
+    for (file, at) in declared.view_of()[0..std.num.min(MOST_USES, declared.len())] {
+        let src = text_at(c.files[file])
+        let line = parsers.outline.line_of(src, std.num.min(at, src.len()))
+        all.push(ir.CodePlace { path: c.files[file].clone(), line, end_line: line })
+    }
+    if all.is_empty() {
+        // A selector says how it goes on, and the code would have to say all of that.
+        if s.labels.is_some() || s.name.is_empty() || !std.bytes.of_str(s.name).view_of().all({ b => in_name(b) || b >= 0x80 }) { return .None }
+        let words = parsers.mentions.Words.new()
+        let _ = words.add(s.name)
+        let places = [i for i in 0..c.files.len() if code_language(c.files[i]).is_some() || is_c(c.files[i])]
+        let found = std.tasks.par_map_dynamic(places, 8) { i =>
+            let src = text_at(c.files[i])
+            if std.bytes.find(src, 0, src.len(), s.name) >= src.len() { return [] }
+            let lines = parsers.outline.lines_in(src)
+            // Without an outline, a name counts where it is declared too. One that only a text has is no declaration.
+            [lines.of(m.at.to_u64()) for m in parsers.mentions.in_code(src, code_language(c.files[i]) ?? .C, parsers.outline.Outline {}, words) if !m.begins && !m.quoted && (s.around.is_empty() || is_right_behind(src, m.at.to_u64(), s.around[s.around.len() - 1]))]
+        }
+        // A header says more than what is taken from it.
+        for wanted in [true, false] { for k in 0..places.len() { if c.files[places[k]].ends_with(".h") == wanted { for line in found[k] { all.push(ir.CodePlace { path: c.files[places[k]].clone(), line, end_line: line }) } } } }
+        total = all.len()
+    }
+    if all.is_empty() { return .None }
+    .Some(ir.About {
+        name: s.whole.clone(),
+        also_called: [],
+        kind: .Other,
+        places: all.view_of()[0..std.num.min(MOST_USES, all.len())].to_vec(),
+        places_total: total,
+        in_use: .None,
+        because: "The code says this name, and nothing that is followed here is declared by it. It can be of iOS or a library, or a stored property, an initializer, a constant, a case or an enum of C, a macro, or a function in a .c file or in a header. Whether something uses it, only a search says",
+        used_by: [],
+        used_by_total: 0,
+        id: .None,
+        confidence: .None,
+        check: .None,
+    })
+}
+
+/// Whether the word at `at` in `src` stands right behind `word`: `brand` of `UIColor.brand`, and `shared` of `[LGShop shared]`.
+priv fn is_right_behind(src: [u8], at: u64, word: str) -> bool {
+    if at <= word.len() || at > src.len() || !(src[at - 1] is '.' | ' ') { return false }
+    let from = at - 1 - word.len()
+    src[from..at - 1].eq(std.bytes.of_str(word)) && (from == 0 || !in_name(src[from - 1]))
+}
+
+/// What files that no target compiles declare that `asked` can be. Such a file is one entry of the list, with all that is in it.
+priv fn Found.uncompiled(f: Found, asked: NameParts) -> Vec<ir.About> needs { ir.ProjectSource } {
+    let c = f.code
+    let out: Vec<ir.About> = []
+    for k in 0..c.sources.len() {
+        let s = c.sources[k]
+        if c.roles[s.file] != .Orphan { continue }
+        let o = s.outline
+        let whole = parts_meant(c, s.file, o, asked)
+        if whole.is_empty() { continue }
+        let path = c.files[s.file]
+        let src = text_at(path)
+        let n = file_node(c, k)
+        let is_kept: bool = n != NOWHERE_ELSE && f.alive[n]
+        let row = [i for i in 0..f.nodes.len() if f.nodes[i] == n].get_cloned(0)
+        for i in whole {
+            out.push(ir.About {
+                name: if o.parts[i].kind == .Method { method_name(o, o.parts[i]) } else { full_name(o, i) },
+                also_called: o.parts[i].also.clone(),
+                kind: kind_of_part(o.parts[i], o.parts[i].outer == parsers.outline.TOP),
+                places: [ir.CodePlace { path: path.clone(), line: parsers.outline.line_of(src, std.num.min(o.parts[i].from, src.len())), end_line: parsers.outline.line_of(src, std.num.min(o.parts[i].to, src.len())) }],
+                places_total: 1,
+                in_use: .Some(is_kept),
+                because: if !is_kept { "No target compiles the file that it is in" } else if c.nodes[n].why.is_empty() { "No target compiles the file that it is in, and something says the name of that" } else { "No target compiles the file that it is in, and somebody wants to keep that" },
+                used_by: [],
+                used_by_total: 0,
+                id: if row is .Some(r) { .Some(f.all[r].id.clone()) } else { .None },
+                confidence: if row is .Some(r) { .Some(f.all[r].confidence) } else { .None },
+                check: if row is .Some(r) && !f.all[r].check.is_empty() { .Some(f.all[r].check.clone()) } else { .None },
+            })
+        }
+    }
+    out
+}
+
+/// What files declare that `asked` can be and that count as used as a whole: a tool wrote them, nobody here understands them, or they are of somebody else.
+priv fn Found.closed_ones(f: Found, asked: NameParts) -> Vec<ir.About> needs { ir.ProjectSource } {
+    let c = f.code
+    let out: Vec<ir.About> = []
+    for (file, o) in c.closed {
+        let whole = parts_meant(c, file, o, asked)
+        if whole.is_empty() { continue }
+        let path = c.files[file]
+        let src = text_at(path)
+        for i in whole {
+            out.push(ir.About {
+                name: if o.parts[i].kind == .Method { method_name(o, o.parts[i]) } else { full_name(o, i) },
+                also_called: o.parts[i].also.clone(),
+                kind: kind_of_part(o.parts[i], o.parts[i].outer == parsers.outline.TOP),
+                places: [ir.CodePlace { path: path.clone(), line: parsers.outline.line_of(src, std.num.min(o.parts[i].from, src.len())), end_line: parsers.outline.line_of(src, std.num.min(o.parts[i].to, src.len())) }],
+                places_total: 1,
+                in_use: .Some(true),
+                because: c.why_whole.get_cloned(file) ?? "All of its file counts as used",
+                used_by: [],
+                used_by_total: 0,
+                id: .None,
+                confidence: .None,
+                check: .None,
+            })
+        }
+    }
+    out
+}
+
+/// How many things of each full name the project declares, those included that are in files which count as used as a whole.
+pub fn Found.names(f: Found) -> Map<str, u64> {
+    let out: Map<str, u64> = Map.new()
+    let all = [n.name.clone() for n in f.code.nodes]
+    all.append_move([x.0.clone() for x in names_in_closed(f.code)])
+    for name in all {
+        let i = out.ensure(name.clone(), 0)
+        out.with_value_mut(i) { mut k => k += 1 }
+    }
+    out
+}
+
+/// The full names of what such files of the project declare, each with the index of its file.
+priv fn names_in_closed(c: Code) -> Vec<(str, u64)> {
+    let out: Vec<(str, u64)> = []
+    for (file, o) in c.closed { if !parsers.tree.is_outside(c.files[file]) { for i in 0..o.parts.len() { out.push((listed_name(o, i), file)) } } }
+    out
+}
+
+/// The name that a list has for the part `i` of the outline `o`: `Shop.title(for:)`, or `-[LGShop titleFor:]`.
+priv fn listed_name(o: parsers.outline.Outline, i: u64) -> str {
+    match o.parts[i].kind { .Method => method_name(o, o.parts[i]), .Function => "${full_name(o, i)}(${labels_of(o.parts[i])})", .CFunction | .Prototype => "${o.parts[i].name}()", _ => full_name(o, i) }
+}
+
+/// What nothing uses and is in something else like that, so that it is no entry of its own: each by its full name, with one of its files.
+pub fn Found.within_dead(f: Found) -> Vec<(str, str)> {
+    let rows: Set<u64> = Set.new()
+    for n in f.nodes { let _ = rows.insert(n) }
+    [(f.code.nodes[n].name.clone(), f.code.files[f.code.sources[f.code.nodes[n].spots[0].source].file].clone()) for n in 0..f.code.nodes.len() if !f.alive[n] && !rows.contains(n) && !f.code.nodes[n].spots.is_empty()]
+}
+
+/// Which files declare which full names: `Shop.title()` and `App/Shop.swift`, with a line end between them.
+pub fn Found.homes(f: Found) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for n in 0..f.code.nodes.len() { for i in files_of_node(f.code, n) { let _ = out.insert("${f.code.nodes[n].name}\n${f.code.files[i]}") } }
+    for (name, i) in names_in_closed(f.code) { let _ = out.insert("$name\n${f.code.files[i]}") }
+    out
+}
+
+/// The same for what somebody keeps by a comment, by a list or by the settings of Periphery, and for what is only there because it has something like that in it. A name alone is among these too.
+pub fn Found.kept(f: Found) -> Set<str> {
+    let c = f.code
+    let out: Set<str> = Set.new()
+    for n in 0..c.nodes.len() {
+        if !f.alive[n] || !(c.nodes[n].why == KEPT_BY_NAME || c.nodes[n].why == KEPT_BY_COMMENT || c.nodes[n].why == HOLDS_KEPT) { continue }
+        let _ = out.insert(c.nodes[n].name.clone())
+        for i in files_of_node(c, n) { let _ = out.insert("${c.nodes[n].name}\n${c.files[i]}") }
+    }
+    for (name, i) in names_in_closed(c) { if c.why_whole.get_view(i) is .Some(why) && (why == KEPT_WHOLE || why == KEPT_BY_PERIPHERY) { let _ = out.insert("$name\n${c.files[i]}") } }
+    out
+}
+
+/// The ids of what tests lead to, over however many steps, and nothing in use does.
+pub fn Found.led_by_tests(f: Found) -> Set<str> { ids_with(f, f.tested) }
+
+/// The ids of what would be certain if no source was missing.
+pub fn Found.held_by_sources(f: Found) -> Set<str> { ids_with(f, f.held) }
+
+priv fn ids_with(f: Found, marked: [bool]) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for i in 0..f.all.len() { if marked[i] { let _ = out.insert(f.all[i].id.clone()) } }
+    out
+}
+
+/// Whether `what`, which is missing in another state of the project, is here: a path at which there are files, or a module that sources
+/// import and whose code is there.
+pub fn Found.has(f: Found, kind: ir.DoubtKind, what: str) -> bool {
+    if f.missing.view_of().any({ m => m.1 == what }) { return false }
+    if f.code.files.view_of().any({ x => if kind == .MissingSource { is_at(x, what) } else { parsers.tree.is_in(x, what) } }) { return true }
+    f.code.imports.view_of().any { all => all.view_of().any({ x => (module_of(x) ?? x.what) == what }) }
+}
+
+/// Whether the file at `path` is the missing source `what`, or in the folder of that name. Without a `/`, it can be in any folder, and `*` is for any letters: a script
+/// often says only the name of what it writes, `Routes.swift`, and git ignores `*.generated.swift`.
+priv fn is_at(path: str, what: str) -> bool {
+    if parsers.tree.is_in(path, what) { return true }
+    let (place, pattern) = if what.contains("/") { (path.clone(), what.clone()) } else { ("/$path", "*/$what") }
+    parsers.refs.can_be(pattern, place) || parsers.refs.can_be("$pattern/*", place)
+}
+
+/// What this state of the project lacks and `other` has: something that is known to be missing here, or a source of which only the code speaks that uses it, by its path there. `made`
+/// are the paths of what a target of `other` takes and git ignores. No change can bring such a one, so it is enough that the code here says what it declares: with a library missing,
+/// nobody can tell which names have no declaration.
+pub fn Found.lacks(f: Found, other: Found, made: [str]) -> Option<str> {
+    for (kind, x) in f.missing { if other.has(kind, x) { return .Some(x.clone()) } }
+    let mine: Set<str> = Set.new()
+    for x in f.code.files { let _ = mine.insert(x.clone()) }
+    let names = [n.clone() for n in f.undeclared if !other.undeclared.contains(n)]
+    let ignored: Set<str> = Set.new()
+    for m in made { if !mine.contains(m) { let _ = ignored.insert(m.clone()) } }
+    let vain: Set<str> = if ignored.len() > 0 { said_in_vain(f.code) } else { Set.new() }
+    for i in 0..other.code.files.len() {
+        let path = other.code.files[i]
+        if mine.contains(path) { continue }
+        let all = outlines_of(other.code, i)
+        if all.is_empty() { continue }
+        if declares_one(other.code, i, all, names) || ignored.contains(path) && all.view_of().any({ o => o.parts.view_of().any({ x => x.outer == parsers.outline.TOP && !(x.kind is .Extension | .Category) && vain.contains(x.name) }) }) { return .Some(path.clone()) }
+    }
+    .None
+}
+
+/// What the file with the index `file` declares, if it is code.
+priv fn outlines_of(c: Code, file: u64) -> Vec<parsers.outline.Outline> {
+    let out: Vec<parsers.outline.Outline> = []
+    if c.source_of[file] != NOWHERE_ELSE { out.push(c.sources[c.source_of[file]].outline.clone()) }
+    for k in 0..c.closed.len() { if c.closed[k].0 == file { out.push(c.closed[k].1.clone()) } }
+    out
+}
+
+/// Whether the source with the index `file`, which declares `all`, has one of `names`, each as somebody misses it: `Routes`, `UIColor.brand`, `Order(legacy:)`, `|>`. Its last
+/// word says enough, since nobody here knows types.
+priv fn declares_one(c: Code, file: u64, all: [parsers.outline.Outline], names: [str]) -> bool {
+    if names.is_empty() { return false }
+    let (said, types): (Set<u64>, Set<u64>) = (Set.new(), Set.new())
+    for o in all {
+        note_members(o, mut said)
+        note_for_c(o, mut said, mut types)
+    }
+    for m in c.uses[file].inits { let _ = said.insert(m) }
+    for m in c.uses[file].picks { let _ = said.insert(m) }
+    names.any({ n => said.contains(mark_of(std.bytes.of_str(missed_word(n)))) })
+}
+
+/// The word of `name` that a source has to declare which has it: `brand` of `UIColor.brand`, `legacy` of `Order(legacy:)`, `Shop` of `Shop as a dataSource`, and all of an operator.
+priv fn missed_word(name: str) -> str {
+    if !std.bytes.of_str(name).view_of().any({ b => in_name(b) }) { return name.clone() }
+    if name.ends_with(":)") { return name[(name.find("(") ?? 0) + 1..name.len() - 2].clone() }
+    last_name(name[0..name.find(" as a ") ?? name.len()].clone())
+}
+
+/// What the code says with nothing in front and no source here declares. Much of that is from iOS or from a library.
+priv fn said_in_vain(c: Code) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for h in c.heads { for (n, _) in h.taken { let _ = out.insert(n.clone()) } }
+    for u in c.uses { for all in [u.called.view_of(), u.valued.view_of()] { for (n, _) in all { let _ = out.insert(n.clone()) } } }
+    for x in c.in_c { for (n, _) in x.taken { let _ = out.insert(n.clone()) } }
+    for s in c.sources { forget_declared(s.outline, mut out) }
+    for (_, o) in c.closed { forget_declared(o, mut out) }
+    out
+}
+
+/// Takes out of `names` what `o` declares.
+priv fn forget_declared(o: parsers.outline.Outline, mut names: Set<str>) {
+    for x in o.parts {
+        let _ = names.remove(x.name)
+        for all in [x.declares.view_of(), x.also.view_of()] { for n in all { let _ = names.remove(n) } }
+    }
+}
+
+/// What there is to say about why the node `n` is in use, or is not.
+priv fn because_of(c: Code, n: u64, alive: bool, uses: u64) -> str {
+    let node = c.nodes[n]
+    if !alive { return if node.outer != NOWHERE_ELSE && uses > 0 { "${c.nodes[node.outer].name} is not in use, and it is in that" } else { "Nothing that is in use refers to it" } }
+    if node.is_root && !node.why.is_empty() { return node.why.clone() }
+    if uses > 0 {
+        let many: bool = c.nodes.view_of().any { x => x.short == node.short && x.name != node.name && !(x.sort is .Outside | .Preview) }
+        return if many { "Something that is in use says ${node.short}, and by the name alone nobody can tell which one of several it means" } else { "Something that is in use refers to it" }
+    }
+    if node.outer != NOWHERE_ELSE { "${c.nodes[node.outer].name} is in use, and a protocol, the class above it or iOS can ask that for this" } else { "The code of others, or iOS itself, has this name" }
+}
+
+/// Where the file with the index `i` has one of `words`: the word, in which place, the node around it, and the line.
+priv fn uses_in(c: Code, i: u64, words: parsers.mentions.Words) -> Vec<(str, u8, u64, ir.Usage)> needs { ir.ProjectSource } {
+    let out: Vec<(str, u8, u64, ir.Usage)> = []
+    if c.roles[i] == .Test { return out }
+    let src = text_at(c.files[i])
+    let s = c.source_of[i]
+    let language: Option<parsers.lexer.Language> = if is_c(c.files[i]) { .Some(.C) } else { code_language(c.files[i]) }
+    let all = match language {
+        .Some(l) => parsers.mentions.in_code(src, l, if s == NOWHERE_ELSE { parsers.outline.Outline {} } else { c.sources[s].outline }, words),
+        .None => parsers.mentions.in_text(src, words),
+    }
+    let lines = parsers.outline.lines_in(src)
+    for m in all {
+        let n = if s == NOWHERE_ELSE || m.part == parsers.mentions.NO_PART { NOWHERE_ELSE } else { c.sources[s].nodes[m.part.to_u64()] }
+        let place = if m.begins { AT_FRONT } else { match language { .Some(.Swift) => IN_SWIFT, .Some(.C) => IN_OBJC, .None => IN_TEXT } }
+        out.push((words.text(m.word.to_u64()), place, n, ir.Usage { path: c.files[i].clone(), line: lines.of(m.at.to_u64()), inside: if n == NOWHERE_ELSE { "" } else { c.nodes[n].name.clone() }, quoted: m.quoted || language.is_none() }))
+    }
+    out
+}

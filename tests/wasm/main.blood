@@ -1,0 +1,97 @@
+/// Analyzes two builds of the sample app with their project, their LinkMap and their owners, saves
+/// both as snapshots in memory, asks for every kind of row, and compares them.
+namespace wasm
+
+/// What one build is made from. The second one drops a picture and adds a file.
+priv fn request() -> engine.Request {
+    let map = harness.LinkMap {
+        path: "/b/Sample.app/Sample",
+        objects: ["/b/Sample.build/Objects-normal/arm64/Home.o", "libLottie.a(Player.o)"],
+        symbols: [("__text", 1, 30_000, "_home"), ("__text", 2, 70_000, "_play"), ("__bss", 1, 99_999, "_zero")],
+        dead: [(2, 700, "_gone")],
+    }
+    engine.Request {
+        artifact: .Some(engine.ArtifactRef { kind: .Ipa, name: "Sample.ipa" }),
+        project: .Some("./Sample"),
+        home: "/work/Sample",
+        workspace: .Some("../All.xcworkspace"),
+        linkmaps: [engine.Companion { name: "Sample.txt", data: map.bytes() }],
+        owners: .Some(engine.Companion { name: "owners.json", data: std.bytes.of_str("{\"rules\":[{\"path\":\"App\",\"owner\":\"@app\"},{\"module\":\"Lottie\",\"owner\":\"@motion\"}]}") }),
+    }
+}
+
+/// The project, and beside it two packages that it uses. Only the workspace says where the second one is. The
+/// project makes one more app, which needs a picture that the first one does not.
+priv fn project(old_banner: bool) -> Vec<(str, Vec<u8>)> {
+    let other = harness.XcodeTarget { name: "Other", folders: [("Other", [])], resources: ["App/M.xcassets"] }
+    let target = harness.XcodeTarget { name: "Sample", folders: [("App", ["Info.plist"])], packages: [("Kit", "/work/Kit"), ("Look", "")] }
+    let files: Vec<(str, Vec<u8>)> = [
+        ("Sample.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target, other] }.bytes()), ("Other/o.swift", b"Image(\"old_banner\")"), ("../Kit/CODEOWNERS", b"* @kit"), ("../Kit/Sources/Kit/k.swift", b"import UIKit"),
+        ("../Kit/Package.swift", b"let package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\")])"),
+        ("../All.xcworkspace/contents.xcworkspacedata", b"<Workspace><FileRef location = \"group:Look\"></FileRef></Workspace>"), ("../Look/Sources/Look/l.swift", b"import UIKit"),
+        ("../Look/Package.swift", b"let package = Package(name: \"Look\", products: [.library(name: \"Look\", targets: [\"Look\"])], targets: [.target(name: \"Look\")])"),
+    ]
+    files.append_move(harness.imageset("../Kit/Sources/Kit/K.xcassets", "glyph", ["1x", "2x"], 60_000, 3))
+    files.append_move(harness.imageset("../Look/Sources/Look/L.xcassets", "frame", ["2x"], 50_000, 4))
+    files.push(("App/Home.swift", std.bytes.of_str("import SwiftUI\nImage(\"used\")")))
+    files.push(("App/Lottie.json", harness.filler(harness.SAMPLE_COPY_BYTES, 99)))
+    files.append_move(harness.imageset("App/M.xcassets", "used", ["2x"], 900, 1))
+    if old_banner { files.append_move(harness.imageset("App/M.xcassets", "old_banner", ["2x"], 250_000, 7)) }
+    files
+}
+
+/// One build as a snapshot that was written and read back, and its symbol file.
+priv fn build(old_banner: bool) -> (engine.Saved, Vec<u8>) needs { std.tasks.Tasks } fails { engine.Error, engine.SnapshotError } {
+    let files = harness.sample_files()
+    if !old_banner { files.push(("extra.dat", harness.filler(5_000, 31))) }
+    let app = harness.ipa(harness.SAMPLE_APP, files, harness.ZipStyle {})
+    let asked = request()
+    let run = provide { ir.ArtifactSource.Memory(move app), ir.ProjectSource.Memory(project(old_banner)), parsers.assetutil.AssetCatalogTool.Absent } {
+        engine.run(asked, engine.Options { keep_symbols: true })?
+    }
+    let symbols: Vec<u8> = []
+    run.write_symbols(asked) { piece => symbols.push_bytes(piece) }
+    let kept = ir.SymbolsRef { file: "Sample.json.symbols", blake3_hex: engine.digest_hex(symbols), rows: run.symbol_rows() }
+    let text = engine.write_snapshot(ir.Snapshot { schema_version: ir.SCHEMA_VERSION, tool_version: "wasm", symbols: .Some(kept), analysis: run.analysis })
+    (engine.read_snapshot(text)?, symbols)
+}
+
+/// What small pictures take in shared sheets. That is worked out with numbers of 128 bits, so these are large.
+priv fn shares() -> str {
+    let images: Vec<harness.CarImage> = [harness.sheet(0x7fff_ffff_ffff_ffff), harness.sheet(999_999_999_999)]
+    for i in 1u64..40 { images.push(harness.packed("p$i", i * 7_919)) }
+    std.text.join(["${r.name} ${r.sheet_bytes}" for r in parsers.assetutil.renditions(harness.car_info(images), "Assets.car") ?? []], ", ")
+}
+
+/// Everything there is to say about the two builds, one JSON document on a line.
+priv fn report() -> str needs { std.tasks.Tasks } fails { engine.Error, engine.SnapshotError, engine.QueryError, engine.Unmeasured, parsers.symbols.Error } {
+    let (base, symbols) = build(true)?
+    let (head, _) = build(false)?
+    let lines: Vec<str> = [std.json.encode(engine.summarize(base.snapshot.analysis, "wasm", engine.Page {}, .Some("Sample.json")))]
+    for kind in ir.ALL_KINDS {
+        // Without `assetutil` nothing is known about the assets.
+        if kind == .Asset { continue }
+        lines.push(std.json.encode(engine.answer(base, symbols, engine.Query { kind, sort: kind.sort_keys()[0], limit: 200 }, "wasm")?))
+    }
+    let diff = engine.compare(engine.Side { source: "base", analysis: base.snapshot.analysis }, engine.Side { source: "head", analysis: head.snapshot.analysis }, engine.Budgets { install_delta: .Some(0) }, engine.Page {}, "wasm")?
+    lines.push(std.json.encode(diff))
+    lines.push(shares())
+    std.text.join(lines, "\n")
+}
+
+/// The start of what [[report]]'s failures print, which no document has.
+priv const FAILED: str = "failed: "
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let text = provide { std.tasks.PoolTasks } {
+        try { report()? } catch {
+            engine.SnapshotError.NotASnapshot | engine.SnapshotError.Version { .. } | engine.SnapshotError.Unknown { .. } => "${FAILED}a snapshot could not be read back",
+            engine.QueryError.Cursor | engine.QueryError.Missing { .. } => "${FAILED}a query had no answer",
+            engine.Unmeasured { reason } => "$FAILED$reason",
+            parsers.symbols.Error.NotASymbolFile | parsers.symbols.Error.Damaged => "${FAILED}the symbol file could not be read",
+            e => "$FAILED${e.message()}",
+        }
+    }
+    try { std.sys.Stdio.write_out("$text\n")? } catch { std.sys.IoError { .. } => return 1 }
+    if text.starts_with(FAILED) { 1 } else { 0 }
+}

@@ -1,0 +1,127 @@
+/// An analysis on disk and back. The host reads and writes the files.
+namespace engine
+
+/// A snapshot as it was read.
+pub struct Saved {
+    pub snapshot: ir.Snapshot,
+    /// BLAKE3 of the file, which tells it from every other snapshot.
+    pub digest: str,
+}
+
+/// Why a file is no snapshot this build can use.
+@derive(Eq, Show)
+pub enum SnapshotError {
+    NotASnapshot,
+    /// It was written with another `schema_version`.
+    Version { found: str },
+    /// It begins like one of this build, and holds what this build does not know, such as a rule of a later one. Or
+    /// it is damaged.
+    Unknown { tool: str },
+}
+
+/// `e` in words.
+pub fn SnapshotError.message(e: SnapshotError) -> str {
+    match e {
+        .NotASnapshot => "it is not a snapshot, which is what summary --save-snapshot PATH writes",
+        .Version { found } => "its schema_version is ${cut(found, 32)}, and this build reads ${ir.SCHEMA_VERSION}",
+        .Unknown { tool } => "Littmann ${cut(tool, 32)} wrote it, and this version cannot read it: it is from a later one, or damaged",
+    }
+}
+
+/// `s` as the text of its file.
+pub fn write_snapshot(s: ir.Snapshot) -> str {
+    let text = std.json.encode(s)
+    text.push("\n")
+    text
+}
+
+/// Reads the text of a snapshot.
+pub fn read_snapshot(text: str) -> Saved needs { std.tasks.Tasks } fails { SnapshotError } {
+    let version = try { std.json.Cursor.new(text).field("schema_version")?.as_str()? } catch { std.json.Bad { .. } => fail .NotASnapshot }
+    if version != ir.SCHEMA_VERSION { fail .Version { found: version } }
+    let snapshot = try { std.json.decode<ir.Snapshot>(text)? } catch { std.json.Bad { .. } => fail what_is(text) }
+    Saved { snapshot, digest: digest_hex(text) }
+}
+
+/// What the text of a document with our `schema_version` is, when it is no snapshot that this build can read. Of all
+/// documents only a snapshot has `symbols` at its beginning.
+priv fn what_is(text: str) -> SnapshotError {
+    let c = std.json.Cursor.new(text)
+    try {
+        let _ = c.field("symbols")?
+        .Unknown { tool: c.field("tool_version")?.as_str()? }
+    } catch { std.json.Bad { .. } => .NotASnapshot }
+}
+
+/// What the beginning of a snapshot says. It is enough to choose one out of many.
+@derive(Eq, Show)
+pub struct Label {
+    /// The version of `littmann` that wrote it.
+    pub tool_version: str,
+    /// The file name of the artifact.
+    pub name: str,
+    pub bundle_id: Option<str>,
+    pub version: Option<str>,
+    pub build: Option<str>,
+    /// How much the app takes when it is installed.
+    pub install_bytes: u64,
+}
+
+/// How much of a snapshot [[read_label]] needs at most. Three values from an `Info.plist` can be
+/// longer than that only in a crafted app.
+pub const LABEL_BYTES: u64 = 16_384
+
+/// The label of the snapshot that begins with `start`, or `.None` when it is not one that this
+/// build reads, or not one of an app.
+pub fn read_label(start: [u8]) -> Option<Label> {
+    let c = std.json.Cursor.new(start)
+    try {
+        if c.field("schema_version")?.as_str()? != ir.SCHEMA_VERSION { return .None }
+        let app = c.field("artifact")?
+        .Some(Label { tool_version: c.field("tool_version")?.as_str()?, name: app.field("name")?.as_str()?, bundle_id: app.opt_str("bundle_id")?, version: app.opt_str("version")?, build: app.opt_str("build")?, install_bytes: app.field("install_bytes")?.as_u64()? })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// What tells one build of an app from every other: its version, its files with their sizes, and the
+/// code in them, which the linker gives a number of its own. Another file with the same app in it is
+/// the same build, and what was given beside the app makes no difference.
+pub fn build_id(a: ir.Analysis) -> str {
+    let said: Vec<Option<str>> = if a.artifact is .Some(x) { [x.bundle_id.clone(), x.version.clone(), x.build.clone()] } else { [] }
+    id_of(said, [(f.path.clone(), f.install_bytes) for f in a.files], a.binaries)
+}
+
+/// The same for an app that was only opened: nothing else has to be read for it.
+pub fn Opened.build_id(o: Opened) -> str needs { ir.ArtifactSource } fails { Error } {
+    let (id, version, build) = o.names()
+    id_of([id, version, build], [(m.path.clone(), m.install_bytes) for m in o.bundle.members], o.binaries()?)
+}
+
+priv fn id_of(said: [Option<str>], files: [(str, u64)], binaries: [ir.Binary]) -> str {
+    let h = std.hash.Blake3.new()
+    for value in said { h.update("${value ?? ""}\n") }
+    for f in files { h.update("${f.0}\n${f.1}\n") }
+    for b in binaries { for s in b.slices { if s.image is .Some(m) { h.update("${b.path}\n${s.arch.name()} ${m.uuid ?? ""}\n") } } }
+    hex_of(h.finish())[0..16].clone()
+}
+
+/// The bytes of a subtree that a worker hashes on its own.
+priv const SUBTREE: u64 = 1_048_576
+
+/// BLAKE3 of `data` in hex, with its parts hashed in parallel.
+pub fn digest_hex(data: [u8]) -> str needs { std.tasks.Tasks } {
+    // The last subtree stays with the hasher, because the root is finished differently.
+    let whole = if data.len() == 0 { 0 } else { (data.len() - 1) / SUBTREE }
+    let starts = [i for i in 0..whole]
+    let parts = std.tasks.par_map_dynamic(starts, 4) { i => std.hash.blake3_subtree_cv(data[i * SUBTREE..(i + 1) * SUBTREE], i * (SUBTREE / 1024)) }
+    let h = std.hash.Blake3.new()
+    for part in parts { h.push_subtree_cv(part, 10) }
+    h.update(data[whole * SUBTREE..])
+    hex_of(h.finish())
+}
+
+/// `bytes` in lower-case hex.
+pub fn hex_of(bytes: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in bytes { out.push_hex(b.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(out)
+}

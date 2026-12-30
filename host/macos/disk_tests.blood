@@ -1,0 +1,215 @@
+/// The disk layers over an in-memory file system, on their own and under the bundle reader.
+namespace host.macos
+
+priv fn read(path: str, at: u64, len: u64) -> str needs { ir.ArtifactSource } fails { ir.SourceError } {
+    let b = std.bytes.Bytes.new()
+    let _ = ir.ArtifactSource.read_at(path, at, len, mut b)?
+    std.text.from_utf8_lossy(b)
+}
+
+/// Lays `files` out under `root`.
+priv fn lay_out(root: str, files: [(str, Vec<u8>)]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        let path = std.path.join(root, f.0)
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? root)?
+        std.sys.Fs.write(path, f.1)?
+    }
+}
+
+test "DiskFile reads at positions and stops at the end" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.bin", "0123456789")?
+        provide { DiskFile("a.bin") } {
+            assert ir.ArtifactSource.size("")? == 10
+            assert read("", 4, 3)? == "456"
+            assert read("", 8, 100)? == "89"
+            assert read("", 50, 5)? == ""
+            assert (try ir.ArtifactSource.list("")).is_err()
+        }
+    }
+}
+
+test "DiskFile keeps the file it opened when the path is replaced" {
+    provide { std.sys.MemFs } {
+        std.sys.write_text("a.bin", "first")?
+        provide { DiskFile("a.bin") } {
+            std.sys.Fs.rename("a.bin", "old.bin")?
+            std.sys.write_text("a.bin", "second")?
+            assert read("", 0, 99)? == "first"
+        }
+    }
+}
+
+test "a missing file names itself and the reason" {
+    provide { std.sys.MemFs } {
+        let got: Result<u64, ir.SourceError> = try {
+            provide { DiskFile("gone.ipa") } { ir.ArtifactSource.size("")? }
+        }
+        let .Err(e) = got else { assert false }
+        assert e.path == "gone.ipa" && e.reason.len() > 0
+    }
+}
+
+test "DiskFolder lists files, folders and links, and sizes a link by itself" {
+    provide { std.sys.MemFs } {
+        lay_out("App.app", [("big.bin", harness.filler(5_000, 1)), ("sub/x", b"abc")])?
+        std.sys.Fs.symlink("big.bin", "App.app/link")?
+        provide { DiskFolder("App.app") } {
+            let items = ir.ArtifactSource.list("")?
+            items.sort_by { a, b => a.name.cmp(b.name) }
+            assert items.len() == 3
+            assert items[0] == ir.SourceItem { name: "big.bin", kind: .File, bytes: 5_000 }
+            assert items[1] == ir.SourceItem { name: "link", kind: .Link, bytes: 7 }
+            assert items[2].name == "sub" && items[2].kind == .Folder
+            assert read("sub/x", 1, 9)? == "bc"
+        }
+    }
+}
+
+test "a folder artifact counts links once and never follows them, even in a cycle" {
+    provide { std.sys.MemFs } {
+        lay_out("Loop.app", [("a.bin", harness.filler(100, 1)), ("dir/b.bin", harness.filler(200, 2))])?
+        std.sys.Fs.symlink("..", "Loop.app/dir/up")?
+        std.sys.Fs.symlink("a.bin", "Loop.app/alias")?
+        provide { DiskFolder("Loop.app") } {
+            let b = parsers.bundle.open(.App, "Loop.app", parsers.bundle.Limits {})?
+            let paths = [m.path.clone() for m in b.members]
+            assert std.text.join(paths, " ") == "a.bin alias dir/b.bin dir/up"
+            let total: u64 = 0
+            for m in b.members { total += m.install_bytes }
+            assert total == 100 + 5 + 200 + 2
+        }
+    }
+}
+
+test "the same app reads the same from an .ipa, an .app and an .xcarchive" {
+    provide { std.sys.MemFs } {
+        let files = harness.sample_files()
+        std.sys.Fs.write("Sample.ipa", harness.sample_ipa())?
+        lay_out("Sample.app", files)?
+        std.sys.Fs.symlink("model.dat", "Sample.app/latest")?
+        lay_out("Sample.xcarchive/Products/Applications/Sample.app", files)?
+        std.sys.Fs.symlink("model.dat", "Sample.xcarchive/Products/Applications/Sample.app/latest")?
+        let ipa = provide { DiskFile("Sample.ipa") } { parsers.bundle.open(.Ipa, "Sample.ipa", parsers.bundle.Limits {})? }
+        let app = provide { DiskFolder("Sample.app") } { parsers.bundle.open(.App, "Sample.app", parsers.bundle.Limits {})? }
+        let archive = provide { DiskFolder("Sample.xcarchive") } { parsers.bundle.open(.Xcarchive, "Sample.xcarchive", parsers.bundle.Limits {})? }
+        assert ipa.app_name == "Sample" && app.app_name == "Sample" && archive.app_name == "Sample"
+        assert ipa.members.len() == files.len() + 1
+        assert app.members.len() == ipa.members.len() && archive.members.len() == ipa.members.len()
+        for i in 0..ipa.members.len() {
+            for other in [app.members[i].clone(), archive.members[i].clone()] {
+                assert other.path == ipa.members[i].path
+                assert other.kind == ipa.members[i].kind
+                assert other.install_bytes == ipa.members[i].install_bytes
+                assert other.download_bytes.is_none() && ipa.members[i].download_bytes.is_some()
+            }
+        }
+        assert ipa.outside_files == 1 && app.outside_files == 0
+    }
+}
+
+test "an .xcarchive without an app, or with two, is refused" {
+    provide { std.sys.MemFs } {
+        lay_out("Lib.xcarchive/Products/Applications", [("readme.txt", b"x")])?
+        lay_out("Two.xcarchive/Products/Applications", [("A.app/a", b"x"), ("B.app/b", b"x")])?
+        assert provide { DiskFolder("Lib.xcarchive") } { refusal("Lib.xcarchive") } == "no app at Products/Applications/*.app"
+        assert provide { DiskFolder("Two.xcarchive") } { refusal("Two.xcarchive") } == "both A.app and B.app"
+        assert provide { DiskFolder("Gone.xcarchive") } { refusal("Gone.xcarchive") }.starts_with("cannot read Gone.xcarchive/Products/Applications")
+    }
+}
+
+/// Why opening the archive `name` failed.
+priv fn refusal(name: str) -> str needs { ir.ArtifactSource } {
+    try {
+        let _ = parsers.bundle.open(.Xcarchive, name, parsers.bundle.Limits {})?
+        "opened"
+    } catch {
+        ir.SourceError { path, .. } => "cannot read $path",
+        parsers.bundle.Error.NoApp { place } => "no app at $place",
+        parsers.bundle.Error.SeveralApps { first, second } => "both $first and $second",
+        parsers.bundle.Error.TooManyFiles { .. } | parsers.bundle.Error.TooLarge { .. } => "over a limit",
+        e => e.message(),
+    }
+}
+
+test "a project folder leads to what lies beside it, and a folder has no size" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/nimbus/App")?
+        std.sys.Fs.make_dir_all("/work/Kit/Sources")?
+        std.sys.Fs.write("/work/Kit/Package.swift", b"let p")?
+        std.sys.Fs.symlink("/work/Kit/Package.swift", "/work/Kit/link.swift")?
+        provide { DiskProject("/work/nimbus") } {
+            for kit in ["../Kit", "/work/Kit", "../../work/Kit"] {
+                let names = [i.name.clone() for i in ir.ProjectSource.list(kit)?]
+                names.sort()
+                assert names == ["Package.swift", "Sources", "link.swift"] && ir.ProjectSource.size("$kit/Package.swift")? == 5 && (try ir.ProjectSource.size("$kit/link.swift")).is_ok()
+                let data = std.bytes.Bytes.new()
+                ir.ProjectSource.read("$kit/Package.swift", 9, mut data)?
+                assert data.into_vec() == b"let p"
+                for gone in ["$kit/Gone", "$kit/Sources", kit.clone()] { assert (try ir.ProjectSource.size(gone)).is_err() }
+                assert (try ir.ProjectSource.list("$kit/Gone")).is_err()
+            }
+        }
+    }
+}
+
+test "a link to something that is no file is not opened" {
+    // Git stores a link to a pipe or to a device like any other, and one of those can keep somebody waiting for good.
+    provide { std.sys.SystemFs } {
+        provide { DiskProject("/") } {
+            for path in ["dev/zero", "dev/null", "../dev/zero"] {
+                let data = std.bytes.Bytes.new()
+                let .Err(e) = try ir.ProjectSource.read(path, 99, mut data) else { assert false }
+                assert e.reason == "not a file" && data.is_empty() && (try ir.ProjectSource.size(path)).is_err()
+            }
+        }
+        let got: Result<u64, ir.SourceError> = try { provide { DiskFile("/dev/zero") } { ir.ArtifactSource.size("")? } }
+        assert got.is_err()
+    }
+}
+
+test "a job says where its project is when it is called by a short name" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/work/nimbus/ios")?
+        std.sys.Fs.make_dir_all("/work/nimbus/.git")?
+        std.sys.Fs.symlink("/work/nimbus", "/link")?
+        // A disk in memory has no folder that a program runs in.
+        std.sys.Fs.make_dir_all("nimbus/ios")?
+        for (path, home) in [("/work/nimbus/ios", "/work/nimbus/ios"), ("/work/nimbus/ios/", "/work/nimbus/ios"), ("/link/ios", "/work/nimbus/ios"), ("nimbus/ios", "")] {
+            let r = Job { project: .Some(path.clone()) }.request()?
+            assert r.home == home && r.project == .Some(path.clone())
+        }
+        assert Job { project: .Some("/work/nimbus/ios") }.request()?.above == .Some(1)
+    }
+    provide { std.sys.SystemFs } {
+        let r = Job { project: .Some(".") }.request()?
+        let (here, there) = (std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("."))?, std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(r.home))?)
+        assert r.home.starts_with("/") && here.inode == there.inode && here.dev == there.dev && r.project == .Some(".")
+    }
+}
+
+test "a folder has one real path, whatever links lead there" {
+    provide { std.sys.MemFs } {
+        for folder in ["/real/work/nimbus", "/other"] { std.sys.Fs.make_dir_all(folder)? }
+        std.sys.Fs.symlink("/real/work", "/work")?
+        std.sys.Fs.symlink("../work/nimbus", "/real/near")?
+        std.sys.Fs.symlink("round", "/other/trip")?
+        std.sys.Fs.symlink("trip", "/other/round")?
+        for (path, expected) in [
+            ("/work/nimbus", "/real/work/nimbus"), ("/real/work/nimbus/", "/real/work/nimbus"), ("/real/near/../All.xcworkspace", "/real/work/All.xcworkspace"), ("/work/./nimbus/App/a.swift", "/real/work/nimbus/App/a.swift"),
+            // What is not there has the path that it would have, and two links that lead to each other lead nowhere.
+            ("/gone/x", "/gone/x"), ("/", "/"), ("/../work", "/real/work"), ("/other/trip/x", "/other/trip/x"),
+        ] { assert real_path(path) == expected }
+    }
+}
+
+test "the workspace of a job is seen from its project, by whatever name each of them is called" {
+    provide { std.sys.MemFs } {
+        for folder in ["/real/code/nimbus", "/real/code/All.xcworkspace", "/real/code/nimbus/Own.xcworkspace"] { std.sys.Fs.make_dir_all(folder)? }
+        for space in ["All.xcworkspace", "nimbus/Own.xcworkspace"] { std.sys.write_text("/real/code/$space/contents.xcworkspacedata", "<Workspace/>")? }
+        std.sys.Fs.symlink("/real/code", "/code")?
+        for (project, workspace, expected) in [
+            ("/code/nimbus", "/real/code/All.xcworkspace", "../All.xcworkspace"), ("/real/code/nimbus", "/code/All.xcworkspace/", "../All.xcworkspace"), ("/code/nimbus", "/code/nimbus/Own.xcworkspace", "Own.xcworkspace"),
+        ] { assert Job { project: .Some(project.clone()), workspace: .Some(workspace.clone()) }.request()?.workspace == .Some(expected.clone()) }
+    }
+}

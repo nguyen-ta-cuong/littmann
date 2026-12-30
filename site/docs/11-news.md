@@ -1,0 +1,53 @@
+---
+name: What is new
+title: What is *new.*
+about: What each version of Littmann brought.
+lead: The latest version first. The app says the same before you update it.
+---
+## 0.2.1 {#v0-2-1}
+
+- Images and files are only certain while the code of every library that the app uses is on your disk. A note says what is missing.
+- An image that code asks for as `Flags/\(code)`, or a setting as `icon_$(BRAND)`, is doubtful now and no longer certain.
+- Images named in Markdown, with accents or emoji, or through more calls of iOS, SwiftGen and React Native no longer look unused.
+- Analyzing is as fast as before 0.2.0 again: a run no longer lists your whole folder of temporary files.
+- The job for GitHub that takes dead code out runs on two machines, so that no script of a build finds a token that can write.
+
+If you copied that job into a repository, [copy it again](/docs/ci/#remove).
+
+## 0.2.0 {#v0-2-0}
+
+- The new tab **Code** lists the Swift and Objective-C code that nothing uses, and takes out what you tick. **Undo** brings it back.
+- `littmann dead-code` does the same in the terminal: a list, a patch, and an answer to who uses something.
+- Jobs for CI: one fails a pull request that adds dead code, without a build, and one takes dead code out and opens a pull request.
+- The skill for agents proves in a copy that the app builds and passes its tests without the dead code.
+- Images and files are only certain when no code asks for one by a name that Littmann cannot read, and when no source is missing.
+
+[Dead code](/docs/dead-code/) says how sure Littmann is, and what nobody can see.
+
+## 0.1.4 {#v0-1-4}
+
+- Unused images and files go to the Trash with one click, and out of the Xcode project. **Undo** brings them back.
+- Littmann looks for new versions of itself and installs them: once a day if you like, or from its menu.
+- The command and the skill for agents are inside the app now, so one update brings all three.
+- Names with accents, animation frames, `@2x` names, enum cases, scenes and web pages no longer make a used file look unused.
+
+[To the Trash](/docs/app/#trash), [New versions](/docs/app/#updates) and [what goes online for that](/docs/privacy/#network) have the details. If you copied the command or the skill out of the disk image, [link them](/docs/cli/#install) now.
+
+## 0.1.3 {#v0-1-3}
+
+- What can go is red on the map: red blood cells fill as much of a part as the app could do without.
+- What only another app of the project uses is one finding for that app, and no longer one for each file.
+- Every finding about several files lists the largest first, each with its size.
+- Each small image counts with its share of the sheets that Xcode packs them into.
+
+## 0.1.2 {#v0-1-2}
+
+- Of several apps in one project, only the one that you open counts.
+
+## 0.1.1 {#v0-1-1}
+
+- A workspace that lies above several repositories leads to the repository of the app.
+
+## 0.1.0 {#v0-1-0}
+
+- The first version.

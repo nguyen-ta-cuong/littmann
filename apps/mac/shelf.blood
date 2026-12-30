@@ -1,0 +1,127 @@
+/// The snapshots that the app keeps of the builds it analyzed. With them an older build
+/// can be compared after its LinkMap was overwritten by that of the next one, and after nobody has it
+/// anymore. Each is a file as `littmann summary --save-snapshot` writes it. Whoever deletes one loses
+/// that and nothing else.
+namespace viewer.mac
+
+priv fn shelf(home: str) -> str { "${own_folder(home)}/builds" }
+
+/// Whether the file at `path` is one of the snapshots that the app keeps.
+priv fn is_kept(home: str, path: str) -> bool { path.starts_with("${shelf(home)}/") }
+
+/// A snapshot on the shelf.
+@derive(Eq, Show)
+priv struct Kept {
+    path: str,
+    label: engine.Label,
+    /// When its build was open the last time.
+    seen: std.time.Timestamp,
+}
+
+/// `text` as a part of a file name, no longer than `most` bytes. It can be anything, because an app
+/// names itself.
+priv fn in_name(text: str, most: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) { out.push_byte(if b < ' ' || b is '/' | ':' | 127 { '-' } else { b }) }
+    let clean = std.text.from_utf8_lossy(out)
+    clean[0..clean.floor_char_boundary(std.num.min(clean.len(), most))].trim()
+}
+
+/// The name of the file for the build `a`, whose id is `id`: `Nimbus 7.3.2 (4087) 3f2a9c1b00d4e5f6.json`.
+priv fn shelf_name(a: ir.Analysis, id: str) -> str {
+    let main = a.files.find_index({ f => f.category == .MainExecutable })
+    let name = if main is .Some(i) { std.path.file_name(a.files[i].path) ?? "" } else { "" }
+    let version = if a.artifact is .Some(x) { ir.version_text(x.version, x.build) } else { "" }
+    let parts = [part.clone() for part in [in_name(name, 60), in_name(version, 60), id.clone()] if !part.is_empty()]
+    "${std.text.join(parts, " ")}.json"
+}
+
+/// The id in the name of a file that [[shelf_name]] made, or `.None` for any other.
+priv fn id_in(name: str) -> Option<str> {
+    if !name.ends_with(".json") || name.len() < 21 { return .None }
+    let id = name[name.len() - 21..name.len() - 5].clone()
+    if std.bytes.of_str(id).view_of().all({ b => std.text.is_ascii_digit(b) || (b >= 'a' && b <= 'f') }) { .Some(id) } else { .None }
+}
+
+/// What the snapshot at `path` is of, without its id: `Nimbus 7.3.2 (4087)`.
+priv fn name_kept(path: str) -> str {
+    let name = std.path.file_name(path) ?? ""
+    if id_in(name).is_some() { name[0..name.len() - 21].trim() } else { name }
+}
+
+/// Everything on the shelf, the latest first. What is no snapshot does not count.
+priv fn kept_builds(home: str) -> Vec<Kept> needs { std.sys.Fs } {
+    let out: Vec<Kept> = []
+    for e in std.sys.Fs.list(shelf(home)) ?? [] {
+        if id_in(e.name).is_none() { continue }
+        let path = "${shelf(home)}/${e.name}"
+        if engine.read_label(host.macos.start_of(path, engine.LABEL_BYTES)) is .Some(label) { out.push(Kept { path: path.clone(), label, seen: host.macos.changed(path) }) }
+    }
+    out.sort_by { a, b => b.seen.ns.cmp(a.seen.ns).then(a.path.cmp(b.path)) }
+    out
+}
+
+/// How many snapshots stay whatever they are of. Of older ones the last of every release stays.
+priv const SHELF_ROOM: u64 = 50
+
+/// Which of `all`, the latest first, can go. `wanted` are paths of those that somebody refers to.
+priv fn outdated(all: [Kept], wanted: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let releases: Set<str> = Set.new()
+    for i in 0..all.len() {
+        let l = all[i].label
+        let last = releases.insert("${l.bundle_id ?? l.name}\n${l.version ?? ""}")
+        if i >= SHELF_ROOM && !last && !wanted.any({ w => w == all[i].path }) { out.push(all[i].path.clone()) }
+    }
+    out
+}
+
+/// The analysis in the snapshot at `path`, if there is one.
+priv fn read_kept(path: str) -> Option<engine.Saved> needs { std.sys.Fs, std.tasks.Tasks } {
+    let text = std.sys.Fs.read_text(path) ?? (return .None)
+    (try engine.read_snapshot(text)).ok()
+}
+
+/// The snapshot of the very build at `path`, if there is one.
+priv fn snapshot_of(home: str, path: str) -> Option<str> needs { std.sys.Fs } {
+    let id = host.macos.build_id(path)
+    if id.is_none() { return .None }
+    for e in std.sys.Fs.list(shelf(home)) ?? [] { if id_in(e.name) == id { return .Some("${shelf(home)}/${e.name}") } }
+    .None
+}
+
+/// What the snapshot of the very build at `path` says about its modules.
+priv fn modules_kept(home: str, path: str) -> Vec<ir.Module> needs { std.sys.Fs, std.tasks.Tasks } { if snapshot_of(home, path) is .Some(file) && read_kept(file) is .Some(s) { s.snapshot.analysis.modules.clone() } else { [] } }
+
+/// How many bytes of the app are known by the module they are from.
+priv fn explained(a: ir.Analysis) -> u64 {
+    let total: u64 = 0
+    for m in a.modules { total = std.u64.saturating_add(total, m.install_bytes) }
+    total
+}
+
+/// Keeps a snapshot of the build that `a` is about, and answers in which file. A build that was open
+/// before keeps the modules it was known by when those were more: the LinkMap of one binary or of all
+/// may be gone, and what it said is still true. Nothing depends on this, so a full disk only means
+/// that there is no snapshot.
+priv fn keep_build(home: str, a: ir.Analysis) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    if a.artifact.is_none() { return .None }
+    let file = "${shelf(home)}/${shelf_name(a, engine.build_id(a))}"
+    let knows_more = read_kept(file) is .Some(old) && explained(old.snapshot.analysis) > explained(a)
+    try {
+        if knows_more {
+            std.sys.Fs.set_times(file, .Now, .Now)?
+        } else {
+            let data = std.bytes.of_str(engine.write_snapshot(ir.Snapshot { schema_version: ir.SCHEMA_VERSION, tool_version: ir.TOOL_VERSION, symbols: .None, analysis: a.clone() }))
+            // What could not be found again would lie there for ever.
+            if engine.read_label(data.view_of()[0..std.num.min(data.len(), engine.LABEL_BYTES)]).is_none() { return .None }
+            std.sys.Fs.make_dir_all(shelf(home))?
+            std.sys.Fs.write_atomic(file, data)?
+        }
+    } catch { std.sys.IoError { .. } => return .None }
+    let wanted: Vec<str> = []
+    for v in read_memory(home).visits { for path in [v.base.clone() ?? "", v.base_kept.clone() ?? ""] { wanted.push(path.clone()) } }
+    // One that cannot be deleted now is tried again the next time.
+    for path in outdated(kept_builds(home), wanted) { std.sys.Fs.remove(path) ?? () }
+    .Some(file)
+}

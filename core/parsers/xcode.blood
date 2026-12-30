@@ -1,0 +1,902 @@
+/// What an Xcode project builds: its targets, the files each one
+/// compiles and copies, whether they are listed one by one or taken from a synchronized folder,
+/// and the settings its Release build uses.
+namespace parsers.xcode
+
+/// The longest `project.pbxproj` worth reading. The largest of six big public apps is 1.3 MB.
+priv const MAX_PROJECT_BYTES: u64 = 67_108_864
+
+/// Where the project's groups put things: object ids and their paths, as far as the walk was there.
+priv struct Places {
+    /// The folder that `SOURCE_ROOT` stands for.
+    root: str,
+    paths: Map<str, str>,
+    /// The same for what lies where the walk was not, which is outside of the project folder.
+    outside: Map<str, str>,
+    /// Paths with a setting in them, with `*` in place of that.
+    guessed: Vec<str> = [],
+}
+
+/// Adds what the project file at `path` builds. A file that cannot be read adds a line to
+/// `into.partial` and nothing else.
+pub fn read(path: str, tree: parsers.tree.Tree, mut into: parsers.build.Build) -> () needs { ir.ProjectSource } {
+    let data = std.bytes.Bytes.new()
+    let d = try {
+        ir.ProjectSource.read(path, MAX_PROJECT_BYTES, mut data)?
+        parsers.pbxproj.parse(data)?
+    } catch {
+        ir.SourceError { path: refused, reason } => {
+            into.partial.push(ir.SourceError { path: refused, reason })
+            return
+        },
+        e => {
+            into.partial.push(ir.SourceError { path: path.clone(), reason: e.message() })
+            return
+        },
+    }
+    let .Some(project) = d.project() else {
+        into.partial.push(ir.SourceError { path: path.clone(), reason: "it has no root object" })
+        return
+    }
+    if d.skipped > 0 { into.partial.push(ir.SourceError { path: path.clone(), reason: "${d.skipped} places could not be read" }) }
+    into.projects += 1
+    let places = places_in(d, project, path, tree)
+    let by = into.lists.len()
+    into.lists.push(path.clone())
+    into.guessed.append_cloned(places.guessed)
+    for at in places.paths.values_view() { if tree.index_of(at) is .Some(i) { into.listed.push(parsers.build.Listed { file: i, by }) } else if parsers.build.matters(at) && !at.ends_with(".xcassets") { into.named.push(at.clone()) } }
+    for x in mentions(d, places, tree) { for file in x.files { into.listed.push(parsers.build.Listed { file, by }) } }
+    read_configurations(d, places, tree, mut into)
+    read_neighbours(d, places, tree, mut into)
+    let own = configuration(d, project, places, tree)
+    // What the project says for all targets, by the names of its configurations.
+    let shared: Vec<(str, Vec<parsers.build.Level>)> = [(d.string(c, "name").to_owned(), levels_in(d, .Some(c), places, tree)) for c in configurations(d, project)]
+    // What it sets at all, and for each target what that says itself, by configuration, and whether somebody builds that one.
+    let known: Set<str> = Set.new()
+    for (_, levels) in shared { for l in levels { for s in l.settings { let _ = known.insert(s.key.clone()) } } }
+    let mine: Vec<(u64, str, Vec<parsers.build.Level>, bool)> = []
+    // Targets refer to each other, so all of them exist before any is filled in.
+    let first = into.targets.len()
+    let ids: Map<str, u64> = Map.new()
+    for t in d.items(project, "targets") {
+        let id = d.text(t)
+        let .Some(node) = d.object(id) else { continue }
+        if d.string(node, "isa") != "PBXNativeTarget" || ids.contains_str(id) { continue }
+        ids.insert(id.to_owned(), into.targets.len())
+        let found = target(d, node, path, places, own, tree)
+        for c in configurations(d, node) {
+            let levels = levels_in(d, .Some(c), places, tree)
+            for l in levels { for s in l.settings { let _ = known.insert(s.key.clone()) } }
+            mine.push((into.targets.len(), d.string(c, "name").to_owned(), levels, is_in_use(d, node, c)))
+        }
+        if d.follow(node, "productReference") is .Some(made) {
+            let name = d.string(made, "path").to_owned()
+            if found.product == .Library { found.library = name.clone() }
+            into.made.push(name)
+        }
+        into.targets.push(found)
+    }
+    for (i, config, some, is_built) in mine {
+        let levels = some.clone()
+        for (name, all) in shared { if config == name { levels.append_cloned(all) } }
+        for l in levels {
+            for x in l.files { if !into.configs.contains(x) { into.configs.push(x.clone()) } }
+            if is_built { for (x, by) in l.gone { if !into.configs_gone.contains((x.clone(), by.clone(), i)) { into.configs_gone.push((x.clone(), by.clone(), i)) } } }
+        }
+        into.targets[i].variants.append_move(parsers.variants.of_one_among(levels, known, into.targets[i].name, into.targets[i].project_name(), config))
+    }
+    for i in first..into.targets.len() {
+        let id = ids.keys_view()[i - first].clone()
+        let .Some(node) = d.object(id) else { continue }
+        for dep in d.items(node, "dependencies") {
+            let .Some(link) = d.object(d.text(dep)) else { continue }
+            if ids.lookup_str(d.string(link, "target")) is .Some(other) { if filter_of(d, link) is .Some(some) { into.targets[i].partly.push((other, some)) } else { into.targets[i].depends_on.push(other) } }
+        }
+        read_phases(d, node, i, places, tree, mut into)
+        for g in d.items(node, "fileSystemSynchronizedGroups") { own_folder(d, d.text(g), id, i, places, tree, mut into) }
+    }
+    lent_files(d, ids, places, tree, mut into)
+}
+
+/// Where the groups of the project file at `path` put things.
+priv fn places_in(d: parsers.pbxproj.Doc, project: u64, path: str, tree: parsers.tree.Tree) -> Places {
+    let folder = std.path.parent(std.path.parent(path) ?? "") ?? ""
+    find_places(d, project, std.path.normalize(parsers.tree.join(folder, d.string(project, "projectDirPath").to_owned())), tree)
+}
+
+/// The project file at `path`, which has the bytes `data`, without the files at `gone`, as Xcode leaves it when somebody
+/// deletes them there. `.None` when it does not have one of them, or when that cannot be done without a doubt.
+pub fn without(path: str, data: [u8], tree: parsers.tree.Tree, gone: [str]) -> Option<(str, parsers.pbxproj.Cut)> {
+    let d = (try parsers.pbxproj.parse(data)).ok() ?? (return .None)
+    let project = d.project() ?? (return .None)
+    let places = places_in(d, project, path, tree)
+    let ids: Vec<str> = []
+    let named: Set<str> = Set.new()
+    for i in 0..places.paths.len() {
+        let at = places.paths.values_view()[i]
+        if !gone.any({ g => g == at }) { continue }
+        ids.push(places.paths.keys_view()[i].clone())
+        let _ = named.insert(at.clone())
+    }
+    let entries: Vec<parsers.pbxproj.Entry> = []
+    for x in mentions(d, places, tree) {
+        let files = [tree.files[f].clone() for f in x.files]
+        let going = [f.clone() for f in files if gone.any({ g => g == f })]
+        if going.is_empty() { continue }
+        // Something is set for this file alone, and only Xcode knows what that is about.
+        if x.is_set { return .None }
+        for f in going { let _ = named.insert(f.clone()) }
+        // While there is one translation left, the entry is about that.
+        if going.len() == files.len() { entries.push(parsers.pbxproj.Entry { object: x.set.clone(), key: x.list.clone(), text: x.entry.clone() }) }
+    }
+    if !gone.all({ g => named.contains(g) }) { return .None }
+    let text = if ids.is_empty() && entries.is_empty() { (try std.text.from_utf8_slice(data)).ok() } else { parsers.pbxproj.without(data, ids, entries) }
+    if text is .Some(left) { .Some((left.clone(), parsers.pbxproj.Cut { objects: ids, entries })) } else { .None }
+}
+
+/// Whether the project file `data`, which nobody here understands, can have the file called `name`. In another form than the one of Xcode, a character that is
+/// not plain is written in another way, `&amp;` for `&`, so the longest plain part of the name is enough. What is no text can have any.
+pub fn may_have(data: [u8], name: str) -> bool {
+    if (try std.bytes.validate_utf8(data)).is_err() || data.find_byte(0, data.len(), 0) < data.len() { return true }
+    let src: [u8] = name
+    let (from, longest): (u64, [u8]) = (0, src[0..0])
+    for i in 0..src.len() + 1 {
+        if i < src.len() && (std.text.is_ascii_alnum(src[i]) || src[i] is '_' | '-' | '.' | '+' | ' ') { continue }
+        if i - from > longest.len() { longest = src[from..i] }
+        from = i + 1
+    }
+    longest.is_empty() || std.bytes.find(data, 0, data.len(), longest) < data.len()
+}
+
+/// The lists in an exception set that are about files: which ones a target has, or has not, and which of its headers others can have.
+priv const LISTS: [str; 3] = ["membershipExceptions", "publicHeaders", "privateHeaders"]
+
+/// A line of a project that is about single files of a synchronized folder.
+priv struct Mention {
+    /// The exception set that it is in, by its id, with the list there, and what it says.
+    set: str,
+    list: str,
+    entry: str,
+    files: Vec<u64>,
+    /// It does not only say that a target has the file, or has it not, but something about it.
+    is_set: bool = false,
+}
+
+/// What the exceptions of synchronized folders say about single files. A target of another folder that has such a file would
+/// look for it when it is gone. What they say about whole folders stays true.
+priv fn mentions(d: parsers.pbxproj.Doc, places: Places, tree: parsers.tree.Tree) -> Vec<Mention> {
+    let out: Vec<Mention> = []
+    let all = d.objects()
+    for i in 0..all.len() / 2 {
+        let node = all[2 * i + 1]
+        if d.string(node, "isa") != "PBXFileSystemSynchronizedRootGroup" || d.items(node, "exceptions").len() == 0 { continue }
+        let .Some(folder) = places.paths.lookup_str(d.text(all[2 * i])) else { continue }
+        let (from, to) = tree.below(folder)
+        for e in d.items(node, "exceptions") {
+            let .Some(set) = d.object(d.text(e)) else { continue }
+            let entries: Vec<(str, str, bool)> = []
+            for list in LISTS { for m in d.items(set, list) { entries.push((list.clone(), d.text(m).to_owned(), false)) } }
+            let fields = d.entries(set)
+            for k in 0..fields.len() / 2 {
+                let inner = d.entries(fields[2 * k + 1])
+                for n in 0..inner.len() / 2 { entries.push(("", d.text(inner[2 * n]).to_owned(), true)) }
+            }
+            for (list, entry, is_set) in entries {
+                let files = [f for f in from..to if names_file(entry, tree.files[f][if folder.is_empty() { 0 } else { folder.len() + 1 }..])]
+                if files.len() > 0 { out.push(Mention { set: d.text(e).to_owned(), list: list.clone(), entry: entry.clone(), files, is_set }) }
+            }
+        }
+    }
+    out
+}
+
+/// Whether `entry` means the file at `path` in a synchronized folder, by itself or as a translation, and not a folder around it.
+priv fn names_file(entry: str, path: view str) -> bool { path == entry || (entry.starts_with("/Localized/") && is_exception(entry, path)) }
+
+/// The path that `node` names in the folder `base`, or `.None` when a build makes it or it is part of
+/// the SDK.
+priv fn place(d: parsers.pbxproj.Doc, node: u64, base: Option<str>, root: str, tree: parsers.tree.Tree) -> Option<str> {
+    let path = d.string(node, "path").to_owned()
+    // Xcode puts in the folder of the project wherever its variable stands.
+    for name in ["$$(SRCROOT)/", "$$(PROJECT_DIR)/", "$$(SOURCE_ROOT)/"] { if path.starts_with(name) { return tree.locate(root, path[name.len()..].clone()) } }
+    let from: Option<str> = match d.string(node, "sourceTree") {
+        "<group>" | "" => base.clone(),
+        "SOURCE_ROOT" => .Some(root.clone()),
+        "<absolute>" => .Some("/"),
+        _ => .None,
+    }
+    let .Some(folder) = from else { return .None }
+    if path.is_empty() { .Some(folder) } else { tree.locate(folder, path) }
+}
+
+/// `path` in `folder`, unless that leads to where the walk was not.
+priv fn inside(folder: str, path: str, tree: parsers.tree.Tree) -> Option<str> {
+    let .Some(full) = tree.locate(folder, path) else { return .None }
+    if tree.covers(full) { .Some(full) } else { .None }
+}
+
+/// Follows the groups down from the project's main one. An id met again is not followed twice, so
+/// groups that hold each other end.
+priv fn find_places(d: parsers.pbxproj.Doc, project: u64, root: str, tree: parsers.tree.Tree) -> Places {
+    let base = if root == "." { "" } else { root.clone() }
+    let paths: Map<str, str> = Map.new()
+    let outside: Map<str, str> = Map.new()
+    let guessed: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    // With the folder around, and what is known of its path when there is a setting in that.
+    let pending: Vec<(str, Option<str>, str)> = [(d.string(project, "mainGroup").to_owned(), .Some(base.clone()), "")]
+    while (try pending.pop()).ok() is .Some(next) {
+        let .Some(node) = d.object(next.0) else { continue }
+        if !seen.insert(next.0.clone()) { continue }
+        let here = place(d, node, next.1, base, tree)
+        let guess = if here.is_some() { "" } else { guessed_place(d, node, next.1 ?? next.2, base) }
+        for child in d.items(node, "children") { pending.push((d.text(child).to_owned(), here.clone(), guess.clone())) }
+        if !guess.is_empty() && d.items(node, "children").is_empty() { guessed.push(guess.clone()) }
+        let .Some(found) = here else { continue }
+        if tree.covers(found) { paths.insert(next.0.clone(), found) } else { outside.insert(next.0.clone(), found) }
+    }
+    // After a merge, a file can be in no group. Xcode looks for it in the folder of the project.
+    let all = d.objects()
+    for i in 0..all.len() / 2 {
+        let (id, node) = (d.text(all[2 * i]).to_owned(), all[2 * i + 1])
+        if !(d.string(node, "isa") is "PBXFileReference" | "PBXFileSystemSynchronizedRootGroup") || seen.contains(id) { continue }
+        let .Some(found) = place(d, node, .Some(base.clone()), base, tree) else { continue }
+        if tree.covers(found) { paths.insert(id, found) } else { outside.insert(id, found) }
+    }
+    Places { root: base, paths, outside, guessed }
+}
+
+/// The path that `node` names in the folder `around` when there is a setting in one of the two, with `*` in place of that, or nothing.
+priv fn guessed_place(d: parsers.pbxproj.Doc, node: u64, around: str, root: str) -> str {
+    let said = d.string(node, "path").to_owned()
+    for name in ["$$(SRCROOT)/", "$$(PROJECT_DIR)/", "$$(SOURCE_ROOT)/"] { if said.starts_with(name) { return parsers.tree.join(root, without_settings(said[name.len()..])) } }
+    let path = without_settings(said)
+    let whole = match d.string(node, "sourceTree") {
+        "<group>" | "" => if path.is_empty() { around.clone() } else { parsers.tree.join(around, path) },
+        "SOURCE_ROOT" => parsers.tree.join(root, path),
+        _ => return "",
+    }
+    if whole.contains("*") { std.path.normalize(whole) } else { "" }
+}
+
+/// `path` with `*` in place of each setting: `Brands/*/Theme.swift` for `Brands/$$(BRAND)/Theme.swift`.
+priv fn without_settings(path: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    while at < path.len() {
+        let open = path.find_from("$$(", at) ?? path.len()
+        out.push(path[at..open])
+        if open == path.len() { break }
+        let end = path.find_from(")", open) ?? path.len()
+        out.push("*")
+        at = std.num.min(end + 1, path.len())
+    }
+    out
+}
+
+/// The path of the object with the id `id`, wherever that is.
+priv fn Places.anywhere(p: Places, id: str) -> Option<str> {
+    let away = p.outside.lookup_str(id)
+    if away.is_some() { away } else { p.paths.lookup_str(id) }
+}
+
+/// Notes that `package` is the folder of a local package, as far as the project says.
+priv fn add_package(package: str, mut into: parsers.build.Build) {
+    into.leads.push(parsers.tree.join(package, "Package.swift"))
+    into.neighbours.packages.push(package.clone())
+}
+
+/// Notes that there is another Xcode project at `project`.
+priv fn add_project(project: str, mut into: parsers.build.Build) {
+    into.leads.push("$project/project.pbxproj")
+    into.neighbours.projects.push(project.clone())
+}
+
+/// Notes where the project says that local packages and other projects are.
+priv fn read_neighbours(d: parsers.pbxproj.Doc, places: Places, tree: parsers.tree.Tree, mut into: parsers.build.Build) {
+    let all = d.objects()
+    for i in 0..all.len() / 2 {
+        let id = d.text(all[2 * i])
+        let node = all[2 * i + 1]
+        let isa = d.string(node, "isa")
+        if isa == "XCLocalSwiftPackageReference" {
+            if tree.locate(places.root, d.string(node, "relativePath").to_owned()) is .Some(found) { add_package(found, mut into) }
+        } else if isa == "PBXFileReference" {
+            let kind = d.string(node, "lastKnownFileType")
+            if !(kind is "wrapper.pb-project" | "wrapper" | "folder") { continue }
+            let .Some(found) = places.anywhere(id) else { continue }
+            match kind {
+                "wrapper.pb-project" => add_project(found, mut into),
+                "wrapper" => add_package(found, mut into),
+                _ => {
+                    into.leads.push(parsers.tree.join(found, "Package.swift"))
+                    into.neighbours.folders.push(found)
+                },
+            }
+        }
+    }
+}
+
+/// Notes that `target` is made of the file, or the `folder`, at `path`, where the walk was not.
+priv fn want(path: str, folder: bool, target: u64, mut into: parsers.build.Build) { into.away.push(parsers.build.Wanted { path: path.clone(), folder, target, own: true }) }
+
+/// Notes the projects and packages that the workspace at `path` puts together. One that cannot be read says
+/// nothing, and is no reason to doubt the scan.
+pub fn read_workspace(path: str, tree: parsers.tree.Tree, mut into: parsers.build.Build) -> () needs { ir.ProjectSource } {
+    let data = std.bytes.Bytes.new()
+    if (try ir.ProjectSource.read(path, MAX_PROJECT_BYTES, mut data)).is_err() { return }
+    let text = std.text.from_utf8_lossy(data)
+    let root = std.path.parent(std.path.parent(path) ?? "") ?? ""
+    // Folders of the groups around the place that is being read.
+    let around: Vec<Option<str>> = [.Some(root.clone())]
+    for tag in text.split("<") {
+        if tag.starts_with("/") {
+            if tag.contains("Group>") && around.len() > 1 { around.truncate(around.len() - 1) }
+            continue
+        }
+        if !tag.contains("Ref") && !tag.contains("Group") { continue }
+        let here: Option<str> = .None
+        let open = tag.find_from("\"", tag.find("location") ?? tag.len()) ?? tag.len()
+        let close = tag.find_from("\"", std.num.min(open + 1, tag.len())) ?? 0
+        if open < close {
+            let place = tag[open + 1..close]
+            let colon = place.find(":") ?? 0
+            let name = place[std.num.min(colon + 1, place.len())..].clone()
+            here = match place[0..colon] {
+                "group" => if around[around.len() - 1] is .Some(folder) { tree.locate(folder, name) } else { .None },
+                "container" => tree.locate(root, name),
+                "absolute" => tree.locate("/", name),
+                _ => .None,
+            }
+        }
+        if tag.contains("Group") {
+            around.push(here)
+        } else if here is .Some(found) {
+            if found.ends_with(".xcodeproj") { add_project(found, mut into) } else if !(std.path.file_name(found) ?? "").contains(".") { add_package(found, mut into) }
+        }
+    }
+}
+
+/// The settings in the dictionary `node`, in the order of their names. Whoever wrote the file, Xcode takes them in that one: `A`, `A[sdk=*]`, and then `A[sdk=iphoneos*]`, of which the last one counts.
+priv fn settings_in(d: parsers.pbxproj.Doc, node: u64) -> Vec<parsers.build.Setting> {
+    let out: Vec<parsers.build.Setting> = []
+    let all = d.entries(node)
+    for i in 0..all.len() / 2 {
+        let name = d.text(all[2 * i])
+        let value = d.text(all[2 * i + 1]).to_owned()
+        if value.is_empty() { value = std.text.join([d.text(v).to_owned() for v in d.values(all[2 * i + 1])], " ") }
+        let key: view str = name[0..name.find("[") ?? name.len()]
+        out.push(parsers.build.Setting { key: key.to_owned(), conditional: key.len() < name.len(), value, when: name[key.len()..].clone() })
+    }
+    out.sort_by { a, b => a.key.cmp(b.key).then(a.when.cmp(b.when)) }
+    out
+}
+
+/// Collects what every configuration says, whether or not a Release build uses it: the values,
+/// which may name a resource, and the folders that hold content for previews.
+priv fn read_configurations(d: parsers.pbxproj.Doc, places: Places, tree: parsers.tree.Tree, mut into: parsers.build.Build) {
+    let all = d.objects()
+    for i in 0..all.len() / 2 {
+        let node = all[2 * i + 1]
+        match d.string(node, "isa") {
+            "XCBuildConfiguration" => {
+                let .Some(dict) = d.field(node, "buildSettings") else { continue }
+                for s in settings_in(d, dict) {
+                    if s.key == "DEVELOPMENT_ASSET_PATHS" { add_previews(s.value, places.root, tree, mut into) }
+                    if s.key == "EXCLUDED_SOURCE_FILE_NAMES" { into.excluded.append_move(words(s.value)) }
+                    into.texts.push(s.value.clone())
+                    into.said.push((s.key.clone(), s.value.clone()))
+                }
+            },
+            // `-DLG_PROMO=LGPromoScreen` for one file alone.
+            "PBXBuildFile" => if d.field(node, "settings") is .Some(more) && !d.string(more, "COMPILER_FLAGS").is_empty() {
+                into.texts.push(d.string(more, "COMPILER_FLAGS").to_owned())
+                into.said.push(("COMPILER_FLAGS", d.string(more, "COMPILER_FLAGS").to_owned()))
+            },
+            "PBXFileSystemSynchronizedBuildFileExceptionSet" => if d.field(node, "additionalCompilerFlagsByRelativePath") is .Some(more) {
+                let flags = d.entries(more)
+                for k in 0..flags.len() / 2 {
+                    into.texts.push(d.text(flags[2 * k + 1]).to_owned())
+                    into.said.push(("COMPILER_FLAGS", d.text(flags[2 * k + 1]).to_owned()))
+                }
+            },
+            "PBXShellScriptBuildPhase" => {
+                into.texts.push(d.string(node, "shellScript").to_owned())
+                into.scripts.push(d.string(node, "shellScript").to_owned())
+                for x in d.items(node, "inputPaths") { into.inputs.push(d.text(x).to_owned()) }
+                for x in d.items(node, "outputPaths") { into.outputs.push(d.text(x).to_owned()) }
+                for x in d.items(node, "outputFileListPaths") { into.output_lists.push(d.text(x).to_owned()) }
+            },
+            _ => {},
+        }
+    }
+}
+
+/// Adds the folders a `DEVELOPMENT_ASSET_PATHS` lists.
+priv fn add_previews(value: str, root: str, tree: parsers.tree.Tree, mut into: parsers.build.Build) {
+    for path in words(value) {
+        if inside(root, path, tree) is .Some(found) {
+            if !into.previews.contains(found) { into.previews.push(found.clone()) }
+        }
+    }
+}
+
+/// The words of a setting that holds a list: separated by spaces, except inside quotes and after
+/// a backslash. In quotes of one kind, those of the other are like any letter: `'LG_KEY="a b"'`.
+pub fn words(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = std.bytes.Bytes.new()
+    let open: u8 = 0
+    let b: [u8] = value
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] is '"' | '\'' && (open == 0 || open == b[i]) {
+            open = if open == 0 { b[i] } else { 0 }
+        } else if b[i] == '\\' && i + 1 < b.len() {
+            i += 1
+            word.push_byte(b[i])
+        } else if std.bytes.is_space(b[i]) && open == 0 {
+            if word.len() > 0 { out.push(std.text.from_utf8_lossy(word)) }
+            word.clear()
+        } else {
+            word.push_byte(b[i])
+        }
+        i += 1
+    }
+    if word.len() > 0 { out.push(std.text.from_utf8_lossy(word)) }
+    out
+}
+
+/// The configurations of `node`, a target or the project.
+priv fn configurations(d: parsers.pbxproj.Doc, node: u64) -> Vec<u64> {
+    let .Some(list) = d.follow(node, "buildConfigurationList") else { return [] }
+    [found for c in d.items(list, "buildConfigurations") if d.object(d.text(c)) is .Some(found)]
+}
+
+/// The configuration a Release build of `node` uses: the one named Release, or else the one used
+/// when none is named, or else one with "release" in its name.
+priv fn release(d: parsers.pbxproj.Doc, node: u64) -> Option<u64> {
+    let .Some(list) = d.follow(node, "buildConfigurationList") else { return .None }
+    let all = configurations(d, node)
+    for c in all {
+        if d.string(c, "name") == "Release" { return .Some(c) }
+    }
+    let fallback = d.string(list, "defaultConfigurationName")
+    for c in all {
+        let name = std.text.ascii_lower_str(d.string(c, "name").to_owned())
+        if d.string(c, "name") == fallback && !name.contains("debug") { return .Some(c) }
+    }
+    for c in all {
+        if std.text.ascii_lower_str(d.string(c, "name").to_owned()).contains("release") { return .Some(c) }
+    }
+    .None
+}
+
+/// Whether somebody builds the configuration `c` of the target `node`, as far as its name says: the one for people, or one for developers. Nobody knows here who still uses any other,
+/// and Xcode only looks for the files of the one that it builds.
+priv fn is_in_use(d: parsers.pbxproj.Doc, node: u64, c: u64) -> bool { release(d, node) == .Some(c) || std.text.ascii_lower_str(d.string(c, "name").to_owned()).contains("debug") }
+
+/// The levels that `node`, a target or the project, adds to a Release build.
+priv fn configuration(d: parsers.pbxproj.Doc, node: u64, places: Places, tree: parsers.tree.Tree) -> Vec<parsers.build.Level> needs { ir.ProjectSource } { levels_in(d, release(d, node), places, tree) }
+
+/// What the app of the target `node` is called in every configuration, first in that of a Release build.
+priv fn callings(d: parsers.pbxproj.Doc, node: u64, project_name: str, places: Places, tree: parsers.tree.Tree) -> Vec<parsers.build.Calling> needs { ir.ProjectSource } {
+    let name = d.string(node, "name").to_owned()
+    let project = if d.project() is .Some(p) { configurations(d, p) } else { [] }
+    let all: Vec<u64> = []
+    if release(d, node) is .Some(first) { all.push(first) }
+    for c in configurations(d, node) { if !all.contains(c) { all.push(c) } }
+    let out: Vec<parsers.build.Calling> = []
+    for c in all {
+        let levels = levels_in(d, .Some(c), places, tree)
+        for p in project { if d.string(p, "name") == d.string(c, "name") { levels.append_move(levels_in(d, .Some(p), places, tree)) } }
+        let said = parsers.variants.spelled_out(levels, ["PRODUCT_NAME", "PRODUCT_BUNDLE_IDENTIFIER"], name, project_name, d.string(c, "name").to_owned())
+        let one = parsers.build.Calling { id: said[1].clone(), file: if said[0].is_empty() { "$name.app" } else { "${said[0]}.app" } }
+        // Without an id it only says the name, and that once is enough.
+        if !out.view_of().any({ o => o.file == one.file && (o.id == one.id || one.id.is_empty()) }) { out.push(one) }
+    }
+    out
+}
+
+/// The levels that the configuration `chosen` adds: its own settings, then the file they are based on.
+priv fn levels_in(d: parsers.pbxproj.Doc, chosen: Option<u64>, places: Places, tree: parsers.tree.Tree) -> Vec<parsers.build.Level> needs { ir.ProjectSource } {
+    let place = ""
+    let .Some(c) = chosen else { return [parsers.build.Level { place, settings: [], incomplete: true }] }
+    let out: Vec<parsers.build.Level> = []
+    let own = if d.field(c, "buildSettings") is .Some(dict) { settings_in(d, dict) } else { [] }
+    out.push(parsers.build.Level { place: place.clone(), settings: own, incomplete: false })
+    let direct = d.string(c, "baseConfigurationReference")
+    let anchor = d.string(c, "baseConfigurationReferenceAnchor")
+    let file: Option<str> = if !direct.is_empty() {
+        places.paths.lookup_str(direct)
+    } else if places.paths.lookup_str(anchor) is .Some(folder) {
+        inside(folder, d.string(c, "baseConfigurationReferenceRelativePath").to_owned(), tree)
+    } else {
+        .None
+    }
+    if file is .Some(found) {
+        out.push(parsers.xcconfig.load(found, places.root, tree))
+    } else if !direct.is_empty() || !anchor.is_empty() {
+        let away = places.outside.lookup_str(direct) ?? ""
+        out.push(parsers.build.Level { place, settings: [], incomplete: true, gone: if away.is_empty() || parsers.xcconfig.is_there(away) { [] } else { [(away, "")] } })
+    }
+    out
+}
+
+/// The kind of product that Xcode calls `name`: `application` of `com.apple.product-type.application`.
+priv fn plain_kind(name: str) -> str { name[std.num.min("com.apple.product-type.".len(), name.len())..].clone() }
+
+priv fn product(name: str) -> parsers.build.Product {
+    if name.contains("extension") {
+        .Extension
+    } else if name.starts_with("application") {
+        .App
+    } else if name.starts_with("framework") || name.starts_with("xcframework") {
+        .Framework
+    } else if name.starts_with("library") {
+        .Library
+    } else if name.starts_with("bundle.") {
+        .Test
+    } else if name == "bundle" {
+        .Bundle
+    } else {
+        .Other
+    }
+}
+
+/// `name` as an identifier, the way Xcode makes a module name from a product name.
+pub fn module_name(name: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(name) { out.push_byte(if std.text.is_ascii_alnum(b) || b >= 0x80 { b } else { '_' }) }
+    if out.len() > 0 && std.text.is_ascii_digit(out.byte(0)) { out.set(0, '_') }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn target(d: parsers.pbxproj.Doc, node: u64, path: str, places: Places, project: [parsers.build.Level], tree: parsers.tree.Tree) -> parsers.build.Target needs { ir.ProjectSource } {
+    let levels = configuration(d, node, places, tree)
+    for l in project { levels.push(l.clone()) }
+    for l in mut levels {
+        if l.place.is_empty() { l.place = path.clone() }
+    }
+    let name = d.string(node, "name").to_owned()
+    let kind = plain_kind(d.string(node, "productType").to_owned())
+    let made = product(kind)
+    let config = if release(d, node) is .Some(c) { d.string(c, "name").to_owned() } else { "" }
+    let project_name = parsers.paths.stem(std.path.parent(path) ?? "")
+    let said = parsers.variants.spelled_out(levels, ["PRODUCT_NAME", "PRODUCT_MODULE_NAME"], name, project_name, config)
+    let product_name = if said[0].is_empty() { name.clone() } else { said[0].clone() }
+    let module = if said[1].is_empty() { module_name(product_name) } else { said[1].clone() }
+    let bundle = match made {
+        .App => "$product_name.app",
+        .Extension => "$product_name.appex",
+        .Framework => "$product_name.framework",
+        .Bundle => "$product_name.bundle",
+        .Library | .Test | .Other => "",
+    }
+    let platforms = platforms_of(levels, name)
+    let uses: Vec<parsers.build.Use> = []
+    let (embeds, links): (Vec<str>, Vec<str>) = ([], [])
+    // The list of all products has no filters, so there counts what the phases say about each of them.
+    let filters: Map<str, Vec<Option<Vec<str>>>> = Map.new()
+    for phase in d.items(node, "buildPhases") { if d.object(d.text(phase)) is .Some(found) { for f in d.items(found, "files") { if d.object(d.text(f)) is .Some(file) { filters.push_entry(d.string(file, "productRef").to_owned(), filter_of(d, file)) } } } }
+    for p in d.items(node, "packageProductDependencies") { add_use(d, d.text(p), filters, mut uses) }
+    for phase in d.items(node, "buildPhases") {
+        let .Some(found) = d.object(d.text(phase)) else { continue }
+        for f in d.items(found, "files") {
+            let .Some(file) = d.object(d.text(f)) else { continue }
+            add_use(d, d.string(file, "productRef"), filters, mut uses)
+            if d.follow(file, "fileRef") is .Some(made) {
+                let name = d.string(made, "path").to_owned()
+                if d.string(made, "sourceTree") is "SDKROOT" | "DEVELOPER_DIR" && name.ends_with(".framework") && d.string(found, "isa") == "PBXFrameworksBuildPhase" { links.push(parsers.paths.stem(name)) }
+                if d.string(made, "sourceTree") == "BUILT_PRODUCTS_DIR" && !embeds.contains(name) { embeds.push(name) }
+            }
+        }
+    }
+    parsers.build.Target {
+        name,
+        product: made,
+        kind,
+        defined_in: path.clone(),
+        module,
+        bundle,
+        opaque: false,
+        ships: platforms.0 && !(made is .Test | .Other),
+        called: if made == .App { callings(d, node, project_name, places, tree) } else { [] },
+        device: platforms.2.clone(),
+        other_platforms: platforms.1,
+        depends_on: [],
+        embeds,
+        links,
+        uses,
+        levels,
+        config,
+    }
+}
+
+/// What `key` comes to for the target `name`, when a file sets it to a plain value.
+priv fn plain_setting(levels: [parsers.build.Level], key: str, name: str) -> Option<str> {
+    match parsers.build.resolve(levels, key, name) {
+        .Set { value, .. } => if value.is_empty() { .None } else { .Some(value.clone()) },
+        .Default | .Unresolved => .None,
+    }
+}
+
+/// Whether the target is built for iPhone, iPad or Watch, whether it is for anything else, and for what
+/// when it is only for that.
+priv fn platforms_of(levels: [parsers.build.Level], name: str) -> (bool, bool, str) {
+    let sdk = plain_setting(levels, "SDKROOT", name) ?? "iphoneos"
+    let supported = plain_setting(levels, "SUPPORTED_PLATFORMS", name) ?? (if sdk == "auto" { "iphoneos" } else { sdk })
+    let handheld = supported.contains("iphone") || supported.contains("watch")
+    let catalyst = (plain_setting(levels, "SUPPORTS_MACCATALYST", name) ?? "NO") == "YES"
+    let (mac, tv, vision) = (supported.contains("macosx"), supported.contains("appletv"), supported.contains("xr"))
+    (handheld, catalyst || mac || tv || vision, if handheld { "" } else if mac { "Mac" } else if tv { "TV" } else if vision { "Vision" } else { "" })
+}
+
+/// For which systems a file in a phase, or a dependency of a target, is there, the way [[parsers.build.Use.on]] has them: `platformFilter = ios;`, `platformFilters = (macos, );`. Nothing when that is so for all.
+priv fn filter_of(d: parsers.pbxproj.Doc, node: u64) -> Option<Vec<str>> {
+    let all = [d.text(x).to_owned() for x in d.items(node, "platformFilters")]
+    if !d.string(node, "platformFilter").is_empty() { all.push(d.string(node, "platformFilter").to_owned()) }
+    if all.is_empty() { .None } else { .Some([match x { "ios" => "", "macos" => "macOS", "maccatalyst" => "macCatalyst", "watchos" => "watchOS", "tvos" => "tvOS", "xros" => "visionOS", _ => x.clone() } for x in all]) }
+}
+
+/// Adds the package product with the id `id`, for the systems that all of its `filters` name. Plugins run during the build and never ship.
+priv fn add_use(d: parsers.pbxproj.Doc, id: view str, filters: Map<str, Vec<Option<Vec<str>>>>, mut uses: Vec<parsers.build.Use>) {
+    let .Some(node) = d.object(id) else { return }
+    let product = d.string(node, "productName")
+    if product.is_empty() || product.starts_with("plugin:") { return }
+    let package = if d.follow(node, "package") is .Some(found) {
+        let url = d.string(found, "repositoryURL")
+        if url.is_empty() { d.string(found, "relativePath").to_owned() } else { url.to_owned() }
+    } else {
+        ""
+    }
+    let (some, is_for_all): (Vec<str>, bool) = ([], !filters.contains_str(id))
+    for f in filters.get_cloned(id.to_owned()) ?? [] { if f is .Some(more) { some.append_cloned(more) } else { is_for_all = true } }
+    let found = parsers.build.Use { product: product.to_owned(), package, on: if is_for_all { .None } else { .Some(some) } }
+    if !uses.contains(found) { uses.push(found) }
+}
+
+/// Whether a file with this name is code that a target can be made of.
+priv fn is_code(name: view str) -> bool { [".swift", ".m", ".mm", ".h", ".c", ".cc", ".cpp"][..].any { e => name.ends_with(e) } }
+
+/// Notes the code that the target writes while it is built: with its own rules, and with the plugins of packages. Those that only look at
+/// code, or change how it looks, write none.
+priv fn read_makers(d: parsers.pbxproj.Doc, node: u64, target: u64, mut into: parsers.build.Build) {
+    let found: Vec<str> = []
+    for r in d.items(node, "buildRules") {
+        let .Some(rule) = d.object(d.text(r)) else { continue }
+        // `$$(DERIVED_FILE_DIR)/$$(INPUT_FILE_BASE)` of `Titles.swift.gyb` is `Titles.swift`.
+        let inner = parsers.paths.stem(d.string(rule, "filePatterns").to_owned())
+        for x in d.items(rule, "outputFiles") { if is_code(d.text(x)) || is_code(inner) && d.text(x).trim().ends_with("INPUT_FILE_BASE)") { found.push(d.text(x).to_owned()) } }
+    }
+    for x in d.items(node, "dependencies") {
+        let .Some(dependency) = d.object(d.text(x)) else { continue }
+        let .Some(product) = d.follow(dependency, "productRef") else { continue }
+        let name = d.string(product, "productName")
+        if name.starts_with("plugin:") { found.push(name.to_owned()) }
+    }
+    for path in found { into.written.push(parsers.build.Wanted { path: path.clone(), target, own: true }) }
+}
+
+/// Whether the plugin `name` only reads code, as far as its name says: `SwiftLintBuildToolPlugin`, `InputFilesChecker`, and not `CheckoutSteps`.
+pub fn is_checker(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name)
+    if low.contains("swiftlint") || low.contains("swiftformat") { return true }
+    // The words of a name begin with capitals.
+    let from: u64 = 0
+    for i in 1..name.len() + 1 {
+        if i < name.len() && !std.text.is_ascii_upper(name.byte(i)) && std.text.is_ascii_alnum(name.byte(i)) { continue }
+        if low[from..i] is "lint" | "linter" | "linting" | "format" | "formatter" | "formatting" | "check" | "checks" | "checker" | "checking" | "validate" | "validator" | "validation" { return true }
+        from = if i < name.len() && !std.text.is_ascii_alnum(name.byte(i)) { i + 1 } else { i }
+    }
+    false
+}
+
+/// What a script calls the place of what is built.
+priv const SAYS_WHERE: [str; 8] = ["TARGET_BUILD_DIR", "BUILT_PRODUCTS_DIR", "CONFIGURATION_BUILD_DIR", "CODESIGNING_FOLDER_PATH", "EXECUTABLE_", "WRAPPER_NAME", "FULL_PRODUCT_NAME", "INSTALL_DIR"]
+
+/// Whether the `phase` of a target can put a program where the product is: a script that says that place, or has it among what it writes, and a copy into the folder of programs.
+priv fn fills(d: parsers.pbxproj.Doc, phase: u64) -> bool {
+    if d.string(phase, "isa") == "PBXCopyFilesBuildPhase" { return d.string(phase, "dstSubfolderSpec") == "6" }
+    if d.string(phase, "isa") != "PBXShellScriptBuildPhase" { return false }
+    if SAYS_WHERE[..].any({ w => d.string(phase, "shellScript").contains(w) }) { return true }
+    for key in ["outputPaths", "outputFileListPaths"] { for x in d.items(phase, key) { if SAYS_WHERE[..].any({ w => d.text(x).contains(w) }) { return true } } }
+    false
+}
+
+/// Adds the files the target lists in its phases.
+priv fn read_phases(d: parsers.pbxproj.Doc, node: u64, target: u64, places: Places, tree: parsers.tree.Tree, mut into: parsers.build.Build) needs { ir.ProjectSource } {
+    read_makers(d, node, target, mut into)
+    for p in d.items(node, "buildPhases") {
+        let .Some(phase) = d.object(d.text(p)) else { continue }
+        if d.string(phase, "isa") == "PBXFrameworksBuildPhase" { read_libraries(d, phase, target, places, mut into) }
+        if fills(d, phase) { into.targets[target].is_filled = true }
+        let role: parsers.build.Role = match d.string(phase, "isa") {
+            "PBXSourcesBuildPhase" => .Source,
+            "PBXResourcesBuildPhase" => .Resource,
+            // 1 is the bundle itself and 7 its resources. Other destinations hold code.
+            "PBXCopyFilesBuildPhase" => if d.string(phase, "dstSubfolderSpec") is "1" | "7" { .Resource } else { .Neither },
+            _ => .Neither,
+        }
+        if role == .Neither { continue }
+        for f in d.items(phase, "files") {
+            let .Some(file) = d.object(d.text(f)) else { continue }
+            let id = d.string(file, "fileRef")
+            let .Some(found) = d.object(id) else { continue }
+            // One in the folder of a build, `$$(DERIVED_FILE_DIR)/Table.swift`, whichever of the folders around it says so.
+            let is_built: bool = !(d.string(found, "sourceTree") is "<group>" | "" | "SOURCE_ROOT" | "<absolute>" | "SDKROOT" | "DEVELOPER_DIR") || places.anywhere(id).is_none() && !places.guessed.view_of().any({ g => g.ends_with(parsers.paths.base_name(d.string(found, "path").to_owned())) && tree.files.view_of().any({ f => parsers.refs.can_be(g, f) }) })
+            if role == .Source && is_built && is_code(d.string(found, "path")) { into.written.push(parsers.build.Wanted { path: d.string(found, "path").to_owned(), target, own: true }) }
+            // The translations of one file are children of a group that stands for all of them.
+            if d.string(found, "isa") == "PBXVariantGroup" {
+                for child in d.items(found, "children") { add_file(places, d.text(child), false, target, role, tree, mut into) }
+            } else {
+                add_file(places, id, d.string(found, "lastKnownFileType") == "folder", target, role, tree, mut into)
+                if d.field(file, "settings") is .Some(more) && !d.string(more, "COMPILER_FLAGS").is_empty() && places.paths.lookup_str(id) is .Some(full) && tree.index_of(full) is .Some(i) { into.singles.push(parsers.build.Single { file: i, target, flags: d.string(more, "COMPILER_FLAGS").to_owned() }) }
+                if role == .Source && (!d.string(file, "platformFilter").is_empty() || d.items(file, "platformFilters").len() > 0) && places.paths.lookup_str(id) is .Some(full) && tree.index_of(full) is .Some(i) { into.filtered.push(i) }
+            }
+        }
+    }
+}
+
+/// Notes the libraries that the `phase` of a target links it with, as far as they are files of their own.
+priv fn read_libraries(d: parsers.pbxproj.Doc, phase: u64, target: u64, places: Places, mut into: parsers.build.Build) {
+    for f in d.items(phase, "files") {
+        let .Some(file) = d.object(d.text(f)) else { continue }
+        let .Some(path) = places.anywhere(d.string(file, "fileRef")) else { continue }
+        if parsers.paths.has_ending(path, [".a", ".dylib", ".framework", ".xcframework"]) { into.linked.push(parsers.build.Wanted { path: path.clone(), folder: path.ends_with("framework"), target, own: true }) }
+    }
+}
+
+/// Adds the file or `folder` with the id `id`.
+priv fn add_file(places: Places, id: view str, folder: bool, target: u64, listed_as: parsers.build.Role, tree: parsers.tree.Tree, mut into: parsers.build.Build) needs { ir.ProjectSource } {
+    if places.outside.lookup_str(id) is .Some(path) && (folder || parsers.build.matters(path)) { want(path, folder, target, mut into) }
+    let .Some(full) = places.paths.lookup_str(id) else { return }
+    if full.is_empty() { return }
+    // A model is listed with the sources because Xcode compiles it, and it ships all the same.
+    let role: parsers.build.Role = if full.ends_with(".mlmodel") || full.ends_with(".mlpackage") { .Resource } else { listed_as }
+    if tree.index_of(full) is .Some(i) {
+        into.add(i, full, target, role, false)
+        return
+    }
+    let (from, to) = tree.below(full)
+    for i in from..to { into.add(i, tree.files[i], target, role, true) }
+    if folder { into.add_rest(tree.rest_in(full, .Xcode, { _ => false }), target) }
+    if from == to && role == .Source { into.unlisted.push(parsers.build.Wanted { path: full.clone(), target, own: true }) }
+    if from == to && role != .Source { into.gone.push(parsers.build.Wanted { path: full, target, own: true }) }
+}
+
+/// Whether an entry of an exception set covers the file at `path` in the synchronized folder. An
+/// entry names a file or a folder, and `/Localized/x` every translation of `x`.
+priv fn is_exception(entry: str, path: str) -> bool {
+    let marker = "/Localized/"
+    if entry.starts_with(marker) {
+        let name: view str = entry[marker.len()..]
+        let at: u64 = 0
+        for part in path.split("/") {
+            if part.ends_with(".lproj") { return "${path[0..at]}${path[std.num.min(at + part.len() + 1, path.len())..]}" == name }
+            at += part.len() + 1
+        }
+        return false
+    }
+    path == entry || (path.starts_with(entry) && path.len() > entry.len() && path.byte(entry.len()) == '/')
+}
+
+/// The exceptions the folder `group` makes for the target `id`.
+priv fn exceptions(d: parsers.pbxproj.Doc, group: u64, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in d.items(group, "exceptions") {
+        let .Some(set) = d.object(d.text(e)) else { continue }
+        if d.string(set, "target") != id { continue }
+        for m in d.items(set, "membershipExceptions") { out.push(d.text(m).to_owned()) }
+    }
+    out
+}
+
+/// Adds the content of a synchronized folder to the target that owns it, except what the project
+/// lists as an exception.
+priv fn own_folder(d: parsers.pbxproj.Doc, group: view str, id: str, target: u64, places: Places, tree: parsers.tree.Tree, mut into: parsers.build.Build) needs { ir.ProjectSource } {
+    let .Some(node) = d.object(group) else { return }
+    if places.outside.lookup_str(group) is .Some(path) { want(path, true, target, mut into) }
+    let .Some(folder) = places.paths.lookup_str(group) else { return }
+    into.whole.push(parsers.build.Wanted { path: folder.clone(), folder: true, target, own: true })
+    let left_out = exceptions(d, node, id)
+    let whole = [d.text(f).to_owned() for f in d.items(node, "explicitFolders")]
+    let filtered = [x.0.clone() for x in set_for(d, node, id, "platformFiltersByRelativePath")]
+    add_singles(d, node, id, folder, target, tree, mut into)
+    let packages = tree.packages_in(folder)
+    let (from, to) = tree.below(folder)
+    for i in from..to {
+        if packages.len() > 0 && parsers.tree.is_in_one(tree.files[i], packages) { continue }
+        let path: view str = tree.files[i][if folder.is_empty() { 0 } else { folder.len() + 1 }..]
+        if left_out.view_of().any({ e => is_exception(e, path) }) { continue }
+        let is_whole: bool = whole.view_of().any({ w => is_exception(w, path) })
+        into.add(i, tree.files[i], target, if is_whole { .Resource } else { role_there(d, node, path) }, is_whole)
+        if filtered.view_of().any({ e => is_exception(e, path) }) { into.filtered.push(i) }
+    }
+    into.add_rest(tree.rest_in(folder, .Xcode, { path => left_out.view_of().any({ e => is_exception(e, path) }) }), target)
+}
+
+/// Adds the flags that the target `id` has for single files of the synchronized `folder`, whose group is `node`.
+priv fn add_singles(d: parsers.pbxproj.Doc, node: u64, id: str, folder: str, target: u64, tree: parsers.tree.Tree, mut into: parsers.build.Build) {
+    for (path, flags) in set_for(d, node, id, "additionalCompilerFlagsByRelativePath") { if tree.index_of(parsers.tree.join(folder, path)) is .Some(i) { into.singles.push(parsers.build.Single { file: i, target, flags: flags.clone() }) } }
+}
+
+/// The role of the file at `path` in the synchronized folder `node`, which can say that a file is something other than its name suggests: a text
+/// that the app shows, and no code.
+priv fn role_there(d: parsers.pbxproj.Doc, node: u64, path: str) -> parsers.build.Role {
+    if d.field(node, "explicitFileTypes") is .Some(types) {
+        let all = d.entries(types)
+        for i in 0..all.len() / 2 { if d.text(all[2 * i]) == path { return if d.text(all[2 * i + 1]).starts_with("sourcecode") { .Source } else { .Resource } } }
+    }
+    parsers.build.role(path)
+}
+
+/// The paths for which the exceptions of the folder `group` for the target `id` set something in the dictionary `key`, each with that.
+priv fn set_for(d: parsers.pbxproj.Doc, group: u64, id: str, key: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for e in d.items(group, "exceptions") {
+        let .Some(set) = d.object(d.text(e)) else { continue }
+        if d.string(set, "target") != id { continue }
+        let .Some(dict) = d.field(set, key) else { continue }
+        let all = d.entries(dict)
+        for i in 0..all.len() / 2 { out.push((d.text(all[2 * i]).to_owned(), d.text(all[2 * i + 1]).to_owned())) }
+    }
+    out
+}
+
+/// Notes that `target` takes what would be at `path`, something with that `role`, and that nothing is there. Xcode stops for all of these but a catalog and a header. What has no ending is a folder,
+/// which can have anything in it.
+priv fn miss(path: str, role: parsers.build.Role, target: u64, mut into: parsers.build.Build) {
+    let folder: bool = !parsers.paths.base_name(path).contains(".")
+    let one = parsers.build.Wanted { path: path.clone(), folder, target, own: true }
+    if role == .Source || folder { into.unlent.push(one) } else if role == .Resource && !path.ends_with(".xcassets") { into.gone.push(one) }
+}
+
+/// Adds the files of synchronized folders that a target takes without owning the folder: for
+/// such a target the exceptions are the files it does get.
+priv fn lent_files(d: parsers.pbxproj.Doc, ids: Map<str, u64>, places: Places, tree: parsers.tree.Tree, mut into: parsers.build.Build) needs { ir.ProjectSource } {
+    let owners: Set<str> = Set.new()
+    for id in ids.keys_view() {
+        let .Some(node) = d.object(id) else { continue }
+        for g in d.items(node, "fileSystemSynchronizedGroups") { let _ = owners.insert("${d.text(g)} $id") }
+    }
+    let all = d.objects()
+    for i in 0..all.len() / 2 {
+        let node = all[2 * i + 1]
+        if d.string(node, "isa") != "PBXFileSystemSynchronizedRootGroup" { continue }
+        let group = d.text(all[2 * i])
+        let .Some(folder) = places.anywhere(group) else { continue }
+        for id in ids.keys_view() {
+            if owners.contains("$group $id") { continue }
+            let entries = exceptions(d, node, id)
+            if entries.len() == 0 { continue }
+            if !tree.covers(folder) {
+                want(folder, true, ids.get_str(id) ?? 0, mut into)
+                continue
+            }
+            add_singles(d, node, id, folder, ids.get_str(id) ?? 0, tree, mut into)
+            let (from, to) = tree.below(folder)
+            for f in from..to {
+                let path: view str = tree.files[f][if folder.is_empty() { 0 } else { folder.len() + 1 }..]
+                if entries.view_of().any({ e => is_exception(e, path) }) {
+                    into.add(f, tree.files[f], ids.get_str(id) ?? 0, role_there(d, node, path), false)
+                }
+            }
+            // What those that have all of the folder leave out of it.
+            let own: Vec<(u64, Vec<str>)> = [(ids.get_str(other) ?? 0, exceptions(d, node, other)) for other in ids.keys_view() if owners.contains("$group $other")]
+            for e in entries {
+                let full = parsers.tree.join(folder, e)
+                if tree.index_of(full).is_some() || e.starts_with("/") { continue }
+                // One that the walk has left out is there all the same.
+                let rest = tree.rest_in(full, .Xcode, { _ => false })
+                if rest.files.is_empty() && rest.unread.is_empty() && tree.below(full).0 == tree.below(full).1 {
+                    // A folder that is copied as it is has no code. Of anything else, whoever has all of the folder has lost it as well.
+                    if d.items(node, "explicitFolders").any({ f => d.text(f) == e }) { continue }
+                    miss(full, role_there(d, node, e), ids.get_str(id) ?? 0, mut into)
+                    for (other, left_out) in own { if !left_out.view_of().any({ x => is_exception(x, e) }) { miss(full, role_there(d, node, e), other, mut into) } }
+                }
+                into.add_rest(rest, ids.get_str(id) ?? 0)
+            }
+        }
+    }
+}

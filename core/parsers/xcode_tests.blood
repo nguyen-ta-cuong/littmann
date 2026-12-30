@@ -1,0 +1,307 @@
+/// What a project file says is in each target, and what its Release settings come to.
+namespace parsers.xcode
+
+/// The project at `A.xcodeproj`, read together with `files`.
+priv fn built(project: harness.XcodeProject, move files: Vec<(str, Vec<u8>)>) -> (parsers.build.Build, parsers.tree.Tree) {
+    files.push(("A.xcodeproj/project.pbxproj", project.bytes()))
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let out = parsers.build.Build {}
+        read("A.xcodeproj/project.pbxproj", tree, mut out)
+        out.finish()
+        (out, tree)
+    }
+}
+
+/// The paths in `members` that belong to `target`, joined.
+priv fn paths(members: [parsers.build.Member], target: u64, tree: parsers.tree.Tree) -> str {
+    std.text.join([tree.files[m.file].clone() for m in members if m.target == target], " ")
+}
+
+priv fn text(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(std.bytes.of_str(s))
+    out
+}
+
+priv fn empty(names: [str]) -> Vec<(str, Vec<u8>)> { [(n.clone(), b"x") for n in names] }
+
+test "files listed one by one, translations and folders" {
+    let project = harness.XcodeProject { targets: [
+        harness.XcodeTarget {
+            name: "App",
+            sources: ["App/a.swift", "App/Gone.swift", "App/Net.mlmodel"],
+            resources: ["App/b.json", "App/en.lproj/L.strings", "App/fr.lproj/L.strings", "App/Media.xcassets", "App/Site", "App/gone.png"],
+            embeds: ["Share"],
+        },
+        harness.XcodeTarget { name: "Share", kind: "app-extension", resources: ["App/b.json"] },
+    ] }
+    let (b, tree) = built(project, empty([
+        "App/a.swift", "App/b.json", "App/loose.json", "App/en.lproj/L.strings", "App/fr.lproj/L.strings", "App/Net.mlmodel",
+        "App/Media.xcassets/Contents.json", "App/Media.xcassets/x.imageset/x.png", "App/Site/index.html", "App/Site/js/a.js",
+    ]))
+    assert b.partial.len() == 0 && b.projects == 1
+    assert paths(b.compiled, 0, tree) == "App/a.swift"
+    // A model is compiled and ships. A file that is not on disk is not a member.
+    assert paths(b.copied, 0, tree) == "App/Net.mlmodel App/Site/index.html App/Site/js/a.js App/b.json App/en.lproj/L.strings App/fr.lproj/L.strings"
+    assert paths(b.copied, 1, tree) == "App/b.json"
+    assert b.unlisted == [parsers.build.Wanted { path: "App/Gone.swift", target: 0, own: true }] && b.away.is_empty()
+    assert b.catalogs == [parsers.build.CatalogUse { catalog: "App/Media.xcassets", target: 0 }]
+    // What came with a folder is marked, because code may find it by listing the folder.
+    assert [tree.files[m.file].clone() for m in b.copied if m.in_folder] == ["App/Site/index.html", "App/Site/js/a.js"]
+    assert [m.target for m in parsers.build.targets_of(b.copied, tree.index_of("App/b.json") ?? 0)] == [0, 1]
+}
+
+test "a synchronized folder gives its target everything but code, headers and exceptions" {
+    let project = harness.XcodeProject { targets: [
+        harness.XcodeTarget { name: "App", folders: [("App", ["Info.plist", "Old", "/Localized/Info.strings"])], embeds: ["Widget"] },
+        harness.XcodeTarget { name: "Widget", kind: "app-extension", folders: [("Widget", [])], lent: [("App", ["shared.json", "Old/x.swift"])] },
+    ] }
+    let (b, tree) = built(project, empty([
+        "App/a.swift", "App/a.h", "App/App.entitlements", "App/Info.plist", "App/README.md", "App/shared.json", "App/Old/x.swift",
+        "App/Old/y.json", "App/en.lproj/Info.strings", "App/en.lproj/L.strings", "App/M.xcassets/i.imageset/i.png", "App/S.bundle/in.json",
+        "Widget/w.swift", "Widget/w.json", "Elsewhere/z.json",
+    ]))
+    assert paths(b.compiled, 0, tree) == "App/a.swift"
+    assert paths(b.copied, 0, tree) == "App/README.md App/S.bundle/in.json App/en.lproj/L.strings App/shared.json"
+    assert paths(b.compiled, 1, tree) == "App/Old/x.swift Widget/w.swift"
+    assert paths(b.copied, 1, tree) == "App/shared.json Widget/w.json"
+    assert b.catalogs.len() == 1 && b.catalogs[0].target == 0
+    assert [tree.files[m.file].clone() for m in b.copied if m.in_folder] == ["App/S.bundle/in.json"]
+}
+
+/// What each target is made of although the walk has left it out, in order.
+priv fn left_out(b: parsers.build.Build) -> Vec<str> {
+    let out = ["${b.targets[w.target].name} ${w.path}" for w in b.unlisted]
+    out.sort()
+    out
+}
+
+test "a target has what the walk has left out in its folders" {
+    let project = harness.XcodeProject { targets: [
+        // Two synchronized folders, one of them in a folder of a tool, and one that is copied as it is.
+        harness.XcodeTarget { name: "App", folders: [("App", ["build/old.swift", ".gen/Old"]), ("Carthage/Checkouts/Kit", [])], resources: ["Site"] },
+        // This one only has what the exceptions say.
+        harness.XcodeTarget { name: "Share", kind: "app-extension", lent: [("App", ["a.swift", ".gen/shared.swift", "build/gone.swift"])] },
+    ] }
+    let (b, tree) = built(project, empty([
+        "App/a.swift", "App/build/b.swift", "App/build/old.swift", "App/build/logo.png", "App/.gen/Old/c.swift", "App/.gen/shared.swift", "App/.gen/Main.storyboard", "Site/index.html", "Site/node_modules/x/x.js",
+        "Carthage/Checkouts/Kit/k.swift", "Carthage/Checkouts/Other/o.swift", ".build/p.swift", "Pods/P/p.swift",
+        // Packages in a synchronized folder are none of it. The folder itself can have the description of one.
+        "App/Core/Package.swift", "App/Core/Sources/Core/c.swift", "App/Core/.build/checkouts/Other/o.swift", "App/.gen/Core/Package.swift", "App/.gen/Core/c.swift", "Carthage/Checkouts/Kit/Package.swift",
+    ]))
+    assert left_out(b) == ["App App/.gen/Main.storyboard", "App App/.gen/shared.swift", "App App/build/b.swift", "App App/build/logo.png", "App Carthage/Checkouts/Kit/Package.swift", "App Carthage/Checkouts/Kit/k.swift", "App Site/node_modules/x/x.js", "Share App/.gen/shared.swift"]
+    assert paths(b.compiled, 0, tree) == "App/a.swift" && paths(b.compiled, 1, tree) == "App/a.swift" && b.unread.is_empty()
+}
+
+/// What `key` comes to for the target at index `i`.
+priv fn value(b: parsers.build.Build, i: u64, key: str) -> parsers.build.Value {
+    parsers.build.resolve(b.targets[i].levels, key, b.targets[i].name)
+}
+
+priv fn set_by(place: str, value: str) -> parsers.build.Value { .Set { value: value.clone(), place: place.clone() } }
+
+test "a setting comes from the target, its file, the project, its file, and then from Xcode" {
+    let project = harness.XcodeProject {
+        targets: [
+            harness.XcodeTarget { name: "App", settings: [("A", "target"), ("E", "$(inherited) more"), ("F", "$(OTHER)"), ("N", "$(TARGET_NAME)-x")], config: "Config/T.xcconfig" },
+            harness.XcodeTarget { name: "Kit", kind: "framework" },
+        ],
+        settings: [("A", "project"), ("C", "project"), ("E", "base"), ("G[sdk=iphoneos*]", "x"), ("SDKROOT", "iphoneos")],
+        config: "Config/P.xcconfig",
+    }
+    let files: Vec<(str, Vec<u8>)> = [
+        ("Config/T.xcconfig", b"// comment\nA = file\nB = file // why\nC = $(inherited)\n#include \"Sub/More.xcconfig\"\n#include? \"Gone.xcconfig\"\n"),
+        ("Config/Sub/More.xcconfig", b"H[arch=arm64] = 1\nB = included;\n"),
+        ("Config/P.xcconfig", b"D = file\nA = file\n"),
+    ]
+    let (b, _) = built(project, move files)
+    let config = "Config/T.xcconfig"
+    let plain = "A.xcodeproj/project.pbxproj"
+    assert value(b, 0, "A") == set_by(plain, "target")
+    // The last assignment in a file wins, wherever it was included from.
+    assert value(b, 0, "B") == set_by(config, "included")
+    assert value(b, 0, "C") == set_by(plain, "project")
+    assert value(b, 0, "D") == set_by("Config/P.xcconfig", "file")
+    assert value(b, 0, "E") == set_by(plain, "base more")
+    assert value(b, 0, "N") == set_by(plain, "App-x")
+    // A variable, and a value for some SDKs only, are for a build to resolve.
+    assert value(b, 0, "F") == .Unresolved && value(b, 0, "G") == .Unresolved && value(b, 0, "H") == .Unresolved
+    // Nothing sets it, so it is Xcode's default and nobody's mistake.
+    assert value(b, 0, "Z") == .Default && value(b, 1, "B") == .Default
+    assert value(b, 1, "A") == set_by(plain, "project")
+}
+
+test "a file that cannot be read may set anything it was included before" {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "App", settings: [("A", "own")], config: "T.xcconfig" }], settings: [("B", "project")] }
+    let (b, _) = built(project, [("T.xcconfig", b"C = early\n#include \"Pods/Gone.xcconfig\"\nD = late\n")])
+    assert value(b, 0, "A") == set_by("A.xcodeproj/project.pbxproj", "own")
+    assert value(b, 0, "D") == set_by("T.xcconfig", "late")
+    assert value(b, 0, "B") == .Unresolved && value(b, 0, "C") == .Unresolved
+}
+
+test "settings from where the walk was not are not known, even when a file is there" {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "App", config: "T.xcconfig" }] }
+    let (b, _) = built(project, [("T.xcconfig", b"C = early\n#include \"../Shared.xcconfig\"\n#include? \"../Gone.xcconfig\"\nD = late\n"), ("../Shared.xcconfig", b"D = shared\nE = shared\n")])
+    assert value(b, 0, "C") == .Unresolved && value(b, 0, "E") == .Unresolved && value(b, 0, "D") == set_by("T.xcconfig", "late")
+}
+
+test "an xcconfig that includes itself ends, however often it does" {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "App", config: "T.xcconfig" }] }
+    let (many, _) = built(project, [("T.xcconfig", b"#include \"T.xcconfig\"\n#include \"T.xcconfig\"\n#include \"T.xcconfig\"\nD = late\n")])
+    assert value(many, 0, "D") == set_by("T.xcconfig", "late")
+    let (b, _) = built(project, [("T.xcconfig", b"#include \"T.xcconfig\"\nD = late\n")])
+    assert value(b, 0, "D") == set_by("T.xcconfig", "late")
+}
+
+test "names, platforms, packages and what ships" {
+    let project = harness.XcodeProject { targets: [
+        harness.XcodeTarget {
+            name: "My App", settings: [("PRODUCT_NAME", "Shiny App"), ("SUPPORTS_MACCATALYST", "YES")], embeds: ["Kit"],
+            packages: [("Alamofire", "https://github.com/Alamofire/Alamofire.git"), ("Core", "Packages/Core"), ("plugin:Lint", "https://x.test/lint")],
+        },
+        harness.XcodeTarget { name: "Kit", kind: "framework" },
+        harness.XcodeTarget { name: "Spare", kind: "framework" },
+        harness.XcodeTarget { name: "Mac", settings: [("SDKROOT", "macosx")] },
+        harness.XcodeTarget { name: "AppTests", kind: "bundle.unit-test", embeds: ["Spare"] },
+        harness.XcodeTarget { name: "Clip", kind: "application.on-demand-install-capable" },
+    ] }
+    let (b, _) = built(project, [])
+    let app = b.targets[0].clone()
+    assert app.bundle == "Shiny App.app" && app.module == "Shiny_App" && app.ships && app.other_platforms
+    assert app.uses == [
+        parsers.build.Use { product: "Alamofire", package: "https://github.com/Alamofire/Alamofire.git" },
+        parsers.build.Use { product: "Core", package: "Packages/Core" },
+    ]
+    assert app.depends_on == [1] && b.targets[1].product == .Framework && b.targets[1].bundle == "Kit.framework"
+    // A framework ships when an app holds it. The Mac app and the tests do not count.
+    assert [t.ships for t in b.targets] == [true, true, false, false, false, true]
+    assert b.targets[4].product == .Test && b.targets[5].product == .App
+}
+
+test "what a product is called, however the settings say it" {
+    let cases: Vec<(Vec<(str, str)>, str, str)> = [
+        ([("PRODUCT_NAME", "$$(PROJECT_NAME)")], "A", "A"), ([("PRODUCT_NAME", "$$(PROJECT_NAME)$$(TARGET_NAME)")], "AKit iOS", "AKit_iOS"), ([("PRODUCT_NAME", "$$(TARGET_NAME:lower)")], "kit ios", "kit_ios"), ([("PRODUCT_NAME", "$${TARGET_NAME:c99extidentifier:upper}")], "KIT_IOS", "KIT_IOS"),
+        ([("PRODUCT_NAME", "$$(LG_$$(CONFIGURATION))"), ("LG_Release", "KitLive")], "KitLive", "KitLive"), ([("PRODUCT_NAME", "$$(LG_KIT:default=KitD)")], "KitD", "KitD"), ([("PRODUCT_NAME", "$$(LG_PATH:file:base)"), ("LG_PATH", "Libs/Kit.framework")], "Kit", "Kit"),
+        // The file has the one for some SDKs first, and Xcode takes the plain one first all the same.
+        ([("PRODUCT_NAME[sdk=iphone*]", "KitC"), ("PRODUCT_NAME[sdk=macosx*]", "KitM"), ("PRODUCT_NAME", "Kit")], "KitC", "KitC"), ([("PRODUCT_NAME", "My-Kit"), ("PRODUCT_MODULE_NAME", "$$(TARGET_NAME:identifier)")], "My-Kit", "Kit_iOS"),
+        // Only a build knows it, so that the name of the target has to do.
+        ([("PRODUCT_NAME", "$$(LG_BRAND)Kit")], "Kit iOS", "Kit_iOS"),
+    ]
+    for (settings, bundle, module) in cases {
+        let (b, _) = built(harness.XcodeProject { targets: [harness.XcodeTarget { name: "Kit iOS", kind: "framework", settings: settings.clone() }] }, [])
+        assert "$settings: ${b.targets[0].bundle} ${b.targets[0].module}" == "$settings: $bundle.framework $module"
+    }
+    // The id of an app has no dot from its name, and nothing in it that only a build knows.
+    let app = harness.XcodeTarget { name: "My.App", settings: [("PRODUCT_BUNDLE_IDENTIFIER", "com.$$(PRODUCT_NAME:rfc1034identifier)")], debug: [("PRODUCT_BUNDLE_IDENTIFIER", "com.$$(LG_TEAM).beta"), ("PRODUCT_NAME", "Beta")] }
+    assert built(harness.XcodeProject { targets: [app] }, []).0.targets[0].called == [parsers.build.Calling { id: "com.My-App", file: "My.App.app" }, parsers.build.Calling { id: "", file: "Beta.app" }]
+}
+
+test "a project without an app is a library, and all of it counts" {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "Kit", kind: "framework" }] }
+    assert built(project, []).0.targets[0].ships
+}
+
+test "folders for previews are listed, with quotes and escaped spaces" {
+    let project = harness.XcodeProject { targets: [
+        harness.XcodeTarget { name: "App", settings: [("DEVELOPMENT_ASSET_PATHS", "\"App/Preview Content\" App/My\\ Previews ../out")] },
+    ] }
+    assert built(project, []).0.previews == ["App/Preview Content", "App/My Previews"]
+}
+
+test "a damaged project is reported and does not stop the run" {
+    let source: Vec<(str, Vec<u8>)> = [("Bad.xcodeproj/project.pbxproj", b"<?xml version=\"1.0\"?>"), ("Empty.xcodeproj/project.pbxproj", b"{ objects = { A = { isa = X }; }; }")]
+    provide { ir.ProjectSource.Memory(move source) } {
+        let out = parsers.build.Build {}
+        let tree = parsers.tree.Tree { files: [], products: [], unreadable: [], truncated: false }
+        for name in ["Bad", "Empty", "Gone"] { read("$name.xcodeproj/project.pbxproj", tree, mut out) }
+        assert [e.reason.clone() for e in out.partial] == ["not an Xcode project file", "it has no root object", "no such file"]
+        assert out.targets.len() == 0 && out.projects == 0
+    }
+}
+
+test "a project that nobody understands can still have a file by its name" {
+    let xml = "<?xml version=\"1.0\"?>\n<plist><dict><key>path</key><string>Gone &amp; Old.swift</string><string>Gone 2.swift</string><string>Caf&#233;s.swift</string></dict></plist>\n"
+    for (name, has) in [("Gone 2.swift", true), ("Gone & Old.swift", true), ("Cafés.swift", true), ("ü", true), ("Kept.swift", false), ("Gone 3.swift", false)] { assert "$name ${may_have(xml, name)}" == "$name $has" }
+    // In a form that is no text, nobody can look for one.
+    assert may_have(['b', 0xff, 0xfe], "Kept.swift") && may_have(['K', 0, 'e', 0], "Kept.swift") && !may_have([], "Kept.swift")
+}
+
+test "module names are identifiers" {
+    assert module_name("My-App 2") == "My_App_2" && module_name("24hours") == "_4hours" && module_name("Café") == "Café"
+}
+
+/// The project `A.xcodeproj` with these files beside it: what is left of it without `gone`, and who has each file by name.
+priv fn swept(project: harness.XcodeProject, files: [str], gone: [str]) -> (Option<str>, Vec<str>) needs { std.tasks.Tasks } { swept_from(project.bytes(), files, gone) }
+
+priv fn swept_from(list: Vec<u8>, files: [str], gone: [str]) -> (Option<str>, Vec<str>) needs { std.tasks.Tasks } {
+    let all: Vec<(str, Vec<u8>)> = [("A.xcodeproj/project.pbxproj", list.clone())]
+    for f in files { all.push((f.clone(), b"x")) }
+    provide { ir.ProjectSource.Memory(move all) } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let b = parsers.build.Build {}
+        read("A.xcodeproj/project.pbxproj", tree, mut b)
+        b.finish()
+        let named = [f.clone() for f in tree.files if b.lists_of(tree.index_of(f) ?? 0).len() > 0]
+        (if without("A.xcodeproj/project.pbxproj", list, tree, gone) is .Some(left) { .Some(left.0.clone()) } else { .None }, named)
+    }
+}
+
+test "a file that a target borrows from a synchronized folder leaves the list of that target" {
+    provide { std.tasks.PoolTasks } {
+        // The app owns the folder and leaves two files out. The extension has two that it does not own, and a folder.
+        let app = harness.XcodeTarget { name: "App", folders: [("App", ["out.json", "Deep/two words.png"])] }
+        let share = harness.XcodeTarget { name: "Share", kind: "app-extension", sources: ["Share/s.swift"], lent: [("App", ["lent.json", "/Localized/legal.json", "Kept"])] }
+        let project = harness.XcodeProject { targets: [app, share] }
+        let files: Vec<str> = ["App/a.swift", "App/plain.json", "App/out.json", "App/Deep/two words.png", "App/lent.json", "App/en.lproj/legal.json", "App/vi.lproj/legal.json", "App/Kept/k.json", "Share/s.swift"]
+        let whole = std.text.from_utf8_lossy(project.bytes())
+        let (_, named) = swept(project, files, [])
+        assert named == ["App/Deep/two words.png", "App/en.lproj/legal.json", "App/lent.json", "App/out.json", "App/vi.lproj/legal.json", "Share/s.swift"]
+        // What nobody has by name just goes, and there is nothing to change.
+        assert swept(project, files, ["App/plain.json"]).0.is_none() && swept(project, files, ["App/Kept/k.json"]).0.is_none()
+        for (gone, line) in [("App/lent.json", "lent.json"), ("App/out.json", "out.json"), ("App/Deep/two words.png", "\"Deep/two words.png\"")] {
+            assert swept(project, files, [gone.clone()]).0 == .Some(whole.replace("\t\t\t\t$line,\n", ""))
+        }
+        // An entry for a file in every language stays as long as there is one of them.
+        assert swept(project, files, ["App/en.lproj/legal.json"]).0 == .Some(whole.clone())
+        assert swept(project, files, ["App/en.lproj/legal.json", "App/vi.lproj/legal.json"]).0 == .Some(whole.replace("\t\t\t\t/Localized/legal.json,\n", ""))
+        // One that a target treats in a way of its own is for Xcode, and the others are as before.
+        let own: Vec<u8> = text(whole.replace("\t\t\tmembershipExceptions = (\n\t\t\t\tout.json,", "\t\t\tadditionalCompilerFlagsByRelativePath = {\n\t\t\t\tplain.json = \"-w\";\n\t\t\t};\n\t\t\tmembershipExceptions = (\n\t\t\t\tout.json,"))
+        let (left, has) = swept_from(own, files, ["App/plain.json"])
+        assert left.is_none() && has.contains("App/plain.json") && swept_from(own, files, ["App/out.json"]).0.is_some()
+    }
+}
+
+test "flags that a target has for one file, in a list and in a synchronized folder" {
+    provide { std.tasks.PoolTasks } {
+        let app = harness.XcodeTarget { name: "App", sources: ["App/a.m", "App/b.m"], folders: [("New", ["New/out.txt"])] }
+        let share = harness.XcodeTarget { name: "Share", kind: "app-extension", lent: [("New", ["Deep/lent.m"])] }
+        let whole = std.text.from_utf8_lossy(harness.XcodeProject { targets: [app, share] }.bytes())
+        // The second one of the list, a file in a folder for the one that owns that, and one for a target that only borrows it.
+        let parts = whole.split("isa = PBXBuildFile;\n")
+        let listed = "${parts[0]}isa = PBXBuildFile;\n${parts[1]}isa = PBXBuildFile;\n\t\t\tsettings = {COMPILER_FLAGS = \"-fno-objc-arc -DLG_A\"; };\n${std.text.join(parts.view_of()[2..].to_vec(), "isa = PBXBuildFile;\n")}"
+        let both = listed.replace("\t\t\tmembershipExceptions = (\n\t\t\t\tNew/out.txt,", "\t\t\tadditionalCompilerFlagsByRelativePath = {\n\t\t\t\tDeep/own.m = \"-w\";\n\t\t\t\tgone.m = \"-w\";\n\t\t\t};\n\t\t\tmembershipExceptions = (\n\t\t\t\tNew/out.txt,")
+            .replace("\t\t\tmembershipExceptions = (\n\t\t\t\tDeep/lent.m,", "\t\t\tadditionalCompilerFlagsByRelativePath = {\n\t\t\t\tDeep/lent.m = \"-ULG_B\";\n\t\t\t};\n\t\t\tmembershipExceptions = (\n\t\t\t\tDeep/lent.m,")
+        let files: Vec<(str, Vec<u8>)> = [("A.xcodeproj/project.pbxproj", text(both))]
+        for f in ["App/a.m", "App/b.m", "New/Deep/lent.m", "New/Deep/own.m"] { files.push((f.clone(), b"x")) }
+        provide { ir.ProjectSource.Memory(move files) } {
+            let tree = parsers.tree.walk(parsers.tree.Options {})
+            let b = parsers.build.Build {}
+            read("A.xcodeproj/project.pbxproj", tree, mut b)
+            b.finish()
+            assert ["${tree.files[x.file]} ${b.targets[x.target].name} ${x.flags}" for x in b.singles] == ["App/b.m App -fno-objc-arc -DLG_A", "New/Deep/own.m App -w", "New/Deep/lent.m Share -ULG_B"]
+        }
+    }
+}
+
+test "the words of a list, in quotes of either kind" {
+    for (value, expected) in [("a  b", "a|b"), ("\"a b\" c", "a b|c"), ("'LG_A=1' LG_B='1 2'", "LG_A=1|LG_B=1 2"), ("'LG_A=\"a b\"'", "LG_A=\"a b\""), ("\"it's\" b", "it's|b"), ("a\\ b c", "a b|c"), ("it's b", "its b"), ("", "")] { assert "$value ${std.text.join(words(value), "|")}" == "$value $expected" }
+}
+
+test "what a script says, and what it reads, is known apart" {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "App", scripts: [("lint \"all of it\"", []), ("embed", ["$(SRCROOT)/App/metrics.yaml", "App/two words.txt"])] }] }
+    let b = built(project, []).0
+    assert b.inputs == ["$(SRCROOT)/App/metrics.yaml", "App/two words.txt"]
+    assert b.texts[0..2].to_vec() == ["lint \"all of it\"", "embed"]
+    assert !b.texts.view_of().any({ x => x.contains("two words") })
+}

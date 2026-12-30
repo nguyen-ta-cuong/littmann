@@ -1,0 +1,276 @@
+/// Checks the targets for speed and memory (`docs/testing.md`) on inputs the size of a large real app: an `.ipa` of 500 MB
+/// with 12,000 files, a 120 MB executable, 150 frameworks and media that barely compresses, a LinkMap of 200 MB, and a
+/// project of 5,200 files. The rest is measured on the program itself: all three together with a snapshot saved, for its time
+/// and its memory, and queries of a snapshot of 20,000 files and 250,000 symbols.
+///
+///     bench [FOLDER/large.ipa] [PROGRAM]
+///
+/// What is not there it writes first, 1 GB in all, and takes again the next time. Without a path that is in `littmann-bench` in the folder for temporary
+/// files, and never in the repository: one of the inputs is a project, and Littmann reads what lies around the example too. The program is `build/littmann`.
+namespace bench
+
+priv const FIXTURE_BYTES: u64 = 500_000_000
+priv const RUNS: u64 = 40
+
+/// The targets: how long the sizes of an `.ipa` take, how fast a LinkMap is read in MB/s, how long a project takes, all of it
+/// together with a snapshot, how much memory that needs, and how long a query takes.
+priv const FAST_PATH_NS: u64 = 30_000_000
+priv const LINKMAP_MBPS: u64 = 400
+priv const PROJECT_NS: u64 = 1_200_000_000
+priv const ANALYSIS_NS: u64 = 1_500_000_000
+priv const MEMORY_BYTES: u64 = 650_000_000
+priv const START_NS: u64 = 100_000_000
+priv const QUERY_NS: u64 = 50_000_000
+
+/// Length of the LinkMap.
+priv const LINKMAP_BYTES: u64 = 200_000_000
+
+/// What the snapshot that is queried holds.
+priv const QUERY_FILES: u64 = 20_000
+priv const QUERY_SYMBOLS: u64 = 250_000
+
+/// Writes the fixture to `path`.
+priv fn write_fixture(path: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let z = harness.Zip.new(harness.ZipStyle {})
+    let root = "Payload/Large.app"
+    z.file("$root/Info.plist", harness.bplist([("CFBundleIdentifier", "com.acme.large"), ("CFBundleExecutable", "Large"), ("CFBundleVersion", "1"), ("CFBundleShortVersionString", "1.0"), ("MinimumOSVersion", "17.0")]), .Stored)
+    z.file("$root/Large", harness.Macho { text_bytes: 90_000_000, data_bytes: 20_000_000, linkedit_bytes: 10_000_000 }.bytes(), .Deflated)
+    for i in 0..150 {
+        let kit = harness.Macho { text_bytes: 300_000, data_bytes: 60_000, linkedit_bytes: 40_000, seed: 100 + i }
+        z.file("$root/Frameworks/Kit$i.framework/Kit$i", kit.bytes(), .Deflated)
+    }
+    // Text and small images. One in ten is a copy of an earlier one.
+    for i in 0..11_800 {
+        let seed = if i % 10 == 9 { i - 9 } else { i }
+        z.file("$root/Assets/Group ${i % 97}/item-$i.json", harness.filler(1_500 + (seed * 37) % 20_000, 1_000 + seed), .Deflated)
+    }
+    let left = FIXTURE_BYTES - z.len()
+    let count: u64 = 40
+    for i in 0..count { z.file("$root/Media/clip-$i.mp4", harness.filler(left / count, 50_000 + i), .Stored) }
+    std.sys.Fs.write(path, harness.Zip.finish(move z))?
+}
+
+priv fn ms(ns: u64) -> str { "${ns / 1_000_000}.${ns / 100_000 % 10} ms" }
+
+/// One timed run of the fast path, checked to have read the app.
+priv fn fast_path(path: str) -> u64 needs { std.sys.Fs } fails { ir.SourceError, engine.Error } {
+    let start = std.perf.now_ns()
+    let opened = provide { host.macos.DiskFile(path) } { engine.open(.Ipa, "Large.ipa", parsers.bundle.Limits {})? }
+    let took = std.perf.now_ns() - start
+    assert opened.bundle.app_name == "Large" && opened.bundle.members.len() > 11_000
+    took
+}
+
+/// A LinkMap for the app's executable that is as long as `bytes` or has as many symbols as
+/// `symbols`: 5,000 object files in 200 modules, and names as long as Swift's.
+priv fn linkmap(bytes: u64, symbols: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(std.num.min(bytes, std.u64.saturating_mul(symbols, 128)) + 1_048_576)
+    b.push_str("# Path: /b/Large.app/Large\n# Arch: arm64\n# Object files:\n[  0] linker synthesized\n")
+    for i in 1..5_000 { b.push_str("[$i] /Users/build/DerivedData/Large/Build/Intermediates.noindex/Large.build/Release-iphoneos/Module${i % 200}.build/Objects-normal/arm64/File$i.o\n") }
+    b.push_str("# Sections:\n# Address\tSize    \tSegment\tSection\n0x100004000\t0x10000000\t__TEXT\t__text\n0x110004000\t0x01000000\t__DATA\t__bss\n# Symbols:\n# Address\tSize    \tFile  Name\n")
+    let address: u64 = 0x1_0000_4000
+    let i: u64 = 0
+    let tail = "0A4ViewC5model10parametersAC0dE0C_SDySSypGtcfcTf4nnd_nTm"
+    while b.len() < bytes && i < symbols {
+        let size = 16 + i * 7 % 240
+        b.push_str("0x")
+        b.push_hex(address, 9, .Upper)
+        b.push_str("\t0x")
+        b.push_hex(size, 8, .Upper)
+        b.push_str("\t[")
+        b.push_u64(1 + i / 400 % 4_999)
+        b.push_str("] _$$s8Module")
+        b.push_u64(i / 400 % 200)
+        b.push_str("14Feature")
+        b.push_u64(i)
+        b.push_bytes(std.bytes.of_str(tail)[0..8 + i % 48])
+        b.push_byte('\n')
+        address += size
+        i += 1
+    }
+    b.into_vec()
+}
+
+/// Writes a project of 5,200 files into the folder `root`: Swift and Objective-C that looks things
+/// up in every way there is, and a catalog of 400 images.
+priv fn write_project(root: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "Large", folders: [("App", ["Info.plist"])] }] }
+    std.sys.Fs.make_dir_all("$root/Large.xcodeproj")?
+    std.sys.Fs.write("$root/Large.xcodeproj/project.pbxproj", project.bytes())?
+    let line = "        let value = compute(input: items.map { $$0.title }, using: \"key\", at: index) // a note about it\n"
+    for i in 0..4_000 {
+        let folder = "$root/App/Feature${i % 80}"
+        if i < 80 { std.sys.Fs.make_dir_all(folder)? }
+        let code = "import SwiftUI\nimport Module${i % 40}\n\nstruct View$i: View {\n    var body: some View {\n"
+        code.push("        Image(\"image_${i % 300}\")\n        Image(.image${i % 300})\n        UIImage(named: \"flag_\\(code)\")\n")
+        for _ in 0..40 + i % 80 { code.push(line) }
+        code.push("    }\n}\n")
+        let name = if i % 8 == 0 { "Legacy$i.m" } else if i % 8 == 1 { "Legacy$i.h" } else { "View$i.swift" }
+        std.sys.Fs.write("$folder/$name", std.bytes.of_str(code))?
+    }
+    for i in 0..400 {
+        for f in harness.imageset("App/Assets.xcassets", "image_$i", ["2x", "3x"], 2_000 + i, i) {
+            if f.0.ends_with(".json") { std.sys.Fs.write("$root/${f.0}", f.1)? } else {
+                std.sys.Fs.make_dir_all(std.path.parent("$root/${f.0}") ?? root)?
+                std.sys.Fs.write("$root/${f.0}", f.1)?
+            }
+        }
+    }
+}
+
+/// The middle one of `times`, which it sorts.
+priv fn median(mut times: Vec<u64>) -> u64 {
+    times.sort_unstable()
+    times[times.len() / 2]
+}
+
+/// Reads the LinkMap five times and answers the middle speed in MB/s.
+priv fn linkmap_speed(text: [u8]) -> u64 needs { std.tasks.Tasks } fails { parsers.linkmap.Error } {
+    let times: Vec<u64> = []
+    for _ in 0..5 {
+        let start = std.perf.now_ns()
+        let m = parsers.linkmap.parse(text)?
+        times.push(std.perf.now_ns() - start)
+        let symbols: u64 = 0
+        for part in m.live { symbols += part.len() }
+        // Every line but the 5,009 of the header is a symbol.
+        assert m.skipped == 0 && symbols == std.bytes.count_byte(text, '\n') - 5_009
+    }
+    text.len() * 1_000 / median(mut times)
+}
+
+/// Analyzes the project at `root` nine times and answers the middle time.
+priv fn project_time(root: str) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { engine.Error } {
+    let times: Vec<u64> = []
+    for _ in 0..9 {
+        let start = std.perf.now_ns()
+        let a = provide { host.macos.DiskProject(root), ir.ArtifactSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } {
+            engine.analyze(engine.Request { project: .Some(root.clone()) }, engine.Options {})?
+        }
+        times.push(std.perf.now_ns() - start)
+        assert a.findings.len() >= 100
+    }
+    median(mut times)
+}
+
+/// What a run of the program came to.
+priv struct Ran {
+    ns: u64,
+    /// The most memory it had at once.
+    peak_bytes: u64,
+    out: str,
+}
+
+/// Runs `cli` with `args` under `time -l`, which reports the memory.
+priv fn run_cli(cli: str, args: [str]) -> Ran needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/usr/bin/time")
+    for a in ["-l", cli.clone()] { std.sys.arg(mut cmd, a) }
+    for a in args { std.sys.arg(mut cmd, a) }
+    let start = std.perf.now_ns()
+    let out = std.sys.Process.run_status(cmd)?
+    let ns = std.perf.now_ns() - start
+    let peak: u64 = 0
+    for line in out.stderr.lines() {
+        if line.contains("maximum resident set size") { peak = std.num.parse_u64(std.text.split_whitespace(line)[0]) ?? 0 }
+    }
+    // A failure would be quick, and look like a good time.
+    assert out.status is .Code { code: 0 } && peak > 0
+    Ran { ns, peak_bytes: peak, out: out.stdout }
+}
+
+/// Writes an app of [[QUERY_FILES]] small files with a LinkMap of [[QUERY_SYMBOLS]] symbols, and
+/// has `cli` save a snapshot of them.
+priv fn write_snapshot(cli: str, folder: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let z = harness.Zip.new(harness.ZipStyle {})
+    z.file("Payload/Large.app/Large", harness.Macho {}.bytes(), .Stored)
+    for i in 1..QUERY_FILES { z.file("Payload/Large.app/Assets/Group ${i % 97}/some-file-name-$i.json", harness.filler(40 + i * 37 % 900, i), .Stored) }
+    std.sys.Fs.write("$folder/many.ipa", harness.Zip.finish(move z))?
+    std.sys.Fs.write("$folder/many-LinkMap.txt", linkmap(std.u64.MAX, QUERY_SYMBOLS))?
+    let _ = run_cli(cli, ["summary", "$folder/many.ipa", "--linkmap", "$folder/many-LinkMap.txt", "--save-snapshot", "$folder/many.json"])?
+}
+
+/// Times each question 15 times and answers the slowest of their middle times.
+priv fn query_time(cli: str, folder: str) -> u64 needs { std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let slowest: u64 = 0
+    for question in [["file", "--search", "name-77"], ["symbol", "--search", "Feature12"], ["symbol", "--sort", "name"], ["symbol", "--limit", "200"], ["module", "--limit", "200"], ["finding", "--limit", "200"]] {
+        let args: Vec<str> = ["query", "$folder/many.json", "--kind"]
+        args.append_cloned(question.to_vec())
+        let times: Vec<u64> = []
+        for _ in 0..15 { times.push(run_cli(cli, args)?.ns) }
+        let middle = median(mut times)
+        std.sys.Stdio.eprintln("  query --kind ${std.text.join(question.to_vec(), " ")}: median ${ms(middle)}, slowest ${ms(times[14])}")
+        slowest = std.num.max(slowest, middle)
+    }
+    slowest
+}
+
+/// The targets that the program as a whole has to meet, on the fixtures at `path` and `root`.
+priv fn measure_cli(cli: str, path: str, root: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let folder = std.path.parent(path) ?? "."
+    let map = "$folder/large-LinkMap.txt"
+    if !std.sys.Fs.exists(map)? { std.sys.Fs.write(map, linkmap(LINKMAP_BYTES, std.u64.MAX))? }
+    let saved = "$folder/large.json"
+    let times: Vec<u64> = []
+    let memory: u64 = 0
+    for _ in 0..5 {
+        times.push(run_cli(cli, ["summary", path.clone(), "--linkmap", map.clone(), "--save-snapshot", saved.clone()])?.ns)
+        memory = std.num.max(memory, run_cli(cli, ["summary", path.clone(), "--linkmap", map.clone(), "--project", root.clone(), "--save-snapshot", saved.clone()])?.peak_bytes)
+    }
+    let whole = median(mut times)
+    std.sys.Stdio.eprintln("full analysis with its snapshot: median ${ms(whole)} (target under ${ms(ANALYSIS_NS)})")
+    std.sys.Stdio.eprintln("the same with the project: at most ${memory / 1_000_000} MB of memory (target under ${MEMORY_BYTES / 1_000_000} MB)")
+    // What every run costs, whatever it is about. The folder for temporary files can have hundreds of thousands of them, so nobody may look through that.
+    let small = "$folder/small.ipa"
+    let z = harness.Zip.new(harness.ZipStyle {})
+    z.file("Payload/Small.app/Info.plist", harness.bplist([("CFBundleIdentifier", "com.acme.small"), ("CFBundleExecutable", "Small")]), .Stored)
+    z.file("Payload/Small.app/Small", harness.Macho {}.bytes(), .Stored)
+    std.sys.Fs.write(small, harness.Zip.finish(move z))?
+    let starts: Vec<u64> = []
+    for _ in 0..15 { starts.push(run_cli(cli, ["summary", small.clone()])?.ns) }
+    let start = median(mut starts)
+    std.sys.Stdio.eprintln("a small app: median ${ms(start)} (target under ${ms(START_NS)})")
+    if !std.sys.Fs.exists("$folder/many.json")? { write_snapshot(cli, folder)? }
+    let query = query_time(cli, folder)?
+    std.sys.Stdio.eprintln("query: slowest median ${ms(query)} for $QUERY_FILES files and $QUERY_SYMBOLS symbols (target under ${ms(QUERY_NS)})")
+    whole < ANALYSIS_NS && memory < MEMORY_BYTES && query < QUERY_NS && start < START_NS
+}
+
+/// Runs the checks that call the engine, and answers whether their targets were met.
+priv fn measure(path: str, root: str) -> bool needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError, ir.SourceError, engine.Error, parsers.linkmap.Error } {
+    if !std.sys.Fs.exists(path)? { write_fixture(path)? }
+    if !std.sys.Fs.exists(root)? { write_project(root)? }
+    let times: Vec<u64> = []
+    for _ in 0..RUNS { times.push(fast_path(path)?) }
+    let fast = median(mut times)
+    std.sys.Stdio.eprintln("fast path: median ${ms(fast)}, slowest ${ms(times[RUNS - 1])} of $RUNS (target under ${ms(FAST_PATH_NS)})")
+    let text = linkmap(LINKMAP_BYTES, std.u64.MAX)
+    let speed = linkmap_speed(text)?
+    std.sys.Stdio.eprintln("LinkMap: $speed MB/s for ${text.len() / 1_000_000} MB (target at least $LINKMAP_MBPS)")
+    let scan = project_time(root)?
+    std.sys.Stdio.eprintln("project: median ${ms(scan)} for 5,200 files (target under ${ms(PROJECT_NS)})")
+    fast < FAST_PATH_NS && speed >= LINKMAP_MBPS && scan < PROJECT_NS
+}
+
+/// Exits 1 when a target is missed.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let path = "${std.sys.temp_dir_for(std.path.host_flavor())}/littmann-bench/large.ipa"
+    let cli = "build/littmann"
+    for a in std.os.args() { if a.ends_with(".ipa") { path = a.clone() } else { cli = a.clone() } }
+    let root = "${std.text.strip_suffix(path, ".ipa") ?? path}-project"
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+        let engine_met = provide { std.tasks.PoolTasks } { measure(path, root)? }
+        let cli_met = measure_cli(cli, path, root)?
+        if engine_met && cli_met { 0 } else { 1 }
+    } catch {
+        std.sys.IoError { path, kind } => failed("$path: ${kind.message()}"),
+        ir.SourceError { path, reason } => failed("$path: $reason"),
+        parsers.linkmap.Error.NotALinkMap | parsers.linkmap.Error.BadHeader => failed("the LinkMap fixture is not one"),
+        e => failed(e.message()),
+    }
+}
+
+priv fn failed(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("bench: $why")
+    2
+}

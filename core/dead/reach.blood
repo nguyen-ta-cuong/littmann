@@ -1,0 +1,466 @@
+/// Which headers a source in C gets: by what it takes in, by what these take in, and by what its target has every source begin with. A macro that a header
+/// defines is there for whoever gets that header, and for nobody else. Where only a build can tell, such as which one of two headers with the same name it is, both can be.
+namespace dead
+
+/// Something that a source in C takes in.
+@derive(Eq, Show)
+priv struct Taken {
+    /// The way it stands there: `LGFlags.h`, `Kit/Kit.h`, or `Kit` for a module. Nothing when a macro says it: `#include LG_CONFIG`.
+    what: str,
+    quoted: bool = false,
+    is_module: bool = false,
+    /// The directives that are around it, from the outside: `ifdef LG_LITE`, `else`.
+    under: Vec<str> = [],
+}
+
+/// What a file takes in.
+@derive(Eq, Copy)
+priv enum Lead {
+    /// Files of the project.
+    Files,
+    /// A module of the project, or a name that too many files have, so that it can be any header.
+    Any,
+    /// The header that Swift writes for the code in C.
+    FromSwift,
+    UIKit,
+    /// Something that nobody here can read, and that can define any macro.
+    Unread,
+}
+
+/// The way from a file to what it takes in: the indexes of all files that can be meant.
+priv struct Step {
+    to: Vec<u64> = [],
+    lead: Lead = Lead.Files,
+    /// It is one of these.
+    is_sure: bool = false,
+    under: Vec<str> = [],
+    /// How much the file takes in above that.
+    at: u64 = 0,
+}
+
+/// All of these ways in a project.
+priv struct Steps {
+    /// By file, where it leads.
+    all: Vec<Vec<Step>> = [],
+    /// The files that somebody takes in, so that others can come before them.
+    taken: Set<u64> = Set.new(),
+    /// By file, all that have the same word around them to be read once. Of these, a source only gets the first one.
+    twins: Map<u64, Vec<u64>> = Map.new(),
+}
+
+/// The files that a source gets in one build.
+priv struct Reach {
+    /// Those that it has in any case, and all that it can have. And lists of which it has one: two brands have an `LGBrand.h` each.
+    sure: Set<u64> = Set.new(),
+    maybe: Set<u64> = Set.new(),
+    either: Vec<Vec<u64>> = [],
+    /// It can have any other header as well.
+    any: bool = false,
+    /// Something that nobody here can read is among them, and that can define any macro.
+    is_blind: bool = false,
+    /// It has the headers of UIKit for certain.
+    has_uikit: bool = false,
+    /// For a word that a condition of the source asks for above something that it takes in, what it has in any case by then: the files, and lists of which it has one.
+    above: Map<str, (Set<u64>, Vec<Vec<u64>>)> = Map.new(),
+    /// How many steps were looked at for this.
+    work: u64 = 0,
+}
+
+/// How many files with one name are told apart. Behind that, it can be any header.
+priv const MOST_MEANT: u64 = 256
+
+/// The files that the source at `from` can mean by `x`, and whether it is certain that it means one of them. One beside it comes first. Otherwise, Xcode finds the headers of a
+/// project by their names, and those of a framework by its name in front.
+priv fn files_meant(c: Code, from: str, x: Taken) -> (Vec<u64>, bool) {
+    let low = std.text.ascii_lower_str(x.what)
+    let all: Vec<u64> = c.places.get_cloned(parsers.paths.base_name(low)) ?? []
+    if all.len() > MOST_MEANT { return (move all, false) }
+    if x.quoted {
+        let near = std.text.ascii_lower_str(std.path.normalize(parsers.tree.join(std.path.parent(from) ?? "", x.what)))
+        for i in all { if std.text.ascii_lower_str(c.files[i]) == near { return ([i], true) } }
+    }
+    let plain = low.replace("../", "").replace("./", "")
+    // `Tracker/Tracker.h` is `Tracker.framework/Headers/Tracker.h` of a framework that lies here.
+    let in_framework = if (try plain.find("/")).ok() is .Some(at) && !x.quoted { "/${plain[0..at]}.framework/headers/${plain[at + 1..]}" } else { "/$plain" }
+    let close = [i for i in all if "/${std.text.ascii_lower_str(c.files[i])}".ends_with("/$plain") || "/${std.text.ascii_lower_str(c.files[i])}".ends_with(in_framework)]
+    let is_close: bool = !close.is_empty()
+    if is_close { all = close }
+    let folder = x.what[0..x.what.find("/") ?? 0].clone()
+    let is_sure: bool = !all.is_empty() && (if folder.is_empty() { x.quoted } else { is_close || c.modules.contains(folder) })
+    (move all, is_sure)
+}
+
+/// The files that the setting `said` can mean: `$(SRCROOT)/Shop/Shop-Prefix.pch`.
+priv fn files_named(c: Code, said: str) -> Vec<u64> { [i for i in c.places.get_cloned(std.text.ascii_lower_str(parsers.paths.base_name(std.text.trim_matches(said, "\" ")))) ?? [] if is_named_by(said, c.files[i])] }
+
+/// The headers that the settings have every source begin with, and those that they have a single one begin with.
+priv fn taken_first(p: Input) -> (Vec<str>, Vec<str>) {
+    let (all, one): (Vec<str>, Vec<str>) = ([], [])
+    for t in p.build.targets { for v in t.variants {
+        if !v.prefix.is_empty() { all.push(v.prefix.clone()) }
+        all.append_move(headers_in(v.c))
+        if v.cpp is .Some(flags) { all.append_move(headers_in(flags)) }
+    } }
+    for x in p.build.singles { one.append_move(headers_in(parsers.variants.flags_of_c(x.flags))) }
+    (tidy(all), tidy(one))
+}
+
+/// What `flags` have a source begin with: `-include App/LGFlags.h`.
+priv fn headers_in(flags: [str]) -> Vec<str> { [(std.text.strip_prefix(x, "-include ") ?? "").clone() for x in flags if x.starts_with("-include ")] }
+
+/// Finds out where the sources in C lead, by what each file `takes` in, or nothing for one that nobody has read so far. Those of them that somebody takes in, or a setting, `first`, are
+/// read now, `LGFlags.inc`: answers what they define, each with its index. And the steps to a header in quotes that is not in the project, each by its file and its place there, with that name.
+priv fn find_steps(mut c: Code, takes: [Option<Vec<Taken>>], first: (Vec<str>, Vec<str>)) -> (Vec<(u64, Vec<(str, Given)>)>, Vec<(u64, u64, str)>) needs { ir.ProjectSource } {
+    let (out, away): (Vec<(u64, Vec<(str, Given)>)>, Vec<(u64, u64, str)>) = ([], [])
+    c.steps = Steps { all: [[] for _ in c.files] }
+    let left: Vec<(u64, Vec<Taken>)> = [(i, all.clone()) for i in 0..takes.len() if takes[i] is .Some(all) && !all.is_empty()]
+    let seen: Set<u64> = Set.new()
+    for (names, is_for_one) in [(first.0.view_of(), false), (first.1.view_of(), true)] { for said in names { for k in files_named(c, said) {
+        if is_for_one { let _ = c.steps.taken.insert(k) }
+        if takes[k].is_some() || !seen.insert(k) { continue }
+        let more = directives_in(text_at(c.files[k]))
+        out.push((k, more.gives))
+        left.push((k, more.takes))
+    } } }
+    while (try left.pop()).ok() is .Some(next) {
+        let (i, all) = next
+        for n in 0..all.len() {
+            let x = all[n].clone()
+            let step = Step { under: x.under.clone(), at: n }
+            let base = parsers.paths.base_name(x.what)
+            let folder = x.what[0..x.what.find("/") ?? 0].clone()
+            let (files, is_sure): (Vec<u64>, bool) = if x.is_module { (c.places.get_cloned(std.text.ascii_lower_str("$base.h")) ?? c.places.get_cloned(std.text.ascii_lower_str("$base-umbrella.h")) ?? [], false) } else { files_meant(c, c.files[i], x) }
+            for k in files {
+                let _ = c.steps.taken.insert(k)
+                if takes[k].is_some() || !seen.insert(k) { continue }
+                let more = directives_in(text_at(c.files[k]))
+                out.push((k, more.gives))
+                left.push((k, more.takes))
+            }
+            if x.what.is_empty() { step.lead = .Unread } else if files.len() > MOST_MEANT { step.lead = .Any } else if !files.is_empty() {
+                step.to = files
+                step.is_sure = is_sure
+            } else if c.modules.contains(if x.is_module { base } else { folder }) { step.lead = .Any } else if is_swift_header(c, base) { step.lead = .FromSwift } else if x.what is "UIKit/UIKit.h" | "UIKit" { step.lead = .UIKit } else if x.quoted { away.push((i, c.steps.all[i].len(), x.what.clone())) } else { continue }
+            c.steps.all[i].push(step)
+        }
+    }
+    (out, away)
+}
+
+/// Finds out what is known about those headers. Others can have one, or iOS. Xcode writes some, and of the rest nobody here knows what they define: git ignores it by its name, a
+/// script writes it, or it is missing.
+priv fn settle_away(mut c: Code, p: Input, theirs: Theirs, away: [(u64, u64, str)]) needs { ir.ProjectSource } {
+    if away.is_empty() { return }
+    let made_of = makings(c)
+    let known: Map<str, bool> = Map.new()
+    for (i, k, what) in away {
+        let base = parsers.paths.base_name(what)
+        let is_unread: bool = known.lookup_str(what) ?? !(theirs.names.contains(base) || is_written_by_xcode(c, p, base, made_of) || is_of_clang(c, what) || p.sdks.view_of().any({ sdk => is_header_of(sdk, what) }))
+        known.insert(what.clone(), is_unread)
+        if is_unread { c.steps.all[i][k].lead = .Unread }
+    }
+}
+
+/// How many steps are gone for one source. Behind that, it can have any header.
+priv const MOST_STEPS_IN: u64 = 100_000
+
+/// Whether a build can go the way `x`, and whether it does so in any case, where `around` is known about the directives around that.
+priv fn goes(x: Step, around: parsers.conditions.Setup) -> (bool, bool) {
+    let open = opened_by(x.under, around)
+    (!parsers.conditions.is_left_out(open), parsers.conditions.is_sure(open))
+}
+
+/// By file, which of its steps a kind of builds can go, and which it goes in any case. A file that is not in there has no conditions around these.
+priv struct Paths { all: Map<u64, Vec<(bool, bool)>> = Map.new() }
+
+priv fn Paths.says(p: Paths, file: u64, k: u64) -> (bool, bool) { if p.all.get_view(file) is .Some(said) { said[k] } else { (true, true) } }
+
+/// How much is done for one kind of builds to settle what is behind a condition: a step that is looked at counts as 1, a word that a condition leads to as 10, and each condition as 100.
+priv const MOST_SETTLED: u64 = 1_000_000
+
+/// Finds out which steps the builds of that `way` go. Any header of the project can come before a condition in another one. But what stands above it in its own file says more:
+/// `#include "LGPlatform.h"` in front of `#if LG_ON_A_MAC`.
+priv fn paths_of(c: Code, way: Way) -> Paths {
+    let out = Paths {}
+    let before = setup_in_c(c, NOWHERE_ELSE, way, c.words_around.items_view(), Reach { any: true, is_blind: c.is_cut_around })
+    let is_open: bool = false
+    for i in 0..c.steps.all.len() {
+        if c.steps.all[i].view_of().all({ x => x.under.is_empty() }) { continue }
+        let said = [goes(x, before) for x in c.steps.all[i]]
+        is_open = is_open || said.view_of().any({ x => x == (true, false) })
+        out.all.insert(i, said)
+    }
+    if !is_open { return out }
+    // What a file takes in is settled before all that comes behind that.
+    let seen: Set<u64> = Set.new()
+    let work: u64 = 0
+    for file in 0..c.steps.all.len() {
+        let left: Vec<(u64, u64)> = [(file, 0)]
+        while (try left.pop()).ok() is .Some(at) {
+            let (i, k) = at
+            if k == 0 && !seen.insert(i) || k >= c.steps.all[i].len() { continue }
+            let x = c.steps.all[i][k].clone()
+            if out.says(i, k) == (true, false) && work < MOST_SETTLED {
+                let asked: Vec<str> = []
+                for line in x.under { asked.append_move(words_of_directive(line)) }
+                let ((words, is_cut), reach) = (led_to(c, i, asked), reach_of(c, i, way, out, x.at))
+                reach.is_blind = reach.is_blind || is_cut
+                work += 100 + reach.work + 10 * words.len()
+                let now = goes(x, setup_in_c(c, i, way, words, reach))
+                if (try out.all.index_of(i)).ok() is .Some(n) { out.all.with_value_mut(n) { mut said => said[k] = now } }
+            }
+            left.push((i, k + 1))
+            if out.says(i, k).0 { for f in x.to { if !seen.contains(f) { left.push((f, 0)) } } }
+        }
+    }
+    out
+}
+
+/// Adds all to `out` that the files `from` can lead to: see [[reach_of]].
+priv fn follow_steps(c: Code, file: u64, way: Way, paths: Paths, end: u64, from: [u64], mut out: Reach) {
+    let left = from.to_vec()
+    while (try left.pop()).ok() is .Some(i) {
+        if !out.maybe.insert(i) { continue }
+        out.work += c.steps.all[i].len()
+        if out.work > MOST_STEPS_IN {
+            out.any = true
+            return
+        }
+        for k in 0..c.steps.all[i].len() {
+            if i == file && c.steps.all[i][k].at >= end { break }
+            if !paths.says(i, k).0 { continue }
+            match c.steps.all[i][k].lead {
+                .Files => left.append_cloned(c.steps.all[i][k].to),
+                .Any => out.any = true,
+                // `Shop-Swift.h` takes in the header that Swift reads, when a class of Swift inherits from one in there.
+                .FromSwift => if !way.bridge.is_empty() { left.append_move(files_named(c, way.bridge)) },
+                .Unread => out.is_blind = true,
+                .UIKit => {},
+            }
+        }
+    }
+}
+
+/// The files that the source with the index `file` gets in a build of that `way`, which goes the steps `paths`, by the first `end` things that it takes in itself.
+priv fn reach_of(c: Code, file: u64, way: Way, paths: Paths, end: u64) -> Reach {
+    // What comes before a header is up to whoever takes it in.
+    let out = Reach { any: c.steps.taken.contains(file) }
+    let first: Vec<Vec<u64>> = []
+    for said in way.first {
+        let all = files_named(c, said)
+        if all.is_empty() { out.is_blind = true } else {
+            follow_steps(c, file, way, paths, end, all, mut out)
+            first.push(all)
+        }
+    }
+    // The first header of every source can take this one in itself, and nobody follows here what stands above that.
+    if out.maybe.contains(file) { first.clear() }
+    follow_steps(c, file, way, paths, end, [file], mut out)
+    first.push([file])
+    // Some of these it has in any case. But of two with the same word around them, only the first one says anything, and brings something along.
+    let sure = first.clone()
+    while (try sure.pop()).ok() is .Some(all) {
+        let same = if all.len() == 1 && all[0] != file { [k for k in c.steps.twins.get_cloned(all[0]) ?? [] if out.maybe.contains(k)] } else { all.clone() }
+        if same.len() > 1 {
+            out.either.push(same)
+            continue
+        }
+        let i = all[0]
+        if out.work > MOST_STEPS_IN || !out.sure.insert(i) { continue }
+        for k in 0..c.steps.all[i].len() {
+            if i == file && c.steps.all[i][k].at >= end { break }
+            let (is_sure, lead) = (c.steps.all[i][k].is_sure, c.steps.all[i][k].lead)
+            if (is_sure || lead == .UIKit) && paths.says(i, k).1 { if is_sure { sure.push(c.steps.all[i][k].to.clone()) } else { out.has_uikit = true } }
+        }
+    }
+    out
+}
+
+/// The same for the way `w` of a target.
+priv fn reach_in(c: Code, file: u64, w: Way, end: u64) -> Reach { if w.paths < c.paths.len() { reach_of(c, file, w, c.paths[w.paths], end) } else { reach_of(c, file, w, paths_of(c, w), end) } }
+
+/// What the source with the index `file` gets, once for all of its builds that go the same steps.
+priv fn reaches_of(c: Code, file: u64) -> Vec<Reach> {
+    let seen: Set<u64> = Set.new()
+    [reach_in(c, file, w, NOWHERE_ELSE) for w in ways_for(c, file) if seen.insert(w.paths)]
+}
+
+/// The files that it gets in each of its builds, whichever that is.
+priv fn always_got(c: Code, file: u64) -> Set<u64> {
+    let (out, all): (Set<u64>, Vec<Reach>) = (Set.new(), reaches_of(c, file))
+    for f in all[0].sure.items_view() { if all.view_of().all({ r => r.sure.contains(f) }) { let _ = out.insert(f) } }
+    out
+}
+
+/// The files that a setting has the source with the index `file` begin with: the prefix header of its own targets, `GCC_PREFIX_HEADER`. One that no setting names is nobody's.
+priv fn first_ones(c: Code, file: u64) -> Vec<u64> {
+    let said: Vec<str> = []
+    for w in ways_for(c, file) { said.append_cloned(w.first) }
+    let out: Vec<u64> = []
+    for x in tidy(said) { out.append_move(files_named(c, x)) }
+    tidy_numbers(out)
+}
+
+/// The files that some build of the project gets: all that is compiled, the headers that a module or Swift can begin with, and whatever these take in. One is not among them when only `#ifdef
+/// _WIN32` leads there, or a source that nobody compiles, or when it is one of those that somebody left `behind`.
+priv fn files_got(c: Code, p: Input, behind: Set<u64>) -> Set<u64> needs { ir.ProjectSource } {
+    let out: Set<u64> = Set.new()
+    let is_built: bool = c.makers_of.view_of().any({ t => !t.is_empty() })
+    let fronts = fronts_of_modules(c, p)
+    let left = [i for i in 0..c.files.len() if c.roles[i] != .Orphan && !(is_built && is_c(c.files[i]) && c.makers_of[i].is_empty()) && !((c.steps.taken.contains(i) || behind.contains(i) || parsers.tree.is_in_one(c.files[i], fronts.settled)) && is_only_taken(c, fronts, c.files[i]))]
+    let (first, more) = taken_first(p)
+    for t in p.build.targets { for v in t.variants { if !v.bridge.is_empty() { first.push(v.bridge.clone()) } } }
+    first.append_move(more)
+    for said in tidy(first) { left.append_move(files_named(c, said)) }
+    while (try left.pop()).ok() is .Some(i) {
+        if !out.insert(i) { continue }
+        // A file goes the steps of its own builds, whatever flags another package can have.
+        let kinds = if c.steps.all[i].view_of().all({ x => x.under.is_empty() }) { [] } else { [w.paths for w in ways_for(c, i)] }
+        for k in 0..c.steps.all[i].len() { if kinds.is_empty() || kinds.view_of().any({ n => n >= c.paths.len() || c.paths[n].says(i, k).0 }) { left.append_cloned(c.steps.all[i][k].to) } }
+    }
+    out
+}
+
+/// The headers among the files `some` that somebody has left behind: no source takes one in, and neither a macro, a module map, a setting nor a script says its name.
+priv fn left_over(c: Code, p: Input, some: [u64]) -> Set<u64> needs { ir.ProjectSource, std.tasks.Tasks } {
+    // Without anything that says what is compiled, nobody knows who takes in what.
+    let fronts = fronts_of_modules(c, p)
+    let left = [i for i in some if !c.steps.taken.contains(i) && is_only_taken(c, fronts, c.files[i]) && !c.files[i].contains("ridging")]
+    if left.is_empty() || !c.makers_of.view_of().any({ t => !t.is_empty() }) { return Set.new() }
+    let names: Set<str> = Set.new()
+    for i in left { let _ = names.insert(parsers.paths.base_name(c.files[i])) }
+    let files = [i for i in 0..c.files.len() if is_c(c.files[i]) || code_language(c.files[i]) == .Some(.C) || is_part(c, c.files[i]) || parsers.paths.has_ending(c.files[i], [".modulemap", ".xcconfig"]) || can_set_flags(c.files[i])]
+    let found = std.tasks.par_map_dynamic(files, 8) { i =>
+        let src = bytes_at(c.files[i])
+        let all = headers_said(src, names)
+        // In a source, only a line for the preprocessor can lead to one, and a remark never does: `//#import "LGOldTracker.h"`.
+        if all.is_empty() || code_language(c.files[i]) != .Some(.C) && !is_c(c.files[i]) { all } else { headers_said(directives_of(src), names) }
+    }
+    // By name, the files that say it. Most begin with their own one.
+    let said: Map<str, Vec<u64>> = Map.new()
+    for k in 0..files.len() { for name in found[k] { said.push_entry(name.clone(), files[k]) } }
+    for text in p.build.texts { for name in headers_said(std.bytes.of_str(text), names) { said.push_entry(name.clone(), NOWHERE_ELSE) } }
+    let out: Set<u64> = Set.new()
+    for i in left { if (said.get_cloned(parsers.paths.base_name(c.files[i])) ?? []).view_of().all({ x => x == i }) { let _ = out.insert(i) } }
+    out
+}
+
+/// The lines for the preprocessor in the source `src` of C, one below the other.
+priv fn directives_of(src: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let l = parsers.lexer.lexer(src, 0, .C)
+    let past: u64 = 0
+    loop {
+        let t = l.next()
+        if t.kind == .End { return out }
+        if t.mark != '#' || !t.fresh || t.from < past { continue }
+        past = std.num.min(parsers.outline.end_of_directive(src, t.from), src.len())
+        for b in std.bytes.of_str(parsers.conditions.without_remarks(std.text.from_utf8_lossy(src[t.from..past]))) { out.push(b) }
+        out.push('\n')
+    }
+}
+
+/// Which of the headers called `names` the text `src` says, `LGFlags.h`.
+priv fn headers_said(src: [u8], names: Set<str>) -> Vec<str> {
+    let out: Set<str> = Set.new()
+    let at = std.bytes.find(src, 0, src.len(), ".h")
+    while at < src.len() {
+        let (from, end) = (at, at + 1)
+        while from > 0 && (in_name(src[from - 1]) || src[from - 1] is '-' | '+' | '.') { from -= 1 }
+        while end < src.len() && in_name(src[end]) { end += 1 }
+        if names.contains_bytes(src[from..end]) { let _ = out.insert(std.text.from_utf8_lossy(src[from..end])) }
+        at = std.bytes.find(src, at + 1, src.len(), ".h")
+    }
+    out.items_view().to_vec()
+}
+
+/// Whether the file at `path` is a header of C.
+priv fn is_c_header(path: str) -> bool { parsers.paths.has_ending(path, [".h", ".hh", ".hpp", ".hxx"]) }
+
+/// Whether the module map `src` takes in all headers of a folder: `umbrella "include"`. Any other one names the headers that it begins with.
+priv fn has_umbrella(src: [u8]) -> bool {
+    let all = tokens_of(src, .C)
+    for i in 1..all.len() { if all[i].kind == .Text && is_word(src, all[i - 1], ["umbrella"]) { return true } }
+    false
+}
+
+/// The headers that a module can begin with, so that a build gets them although no source takes one in.
+priv struct Fronts {
+    /// Folders of which it is all of them, and those that a map leaves out there.
+    folders: Set<str> = Set.new(),
+    without: Set<str> = Set.new(),
+    /// Single ones.
+    named: Set<str> = Set.new(),
+    /// The folders `include` of packages for which that is all that there is.
+    settled: Set<str> = Set.new(),
+}
+
+/// The folders with the headers that the module of a package has, each with what code imports that as: `Kit/include`, or whatever its manifest calls it, `Kit/PublicHeaders`.
+priv fn folders_of_headers(p: Input) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for t in p.build.targets { if t.headers is .Some(folder) { out.insert(folder.clone(), t.module.clone()) } }
+    out
+}
+
+/// In which of these `folders` the header at `path` lies, if in any.
+priv fn public_folder(folders: Map<str, str>, path: str) -> Option<str> {
+    if folders.len() == 0 || !is_c_header(path) { return .None }
+    let at = std.path.parent(path) ?? ""
+    loop {
+        if folders.contains(at) { return .Some(at) }
+        if at.is_empty() || at == "/" { return .None }
+        at = std.path.parent(at) ?? ""
+    }
+}
+
+/// Finds them: in a target of a package, what SwiftPM has for the module, and all in a folder `include` for which a module map says so. In an Xcode project, that is a folder like any other.
+priv fn fronts_of_modules(c: Code, p: Input) -> Fronts needs { ir.ProjectSource } {
+    let out = Fronts {}
+    // The headers in such folders, what stands in front of an `include`, and those of a package that have some.
+    let (headers, fronts, own): (Set<str>, Set<str>, Set<str>) = (Set.new(), Set.new(), Set.new())
+    let folders = folders_of_headers(p)
+    for f in c.files {
+        if !is_c_header(f) { continue }
+        let at = f.find("/include/") ?? 0
+        if at > 0 { let _ = fronts.insert(f[0..at].clone()) }
+        let place = public_folder(folders, f)
+        if place is .Some(folder) { let _ = own.insert(folder.clone()) }
+        if at > 0 || place.is_some() { let _ = headers.insert(f.clone()) }
+    }
+    if headers.len() == 0 { return out }
+    for folder in own.items_view() { note_public_headers(c, folder, folders.get_cloned(folder) ?? "", headers, mut out) }
+    for i in 0..c.files.len() {
+        let is_map: bool = c.files[i].ends_with(".modulemap") && has_umbrella(text_at(c.files[i]))
+        if !is_map && !c.makers_of[i].view_of().any({ t => p.build.targets[t].is_of_package() }) { continue }
+        let at = std.path.parent(c.files[i]) ?? ""
+        while !at.is_empty() && at != "/" {
+            if fronts.contains(at) && !out.settled.contains("$at/include") { let _ = out.folders.insert("$at/include") }
+            at = std.path.parent(at) ?? ""
+        }
+    }
+    out
+}
+
+/// Notes what SwiftPM has for the `module` of a target with the headers in `folder`: what the map in there says, or the header that is called like the module, or else all of them.
+priv fn note_public_headers(c: Code, folder: str, module: str, headers: Set<str>, mut out: Fronts) needs { ir.ProjectSource } {
+    if !out.settled.insert(folder.clone()) { return }
+    let map = parsers.tree.join(folder, "module.modulemap")
+    if (c.places.get_cloned("module.modulemap") ?? []).view_of().any({ i => c.files[i] == map }) {
+        for (_, said, how) in headers_of_map(std.text.from_utf8_lossy(text_at(map))) {
+            let place = std.path.normalize(parsers.tree.join(folder, said))
+            let _ = match how { .Begins => out.named.insert(place), .Folder => out.folders.insert(place), .LeftOut => out.without.insert(place), .Textual => false }
+        }
+        return
+    }
+    for one in [parsers.tree.join(folder, "$module.h"), parsers.tree.join(folder, "$module/$module.h")] { if headers.contains(one) {
+        let _ = out.named.insert(one.clone())
+        return
+    } }
+    let _ = out.folders.insert(folder.clone())
+}
+
+/// Whether the file at `path` is a header that is only there for whoever takes it in, and none that stands for a module.
+priv fn is_only_taken(c: Code, fronts: Fronts, path: str) -> bool {
+    let name = parsers.paths.stem(path)
+    is_c_header(path) && !fronts.named.contains(path) && (fronts.without.contains(path) || !parsers.tree.is_in_one(path, fronts.folders)) && !c.modules.contains(name) && !name.ends_with("-umbrella") && (c.places.get_cloned(std.text.ascii_lower_str(parsers.paths.base_name(path))) ?? []).len() <= MOST_MEANT
+}

@@ -1,0 +1,1152 @@
+/// Taking declarations out of the text of their files. Whole lines go, with what is said about them right above, and
+/// nothing else changes. What is left is read once more and compared with what was there, word by word, and whatever is odd leaves
+/// everything as it was.
+namespace dead
+
+/// Some whole lines of a file, and what stands there instead.
+@derive(Eq, Show)
+pub struct Change {
+    /// Where the first one begins, and where the one behind the last one does.
+    pub from: u64,
+    pub to: u64,
+    pub text: Vec<u8> = [],
+}
+
+/// What happens to one file.
+@derive(Eq, Show)
+pub struct Edit {
+    pub path: str,
+    pub before: Vec<u8>,
+    /// In the order of the file. Empty when all of it goes.
+    pub changes: Vec<Change> = [],
+    pub goes: bool = false,
+    /// The file can be run as a program, which a patch that deletes it has to know. The host says so.
+    pub runs: bool = false,
+}
+
+/// What `before` is after the changes.
+pub fn Edit.after(e: Edit) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(e.before.len())
+    if e.goes { return out }
+    let at: u64 = 0
+    for c in e.changes {
+        out.push_bytes(e.before.view_of()[at..c.from])
+        out.push_bytes(c.text)
+        at = c.to
+    }
+    out.push_bytes(e.before.view_of()[at..])
+    out
+}
+
+/// How many lines go. What comes instead of one, such as an import that a header had, is not taken off, which is how git counts.
+pub fn Edit.lines_removed(e: Edit) -> u64 {
+    if e.goes { return line_starts(e.before).len() - 1 }
+    let gone: u64 = 0
+    for c in e.changes {
+        gone += std.bytes.count_byte(e.before.view_of()[c.from..c.to], '\n')
+        // The last line of a file can have no end.
+        if c.to == e.before.len() && c.to > c.from && e.before[c.to - 1] != '\n' { gone += 1 }
+    }
+    gone
+}
+
+priv fn is_blank(line: [u8]) -> bool { std.bytes.trim_ascii(line).is_empty() }
+
+/// The line in front of the one that begins at `at`, as its beginning, or `.None` at the beginning of the file.
+priv fn line_before(src: [u8], at: u64) -> Option<u64> { if at == 0 { .None } else { .Some(parsers.outline.line_start(src, at - 1)) } }
+
+/// Where the line ends that `at` is on, with the character that ends it.
+priv fn line_end(src: [u8], at: u64) -> u64 { std.num.min(src.find_byte(at, src.len(), '\n') + 1, src.len()) }
+
+/// Whether a comment is there for a tool, or for all that comes behind it: `// MARK: - Actions`, `// swiftlint:disable all`.
+priv fn is_marker(comment: [u8]) -> bool {
+    let at: u64 = 0
+    while at < comment.len() && comment[at] is '/' | '*' | ' ' | '\t' | '!' { at += 1 }
+    let text = comment[at..]
+    if text.starts_with(b"swiftlint:") { return !(text.starts_with(b"swiftlint:disable:next") || text.starts_with(b"swiftlint:disable:this")) }
+    // `sourcery: AutoMockable` and `swiftformat:disable:next` are about what comes right below.
+    if text.starts_with(b"sourcery:") { return ["begin", "end", "file", "inline"][..].any({ w => std.bytes.trim_ascii(text["sourcery:".len()..]).starts_with(w) }) }
+    if text.starts_with(b"swiftformat:") { return !(text.starts_with(b"swiftformat:disable:next") || text.starts_with(b"swiftformat:options:next") || text.starts_with(b"swiftformat:disable:this")) }
+    // `region Old` folds what is below it. In documentation, or with a small letter behind it, a sentence goes on: `region of the map`.
+    if begins_with_word(text, "region") {
+        let named = std.bytes.trim_ascii(text["region".len()..])
+        return !is_documentation(comment) && !named.is_empty() && std.text.is_ascii_upper(named[0])
+    }
+    heading_level(comment) > 0 || text.starts_with(b"periphery:") || ["sourcekit", "swift-format-ignore-file", "clang-format", "endregion"][..].any({ w => begins_with_word(text, w) })
+}
+
+/// Whether `line` is an order for a tool, `// swiftlint:disable force_cast`, and no heading.
+priv fn is_order(line: [u8]) -> bool { is_marker(line) && heading_level(line) == 0 }
+
+/// Whether the comment `text` says who has written what is below it, and what others may do with that. It has to stay as long as any of that does, whatever else it
+/// says about the first function. One that `draws the copyright notice of the pictures` is about a screen, and `(a), (b) and (c)` about nobody's right: whoever claims
+/// one begins with that, says since which year, or has more than one word for it there.
+priv fn is_law(text: [u8]) -> bool {
+    let low = std.text.ascii_lower_str(std.text.from_utf8_lossy(text))
+    let is_claim: bool = low.lines().any { l =>
+        let said = std.text.trim_matches(l, "/*!# \t")
+        let (has_word, has_sign): (bool, bool) = (l.contains("copyright"), l.contains("(c)") || l.contains("\u{a9}"))
+        has_word && has_sign || (has_word || has_sign) && says_year(l) || said.starts_with("copyright") && names_somebody(text) || said.starts_with("(c)") && !is_about_values(text) || said.starts_with("\u{a9}")
+    }
+    is_claim || ["permission is hereby", "spdx-license", "all rights reserved", "licensed under", "mit license", "apache license", "bsd license", "public license", "under the mit", "under the apache", "under the bsd", "in the public domain"][..].any({ w => low.contains(w) })
+}
+
+/// Whether what stands behind the word `Copyright` in the comment `text` can be somebody: `Copyright Jane Doe`, and `Copyright by the authors`. `Copyright line at the
+/// bottom` is about a line.
+priv fn names_somebody(text: [u8]) -> bool {
+    let words = words_of(text)
+    for i in 0..words.len() { if std.text.ascii_lower_str(words[i]) == "copyright" { return i + 1 >= words.len() || !std.text.is_ascii_lower(words[i + 1].byte(0)) || words[i + 1] is "by" | "of" | "holder" | "holders" | "owner" | "owners" } }
+    true
+}
+
+/// Whether `text` has a year in it, 2016.
+priv fn says_year(text: str) -> bool {
+    let src = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < src.len() {
+        let end = i
+        while end < src.len() && std.text.is_ascii_digit(src[end]) { end += 1 }
+        if end - i == 4 && (src[i] == '1' && src[i + 1] == '9' || src[i] == '2' && src[i + 1] == '0') { return true }
+        i = std.num.max(end, i + 1)
+    }
+    false
+}
+
+/// Whether `text` begins with the word `word`, and not with a longer one: `region` in `region Old`, but not in `regions of the map`.
+priv fn begins_with_word(text: [u8], word: str) -> bool { text.starts_with(word) && (text.len() == word.len() || !in_name(text[word.len()])) }
+
+/// Which level the heading `line` has, or 0 for anything else: 1 for one with a line above it, as in `// MARK: - Actions`, and 2 for `#pragma mark Actions`,
+/// which can be a part of one of these.
+priv fn heading_level(line: [u8]) -> u64 {
+    let text = std.bytes.trim_ascii(line)
+    if text.starts_with(b"#") {
+        for word in ["pragma", "mark"] {
+            text = if word == "pragma" { std.bytes.trim_ascii(text[1..]) } else { text }
+            if !begins_with_word(text, word) { return 0 }
+            text = std.bytes.trim_ascii(text[word.len()..])
+        }
+        return if text.starts_with(b"-") { 1 } else { 2 }
+    }
+    if !(text.starts_with(b"//") || text.starts_with(b"/*")) { return 0 }
+    while !text.is_empty() && text[0] is '/' | '*' | ' ' | '\t' | '!' { text = text[1..] }
+    if begins_with_word(text, "@name") { return 2 }
+    if !begins_with_word(text, "MARK") { return 0 }
+    text = std.bytes.trim_ascii(text["MARK".len()..])
+    while text.starts_with(b":") { text = std.bytes.trim_ascii(text[1..]) }
+    if text.starts_with(b"-") { 1 } else { 2 }
+}
+
+/// How many bytes the sign at `at` has when it is one of which people draw lines, `-` and `─`, or 0.
+priv fn stroke_at(line: [u8], at: u64) -> u64 {
+    if line[at] is '/' | '*' | '-' | '=' | '#' | '~' | '_' { return 1 }
+    // Those that boxes are made of begin at U+2500.
+    if at + 2 < line.len() && line[at] == 0xe2 && line[at + 1] is 0x94 | 0x95 { 3 } else { 0 }
+}
+
+/// Where the words of `line`, of a comment, begin and end, without the signs around them, and how many signs stand on each side.
+priv fn between_signs(line: [u8]) -> (u64, u64, u64, u64) {
+    let (from, to): (u64, u64) = (0, line.len())
+    let (front, back): (u64, u64) = (0, 0)
+    while from < to {
+        let n = stroke_at(line, from)
+        if n > 0 { front += 1 } else if !(line[from] is ' ' | '\t' | '\r' | '.') { break }
+        from += std.num.max(n, 1)
+    }
+    while to > from {
+        let n: u64 = if stroke_at(line, to - 1) == 1 { 1 } else if to - from > 2 && stroke_at(line, to - 3) == 3 { 3 } else { 0 }
+        if n > 0 { back += 1 } else if !(line[to - 1] is ' ' | '\t' | '\r' | '.') { break }
+        to -= std.num.max(n, 1)
+    }
+    (from, to, front, back)
+}
+
+/// Whether `line`, of a comment, has no word: `//`, or `*****/`.
+priv fn is_wordless(line: [u8]) -> bool {
+    let (from, to, _, _) = between_signs(line)
+    from == to
+}
+
+/// Whether `line` is a comment that only draws a line: `///--------`. In `///  ...`, something is left out.
+priv fn is_ruler(line: [u8]) -> bool {
+    let (from, to, signs, _) = between_signs(line)
+    from == to && signs > 4 && line.len() > 6 && (line.starts_with(b"//") || line.starts_with(b"/*"))
+}
+
+/// Whether `line` is nothing but a comment, which ends on it.
+priv fn is_whole_comment(line: [u8]) -> bool { line.starts_with(b"//") || line.starts_with(b"/*") && line.len() > 3 && std.bytes.find(line, 2, line.len(), "*/") + 2 == line.len() }
+
+/// Whether the comment `text` is documentation, which a compiler gives to whatever is declared next. One with more slashes or stars is drawn, or put away.
+priv fn is_documentation(text: [u8]) -> bool {
+    text.starts_with(b"///") && !text.starts_with(b"////") || text.starts_with(b"/**") && !text.starts_with(b"/***") && !text.starts_with(b"/**/") || text.starts_with(b"/*!") || text.starts_with(b"//!")
+}
+
+/// Whether the words of the comment on `line` have signs on both sides: `// ---- Network ----`.
+priv fn is_drawn(line: [u8]) -> bool {
+    let (from, to, front, back) = between_signs(line)
+    // The two that begin the comment are among them.
+    to > from && front > 3 && back > 2 && !is_documentation(line)
+}
+
+/// Where the heading begins that somebody has drawn right above the line at `at`, or `at` without one: words with signs on both sides, words between two lines of
+/// signs, or above one, or such a line alone. It is about all that stands below it, like a `MARK`. Words that end with a `:` belong to what is said behind that, and a
+/// line in documentation, `/// ---`, to all of that.
+priv fn drawn_above(src: [u8], at: u64) -> u64 {
+    let start = line_before(src, at) ?? (return at)
+    let line = std.bytes.trim_ascii(src[start..at])
+    let top = start
+    if !is_whole_comment(line) {
+        // `/*****`, and `*****/` some lines below.
+        if line.len() < 5 || !line.ends_with(b"*/") || !is_wordless(line) { return at }
+        top = block_above(src, at) ?? (return at)
+        if !is_ruler(std.bytes.trim_ascii(src[top..line_end(src, top)])) { return at }
+    } else if !is_drawn(line) {
+        if !is_ruler(line) || is_documentation(line) { return at }
+        let is_text: bool = false
+        loop {
+            let next = line_before(src, top) ?? break
+            let above = std.bytes.trim_ascii(src[next..top])
+            // Documentation with a line below it is that all the same.
+            if !is_whole_comment(above) || is_marker(above) { if is_text { return at } ; break }
+            top = next
+            if is_ruler(above) && !is_documentation(above) { break }
+            is_text = is_text || is_documentation(above)
+        }
+    }
+    if undrawn(src[top..at]).view_of().ends_with(b":\n") { at } else { top }
+}
+
+/// The most lines that a drawn heading has.
+priv const MOST_DRAWN: u64 = 12
+
+/// Whether a heading begins at the line at `at` that somebody has drawn.
+priv fn is_drawn_below(src: [u8], at: u64) -> bool {
+    let end = at
+    for _ in 0..MOST_DRAWN {
+        if end >= src.len() { return false }
+        end = line_end(src, end)
+        if drawn_above(src, end) == at { return true }
+    }
+    false
+}
+
+/// The words of the drawn heading `text`, without the signs around them.
+priv fn undrawn(text: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < text.len() {
+        let line = text[at..line_end(text, at)]
+        let (from, to, _, _) = between_signs(if line.ends_with(b"\n") { line[..line.len() - 1] } else { line })
+        if to > from {
+            out.push_bytes(line[from..to])
+            out.push('\n')
+        }
+        at = line_end(text, at)
+    }
+    out
+}
+
+/// Whether the drawn heading `text` is about the declaration `name` alone, and not about all that stands below: it says that, or something about an argument.
+priv fn is_about_one(text: [u8], name: str) -> bool {
+    let all = words_of(text)
+    is_about_values(text) || says_it(text, name) || all.len() == 1 && all[0] == name
+}
+
+/// Where the comment begins that the line at `start` ends with, and whether there is code in front of it. `.None` without one.
+priv fn remark_on(src: [u8], start: u64) -> Option<(u64, bool)> {
+    let line = src[start..line_end(src, start)]
+    let l = parsers.lexer.lexer(line, 0, .Swift)
+    let at: u64 = 0
+    loop {
+        let t = l.next()
+        if t.kind == .End { break }
+        at = std.num.max(t.to, t.end)
+    }
+    let has_code: bool = at > 0
+    while at < line.len() && line[at] is ' ' | '\t' { at += 1 }
+    if line[std.num.min(at, line.len())..].starts_with(b"//") { .Some((start + at, has_code)) } else { .None }
+}
+
+/// The column that `at` is in, when a tab goes on to the next one of `tab`.
+priv fn column_of(src: [u8], at: u64, tab: u64) -> u64 {
+    let out: u64 = 0
+    for b in src[parsers.outline.line_start(src, at)..at] { if b == '\t' { out += tab - out % tab } else if b & 0xc0 != 0x80 { out += 1 } }
+    out
+}
+
+/// No comment behind code goes on for more lines than this.
+priv const LONGEST_REMARK: u64 = 40
+
+/// Whether the comment on the line at `start` goes on with the one behind the code above it, since it begins in the same column:
+///
+///     static let height = 44 // in points,
+///                            // but 56 when the text is larger
+priv fn goes_on(src: [u8], start: u64) -> bool {
+    let .Some((mine, is_behind)) = remark_on(src, start) else { return false }
+    if is_behind { return false }
+    let at = start
+    for _ in 0..LONGEST_REMARK {
+        let above = line_before(src, at) ?? (return false)
+        let .Some((theirs, has_code)) = remark_on(src, above) else { return false }
+        // How wide a tab is, only the editor of whoever wrote it knows.
+        if src[mine..].starts_with(b"///") != src[theirs..].starts_with(b"///") || ![2u64, 4, 8][..].any({ tab => column_of(src, mine, tab) == column_of(src, theirs, tab) }) { return false }
+        if has_code { return true }
+        at = above
+    }
+    false
+}
+
+/// Where the first line of the block begins that ends on the line in front of `at`, when nothing else is on that. `.None` for one with another one in it, as
+/// Swift has them, or something odd: then nobody here knows where it begins.
+priv fn block_above(src: [u8], at: u64) -> Option<u64> {
+    let start = line_before(src, at) ?? (return .None)
+    // It goes up to the last `/*` in front of its end.
+    let i = start + (std.bytes.find(src[start..at], 0, at - start, "*/"))
+    while i > 1 && !(src[i - 2] == '/' && src[i - 1] == '*') { i -= 1 }
+    if i <= 1 { return .None }
+    let open = i - 2
+    if std.bytes.find(src[open..at], 0, at - open, "*/") + 2 < std.bytes.trim_ascii(src[open..at]).len() { return .None }
+    let first = parsers.outline.line_start(src, open)
+    if is_blank(src[first..open]) { .Some(first) } else { .None }
+}
+
+/// Where the comment begins that is right above the line at `from`, or `from` without one. What stands at the beginning of a file
+/// is about all of it.
+priv fn comment_above(src: [u8], from: u64) -> u64 {
+    let top = comments_above(src, from, false)
+    if top < from && is_law(src[comments_above(src, from, true)..from]) { return from }
+    // `///-----` below `/// @name Old` belongs to that.
+    if line_before(src, top) is .Some(start) && heading_level(src[start..top]) > 0 { while top < from && is_ruler(std.bytes.trim_ascii(src[top..line_end(src, top)])) { top = line_end(src, top) } }
+    if is_blank(src[0..top]) { from } else { top }
+}
+
+/// Whether documentation above the first declaration of a file is about the file: `@file lmdb.h`, `This file is made by a script`, or its name alone on a line.
+priv fn is_about_file(text: [u8]) -> bool {
+    let low = std.text.ascii_lower_str(std.text.from_utf8_lossy(text))
+    is_law(text) || low.contains("this file") || low.lines().any { l =>
+        let said = std.text.trim_matches(l, "/*! \t\r")
+        ["@file", "\\file", "@header", "created by"][..].any({ w => said.starts_with(w) }) || !said.contains(" ") && [".swift", ".h", ".m"][..].any({ e => said.ends_with(e) })
+    }
+}
+
+/// Where the lines begin that are right above the line at `from` and are nothing but comments, or `from` without any. Those for a tool, and headings, end
+/// that unless `all` of them count. One that goes on with what is said behind the code above belongs to that.
+priv fn comments_above(src: [u8], from: u64, all: bool) -> u64 {
+    let top = from
+    while line_before(src, top) is .Some(start) {
+        // A line that stands right above words is a part of these.
+        let drawn = if all { top } else { drawn_above(src, top) }
+        if drawn < top && (top == from || !undrawn(src[drawn..top]).is_empty()) { break }
+        let line = std.bytes.trim_ascii(src[start..top])
+        if line.starts_with(b"//") || all && line.starts_with(b"#") && heading_level(line) > 0 {
+            if !all && is_marker(line) || goes_on(src, start) { break }
+            top = start
+            continue
+        }
+        if !line.ends_with(b"*/") { break }
+        let first = block_above(src, top) ?? break
+        if !all && is_marker(std.bytes.trim_ascii(src[first..top])) { break }
+        top = first
+    }
+    top
+}
+
+/// Where the documentation begins that is above the line at `from` and that [[comment_above]] does not know, or `from` without any: with empty lines between the
+/// two, at the beginning of a file, or below a law. For the compiler that belongs to whatever is declared next, which must not become something else.
+priv fn docs_above(src: [u8], from: u64) -> u64 {
+    let at = from
+    while line_before(src, at) is .Some(start) && is_blank(src[start..at]) { at = start }
+    let top = comment_above(src, at)
+    if top == at {
+        top = comments_above(src, at, false)
+        let docs = first_docs(src, top, at)
+        return if docs < at && (is_blank(src[0..top]) || is_law(src[top..docs])) && !is_about_file(src[docs..at]) { docs } else { from }
+    }
+    if at == from || is_ruler(std.bytes.trim_ascii(src[top..line_end(src, top)])) { return from }
+    let docs = first_docs(src, top, at)
+    if docs < at { docs } else { from }
+}
+
+/// The first line of the comments between `top` and `from` that is documentation, or `from`.
+priv fn first_docs(src: [u8], top: u64, from: u64) -> u64 {
+    let at = top
+    while at < from {
+        if is_documentation(std.bytes.trim_ascii(src[at..from])) { return at }
+        at = line_end(src, at)
+    }
+    from
+}
+
+/// The lines of the part `p`, with what is said about it right above and behind it. `.None` when something else is on one of them.
+priv fn lines_of(src: [u8], p: parsers.outline.Part) -> Option<(u64, u64)> {
+    // Whatever is in front of it on its line keeps it, and nobody has to read that line for this.
+    let from = p.from
+    while from > 0 && src[from - 1] != '\n' && std.bytes.is_space(src[from - 1]) { from -= 1 }
+    if from > 0 && src[from - 1] != '\n' || !p.is_neat(src) { return .None }
+    let end = line_end(src, p.to)
+    let i = p.to
+    while i < end && src[i] is ' ' | '\t' | ';' { i += 1 }
+    let rest = std.bytes.trim_ascii(src[i..end])
+    let is_comment = rest.starts_with(b"//") || (rest.starts_with(b"/*") && std.bytes.find(rest, 2, rest.len(), "*/") == rest.len() - 2)
+    if !rest.is_empty() && !is_comment { return .None }
+    if rest.starts_with(b"//") { while end < src.len() && goes_on(src, end) { end = line_end(src, end) } }
+    .Some((said_above(src, from, end, p.name, p.kind), end))
+}
+
+/// Where the lines begin that are about the declaration `name` between `from` and `end`.
+priv fn said_above(src: [u8], from: u64, end: u64, name: str, kind: parsers.outline.Kind) -> u64 {
+    let own = first_word(name)
+    let top = comment_above(src, from)
+    if top == from { top = docs_above(src, from) }
+    // A drawn heading above that is about all that stands below it, but for one that names this alone, and a text of several lines.
+    let first = drawn_above(src, top)
+    if first < top && !is_blank(src[0..first]) && !is_law(src[first..top]) {
+        let words = undrawn(src[first..top])
+        if is_about_one(src[first..top], own) || first_docs(src, first, top) < top || top == from && std.bytes.count_byte(words, '\n') > 1 && !is_about_several(words) { top = first }
+    }
+    // Documentation is about this one. What stands above that can be a heading for several.
+    let docs = first_docs(src, top, from)
+    if docs < from && speaks_for_more(src, docs, from, from, end, name, kind) { return from }
+    if top == docs { return docs }
+    let text = src[top..docs]
+    // `paramParser.required("id")` is an example for a `ParamParser`.
+    let names_it: bool = has_word(text, own) || !own.is_empty() && std.text.is_ascii_upper(own.byte(0)) && has_word(text, small(own))
+    if speaks_for_more(src, top, docs, from, end, name, kind) || is_put_away(text) && !names_it { return docs }
+    // For both compilers, documentation with a remark below it is that of what comes next. `These texts are for the server` is about more than one.
+    let more = docs_above(src, top)
+    let docs_text = std.text.from_utf8_lossy(src[more..top])
+    if is_about_several(src[more..top]) || std.text.trim_matches(docs_text, "/*! \t\r\n").starts_with("These ") { top } else { more }
+}
+
+/// Words of Swift and Objective-C behind which another word can stand. Anywhere else, two words side by side are a sentence.
+priv const FRONT_WORDS: [str; 76] = [
+    "func", "let", "var", "class", "struct", "enum", "protocol", "extension", "actor", "typealias", "associatedtype", "import", "case", "default", "return", "throw", "throws", "try", "await", "async", "if", "else", "guard", "while", "for", "in", "switch", "repeat", "do", "catch", "defer",
+    "public", "private", "fileprivate", "internal", "open", "static", "final", "override", "mutating", "lazy", "weak", "unowned", "required", "convenience", "optional", "some", "any", "inout", "as", "is", "new", "const", "extern", "inline", "void", "int", "char", "long", "short", "float", "double", "unsigned", "signed",
+    "id", "BOOL", "implementation", "interface", "property", "synthesize", "dynamic", "CGFloat", "NSInteger", "typedef", "virtual", "constexpr",
+]
+
+/// Words of Swift that stand behind another one, in a line that begins with one of those: `if x is Row`, `for x in rows`.
+priv const INNER_WORDS: [str; 8] = ["as", "is", "in", "where", "else", "throws", "async", "rethrows"]
+
+/// What stands behind an `@` in code, and behind a `#`. Everything else behind an `@` is documentation: `@param`.
+priv const ATTRIBUTES: [str; 22] = ["objc", "objcMembers", "nonobjc", "property", "available", "MainActor", "State", "Published", "ObservedObject", "StateObject", "discardableResult", "NSManaged", "testable", "implementation", "interface", "protocol", "end", "class", "synthesize", "dynamic", "selector", "import"]
+priv const DIRECTIVES: [str; 14] = ["if", "ifdef", "ifndef", "else", "elseif", "elif", "endif", "import", "include", "define", "undef", "pragma", "selector", "available"]
+
+/// How a declaration or a statement begins. That says only something with a sign behind it which is there in code.
+priv const BEGINNINGS: [str; 18] = ["func ", "let ", "var ", "class ", "struct ", "enum ", "extension ", "private ", "public ", "static ", "override ", "self.", "return ", "guard ", "if ", "case ", "for ", "@IB"]
+
+/// Whether `word` is of a language that puts no room between its words: Chinese, Japanese, Thai. In code, that only stands in quotes.
+priv fn is_unspaced(word: str) -> bool {
+    for c in word.chars() { if c >= 0x0e00 && c < 0x0f00 || c >= 0x3040 && c < 0xa000 || c >= 0xf900 && c < 0xfb00 || c >= 0x20000 && c < 0x32000 { return true } }
+    false
+}
+
+/// Whether the line `src` with the tokens `all` and their `words` ends like a statement and is a part of a sentence all the same, `it is slow;`: that has three words side by side.
+/// Code has these only behind some words, `static inline int`, and two where something is declared: `CGRect frame = a;`.
+priv fn goes_on_in_words(src: [u8], all: [parsers.lexer.Token], words: [str]) -> bool {
+    let begins: bool = words.any({ w => is_front_word(w) }) && (all[0].kind == .Mark || is_front_word(words[0]))
+    for i in 1..all.len() {
+        // `don't`, and `Old. Remove;`
+        if all[i - 1].mark == '\'' && i > 1 && in_name(src[all[i - 1].from - 1]) && all[i].kind == .Word && all[i].from == all[i - 1].to || all[i - 1].mark == '.' && all[i].kind == .Word && all[i].from > all[i - 1].to { return true }
+        if i + 1 >= all.len() || words[i - 1].is_empty() || words[i].is_empty() || words[i + 1].is_empty() { continue }
+        let is_inner: bool = INNER_WORDS[..].any({ w => w == words[i] }) && (begins || words[i] == "in" && i > 1 && all[i - 2].mark is '{' | ',' | ')')
+        // `__block BOOL done`, and `FOUNDATION_EXPORT BOOL LGIsOpen(void)`
+        if !(is_inner || is_front_word(words[i - 1]) || words[i - 1].contains("_") || i > 1 && all[i - 2].mark == '@') { return true }
+    }
+    false
+}
+
+/// Whether `line`, of a comment, is code: it has something in it that only code has, such as a call or an assignment, and no two words side by side as a sentence
+/// has them. `// tableView.reloadData()` is code, and so are `case .old:` and `view.title = "Old"`, but not `Calls reload() when it is done`.
+priv fn is_code(line: str) -> bool {
+    let src = std.bytes.of_str(line)
+    let all = tokens_of(src, .Swift)
+    let words = [if t.kind == .Word { std.text.from_utf8_lossy(src.view_of()[t.from..t.to]) } else { "" } for t in all]
+    if words.view_of().any({ w => is_unspaced(w) }) { return false }
+    if line.ends_with(";") || line.ends_with("{") || line.ends_with("}") { return !goes_on_in_words(src, all, words) }
+    if all.is_empty() || line.ends_with(".") || line.ends_with("?") { return false }
+    let second = words.get_cloned(1) ?? ""
+    if all[0].mark == '#' { return DIRECTIVES[..].any({ d => d == second }) }
+    let has_sign: bool = all[0].mark == '@' && (ATTRIBUTES[..].any({ a => a == second }) || second.starts_with("IB"))
+    if all[0].mark == '@' && !has_sign { return false }
+    if all.view_of().all({ t => t.mark is ')' | ']' | '}' | ',' }) { return true }
+    // `- (void)reload`, and not `- (optional) the name of it`
+    if all.len() > 1 && all[0].mark is '-' | '+' && all[1].mark == '(' {
+        let close = src.view_of().find_byte(0, src.len(), ')') + 1
+        return close < src.len() && in_name(src[close])
+    }
+    let begins: bool = all[0].mark == '@' || is_front_word(words[0])
+    if std.text.ascii_lower_str(words[0]) is "todo" | "fixme" | "hack" | "xxx" | "note" | "warning" | "important" | "usage" | "example" { return false }
+    if all.len() == 2 && words[0] is "return" | "import" && second.len() > 0 { return words[0] == "import" || second is "nil" | "true" | "false" | "self" | "YES" | "NO" }
+    if words[0] is "case" | "default" && all[all.len() - 1].mark == ':' && all.len() < 6 { return true }
+    has_sign = has_sign || BEGINNINGS[..].any({ w => line.starts_with(w) }) && src.view_of().any({ b => b is '=' | '(' | '{' | '[' | ':' })
+    // How many `[` are open, where the words of a message stand side by side, and how many `(`, where a label does with a name.
+    let (square, round): (u64, u64) = (0, 0)
+    for i in 0..all.len() {
+        let t = all[i]
+        if t.mark == '\'' { return false }
+        if t.mark == '[' { square += 1 } else if t.mark == ']' { square = std.u64.saturating_sub(square, 1) } else if t.mark == '(' { round += 1 } else if t.mark == ')' { round = std.u64.saturating_sub(round, 1) }
+        if i + 1 == all.len() { break }
+        let next = all[i + 1]
+        let is_close: bool = next.kind != .Text && next.from == (if t.kind == .Text { t.end } else { t.to })
+        let is_name: bool = t.kind == .Word && !std.text.is_ascii_digit(src[t.from])
+        let after: u8 = if i + 2 < all.len() && all[i + 2].kind == .Mark { all[i + 2].mark } else { 0 }
+        if next.kind == .Word && t.kind == .Word && square > 0 {
+            // `[self reload]` has two of them, `[key as String]` a word between them, and `[the one below it]` more.
+            if i + 2 < all.len() && after == 0 && words[i + 1] != "as" { return false }
+            has_sign = true
+        } else if next.kind == .Word && !is_close && (t.kind != .Mark || t.mark is ')' | ']') && square == 0 {
+            // Behind something that ends, a word begins a sentence: `window.close() handling`.
+            let is_version: bool = all[0].mark == '@' && std.text.is_ascii_digit(src[next.from])
+            let is_fine: bool = is_version || is_front_word(words[i]) || i > 0 && all[i - 1].mark == '@' || t.kind == .Mark && is_front_word(words[i + 1]) || begins && INNER_WORDS[..].any({ w => w == words[i + 1] }) || round > 0 && after == ':'
+            if !is_fine { return false }
+        }
+        // A list begins there, or a sentence ends: `1. reload()`, `See: reload()`, `[RFC](https://a.b)`, `a => b`.
+        if t.mark == '.' && !is_close || i == 0 && next.mark == ':' && std.text.is_ascii_upper(src[t.from]) || t.mark == ']' && next.mark == '(' || t.mark == '=' && next.mark == '>' { return false }
+        // `reload()`, but not `banner(s)` and `O(n)`
+        if is_name && next.mark == '(' && is_close && words[i] != "O" && !(i + 2 < all.len() && words[i + 2] == "s") { has_sign = true }
+        // `a = b`, and `a += b`. What only compares two things, `a == b`, says when something is so, unless more has to be.
+        let compares: bool = !line.ends_with(",") && (after == '=' || t.mark is '=' | '!' | '<' | '>')
+        if t.mark is '&' | '|' && next.mark == t.mark && is_close || next.mark == '=' && !compares && all[0].kind == .Word && !std.text.is_ascii_digit(src[0]) { has_sign = true }
+    }
+    has_sign
+}
+
+priv fn is_front_word(word: str) -> bool { FRONT_WORDS[..].any({ w => w == word }) }
+
+/// Whether the comment `text` is code that somebody has put away, and not what they say about the declaration below it: at least half of its lines are code. In documentation,
+/// code is an example.
+priv fn is_put_away(text: [u8]) -> bool {
+    if is_documentation(std.bytes.trim_ascii(text)) { return false }
+    let (code, all): (u64, u64) = (0, 0)
+    for l in std.text.from_utf8_lossy(text).lines() {
+        let line = std.text.trim_matches(l, "/*! \t\r")
+        if is_wordless(std.bytes.of_str(line)) { continue }
+        all += 1
+        if is_code(line) { code += 1 }
+    }
+    code > 0 && code * 2 >= all
+}
+
+/// Whether the comment `text` says something about an argument or an answer, which only one method has.
+priv fn is_about_values(text: [u8]) -> bool { ["@param", "\\param", "@return", "\\return", ":param", "- parameter", "- Parameter", "- returns", "- Returns"][..].any({ w => std.bytes.find(text, 0, text.len(), w) < text.len() }) }
+
+/// Whether the comment `text` says that it is about one: `Don't use this one directly`, `This method returns nil`.
+priv fn is_about_this(text: [u8]) -> bool {
+    let all = [std.text.ascii_lower_str(w) for w in words_of(text)]
+    [i for i in 1..all.len() if all[i - 1] == "this" && all[i] is "one" | "method" | "function" | "property" | "variable" | "constant" | "value" | "helper" | "test"].len() > 0
+}
+
+/// What a comment can call several things that stand below it.
+priv const SEVERAL_THINGS: [str; 11] = ["methods", "functions", "helpers", "members", "messages", "properties", "calls", "getters", "setters", "two", "three"]
+
+/// What one method can have several of.
+priv const OF_ONE: [str; 34] = [
+    "arguments", "parameters", "params", "values", "strings", "arrays", "lists", "blocks", "closures", "handlers", "keys", "dates", "images", "views", "sizes", "numbers", "objects", "urls", "paths", "names", "ids", "colors", "sides", "ends", "indexes", "indices", "items", "texts", "files", "buttons", "labels", "points", "cases",
+    "steps",
+]
+
+/// Whether the words of a comment, `Both methods stop the timer`, are about several things below it: it begins like that, counts them, or says `all of these`.
+/// `Stops both timers` is about one.
+priv fn is_about_several(text: [u8]) -> bool {
+    let all = [std.text.ascii_lower_str(w) for w in words_of(text)]
+    for i in 0..all.len() {
+        // `Both arguments can be nil` is about one method, `These two values` as well, and `Following the link` about none.
+        let is_of_one: bool = [k for k in i + 1..std.num.min(i + 4, all.len()) if OF_ONE[..].any({ x => x == all[k] })].len() > 0 || all[i] == "following" && i == 0 && i + 1 < all.len() && all[i + 1] is "the" | "a" | "an" | "this"
+        if all[i] is "these" | "both" | "following" | "methods" && (i == 0 || i == 1 && all[0] == "the") && !(all[i] != "methods" && is_of_one) { return true }
+        if all[i] == "these" && i > 0 && all[i - 1] == "of" { return true }
+        if !is_of_one && all[i] is "these" | "both" | "following" && i + 1 < all.len() && SEVERAL_THINGS[..].any({ x => x == all[i + 1] }) { return true }
+    }
+    false
+}
+
+/// Whether the comment `text` names several things that stand below it: `These methods are for subclasses`, `The following two functions ask the server`. `Both
+/// members` can stand anywhere.
+priv fn names_several(text: [u8]) -> bool {
+    let all = [std.text.ascii_lower_str(w) for w in words_of(text)]
+    let i: u64 = if all.len() > 0 && all[0] == "the" { 1 } else { 0 }
+    let named = [k for k in i + 1..std.num.min(i + 3, all.len()) if SEVERAL_THINGS[..].any({ x => x == all[k] }) && !(all[k] is "two" | "three")]
+    i < all.len() && all[i] is "these" | "following" && named.len() > 0 && [k for k in i + 1..std.num.min(i + 4, all.len()) if OF_ONE[..].any({ x => x == all[k] })].is_empty()
+}
+
+/// What people call several declarations, and nothing else.
+priv const DECLARATIONS: [str; 14] = ["methods", "functions", "helpers", "members", "properties", "getters", "setters", "constants", "variables", "initializers", "accessors", "overloads", "declarations", "definitions"]
+
+priv fn is_declarations(word: str) -> bool { DECLARATIONS[..].any({ x => x == word }) }
+
+/// The word with the number `i`, or nothing behind the last one.
+priv fn said_at(all: [str], i: u64) -> str { if i < all.len() { all[i].clone() } else { "" } }
+
+/// Behind `these` and `both`, one of these says what they do, so that they are no `both limits`: `These are local wrappers`.
+priv const DOING: [str; 25] = ["are", "were", "have", "had", "do", "can", "could", "should", "must", "may", "might", "will", "would", "need", "run", "match", "belong", "wait", "return", "call", "use", "share", "get", "take", "all"]
+
+/// Whether a comment that begins with the words `all`, in small letters, is about more than the next declaration: it names several, `both functions below read the same file`, or says what they
+/// do, `these run one after the other`. `One of these`, somewhere in a sentence, is something in the code.
+priv fn begins_with_several(all: [str]) -> bool {
+    let is_kept: bool = said_at(all, 0) == "keep"
+    let i: u64 = if is_kept || said_at(all, 0) == "the" { 1 } else { 0 }
+    let (first, next) = (said_at(all, i), said_at(all, i + 1))
+    // `Keep all of it in sight` is about one.
+    let is_several: bool = first is "these" | "those" | "both" || first == "all" && !is_kept
+    let named = [k for k in i + 1..std.num.min(i + 5, all.len()) if is_declarations(all[k]) || first != "all" && all[k] is "calls" | "messages" | "tests"].get_cloned(0) ?? all.len()
+    let is_of_one: bool = [k for k in i + 1..std.num.min(named, i + 4) if OF_ONE[..].any({ x => x == all[k] })].len() > 0
+    if (is_several || first is "following" | "next") && named < all.len() && !is_of_one { return true }
+    if is_several && (is_kept || DOING[..].any({ x => x == next }) || next == "of" && said_at(all, i + 2) is "these" | "those" | "them") { return true }
+    if first is "below" && next == "are" || first is "everything" | "all" && next is "below" | "here" { return true }
+    // `Subclasses can override the methods below`
+    [k for k in 0..std.num.min(all.len(), 7) if is_declarations(all[k]) && said_at(all, k + 1) == "below"].len() > 0
+}
+
+/// The most words that a heading has: `Private helpers of the row`.
+priv const LONGEST_HEADING: u64 = 4
+
+/// Whether a comment that is no documentation speaks of more than the next declaration: see [[begins_with_several]]. What stands behind a colon begins as well, `Note: these are old`. One that
+/// begins with `Helpers`, or has a few words that end with that, is a heading, and `this class` is what is around that.
+priv fn speaks_of_several(text: [u8]) -> bool {
+    let all = [std.text.ascii_lower_str(w) for w in words_of(text)]
+    if all.is_empty() { return false }
+    let colon = text.find_byte(0, text.len(), ':')
+    let behind: Vec<str> = if colon < text.len() && words_of(text[..colon]).len() < 6 { [std.text.ascii_lower_str(w) for w in words_of(text[colon..])] } else { [] }
+    let is_around: bool = all[0] == "this" && said_at(all, 1) is "class" | "struct" | "enum" | "actor" | "protocol" | "extension" | "category" | "group" | "section"
+    is_around || is_declarations(all[0]) || all.len() <= LONGEST_HEADING && is_declarations(all[all.len() - 1]) || begins_with_several(all) || begins_with_several(behind)
+}
+
+/// Whether the comment `text`, right above something that is no type, is about more than that. Documentation mostly is about what comes next, whatever words it begins with.
+priv fn is_for_several(text: [u8]) -> bool { if is_documentation(std.bytes.trim_ascii(text)) { names_several(text) } else { names_several(text) || speaks_of_several(text) } }
+
+/// Where the next line begins from `at` on that is not empty, and whether nothing else is declared before the end of what this is in.
+priv fn next_below(src: [u8], at: u64) -> (u64, bool) {
+    let below = at
+    while below < src.len() && is_blank(src[below..line_end(src, below)]) { below = line_end(src, below) }
+    let next = std.bytes.trim_ascii(src[below..line_end(src, below)])
+    (below, next.is_empty() || next.starts_with(b"}") || next.starts_with(b"@end") || ["#else", "#elseif", "#elif", "#endif"][..].any({ w => next.starts_with(w) }))
+}
+
+/// Whether the comment between `top` and `under` is about more than the declaration `name` between `from` and `end`: it says so, or it is no documentation of
+/// Swift, and the next line is another declaration of this kind, with no room between the two.
+priv fn speaks_for_more(src: [u8], top: u64, under: u64, from: u64, end: u64, name: str, kind: parsers.outline.Kind) -> bool {
+    let first = std.bytes.trim_ascii(src[top..under])
+    // Above a type, `these methods` are those that it has.
+    if kind is .Function | .Property | .Method | .CFunction | .Prototype | .Variable | .Alias && is_for_several(first) && !next_below(src, end).1 { return true }
+    // In a header, three slashes can be about several methods, and mostly are about one.
+    let is_doc: bool = first.starts_with(b"//") && is_documentation(first) && !(src[from..end].len() > 0 && std.bytes.trim_ascii(src[from..end])[0] is '-' | '+' && is_about_several(first))
+    if is_doc || std.bytes.find(first, 0, first.len(), "swiftlint:") < first.len() || end >= src.len() { return false }
+    let next = std.bytes.trim_ascii(src[end..line_end(src, end)])
+    let mine = std.bytes.trim_ascii(src[from..end])
+    // What it says about an argument or an answer is about one method alone, and so are `this one` and what has its name and not that of the next one.
+    if is_about_values(first) || is_about_this(first) { return false }
+    let own = first_word(name)
+    if says_it(first, own) && !words_of(next).view_of().any({ w => w != own && w.len() > 3 && says_it(first, w) }) { return false }
+    // Headers of Objective-C have one text for several methods: `- (NSString *)host;` with `- (uint16_t)port;` right below.
+    let is_announced: bool = mine.len() > 0 && mine[0] is '-' | '+' | '@' && mine.ends_with(b";") && line_end(src, from) == end
+    if is_announced { return next.len() > 0 && next[0] == mine[0] && next.ends_with(b";") }
+    // `/* Sizes */` on one line is a heading, and a longer one is a text about what stands right below it.
+    if is_documentation(first) || first.starts_with(b"/*") && (!is_whole_comment(first) || line_end(first, 0) < first.len()) { return false }
+    // Both begin with the same word: `static let a`, `static let b`.
+    let word = mine[..parsers.lexer.word_end(mine, 0)]
+    word.len() > 0 && next.starts_with(word)
+}
+
+/// The first word of a name: `showBanner` of `showBanner:animated:` and of `showBanner(animated:)`.
+priv fn first_word(name: str) -> str { name[0..parsers.lexer.word_end(std.bytes.of_str(name), 0)].clone() }
+
+/// The names in `line`, whatever they are.
+priv fn words_of(line: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    let at: u64 = 0
+    while at < line.len() {
+        let end = parsers.lexer.word_end(line, at)
+        if end > at { out.push(std.text.from_utf8_lossy(line[at..end])) }
+        at = std.num.max(end, at + 1)
+    }
+    out
+}
+
+/// Whether the comment `text` says the name `name`, as the code has it or in words: `all features` for `allFeatures`. A name that is one word can be there
+/// for another reason.
+priv fn says_it(text: [u8], name: str) -> bool {
+    let ends = humps(name)
+    if ends.is_empty() || name.len() < 5 { return false }
+    if has_word(text, name) { return true }
+    let words: Vec<str> = []
+    let from: u64 = 0
+    ends.push(name.len())
+    for end in ends {
+        words.push(std.text.ascii_lower_str(name[from..end].clone()))
+        from = end
+    }
+    let phrase = std.text.join(words, " ")
+    has_word(std.bytes.of_str(std.text.ascii_lower_str(std.text.from_utf8_lossy(text))), phrase)
+}
+
+/// Names, and the same in small letters, as a comment can have them in words.
+priv struct Said {
+    names: Set<str> = Set.new(),
+    low: Set<str> = Set.new(),
+}
+
+/// The names in a file, when some of it goes: those of what goes, and of what stays.
+priv struct Beside {
+    gone: Said = Said {},
+    stay: Said = Said {},
+}
+
+/// The names of the parts of `o`, with those of `cuts` apart. A name that is one word can be in a comment for another reason, so none of these counts.
+priv fn names_beside(o: parsers.outline.Outline, cuts: Set<u64>) -> Beside {
+    let out = Beside {}
+    for i in 0..o.parts.len() {
+        let name = first_word(o.parts[i].name)
+        if name.len() < 5 || humps(name).is_empty() { continue }
+        if is_gone(o, cuts, i) {
+            let _ = out.gone.low.insert(std.text.ascii_lower_str(name))
+            let _ = out.gone.names.insert(name)
+        } else {
+            let _ = out.stay.low.insert(std.text.ascii_lower_str(name))
+            let _ = out.stay.names.insert(name)
+        }
+    }
+    out
+}
+
+/// The most words of a comment that are taken for one name.
+priv const LONGEST_NAME: u64 = 8
+
+/// Whether the comment `text` says one of `names`, as the code has it or, with `in_words`, in words: see [[says_it]].
+priv fn says_one(text: [u8], names: Said, in_words: bool) -> bool {
+    if names.names.len() == 0 { return false }
+    let words = words_of(text)
+    if words.view_of().any({ w => names.names.contains(w) }) { return true }
+    if !in_words { return false }
+    for i in 0..words.len() {
+        let run = std.text.ascii_lower_str(words[i])
+        for k in i + 1..std.num.min(words.len(), i + LONGEST_NAME) {
+            run.push(std.text.ascii_lower_str(words[k]))
+            if names.low.contains(run) { return true }
+        }
+    }
+    false
+}
+
+/// Whether the comment `text` is about something that goes, and about nothing that stays: a sentence with the name in it. In a longer one, words that make a
+/// name can be there for another reason: `we load data for the bill`.
+priv fn is_about_gone(text: [u8], names: Beside) -> bool { is_prose(text) && says_one(text, names.gone, std.bytes.count_byte(std.bytes.trim_ascii(text), '\n') == 0) && !says_one(text, names.stay, true) }
+
+/// `ranges` in order, and those with nothing between them as one.
+priv fn merged(src: [u8], move ranges: Vec<(u64, u64)>) -> Vec<(u64, u64)> {
+    ranges.sort_by { a, b => a.0.cmp(b.0).then(b.1.cmp(a.1)) }
+    let out: Vec<(u64, u64)> = []
+    for (from, to) in ranges {
+        if out.len() > 0 {
+            let last = out.len() - 1
+            if from <= out[last].1 || is_blank(src[out[last].1..from]) {
+                out[last].1 = std.num.max(out[last].1, to)
+                continue
+            }
+        }
+        out.push((from, to))
+    }
+    out
+}
+
+/// How often the lines around what goes are looked at once more.
+priv const MOST_ROUNDS: u64 = 40
+
+/// `ranges` in order, those with nothing between them as one, and each with the lines around it that nobody needs anymore. The lines `others` go as well.
+priv fn joined(src: [u8], language: parsers.lexer.Language, move ranges: Vec<(u64, u64)>, others: [(u64, u64)], names: Beside) -> Vec<(u64, u64)> {
+    let single: Map<u64, u64> = Map.new()
+    for (from, to) in ranges { single.insert(from, std.num.max(to, single.get_cloned(from) ?? 0)) }
+    let out = merged(src, move ranges)
+    let pairs = if std.bytes.find(src, 0, src.len(), "#") < src.len() { pairs_in(src, language) } else { [] }
+    // With its heading, one can come to lie right beside another one, and both together can leave a heading alone again. Nobody has more in each other than that.
+    for _ in 0..MOST_ROUNDS {
+        let wider = out.clone()
+        for r in mut wider { while around(src, r.0, r.1, names, out, single) is .Some(more) { r = more } }
+        let all = wider.clone()
+        for r in others { all.push(r) }
+        all = merged(src, move all)
+        for lines in pairs { if is_around_nothing(src, lines, all) { wider.push((lines[0].0, lines[lines.len() - 1].1)) } }
+        wider = merged(src, move wider)
+        if wider == out { break }
+        out = wider
+    }
+    for r in mut out {
+        let above: Option<[u8]> = if line_before(src, r.0) is .Some(start) { .Some(std.bytes.trim_ascii(src[start..r.0])) } else { .None }
+        let is_open = match above { .Some(line) => line.is_empty() || line.ends_with(b"{") || line.starts_with(b"@implementation") || line.starts_with(b"@interface") || line.starts_with(b"@protocol"), .None => true }
+        let end = r.1
+        if is_open { while r.1 < src.len() && is_blank(src[r.1..line_end(src, r.1)]) { r.1 = line_end(src, r.1) } }
+        let next = if r.1 < src.len() { std.bytes.trim_ascii(src[r.1..line_end(src, r.1)]) } else { src[src.len()..] }
+        if next.is_empty() || next.starts_with(b"}") || next.starts_with(b"@end") {
+            let top = r.0
+            while line_before(src, top) is .Some(start) && is_blank(src[start..top]) { top = start }
+            // Whoever leaves a line free in front of `@end` does so behind what is the last one now, too.
+            let is_empty: bool = line_before(src, top) is .Some(start) && std.bytes.trim_ascii(src[start..top]).ends_with(b"{")
+            if next.is_empty() || r.1 == end || is_empty { r.0 = top }
+        }
+    }
+    out
+}
+
+/// The rules that SwiftLint is told to leave alone from the line `line` on, or to apply again, or nothing.
+priv fn lint_rules(line: [u8], word: str) -> str {
+    let text = std.text.from_utf8_lossy(line)
+    let rest = std.text.strip_prefix(std.text.trim_matches(text, "/ "), "swiftlint:$word") ?? (return "")
+    if rest.starts_with(" ") { rest.trim() } else { "" }
+}
+
+/// The lines that say from where to where something counts, those of each together and in order: `#if`, `#else` and `#endif`, and in C an order to the
+/// compiler that is taken back, `#pragma clang diagnostic push`, `ignored` and `pop`.
+priv fn pairs_in(src: [u8], language: parsers.lexer.Language) -> Vec<Vec<(u64, u64)>> {
+    let out: Vec<Vec<(u64, u64)>> = []
+    let (branches, orders): (Vec<Vec<(u64, u64)>>, Vec<Vec<(u64, u64)>>) = ([], [])
+    let l = parsers.lexer.lexer(src, 0, language)
+    let t = l.next()
+    while t.kind != .End {
+        let next = l.next()
+        if t.mark == '#' && t.fresh && next.kind == .Word {
+            let line = (parsers.outline.line_start(src, t.from), std.num.min(if language == .C { parsers.outline.end_of_directive(src, t.from) + 1 } else { line_end(src, t.from) }, src.len()))
+            while line.1 < src.len() && goes_on(src, line.1) { line.1 = line_end(src, line.1) }
+            let word = std.text.from_utf8_lossy(src[next.from..next.to])
+            let rest = std.text.split_whitespace(std.text.from_utf8_lossy(src[std.num.min(next.to, line.1)..line.1]))
+            let is_order: bool = language == .C && word == "pragma" && rest.len() > 2 && rest[0] is "clang" | "GCC" && rest[1] == "diagnostic"
+            if word is "if" | "ifdef" | "ifndef" { branches.push([line]) } else if is_order && rest[2] == "push" { orders.push([line]) } else if word == "endif" || is_order && rest[2] == "pop" {
+                let mine = if is_order { (try orders.pop()).ok() } else { (try branches.pop()).ok() }
+                if mine is .Some(lines) {
+                    let whole = lines.clone()
+                    whole.push(line)
+                    out.push(whole)
+                }
+            } else if word is "else" | "elif" | "elseif" | "elifdef" | "elifndef" { if branches.len() > 0 { branches[branches.len() - 1].push(line) } } else if is_order { if orders.len() > 0 { orders[orders.len() - 1].push(line) } }
+        }
+        t = next
+    }
+    out
+}
+
+/// Whether nothing is left between any two of `lines` without the ranges `gone`, which are in order, and something was.
+priv fn is_around_nothing(src: [u8], lines: [(u64, u64)], gone: [(u64, u64)]) -> bool {
+    let (from, to) = (lines[0].0, lines[lines.len() - 1].1)
+    if gone.any({ r => r.0 <= from && r.1 >= to }) || !gone.any({ r => r.0 >= from && r.1 <= to }) { return false }
+    for i in 1..lines.len() {
+        let at = lines[i - 1].1
+        for r in gone {
+            if r.1 <= at || r.0 >= lines[i].0 { continue }
+            if r.0 > at && !is_blank(src[at..r.0]) { return false }
+            at = std.num.max(at, r.1)
+        }
+        if at < lines[i].0 && !is_blank(src[at..lines[i].0]) { return false }
+    }
+    true
+}
+
+/// Whether all of the declarations go that stand below the comment that ends at `from`, up to the first empty line. Each of `single` is what goes of one, up to
+/// `to` for all of them, and `ends` says whether nothing follows there.
+priv fn is_group_gone(src: [u8], from: u64, to: u64, single: Map<u64, u64>, ends: bool) -> bool {
+    let at = from
+    while single.get_cloned(at) is .Some(end) {
+        if end <= at { return false }
+        at = end
+        if at >= to { return ends }
+        if is_blank(src[at..line_end(src, at)]) { return true }
+    }
+    false
+}
+
+/// `from` and `to` with the lines around them that are there for nothing else: comments that turn rules of SwiftLint off and on again, about
+/// which it complains with nothing between them, a heading with nothing left below it, and what is said about what goes. The lines `gone` go as well.
+priv fn around(src: [u8], from: u64, to: u64, names: Beside, gone: [(u64, u64)], single: Map<u64, u64>) -> Option<(u64, u64)> {
+    let at = from
+    while line_before(src, at) is .Some(start) && is_blank(src[start..at]) { at = start }
+    let (below, is_last) = next_below(src, to)
+    let next = std.bytes.trim_ascii(src[below..line_end(src, below)])
+    if line_before(src, at) is .Some(start) {
+        let above = std.bytes.trim_ascii(src[start..at])
+        let off = lint_rules(above, "disable")
+        if !off.is_empty() && lint_rules(next, "enable") == off || above.eq(b"// clang-format off") && next.eq(b"// clang-format on") { return .Some((start, line_end(src, below))) }
+    }
+    let begins = std.bytes.trim_ascii(src[from..line_end(src, from)])
+    let is_other: bool = !single.contains(from) && heading_level(begins) == 0 && (begins.starts_with(b"#") || is_marker(begins))
+    let top = comments_above(src, at, true)
+    if top == at || is_blank(src[0..top]) || is_law(src[top..at]) {
+        let docs = if is_other { docs_above(src, from) } else { from }
+        return if docs < from { .Some((docs, to)) } else { .None }
+    }
+    let lines: Vec<(u64, u64)> = []
+    let line = top
+    while line < at {
+        // An order for a tool is about more than what goes, wherever it stands among them.
+        if is_order(std.bytes.trim_ascii(src[line..line_end(src, line)])) {
+            lines = []
+            top = line_end(src, line)
+        } else { lines.push((line, line_end(src, line))) }
+        line = line_end(src, line)
+    }
+    if lines.is_empty() { return .None }
+    let drawn = drawn_above(src, at)
+    let words = undrawn(src[drawn..at])
+    // How far the comments go that are right below, and which heading is among them.
+    let (level, under): (u64, u64) = (0, below)
+    while under < src.len() {
+        let here = std.bytes.trim_ascii(src[under..line_end(src, under)])
+        if !(here.starts_with(b"//") || here.starts_with(b"/*") || heading_level(here) > 0) { break }
+        let mine = heading_level(here)
+        if mine > 0 && (level == 0 || mine < level) { level = mine }
+        under = line_end(src, under)
+    }
+    if !words.is_empty() && drawn >= top {
+        // It goes with what it names, or when nothing is left below it up to the next one. When a heading went that stood below it, the next one can be a part of it as
+        // well, unless that is drawn in the same way.
+        let is_above_others: bool = heading_level(src[from..line_end(src, from)]) > 0 || is_drawn_below(src, from)
+        let mine = std.bytes.trim_ascii(src[drawn..line_end(src, drawn)])
+        let is_alike: bool = std.bytes.trim_ascii(src[below..line_end(src, below)]).starts_with(mine[..std.num.min(4, mine.len())])
+        let is_next: bool = if is_drawn_below(src, below) { !is_above_others || is_alike } else { level > 0 && !is_above_others }
+        return if is_last || is_next || is_about_gone(words, names) { .Some((drawn, to)) } else { .None }
+    }
+    let heads = [i for i in 0..lines.len() if heading_level(src[lines[i].0..lines[i].1]) > 0]
+    if heads.len() > 0 {
+        let mine: u64 = if heads.view_of().any({ i => heading_level(src[lines[i].0..lines[i].1]) == 1 }) { 1 } else { 2 }
+        // Nothing is left up to the next one, or that one is no part of this one.
+        if !is_last && (level == 0 || level > mine) { return .None }
+        let first = heads[0]
+        while first > 0 && is_wordless(std.bytes.trim_ascii(src[lines[first - 1].0..lines[first - 1].1])) { first -= 1 }
+        return .Some((lines[first].0, to))
+    }
+    // A line that somebody has drawn stands between what is above it and what is below.
+    if drawn < at { return if is_last || is_drawn_below(src, below) { .Some((std.num.max(drawn, top), to)) } else { .None } }
+    let text = src[top..at]
+    if is_marker(std.bytes.trim_ascii(text)) { return .None }
+    // What stands right above an `#if` that goes, or above an order for a tool, is about that, as above a declaration, and documentation would be about whatever is
+    // declared next. Other words can be about several, when that looks like the first thing in there. Above a heading, both are mostly about more.
+    let docs = first_docs(src, top, at)
+    if is_other && (at == from || docs < at) {
+        let first = std.bytes.trim_ascii(src[line_end(src, from)..])
+        let word = first[..parsers.lexer.word_end(first, 0)]
+        let is_for_more: bool = if is_put_away(src[top..docs]) { !says_one(src[top..docs], names.gone, false) } else { !word.is_empty() && next.starts_with(word) }
+        if !is_for_more { return .Some((top, to)) }
+        if docs < at { return .Some((docs, to)) }
+    }
+    if at == from && is_put_away(text) { return .None }
+    // What is said right above several declarations stays for the others ([[speaks_for_more]]), and with the last of them it goes.
+    if at == from && is_for_several(text) && !is_last && level == 0 { return .None }
+    if at == from { return if is_last || below > to || is_group_gone(src, from, to, single, false) { .Some((top, to)) } else { .None } }
+    if is_about_gone(text, names) { return .Some((top, to)) }
+    // A word or two alone on a line are a heading too: `// Survey`.
+    let is_free: bool = match line_before(src, top) { .Some(start) => is_blank(src[start..top]) || std.bytes.trim_ascii(src[start..top]).ends_with(b"{"), .None => true }
+    if !is_free || !is_prose(text) || says_one(text, names.stay, true) { return .None }
+    let is_section_over: bool = is_last || level > 0 || under > below && under < src.len() && is_blank(src[under..line_end(src, under)])
+    if lines.len() == 1 && is_section_over && text.len() < 80 && words_of(text).len() < 8 { return .Some((top, to)) }
+    // And so is all that is said between two things that go, or below a heading, when nothing comes behind it.
+    let last = top
+    while line_before(src, last) is .Some(start) && is_blank(src[start..last]) { last = start }
+    let above = if line_before(src, last) is .Some(start) { std.bytes.trim_ascii(src[start..last]) } else { src[0..0] }
+    if (is_last || level > 0) && (above.ends_with(b"{") || heading_level(above) > 0 || gone.any({ r => r.1 <= top && r.1 >= last && r.0 < last || r.1 == last })) { .Some((top, to)) } else { .None }
+}
+
+/// Whether the comments `text` are words for people, and neither code nor something that is still to be done.
+priv fn is_prose(text: [u8]) -> bool {
+    if text.any({ b => b is '{' | '}' | ';' | '=' | '(' | ')' | '"' | '@' | '<' | '>' | '[' | ']' | '`' }) { return false }
+    let words = words_of(text)
+    let end = std.bytes.trim_ascii(text)
+    words.len() > 0 && !words.view_of().any({ w => std.text.ascii_lower_str(w) is "todo" | "fixme" | "hack" | "xxx" || w is "NOTE" | "WARNING" | "IMPORTANT" | "let" | "var" | "func" | "return" | "import" | "http" | "https" }) && !(end.ends_with(b":") || end.ends_with(b","))
+}
+
+/// What the words of a text are, one after the other, without comments and without the room between them.
+priv fn tokens_of(src: [u8], language: parsers.lexer.Language) -> Vec<parsers.lexer.Token> {
+    let l = parsers.lexer.lexer(src, 0, language)
+    let out: Vec<parsers.lexer.Token> = []
+    loop {
+        let t = l.next()
+        if t.kind == .End { return out }
+        out.push(t)
+    }
+}
+
+/// Whether `after` has all the words of `before` that `changes` leave alone, and those that they bring, in this order and no others.
+priv fn is_rest(before: [u8], after: [u8], changes: [Change], language: parsers.lexer.Language) -> bool {
+    let was = tokens_of(before, language)
+    let now = tokens_of(after, language)
+    let at: u64 = 0
+    let next: u64 = 0
+    // Answers whether `t` of `src` comes next.
+    for i in 0..changes.len() + 1 {
+        let from = if i == 0 { 0 } else { changes[i - 1].to }
+        let to = if i < changes.len() { changes[i].from } else { before.len() + 1 }
+        while at < was.len() && was[at].from < from {
+            // A word that begins in what goes, and ends behind it, would be another one afterwards.
+            if was[at].to > from { return false }
+            at += 1
+        }
+        while at < was.len() && was[at].from < to {
+            if next >= now.len() || was[at].to > to || was[at].kind != now[next].kind || !before[was[at].from..was[at].to].eq(after[now[next].from..now[next].to]) { return false }
+            at += 1
+            next += 1
+        }
+        if i == changes.len() { break }
+        let more = changes[i].text.view_of()
+        for t in tokens_of(more, language) {
+            if next >= now.len() || t.kind != now[next].kind || !more[t.from..t.to].eq(after[now[next].from..now[next].to]) { return false }
+            next += 1
+        }
+    }
+    next == now.len() && !(parsers.lexer.ends_in_comment(after, language) && !parsers.lexer.ends_in_comment(before, language))
+}
+
+/// What a declaration is, to tell it from others when a file is read again.
+priv fn label_of(o: parsers.outline.Outline, i: u64) -> str {
+    let p = o.parts[i]
+    "${p.kind} ${p.name} ${p.category} ${std.text.join(p.labels, ":")} ${std.text.join(p.supers, ",")} ${std.text.join(p.attributes, " ")} ${std.text.join(p.also, " ")} ${if p.outer == parsers.outline.TOP { "" } else { o.parts[p.outer].name.clone() }}"
+}
+
+/// Whether the part `i` or one around it is among `gone`.
+priv fn is_gone(o: parsers.outline.Outline, gone: Set<u64>, i: u64) -> bool {
+    let at = i
+    loop {
+        if gone.contains(at) { return true }
+        if o.parts[at].outer == parsers.outline.TOP { return false }
+        at = o.parts[at].outer
+    }
+}
+
+/// Whether `after` declares what `o`, the outline of `before`, does without `gone`, each with the same text, and nothing in it is odd. A
+/// line too few or too many would change what stands beside it, and that can build all the same.
+priv fn declares_rest(before: [u8], after: [u8], language: parsers.lexer.Language, o: parsers.outline.Outline, gone: Set<u64>) -> bool {
+    let now = parsers.outline.read(after, language)
+    if !now.odd.is_empty() || now.is_script != o.is_script || now.defines != o.defines { return false }
+    let changed: Set<u64> = Set.new()
+    for g in gone.items_view() {
+        let at = o.parts[g].outer
+        while at != parsers.outline.TOP {
+            let _ = changed.insert(at)
+            at = o.parts[at].outer
+        }
+    }
+    let next: u64 = 0
+    for i in 0..o.parts.len() {
+        if is_gone(o, gone, i) { continue }
+        if next >= now.parts.len() || label_of(now, next) != label_of(o, i) { return false }
+        let was = o.parts[i]
+        let is = now.parts[next]
+        // Of one that something was taken out of, all in front of its first bracket.
+        let (end, stop) = if !changed.contains(i) { (was.to, is.to) } else if was.body > 0 { (was.body, is.body) } else { (was.from, is.from) }
+        if !before[was.from..end].eq(after[is.from..stop]) { return false }
+        next += 1
+    }
+    next == now.parts.len()
+}
+
+/// What stands between the lines `gone` and counts for more than them: a macro that `after` still uses, an import, or an order to the
+/// compiler. Nothing, when there is no such thing.
+priv fn takes_more(gone: [u8], after: [u8], is_header: bool) -> Option<str> {
+    let open: u64 = 0
+    let at: u64 = 0
+    while at < gone.len() {
+        let end = parsers.outline.end_of_directive(gone, at)
+        let line = std.bytes.trim_ascii(gone[at..end])
+        at = end + 1
+        if !line.starts_with(b"#") { continue }
+        let text = std.bytes.trim_ascii(line[1..])
+        // A letter that is no UTF-8 is longer in a text than here.
+        let stop = parsers.lexer.word_end(text, 0)
+        let word = std.text.from_utf8_lossy(text[..stop])
+        let rest = std.bytes.trim_ascii(text[stop..])
+        let name = std.text.from_utf8_lossy(rest[..parsers.lexer.word_end(rest, 0)])
+        match word {
+            "define" => if is_header || has_word(after, name) { return .Some("the macro $name") },
+            "import" | "include" | "include_next" => return .Some("an import"),
+            "undef" => return .Some("an #undef"),
+            "pragma" => {
+                if name == "mark" { continue }
+                if std.bytes.find(rest, 0, rest.len(), "push") < rest.len() { open += 1 } else if std.bytes.find(rest, 0, rest.len(), "pop") < rest.len() && open > 0 { open -= 1 } else if open == 0 { return .Some("a #pragma") }
+            },
+            _ => {},
+        }
+    }
+    if open > 0 { .Some("a #pragma") } else { .None }
+}
+
+/// Whether the word `word` is anywhere in `text`.
+priv fn has_word(text: [u8], word: str) -> bool {
+    if word.is_empty() { return true }
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(text, at, text.len(), word)
+        if at >= text.len() { return false }
+        let end = at + word.len()
+        if (at == 0 || !in_name(text[at - 1])) && (end == text.len() || !in_name(text[end])) { return true }
+        at = end
+    }
+}
+
+/// Whether the header `src` says something to the compiler, or to whoever imports it, that is no declaration: `#pragma pack(1)`, `#undef`, another
+/// name for a class.
+priv fn holds_orders(src: [u8]) -> bool {
+    if std.bytes.find(src, 0, src.len(), "@compatibility_alias") < src.len() { return true }
+    let at: u64 = 0
+    while at < src.len() {
+        let end = parsers.outline.end_of_directive(src, at)
+        let line = std.bytes.trim_ascii(src[at..std.num.min(end, src.len())])
+        at = end + 1
+        if !line.starts_with(b"#") { continue }
+        let text = std.bytes.trim_ascii(line[1..])
+        // A letter that is no UTF-8 is longer in a text than here.
+        let stop = parsers.lexer.word_end(text, 0)
+        let word = std.text.from_utf8_lossy(text[..stop])
+        let rest = std.bytes.trim_ascii(text[stop..])
+        if word == "undef" || word == "pragma" && !(rest.starts_with(b"once") || rest.starts_with(b"mark") || rest.starts_with(b"clang assume_nonnull")) { return true }
+    }
+    false
+}
+
+/// Whether the comment `text` is nothing but imports that somebody has put away. Those were for the code that was there.
+priv fn has_only_imports(text: [u8]) -> bool {
+    std.text.from_utf8_lossy(text).lines().view_of().all { l =>
+        let line = std.text.trim_matches(l, "/*! \t\r")
+        is_wordless(std.bytes.of_str(line)) || ["import ", "@testable import ", "@import ", "#import", "#include"][..].any({ w => line.starts_with(w) })
+    }
+}
+
+/// Why somebody can miss what is left in `text`, where no declaration is, or nothing: code that was put away in a comment, or a note about something that is still to
+/// be done. What a file begins with is about all of it, when `text` is one.
+priv fn note_left(text: [u8], language: parsers.lexer.Language, is_file: bool) -> str {
+    let l = parsers.lexer.lexer(text, 0, language)
+    let at: u64 = 0
+    // How many `#if` are open: behind one, a `#warning` is about whoever builds this in another way.
+    let conditions: u64 = 0
+    let is_directive: bool = false
+    loop {
+        let t = l.next()
+        let end = if t.kind == .End { text.len() } else { t.from }
+        // What stands behind something is about that: `#endif // os(iOS)`.
+        let row = std.num.min(line_end(text, at), end)
+        if at > 0 && is_whole_comment(std.bytes.trim_ascii(text[at..row])) { at = row }
+        while at < end {
+            // One comment ends where a line is free.
+            let to = at
+            while to < end && !is_blank(text[to..std.num.min(line_end(text, to), end)]) { to = std.num.min(line_end(text, to), end) }
+            let said = text[at..to]
+            if is_put_away(said) && !has_only_imports(said) { return "Code stands there in a comment, which somebody may want back" }
+            if !(is_file && is_blank(text[0..at])) && words_of(said).view_of().any({ w => std.text.ascii_lower_str(w) is "todo" | "fixme" }) { return "A note there says what is still to be done" }
+            at = if to < end { std.num.min(line_end(text, to), end) } else { end }
+        }
+        if t.kind == .End { return "" }
+        if is_directive && t.kind == .Word {
+            let word: [u8] = text[t.from..t.to]
+            if word.eq(b"warning") && conditions == 0 { return "A #warning there says what is still to be done" }
+            if word.starts_with(b"if") { conditions += 1 } else if word.eq(b"endif") { conditions = std.u64.saturating_sub(conditions, 1) }
+        }
+        is_directive = t.mark == '#' && t.fresh
+        at = std.num.max(t.to, t.end)
+    }
+}
+
+/// Whether nothing but imports and comments is left of the source `s` without the parts `gone`.
+priv fn is_left_empty(s: Source, gone: Set<u64>) -> bool {
+    let o = s.outline
+    if o.parts.is_empty() || o.is_script || o.defines.len() > 0 { return false }
+    // `#include "Hash.inc"` can bring functions with it, and not only the names of some.
+    if s.language == .C && o.imports.view_of().any({ x => x.is_file && !parsers.paths.has_ending(x.what, [".h", ".hpp", ".hh", ".hxx"]) && x.what.contains(".") }) { return false }
+    for m in o.macros {
+        let inside: bool = m.part != parsers.outline.TOP && is_gone(o, gone, m.part)
+        if !inside && !QUIET_MACROS[..].any({ q => q == m.name }) && !m.name.starts_with("#") { return false }
+    }
+    for i in 0..o.parts.len() { if !is_gone(o, gone, i) { return false } }
+    true
+}

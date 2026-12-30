@@ -1,0 +1,513 @@
+/// What only compiles because something dead declares it. `[cell showOrder:order]` with an `id`, and `cell.showOrder?(order)`
+/// with an `AnyObject`, need a declaration of the method that the file can see, whoever has it. So a class or a protocol that nobody names can
+/// be all that a call needs.
+namespace dead
+
+/// A method or a property that shows others its name.
+priv struct Shown {
+    /// The outermost dead node that it goes with, or [[NOWHERE_ELSE]] when it stays.
+    row: u64,
+    file: u64,
+    /// Its place in [[Code.sources]], and among the parts of that.
+    source: u64,
+    part: u64,
+    /// Nobody outside of its file sees it.
+    hidden: bool,
+    /// The names by which Objective-C asks for it, and those by which Swift does.
+    selectors: Vec<str>,
+    names: Vec<str>,
+}
+
+/// Somebody who says a name: the file, and the node, or [[NOWHERE_ELSE]] for code that has none.
+@derive(Eq, Copy)
+priv struct Caller {
+    /// The file that has to compile.
+    file: u64,
+    /// The one that says it: another one when that is a header, and `file` takes it in.
+    said_in: u64,
+    node: u64,
+    in_swift: bool,
+}
+
+/// The mark for the word `w` that the caller `x` says.
+priv fn mark_for(w: u64, x: Caller) -> str { if x.node == NOWHERE_ELSE { "$w in ${x.said_in}" } else { "$w ${x.node}" } }
+
+/// So many files that take in a header are asked what they see.
+priv const MOST_VIEWS: u64 = 8
+
+/// Files that are compiled and take in the header with the index `file`, a few of them.
+priv fn who_compiles(c: Code, by: Takers, file: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let seen: Set<u64> = Set.new()
+    let left: Vec<u64> = [file]
+    let at: u64 = 0
+    while at < left.len() && out.len() < MOST_VIEWS {
+        let i = left[at]
+        at += 1
+        if !seen.insert(i) { continue }
+        if c.files[i].ends_with(".h") { left.append_move(importers_of(c, by, i)) } else if !c.makers_of[i].is_empty() && c.roles[i] != .Test && !c.files[i].ends_with(".swift") { out.push(i) }
+    }
+    out
+}
+
+/// What came out of it.
+priv struct Lent {
+    /// By dead node, a file in use that would not compile without it, and the name that it asks for.
+    needed: Map<u64, (str, str)> = Map.new(),
+    /// The same for a file in Swift that asks an `AnyObject` for something that iOS has by that name as well. Which one is meant, the types say, and only a compiler knows these.
+    unclear: Map<u64, (str, str)> = Map.new(),
+    /// The same for a file in Swift that calls a method by a name which this has only because of it: see [[Named]].
+    renames: Map<u64, (str, str)> = Map.new(),
+    /// A dead node and another one that would not compile without it.
+    pairs: Vec<(u64, u64)> = [],
+}
+
+/// Whether the member of Swift with the index `i` among the parts of the source `at` can be called on an `AnyObject`, which is so when Objective-C sees it.
+priv fn is_dynamic(c: Code, at: u64, i: u64) -> bool {
+    let o = c.sources[at].outline
+    let part = o.parts[i]
+    let around = o.parts[part.outer]
+    if is_exposed(o, part) || part.also.len() > 0 || around.attributes.contains("objc") && around.kind is .Extension | .Protocol { return true }
+    if part.attributes.view_of().any({ a => a is "IBOutlet" | "IBInspectable" | "GKInspectable" | "NSManaged" }) { return true }
+    // A class with `@objcMembers` has its extensions and all classes below it show what they have.
+    if part.traits.hidden || part.traits.local || part.outer >= c.sources[at].nodes.len() { return false }
+    let home = c.sources[at].nodes[part.outer]
+    around.kind is .Class | .Extension && home != NOWHERE_ELSE && c.shown.contains(home)
+}
+
+/// All that the project shows by a name: members of classes, and what protocols ask for.
+priv fn shown_names(c: Code, alive: [bool]) -> Vec<Shown> {
+    let out: Vec<Shown> = []
+    for at in 0..c.sources.len() {
+        let s = c.sources[at]
+        if c.roles[s.file] == .Orphan { continue }
+        for i in 0..s.outline.parts.len() {
+            let part = s.outline.parts[i]
+            if part.name.is_empty() || part.outer == parsers.outline.TOP || !(part.kind is .Method | .Function | .Property | .Other) { continue }
+            let around = s.outline.parts[part.outer]
+            if !around.kind.holds_members() { continue }
+            let k = s.nodes[i]
+            let row = if k == NOWHERE_ELSE || alive[k] { NOWHERE_ELSE } else { whole_of(c, alive, k) }
+            if s.language == .Swift {
+                let hidden: bool = part.traits.hidden || part.traits.local || around.traits.hidden || around.traits.local
+                // What is dead only counts when somebody can call it like this, and anything else in use can be what is meant.
+                let dynamic: bool = is_dynamic(c, at, i)
+                if row != NOWHERE_ELSE && !dynamic { continue }
+                let names: Vec<str> = [part.name.clone()]
+                names.append_cloned(part.declares)
+                let selectors: Vec<str> = if dynamic { selectors_in(part) } else { [] }
+                // `@objc var a = 1, b = 2` has the getters and setters of both.
+                if dynamic { for name in part.declares { selectors.append_move([name.clone(), "set${capital(name)}:"]) } }
+                out.push(Shown { row, file: s.file, source: at, part: i, hidden, selectors, names })
+                continue
+            }
+            let selectors: Vec<str> = [part.name.clone()]
+            let names: Vec<str> = [part.name.clone()]
+            if part.kind == .Method {
+                names = swift_names(part.name, said_types(c, part.types), family_of(c, around.name, around.supers))
+                names.push(pieces_of(part.name).get_cloned(0) ?? "")
+            } else {
+                names.append_move(property_names(part.name, said_types(c, part.types), around.name))
+                selectors.push("set${capital(part.name)}:")
+                selectors.append_cloned(part.also)
+            }
+            for a in part.also { names.append_move(words_in(a)) }
+            out.push(Shown { row, file: s.file, source: at, part: i, hidden: !c.files[s.file].ends_with(".h"), selectors, names: tidy(names) })
+        }
+    }
+    out
+}
+
+/// A method in Objective-C that has its name in Swift only because of something dead beside it. Without the getter `zebras`, `addZebra(_:)` is `add(_:)`, since
+/// what it is given says the rest. Without `warm`, `warmWithError()` is `warm()`, since it throws.
+priv struct Named {
+    /// What is dead: the outermost node.
+    row: u64,
+    /// The name that is gone without it: `addZebra`.
+    name: str,
+}
+
+/// The type that has `x`, and all that it inherits from and conforms to.
+priv fn homes_of(c: Code, x: Shown) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let left: Vec<u64> = [home_of(c, x)]
+    while (try left.pop()).ok() is .Some(n) { if out.insert(n) && n < c.uppers.len() { left.append_copy(c.uppers[n]) } }
+    out
+}
+
+/// The node of the type that has `x`.
+priv fn home_of(c: Code, x: Shown) -> u64 { c.sources[x.source].nodes[c.sources[x.source].outline.parts[x.part].outer] }
+
+/// Who says a word in Swift: something with a node, something without one, such as a file that a tool wrote, or a test.
+priv const BY_NODE: u8 = 1
+priv const BY_FILE: u8 = 2
+priv const BY_TEST: u8 = 4
+
+/// By word, who says it in Swift, and not only in quotes. A class that replaces a method says its name as well.
+priv fn said_in_swift(c: Code, all: [Shown]) -> Vec<u8> {
+    let out: Vec<u8> = [0 for _ in 0..c.words.len()]
+    for said in c.says { for (w, place) in said { if place & (IN_SWIFT | IN_QUOTES) == IN_SWIFT { out[w] = out[w] | BY_NODE } } }
+    for (w, place) in c.aloud { if place & (IN_SWIFT | IN_QUOTES) == IN_SWIFT { out[w] = out[w] | BY_FILE } }
+    for (w, place) in c.tested { if place & (IN_SWIFT | IN_QUOTES) == IN_SWIFT { out[w] = out[w] | BY_TEST } }
+    for x in all { if replaces(c, x) is .Some(w) { out[w] = out[w] | BY_NODE } }
+    out
+}
+
+/// The word for the name of `x` when that is a member of Swift that replaces one of the class above.
+priv fn replaces(c: Code, x: Shown) -> Option<u64> {
+    let part = c.sources[x.source].outline.parts[x.part]
+    if c.sources[x.source].language == .Swift && part.traits.overrides { c.words.find(part.name) } else { .None }
+}
+
+/// The getters that keep `noun` at the end of a name, as the compiler of Swift looks for them: `zebra` and `zebras` for `Zebra`, `stories` for `Story`, and
+/// `URLs` for `URL`.
+priv fn getters_for(noun: str) -> Vec<str> {
+    let one = if noun.len() > 1 && std.text.is_ascii_upper(noun.byte(1)) { noun.clone() } else { small(noun) }
+    if one.ends_with("y") { [one.clone(), "${one[0..one.len() - 1]}ies"] } else { [one.clone(), "${one}s", "${one}es"] }
+}
+
+/// The methods that keep the error in `name`, or in the label behind it, which Swift has for the method `selector`. A method that throws loses it, unless there
+/// is one without it: `warm` for `warmWithError:`, `warm:` for `warmWithError:done:`, and `open:` for `open:error:`.
+priv fn without_error(selector: str, name: str) -> Vec<str> {
+    let pieces = selector.split(":")
+    let takes = pieces.len() - 1
+    pieces.truncate(takes)
+    let out: Vec<str> = []
+    for end in ["WithError", "AndReturnError"] {
+        let front = std.text.strip_suffix(pieces.get_cloned(0) ?? "", end) ?? ""
+        if front.is_empty() || !name.ends_with(end) { continue }
+        let left = pieces.clone()
+        left[0] = front.clone()
+        left.truncate(takes - 1)
+        out.push(if left.is_empty() { front } else { "${std.text.join(left, ":")}:" })
+    }
+    for k in 1..takes { if std.text.ascii_lower_str(pieces[k]).ends_with("error") { out.push("${std.text.join([pieces[i].clone() for i in 0..takes if i != k], ":")}:") } }
+    out
+}
+
+/// Whether Swift looks at `x` when it makes a name for the method `m`, which is in one of `homes`: `x` is there too, and both are for objects, or for the class
+/// itself. As a getter, only what answers something counts, and nothing that a protocol asks for.
+priv fn gives_name(c: Code, x: Shown, m: Shown, homes: Set<u64>, as_getter: bool) -> bool {
+    let o = c.sources[x.source].outline
+    let part = o.parts[x.part]
+    if part.kind == .Method && part.traits.shared != c.sources[m.source].outline.parts[m.part].traits.shared { return false }
+    if as_getter && (part.kind == .Method && part.answers is "void" | "IBAction" | "instancetype" || o.parts[part.outer].kind == .ObjcProtocol) { return false }
+    homes.contains(home_of(c, x))
+}
+
+/// Finds all [[Named]] among `all`, as far as somebody says these names in Swift, which sees the headers `seen`.
+priv fn named_by_others(c: Code, all: [Shown], seen: Set<u64>, said: [u8]) -> Vec<Named> {
+    let by_selector: Map<str, Vec<u64>> = Map.new()
+    for i in 0..all.len() { if c.sources[all[i].source].language == .C && seen.contains(all[i].file) { for s in all[i].selectors { by_selector.push_entry(s.clone(), i) } } }
+    // Each of them once: in a line of thousands of classes, one getter is why thousands of methods are called so.
+    let (out, once): (Vec<Named>, Set<str>) = ([], Set.new())
+    for i in 0..all.len() {
+        let part = c.sources[all[i].source].outline.parts[all[i].part]
+        if part.kind != .Method || !seen.contains(all[i].file) { continue }
+        let homes: Option<Set<u64>> = .None
+        for name in all[i].names {
+            // One that is written down, `NS_SWIFT_NAME(addZebra(_:))`, comes from nobody.
+            if !(c.words.find(name) is .Some(w) && said[w] != 0) || part.also.view_of().any({ a => words_in(a).contains(name) }) { continue }
+            let ways: Vec<(Vec<str>, bool)> = [([s.clone()], false) for s in without_error(part.name, name)]
+            // Swift never leaves `set` or `has` by itself.
+            for h in humps(name) { if !(name[0..h] is "set" | "get" | "is" | "has") && all[i].names.contains(name[0..h]) { ways.push((getters_for(name[h..].clone()), true)) } }
+            for (names, as_getter) in ways {
+                let ones: Vec<u64> = []
+                for n in names {
+                    if !by_selector.contains(n) { continue }
+                    if homes.is_none() { homes = .Some(homes_of(c, all[i])) }
+                    let .Some(at) = homes else { continue }
+                    for k in by_selector.get_cloned(n) ?? [] { if k != i && gives_name(c, all[k], all[i], at, as_getter) { ones.push(k) } }
+                }
+                // One that stays is enough.
+                if ones.view_of().any({ k => all[k].row == NOWHERE_ELSE }) { continue }
+                for k in ones { if once.insert("${all[k].row} $name") { out.push(Named { row: all[k].row, name: name.clone() }) } }
+            }
+        }
+    }
+    out
+}
+
+/// The files that the file with the index `file` sees, by all that it imports, and itself. `known` are the headers of each name.
+priv fn seen_by(c: Code, known: Map<str, Vec<u64>>, always: [u64], file: u64) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let left = always.to_vec()
+    left.push(file)
+    while (try left.pop()).ok() is .Some(f) {
+        if !out.insert(f) { continue }
+        for x in c.imports[f] { if x.is_file { left.append_move(known.get_cloned(std.text.ascii_lower_str(parsers.paths.base_name(x.what))) ?? []) } }
+    }
+    out
+}
+
+/// Whether the word that ends at `end` is `self` or `super`, whose type everybody knows.
+priv fn is_known_there(src: [u8], end: u64) -> bool {
+    for word in ["self", "super"] {
+        if end >= word.len() && src[end - word.len()..end].eq(word) && (end == word.len() || !in_name(src[end - word.len() - 1])) { return true }
+    }
+    false
+}
+
+/// Whether `src` asks something for its member `name`: `.name` in both languages, and `[x name]` or `[x name:y]` in Objective-C. For something that is
+/// `called`, a pair of brackets has to follow in Swift: `reading.meter?.name` has nothing to do with `meter(_:didAdd:)`.
+priv fn asks_something(src: [u8], name: str, in_swift: bool, called: bool) -> bool {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(src, at, src.len(), name)
+        if at >= src.len() { return false }
+        let end = at + name.len()
+        let from = at
+        at = end
+        if (from > 0 && in_name(src[from - 1])) || (end < src.len() && in_name(src[end])) { continue }
+        let i = from
+        while i > 0 && std.bytes.is_space(src[i - 1]) { i -= 1 }
+        if i == 0 { continue }
+        if src[i - 1] == '.' {
+            let behind = end
+            while behind < src.len() && src[behind] is '?' | '!' | ' ' { behind += 1 }
+            if in_swift && called && !(behind < src.len() && src[behind] is '(' | '{') { continue }
+            // `.amount` alone is a case of an enum.
+            let k = i - 1
+            while k > 0 && std.bytes.is_space(src[k - 1]) { k -= 1 }
+            if k > 0 && (in_name(src[k - 1]) || src[k - 1] is ')' | ']' | '}' | '?' | '!' | '"' | '>') && !is_known_there(src, k) { return true }
+            continue
+        }
+        if in_swift { continue }
+        // `@selector(showOrder:)` is a warning when nobody in sight declares it.
+        if src[i - 1] == '(' && i > 9 && src[i - 10..i].eq(b"@selector(") { return true }
+        let j = end
+        while j < src.len() && std.bytes.is_space(src[j]) { j += 1 }
+        if j < src.len() && src[j] is ':' | ']' && (in_name(src[i - 1]) || src[i - 1] is ')' | ']') && !is_known_there(src, i) { return true }
+    }
+}
+
+/// Whether iOS itself declares `name`, a selector or a name of Swift, where whoever imports `modules` can see that: the file with the index
+/// `file`. `known` has what is known about it already, since ten thousand classes in one file can have a member of one name.
+priv fn in_system(system: Option<Names>, name: str, is_objc: bool, file: u64, modules: Set<str>, mut known: Map<str, bool>) -> bool {
+    let .Some(has) = system else { return false }
+    let key = "$file $is_objc $name"
+    if known.get_cloned(key) is .Some(x) { return x }
+    let homes = (if is_objc { has.selector_homes.get_cloned(name) } else { has.member_homes.get_cloned(name) }) ?? []
+    let out: bool = homes.view_of().any({ m => modules.contains(m) })
+    known.insert(key, out)
+    out
+}
+
+/// The types of the member `x` as they are written, by which a compiler picks one of several with the same name.
+priv fn form_of(c: Code, x: Shown, src: [u8]) -> str {
+    let s = c.sources[x.source]
+    let part = s.outline.parts[x.part]
+    let end = std.num.min(if part.body > part.from && part.body < part.to { part.body } else { part.to }, src.len())
+    let l = parsers.lexer.lexer(src[..end], std.num.min(part.from, end), s.language)
+    let out = ""
+    let is_named: bool = s.language == .C
+    loop {
+        let t = l.next()
+        if t.kind == .End || t.mark == ';' || (is_named && s.language == .Swift && t.mark == '=') { return out }
+        let word = std.text.from_utf8_lossy(src[t.from..t.to])
+        if is_named && !(word is "nullable" | "nonnull" | "_Nullable" | "_Nonnull") { out.push("$word ") }
+        is_named = is_named || word == part.name
+    }
+}
+
+/// The text of the file with the index `file`, which is read once.
+priv fn text_once(c: Code, mut texts: Map<u64, Vec<u8>>, file: u64) -> u64 needs { ir.ProjectSource } {
+    if !texts.contains(file) { texts.insert(file, text_at(c.files[file])) }
+    (try texts.index_of(file)).ok() ?? 0
+}
+
+/// Whether the file with the index `file` asks something for `name`: see [[asks_something]].
+priv fn asks_there(c: Code, file: u64, name: str, in_swift: bool, called: bool, mut texts: Map<u64, Vec<u8>>, mut asked: Map<str, bool>, mut steps: u64) -> bool needs { ir.ProjectSource } {
+    let key = "$file $name${if called { "()" } else { "" }}"
+    if asked.get_cloned(key) is .Some(answer) { return answer }
+    let t = text_once(c, mut texts, file)
+    steps += texts.values_view()[t].len() / BYTES_A_STEP
+    let answer: bool = asks_something(texts.values_view()[t], name, in_swift, called)
+    asked.insert(key, answer)
+    answer
+}
+
+/// Whether one of `others`, by index in `all`, is written with the same types as `x`.
+priv fn has_same_form(c: Code, all: [Shown], x: Shown, others: [u64], mut texts: Map<u64, Vec<u8>>) -> bool needs { ir.ProjectSource } {
+    if others.is_empty() { return false }
+    let k = text_once(c, mut texts, x.file)
+    let mine = form_of(c, x, texts.values_view()[k])
+    for o in others {
+        let i = text_once(c, mut texts, all[o].file)
+        if form_of(c, all[o], texts.values_view()[i]) == mine { return true }
+    }
+    false
+}
+
+/// How much of all this is looked at: a step for each declaration that is compared, and for each [[BYTES_A_STEP]] of a text that is searched. The
+/// largest of 45 public projects takes 55 million. Whatever is missed behind that does not compile once it is gone, so somebody hears of it.
+priv const MAX_STEPS: u64 = 150_000_000
+priv const BYTES_A_STEP: u64 = 256
+
+/// Finds out which of `rows` lend their names to somebody who has no other declaration of them.
+priv fn lent_names(c: Code, p: Input, mut b: Offered, rows: [u64], alive: [bool], system: Option<Names>) -> Lent needs { ir.ProjectSource } {
+    let out = Lent {}
+    let all = shown_names(c, alive)
+    // The words of what is dead and of nothing that iOS has.
+    let wanted: Set<u64> = Set.new()
+    let lenders: Vec<u64> = []
+    for i in 0..all.len() {
+        if all[i].row == NOWHERE_ELSE { continue }
+        lenders.push(i)
+        for s in all[i].selectors { for x in pieces_of(s) { if c.words.find(x) is .Some(w) { let _ = wanted.insert(w) } } }
+        for x in all[i].names { if c.words.find(x) is .Some(w) { let _ = wanted.insert(w) } }
+    }
+    if lenders.is_empty() { return out }
+    let known: Map<str, Vec<u64>> = Map.new()
+    for i in 0..c.files.len() { if parsers.paths.has_ending(c.files[i], [".h", ".pch", ".hpp", ".inl"]) { known.push_entry(std.text.ascii_lower_str(parsers.paths.base_name(c.files[i])), i) } }
+    // What Swift sees of Objective-C: the headers that Xcode finds by itself, and those beside a module map.
+    let maps = tidy([std.path.parent(f) ?? "" for f in c.files if f.ends_with(".modulemap")])
+    let shown: Set<u64> = Set.new()
+    let folders = folders_of_headers(p)
+    for i in 0..c.files.len() {
+        if !c.files[i].ends_with(".h") || shown.contains(i) || !(is_told_apart(c, p, c.files[i]) || c.files[i].contains("/include/") || public_folder(folders, c.files[i]).is_some() || maps.view_of().any({ m => (std.path.parent(c.files[i]) ?? "") == m })) { continue }
+        for f in seen_by(c, known, [], i).items_view() { let _ = shown.insert(f) }
+    }
+    let said_by = said_in_swift(c, all)
+    let renamed = named_by_others(c, all, shown, said_by)
+    for x in renamed { if c.words.find(x.name) is .Some(w) { let _ = wanted.insert(w) } }
+    let said: Set<str> = Set.new()
+    let who: Map<u64, Vec<Caller>> = Map.new()
+    for m in 0..c.nodes.len() {
+        if c.says[m].is_empty() || c.nodes[m].spots.is_empty() { continue }
+        let files: Vec<Caller> = []
+        for s in c.nodes[m].spots {
+            let x = Caller { file: c.sources[s.source].file, said_in: c.sources[s.source].file, node: m, in_swift: c.sources[s.source].language == .Swift }
+            if (x.in_swift || !c.files[x.file].ends_with(".h")) && !files.contains(x) { files.push(x) }
+        }
+        for (w, place) in c.says[m] {
+            if !wanted.contains(w) || place & (IN_SWIFT | IN_OBJC) == 0 || !said.insert("$w $m") { continue }
+            for x in files { who.push_entry(w, x) }
+        }
+    }
+    // A function of C++ has no node, and neither has one in the lines of a header.
+    let loose = [x for x in c.loose_says if wanted.contains(x.0)]
+    if loose.len() > 0 {
+        let by = takers(c)
+        let views: Map<u64, Vec<u64>> = Map.new()
+        for (w, file) in loose {
+            if !said.insert("$w in $file") { continue }
+            if !views.contains(file) { views.insert(file, if c.files[file].ends_with(".h") { who_compiles(c, by, file) } else if c.makers_of[file].is_empty() { [] } else { [file] }) }
+            for f in views.get_cloned(file) ?? [] { who.push_entry(w, Caller { file: f, said_in: file, node: NOWHERE_ELSE, in_swift: false }) }
+        }
+    }
+    let by_selector: Map<str, Vec<u64>> = Map.new()
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    for i in 0..all.len() {
+        if all[i].row != NOWHERE_ELSE { continue }
+        for s in all[i].selectors { by_selector.push_entry(s.clone(), i) }
+        for x in all[i].names { by_name.push_entry(x.clone(), i) }
+    }
+    // Where each file of Objective-C that asks for something looks, what each of its builds gets there, whether it sees the Swift code of its target, and which modules. Of a file of
+    // Swift, only these.
+    let sights: Map<u64, (Set<u64>, Set<u64>, Vec<u64>)> = Map.new()
+    let modules: Map<u64, Set<str>> = Map.new()
+    let texts: Map<u64, Vec<u8>> = Map.new()
+    let done: Set<str> = Set.new()
+    // By file and name, whether it asks something for that: thousands of classes can stand in one file.
+    let asked: Map<str, bool> = Map.new()
+    let told: Map<str, bool> = Map.new()
+    let steps: u64 = 0
+    let replacing: Map<u64, Vec<Caller>> = Map.new()
+    if renamed.len() > 0 { for x in all { if replaces(c, x) is .Some(w) { replacing.push_entry(w, Caller { file: x.file, said_in: x.file, node: c.sources[x.source].nodes[x.part], in_swift: true }) } } }
+    for x in renamed {
+        let w = c.words.find(x.name) ?? continue
+        let callers = who.get_cloned(w) ?? []
+        callers.append_move(replacing.get_cloned(w) ?? [])
+        for y in callers {
+            if !y.in_swift || y.node == NOWHERE_ELSE { continue }
+            let row = if alive[y.node] { NOWHERE_ELSE } else { whole_of(c, alive, y.node) }
+            if row == NOWHERE_ELSE { if !out.renames.contains(x.row) { out.renames.insert(x.row, (parsers.paths.base_name(c.files[y.file]), x.name.clone())) } } else if row != x.row { out.pairs.push((x.row, row)) }
+        }
+        if said_by[w] & (BY_FILE | BY_TEST) != 0 && !out.renames.contains(x.row) { out.renames.insert(x.row, (if said_by[w] & BY_FILE != 0 { "Another file" } else { "A test" }, x.name.clone())) }
+    }
+    for l in lenders {
+        if steps > MAX_STEPS { break }
+        let lender = all[l]
+        let from_swift: bool = c.files[lender.file].ends_with(".swift")
+        for name in lender.names {
+            if !(from_swift || shown.contains(lender.file)) || !done.insert("${lender.row} ${lender.file} $name") { continue }
+            let others = if (try by_name.index_of(name)).ok() is .Some(k) { by_name.values_view()[k].view_of() } else { [] }
+            let w = c.words.find(name) ?? continue
+            let .Some(at) = (try who.index_of(w)).ok() else { continue }
+            // Whatever in use has this name, and is in sight of everybody, can be what is meant, when it has the same types.
+            steps += 1 + others.len()
+            let near = [o for o in others if if c.files[all[o].file].ends_with(".swift") { !all[o].hidden } else { shown.contains(all[o].file) }]
+            if has_same_form(c, all, lender, near, mut texts) { continue }
+            // Those who ask come file by file, and all in one file see the same of iOS.
+            let (place, is_seen): (u64, bool) = (NOWHERE_ELSE, false)
+            for x in who.values_view()[at] {
+                steps += 1
+                if steps > MAX_STEPS { break }
+                if !x.in_swift || x.node == NOWHERE_ELSE || (lender.hidden && from_swift && lender.file != x.file) { continue }
+                let row = if alive[x.node] { NOWHERE_ELSE } else { whole_of(c, alive, x.node) }
+                if row == lender.row || (row == NOWHERE_ELSE && out.needed.contains(lender.row)) { continue }
+                if x.file != place {
+                    if !modules.contains(x.file) { modules.insert(x.file, brought_by([m.clone() for y in c.imports[x.file] if module_of(y) is .Some(m)])) }
+                    let .Some(m) = (try modules.index_of(x.file)).ok() else { continue }
+                    is_seen = in_system(system, name, false, x.file, modules.values_view()[m], mut told)
+                    place = x.file
+                }
+                if is_seen {
+                    if row != NOWHERE_ELSE || name == "init" || out.unclear.contains(lender.row) { continue }
+                    let t = text_once(c, mut texts, x.file)
+                    if has_text(texts.values_view()[t], "AnyObject") && asks_there(c, x.file, name, true, c.sources[lender.source].outline.parts[lender.part].kind is .Method | .Function, mut texts, mut asked, mut steps) { out.unclear.insert(lender.row, (parsers.paths.base_name(c.files[x.file]), name.clone())) }
+                    continue
+                }
+                let here = [o for o in others if all[o].file == x.file]
+                steps += others.len()
+                if has_same_form(c, all, lender, here, mut texts) { continue }
+                if !asks_there(c, x.file, name, true, c.sources[lender.source].outline.parts[lender.part].kind is .Method | .Function, mut texts, mut asked, mut steps) { continue }
+                if row == NOWHERE_ELSE { out.needed.insert(lender.row, (parsers.paths.base_name(c.files[x.file]), name.clone())) } else { out.pairs.push((lender.row, row)) }
+            }
+        }
+        for name in lender.selectors {
+            if !done.insert("${lender.row} ${lender.file} $name of") { continue }
+            let pieces = pieces_of(name)
+            let words = [c.words.find(x) ?? NOWHERE_ELSE for x in pieces]
+            if words.is_empty() || words.contains(NOWHERE_ELSE) { continue }
+            let .Some(at) = (try who.index_of(words[0])).ok() else { continue }
+            let others = if (try by_selector.index_of(name)).ok() is .Some(k) { by_selector.values_view()[k].view_of() } else { [] }
+            for x in who.values_view()[at] {
+                steps += 1 + others.len()
+                if steps > MAX_STEPS { break }
+                if x.in_swift || !words.view_of().all({ y => said.contains(mark_for(y, x)) }) { continue }
+                let row = if x.node == NOWHERE_ELSE || alive[x.node] { NOWHERE_ELSE } else { whole_of(c, alive, x.node) }
+                if row == lender.row || (row == NOWHERE_ELSE && out.needed.contains(lender.row)) { continue }
+                if !sights.contains(x.file) {
+                    let sight = seen_by(c, known, first_ones(c, x.file), x.file)
+                    let in_header = headers_taken(c, b, known, x.file)
+                    let taken: Vec<str> = []
+                    for f in sight.items_view() { for y in c.imports[f] { if module_of(y) is .Some(m) { taken.push(m) } } }
+                    modules.insert(x.file, brought_by(tidy(taken)))
+                    sights.insert(x.file, (sight, always_got(c, x.file), in_header))
+                }
+                let .Some(v) = (try sights.index_of(x.file)).ok() else { continue }
+                let in_header = sights.values_view()[v].2.clone()
+                let is_near: bool = if from_swift { !in_header.is_empty() && !lender.hidden } else { sights.values_view()[v].0.contains(lender.file) }
+                if !is_near { continue }
+                let .Some(m) = (try modules.index_of(x.file)).ok() else { continue }
+                let is_seen = in_system(system, name, true, x.file, modules.values_view()[m], mut told)
+                // What only some builds take in is not there for the others, and of Swift only what is in that header for certain.
+                let near = [o for o in others if if c.files[all[o].file].ends_with(".swift") { in_header.view_of().any({ t => c.makers_of[all[o].file].contains(t) && stays_in_header(c, mut b, all[o].source, all[o].part, b.inside[t], mut texts) }) } else { sights.values_view()[v].1.contains(all[o].file) }]
+                if is_seen || has_same_form(c, all, lender, near, mut texts) { continue }
+                if !asks_there(c, x.said_in, pieces[0], false, false, mut texts, mut asked, mut steps) { continue }
+                // A header of somebody else, of which nobody here knows more than its words.
+                let is_told: bool = false
+                for h in sights.values_view()[v].0.items_view() {
+                    if c.source_of[h] != NOWHERE_ELSE || is_told { continue }
+                    let i = text_once(c, mut texts, h)
+                    is_told = says_name(texts.values_view()[i], pieces[0])
+                }
+                if is_told { continue }
+                if row == NOWHERE_ELSE { out.needed.insert(lender.row, (parsers.paths.base_name(c.files[x.said_in]), name.clone())) } else { out.pairs.push((lender.row, row)) }
+            }
+        }
+    }
+    out
+}

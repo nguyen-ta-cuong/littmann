@@ -1,0 +1,286 @@
+/// The app on the table: its parts, how the beat goes through them, and the stethoscope on it.
+namespace site.pulse
+
+/// A part of the app. It is where the map of the Mac app has it, or on its way there.
+pub struct Part {
+    node: u32,
+    /// Its place in the app, by which it is known again in another build.
+    path: str,
+    /// Whether it is only the frame around the parts after it.
+    frame: bool,
+    /// The hue of its category, or 3 for none.
+    hue: u32,
+    to: ui.Rect,
+    at: ui.Rect,
+    /// How fast `at` changes.
+    speed: ui.Rect,
+    /// How long the beat takes to get here, in seconds.
+    late: f32 = 0.0,
+    /// How long it stays where it is before it goes to its place.
+    wait: f32 = 0.0,
+}
+
+/// Something with weight that a spring pulls along.
+@derive(Copy)
+pub struct Bob { x: f32 = 0.0, y: f32 = 0.0, vx: f32 = 0.0, vy: f32 = 0.0 }
+
+pub struct Body {
+    tree: viewer.Tree,
+    parts: Vec<Part> = [],
+    /// Where the map lies, and where the middle of the lens may go.
+    place: ui.Rect = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 },
+    reach: ui.Rect = ui.Rect { x: -1.0e6, y: -1.0e6, w: 2.0e6, h: 2.0e6 },
+    water: Water,
+    /// Seconds since the beat began, and how many there were.
+    since: f32 = 0.9,
+    beats: u32 = 0,
+    lens: Bob = Bob {},
+    aim_x: f32 = 0.0,
+    aim_y: f32 = 0.0,
+    /// Whether a hand leads the lens. Without one it makes its own rounds.
+    led: bool = false,
+    alone: f32 = 0.0,
+    /// The part that beats first, which is the largest.
+    heart: u64 = 0,
+    /// The largest parts, which it visits then, and where on its way it is.
+    rounds: Vec<u64> = [],
+    round: u64 = 1,
+    tube: Vec<Knot> = [],
+    hook_x: f32 = 0.0,
+    hook_y: f32 = 0.0,
+    slack: f32 = 1.22,
+    /// From the middle of the lens to where the tube begins.
+    stem: f32 = 0.0,
+}
+
+/// How far the beat gets in a second.
+priv const SPREAD: f32 = 1_150.0
+/// How long the lens stays with a part.
+priv const STAY: f32 = 3.4
+
+priv fn nothing() -> ir.Analysis {
+    ir.Analysis {
+        mode: .Artifact, artifact: .None, project: .None,
+        capabilities: ir.Capabilities { bundle_zip: .Ok, macho: .Ok, linkmap: .Ok, assets_car: .Ok, project_scan: .NotProvided, package_resolved: .NotProvided, ownership: .NotProvided },
+        min_dup_bytes: 1_024,
+        files: [], binaries: [], duplicates: [], modules: [], assets: [], packages: [], owners: [], findings: [], warnings: [],
+    }
+}
+
+/// The categories by the letters that the page has for them.
+priv fn category_of(letter: str) -> ir.Category {
+    match letter {
+        "x" => .MainExecutable,
+        "d" => .DynamicFramework,
+        "e" => .AppExtension,
+        "w" => .WatchApp,
+        "a" => .AssetCatalog,
+        "l" => .Localization,
+        _ => .OtherResource,
+    }
+}
+
+/// Reads what is in an app, one thing on each line and tabs between its parts: `f` with the letter of a
+/// category, bytes and a path is a file, `m` with bytes, a binary and a name is a module, and `a` the
+/// same for an asset and its catalog. A line that is none of these is left out.
+priv fn read_app(text: str) -> ir.Analysis {
+    let a = nothing()
+    for line in text.lines() {
+        let p = line.split("\t")
+        if p.len() != 4 { continue }
+        if p[0] == "f" {
+            let bytes = std.num.parse_u64(p[2]) ?? 0
+            a.files.push(ir.FileNode { path: p[3].clone(), category: category_of(p[1]), install_bytes: bytes, download_bytes: .None, owner: .None })
+            continue
+        }
+        let bytes = std.num.parse_u64(p[1]) ?? 0
+        if p[0] == "m" { a.modules.push(ir.Module { name: p[3].clone(), binary: p[2].clone(), install_bytes: bytes, symbols: 1, dead_stripped_bytes: 0, runs_at_load: false, package: .None, owner: .None }) }
+        if p[0] == "a" { a.assets.push(ir.Asset { name: p[3].clone(), catalog: p[2].clone(), asset_type: "Image", install_bytes: bytes, renditions: 1, compression: "", source_paths: [], owner: .None }) }
+    }
+    a
+}
+
+pub fn Body.new() -> Body { Body { tree: viewer.grow(nothing()), water: Water.new(8, 8) } }
+
+/// Puts another build of the app on the table. Its parts are laid out by the next [[Body.lay]].
+pub fn Body.take(mut b: Body, text: str) -> u32 {
+    b.tree = viewer.grow(read_app(text))
+    b.tree.nodes.len().to_u32()
+}
+
+priv fn middle(r: ui.Rect) -> (f32, f32) { (r.x + r.w / 2.0, r.y + r.h / 2.0) }
+
+/// Lays the map out in `into`, as the Mac app does. Parts that were there before go to their new
+/// places, new ones grow out of nothing, and with `now` all of them are there at once.
+pub fn Body.lay(mut b: Body, into: ui.Rect, now: bool) -> u32 {
+    if into.w < 8.0 || into.h < 8.0 { return 0 }
+    let old: Map<str, u64> = Map.new()
+    for i in 0..b.parts.len() { old.insert(b.parts[i].path.clone(), i) }
+    let parts: Vec<Part> = []
+    let still = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    for c in viewer.lay_out(b.tree, 0, into, .Install) {
+        let n = b.tree.nodes[c.node.to_u64()].clone()
+        let (x, y) = middle(c.at)
+        let rest = c.kind is .More { .. }
+        let path = if rest { "${n.path}/…" } else if n.kind is .Module | .Asset | .Rest { "${n.path}/${n.name}" } else { n.path.clone() }
+        let hue = if viewer.kind_of(n.category) is .Some(h) && !(n.kind is .Folder) { h.to_u32() } else { 3 }
+        let part = Part { node: c.node, path, frame: c.kind is .Frame, hue, to: c.at, at: ui.Rect { x, y, w: 0.0, h: 0.0 }, speed: still }
+        if now { part.at = c.at } else if old.lookup_str(part.path) is .Some(i) {
+            part.at = b.parts[i].at
+            part.speed = b.parts[i].speed
+        }
+        parts.push(part)
+    }
+    b.parts = parts
+    b.place = into
+    // One point of the grid for every seven of the screen, more or less.
+    let cols = std.num.min(std.num.max((into.w / 7.0).to_u64(), 24), 168)
+    let rows = std.num.min(std.num.max((into.h / into.w * cols.to_f32()).to_u64(), 16), 168)
+    if cols != b.water.cols || rows != b.water.rows { b.water = Water.new(cols, rows) }
+    b.plan()
+    b.parts.len().to_u32()
+}
+
+/// Finds the heart, how long the beat takes from there to each part, and what the lens visits.
+pub fn Body.plan(mut b: Body) {
+    let leaves = [i for i in 0..b.parts.len() if !b.parts[i].frame && b.parts[i].to.w > 34.0 && b.parts[i].to.h > 30.0]
+    let area = [(b.parts[i].to.w * b.parts[i].to.h).to_u64() for i in leaves]
+    let order = [i for i in 0..leaves.len()]
+    order.sort_by { x, y => area[y].cmp(area[x]).then(x.cmp(y)) }
+    b.heart = if order.len() > 0 { leaves[order[0]] } else { 0 }
+    let (hx, hy) = if order.len() > 0 { middle(b.parts[b.heart].to) } else { middle(b.place) }
+    for p in mut b.parts {
+        let (x, y) = middle(p.to)
+        p.late = std.f32.hypot(x - hx, y - hy) / SPREAD
+        // What is new grows from the heart on.
+        if p.at.w == 0.0 && p.to.w > 0.0 { p.wait = p.late * 1.5 }
+    }
+    // From one side to the other and back, so that the lens has a way to go. What no LinkMap explains has
+    // no name that says anything.
+    let end = b.reach.x + b.reach.w
+    let low = b.reach.y + b.reach.h
+    let known = [leaves[i] for i in order if b.tree.nodes[b.parts[leaves[i]].node.to_u64()].kind != .Rest && b.parts[leaves[i]].to.x < end && b.parts[leaves[i]].to.y < low]
+    let most = std.num.min(known.len(), 14)
+    b.rounds = [known[(i * 5) % most] for i in 0..most]
+    if b.round >= b.rounds.len() { b.round = 0 }
+}
+
+/// Moves `at` and its `speed` toward `to`, as a spring of `pull` that comes to rest does.
+priv fn spring(mut at: f32, mut speed: f32, to: f32, pull: f32, calm: f32, dt: f32) {
+    speed += ((to - at) * pull - speed * calm) * dt
+    at += speed * dt
+}
+
+/// How high a point of the screen lies in the grid of the water.
+pub fn Body.wet(b: Body, x: f32, y: f32) -> (f32, f32) {
+    ((x - b.place.x) / b.place.w * b.water.cols.to_f32(), (y - b.place.y) / b.place.h * b.water.rows.to_f32())
+}
+
+/// Pushes the surface at a point of the screen.
+pub fn Body.poke(mut b: Body, x: f32, y: f32, wide: f32, by: f32) {
+    if b.place.w <= 0.0 { return }
+    let (c, r) = b.wet(x, y)
+    b.water.push(c, r, std.num.max(wide / b.place.w * b.water.cols.to_f32(), 1.0), by)
+}
+
+/// The part under a point: the innermost one.
+pub fn Body.part_at(b: Body, x: f32, y: f32) -> Option<u64> {
+    let i = b.parts.len()
+    while i > 0 {
+        i -= 1
+        let r = b.parts[i].at
+        if !b.parts[i].frame && x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h { return .Some(i) }
+    }
+    .None
+}
+
+/// A beat has begun, or its second sound comes.
+priv const FIRST: u32 = 1
+priv const AGAIN: u32 = 2
+
+/// Lets `dt` seconds pass, no more than a tenth. Answers what is to be heard: [[FIRST]] or [[AGAIN]].
+pub fn Body.live(mut b: Body, dt: f32) -> u32 {
+    let said: u32 = 0
+    let before = b.since
+    b.since += dt
+    if b.since >= beat_length() {
+        b.since -= beat_length()
+        before = -1.0
+        b.beats += 1
+        said |= FIRST
+    }
+    if before < SECOND && b.since >= SECOND { said |= AGAIN }
+    if b.parts.len() > 0 && said != 0 {
+        let (x, y) = middle(b.parts[b.heart].at)
+        b.poke(x, y, 52.0, if said & FIRST != 0 { 0.66 } else { 0.36 })
+    }
+    for p in mut b.parts {
+        if p.wait > 0.0 {
+            p.wait -= dt
+            continue
+        }
+        let (at, speed, to) = (p.at, p.speed, p.to)
+        spring(mut at.x, mut speed.x, to.x, 95.0, 15.0, dt)
+        spring(mut at.y, mut speed.y, to.y, 95.0, 15.0, dt)
+        spring(mut at.w, mut speed.w, to.w, 95.0, 15.0, dt)
+        spring(mut at.h, mut speed.h, to.h, 95.0, 15.0, dt)
+        p.at = at
+        p.speed = speed
+    }
+    b.lead(dt)
+    b.water.step()
+    b.water.step()
+    said
+}
+
+/// Moves the lens and its tube on.
+pub fn Body.lead(mut b: Body, dt: f32) {
+    if !b.led && b.rounds.len() > 0 {
+        b.alone += dt
+        if b.alone >= STAY {
+            b.alone = 0.0
+            b.round = (b.round + 1) % b.rounds.len()
+        }
+        // Names are in the upper left corner of a part, so that is where to look.
+        let r = b.parts[b.rounds[b.round]].at
+        let wide = std.num.max(b.stem - 20.0, 40.0)
+        // A hand is never quite still.
+        b.aim_x = r.x + std.num.min(r.w * 0.5, wide * 0.55) + std.f32.sin(b.alone * 1.7) * 5.0
+        b.aim_y = r.y + std.num.min(r.h * 0.5, wide * 0.34) + std.f32.cos(b.alone * 1.3) * 4.0
+    }
+    b.aim_x = std.f32.clamp(b.aim_x, b.reach.x, b.reach.x + b.reach.w)
+    b.aim_y = std.f32.clamp(b.aim_y, b.reach.y, b.reach.y + b.reach.h)
+    let (pull, calm) = if b.led { (260.0f32, 27.0f32) } else { (34.0f32, 10.5f32) }
+    spring(mut b.lens.x, mut b.lens.vx, b.aim_x, pull, calm, dt)
+    spring(mut b.lens.y, mut b.lens.vy, b.aim_y, pull, calm, dt)
+    // Drawing it over the surface leaves a wake.
+    let fast = std.f32.hypot(b.lens.vx, b.lens.vy)
+    if fast > 60.0 { b.poke(b.lens.x, b.lens.y, 58.0, -std.num.min(fast, 900.0) * 0.000_016) }
+    if b.tube.len() == KNOTS {
+        let next = b.tube[KNOTS - 3]
+        let (dx, dy) = (next.x - b.lens.x, next.y - b.lens.y)
+        let d = std.num.max(std.f32.hypot(dx, dy), 0.001)
+        let (ex, ey) = (b.lens.x + dx / d * b.stem, b.lens.y + dy / d * b.stem)
+        let far = std.num.max(std.f32.hypot(ex - b.hook_x, ey - b.hook_y), 1.0)
+        // It sags where it goes to the side, and hangs straight down else.
+        let aside = std.num.min((if ex > b.hook_x { ex - b.hook_x } else { b.hook_x - ex }) / far * 1.5, 1.0)
+        swing(mut b.tube, b.hook_x, b.hook_y, ex, ey, far * (1.015 + (b.slack - 1.0) * aside), dt)
+    }
+}
+
+/// Holds the end of the tube at a point, with the lens `stem` wide.
+pub fn Body.hold(mut b: Body, x: f32, y: f32, stem: f32, slack: f32) {
+    b.hook_x = x
+    b.hook_y = y
+    b.stem = stem
+    b.slack = slack
+    if b.tube.len() != KNOTS { b.tube = hang(x, y, b.lens.x, b.lens.y) }
+}
+
+/// How much a part is drawn together now, and lifted by the water.
+pub fn Body.swell(b: Body, i: u64) -> f32 {
+    let p = b.parts[i]
+    let (x, y) = middle(p.at)
+    let (c, r) = b.wet(x, y)
+    squeeze(b.since - p.late) + b.water.at(c, r) * 0.5
+}

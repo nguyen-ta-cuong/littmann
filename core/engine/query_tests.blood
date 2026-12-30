@@ -1,0 +1,311 @@
+/// `query` against snapshots of a real run and of made-up rows: what each kind answers, what each
+/// filter lets through, and that the pages of a question add up to all of its rows.
+namespace engine
+
+/// A question about rows of `kind` with its default order.
+priv fn about(kind: ir.Kind) -> Query { Query { kind, sort: kind.sort_keys()[0] } }
+
+/// The rows that `q` gets from `a`, and nothing else of the page.
+priv fn rows_of<T: std.Json>(a: ir.Analysis, q: Query) -> Vec<T> needs { std.tasks.Tasks } fails { QueryError, SnapshotError, parsers.symbols.Error, std.json.Bad } {
+    std.json.decode<Vec<T>>(answer(saved(a)?, [], q, "0.1.0")?.rows)?
+}
+
+/// Why `a` has no answer to `q`, or the rows when it has one.
+priv fn refusal(a: ir.Analysis, q: Query) -> str needs { std.tasks.Tasks } {
+    let s = try { saved(a)? } catch { e => return e.message() }
+    try { answer(s, [], q, "0.1.0")?.rows } catch {
+        parsers.symbols.Error.NotASymbolFile | parsers.symbols.Error.Damaged => "symbols",
+        e => e.message(),
+    }
+}
+
+/// An analysis of an app that has `files` and nothing more.
+priv fn plain_app(move files: Vec<ir.FileNode>) -> ir.Analysis {
+    let total: u64 = 0
+    for f in files { total = std.u64.saturating_add(total, f.install_bytes) }
+    ir.Analysis {
+        mode: .Artifact,
+        artifact: .Some(ir.Artifact { name: "A.ipa", kind: .Ipa, bundle_id: .None, version: .None, build: .None, min_os_version: .None, architectures: [], download_bytes: .Some(total / 2), download_bytes_estimated: false, install_bytes: total }),
+        project: .None,
+        capabilities: ir.Capabilities { bundle_zip: .Ok, macho: .Ok, linkmap: .NotProvided, assets_car: .NotApplicable, project_scan: .NotProvided, package_resolved: .NotProvided, ownership: .NotProvided },
+        min_dup_bytes: 1_024,
+        files,
+        binaries: [],
+        duplicates: [],
+        modules: [],
+        assets: [],
+        packages: [],
+        owners: [],
+        findings: [],
+        warnings: [],
+    }
+}
+
+priv fn file(path: str, category: ir.Category, install_bytes: u64) -> ir.FileNode {
+    ir.FileNode { path: path.clone(), category, install_bytes, download_bytes: .Some(1_000_000 - install_bytes), owner: .None }
+}
+
+test "each kind answers with its own rows" {
+    provide { std.tasks.PoolTasks } {
+        let a = full_run(full_request(), [], false)?.analysis
+        assert rows_of<ir.FileNode>(a, about(.File))?.len() == 7
+        assert [m.name.clone() for m in rows_of<ir.Module>(a, about(.Module))?] == ["Lottie", "A"]
+        assert [x.name.clone() for x in rows_of<ir.Asset>(a, about(.Asset))?] == ["old", "used"]
+        let copies = rows_of<ir.DuplicateRow>(a, about(.Duplicate))?
+        assert copies.len() == 1 && copies[0].count == 2 && copies[0].waste_install_bytes == 60_000 && copies[0].paths == ["PlugIns/W.appex/intro.json", "intro.json"]
+        assert copies[0].categories == [ir.Category.AppExtension, ir.Category.OtherResource]
+        let binaries = rows_of<ir.BinaryRow>(a, about(.Macho))?
+        assert binaries.len() == 1 && binaries[0].install_bytes == a.files[0].install_bytes && binaries[0].slices[0].arch == ir.Arch.Arm64
+        let owners = rows_of<ir.OwnerRow>(a, about(.Owner))?
+        assert [o.owner.clone() for o in owners] == ["@app", "@home", "@unowned", "@motion"] && owners[0].file_count == 2 && owners[3].module_count == 1
+        assert rows_of<ir.Finding>(a, about(.Finding))? == a.findings
+        assert [ir.wire_name(f.rule) for f in rows_of<ir.Finding>(a, about(.SourceRedundancy))?] == ["unused_loose_resource", "unused_xcasset", "duplicate_bundle_files"]
+        assert rows_of<ir.Finding>(a, about(.BuildSetting))?.len() == 0
+    }
+}
+
+test "filters narrow, and all of them have to agree" {
+    provide { std.tasks.PoolTasks } {
+        let a = full_run(full_request(), [], false)?.analysis
+        let paths = [f.path.clone() for f in rows_of<ir.FileNode>(a, Query { owner: .Some("@app"), path_prefix: .Some("PlugIns/"), ..about(.File) })?]
+        assert paths == ["PlugIns/W.appex/intro.json"]
+        assert rows_of<ir.FileNode>(a, Query { category: .Some(.Localization), ..about(.File) })?[0].path == "en.lproj/A.strings"
+        assert rows_of<ir.FileNode>(a, Query { search: .Some("Intro"), ..about(.File) })?.len() == 0
+        assert rows_of<ir.FileNode>(a, Query { min_bytes: 60_000, ..about(.File) })?.len() == 3 && rows_of<ir.FileNode>(a, Query { min_bytes: 60_001, ..about(.File) })?.len() == 1
+        // A copy anywhere in the group is enough, and so is a set in the project.
+        assert rows_of<ir.DuplicateRow>(a, Query { category: .Some(.AppExtension), path_prefix: .Some("intro"), ..about(.Duplicate) })?.len() == 1
+        assert rows_of<ir.DuplicateRow>(a, Query { category: .Some(.WatchApp), ..about(.Duplicate) })?.len() == 0
+        assert rows_of<ir.Asset>(a, Query { path_prefix: .Some("App/M.xcassets/old"), ..about(.Asset) })?.len() == 1
+        assert rows_of<ir.Asset>(a, Query { path_prefix: .Some("Assets.car"), ..about(.Asset) })?.len() == 2
+        assert rows_of<ir.Module>(a, Query { owner: .Some("@motion"), ..about(.Module) })?[0].name == "Lottie"
+        assert rows_of<ir.OwnerRow>(a, Query { search: .Some("own"), ..about(.Owner) })?.len() == 1
+        // The id a summary row gives leads to the one finding, with all of its paths.
+        let id = a.findings[2].id.clone()
+        assert rows_of<ir.Finding>(a, Query { search: .Some(id), ..about(.Finding) })? == [a.findings[2].clone()]
+        assert rows_of<ir.Finding>(a, Query { search: .Some("unused_xcasset"), confidence: .Some(.High), ..about(.Finding) })?.len() == 1
+        assert rows_of<ir.Finding>(a, Query { confidence: .Some(.Low), ..about(.Finding) })?.len() == 0
+        assert rows_of<ir.Finding>(a, Query { path_prefix: .Some("App/M"), ..about(.Finding) })?[0].rule == .UnusedXcasset
+    }
+}
+
+test "each sort key orders by its own column, and rows of one size go by name" {
+    provide { std.tasks.PoolTasks } {
+        let a = plain_app([file("c", .OtherResource, 5), file("a", .OtherResource, 5), file("b", .Localization, 9), file("d", .OtherResource, 0)])
+        assert [f.path.clone() for f in rows_of<ir.FileNode>(a, about(.File))?] == ["b", "a", "c", "d"]
+        assert [f.path.clone() for f in rows_of<ir.FileNode>(a, Query { sort: .DownloadBytes, ..about(.File) })?] == ["d", "a", "c", "b"]
+        assert [f.path.clone() for f in rows_of<ir.FileNode>(a, Query { sort: .Name, ..about(.File) })?] == ["a", "b", "c", "d"]
+        let full = full_run(full_request(), [], false)?.analysis
+        assert [o.owner.clone() for o in rows_of<ir.OwnerRow>(full, Query { sort: .ReclaimableBytes, ..about(.Owner) })?][0] == "@app"
+        assert [ir.wire_name(f.rule) for f in rows_of<ir.Finding>(full, Query { sort: .Name, ..about(.Finding) })?] == ["duplicate_bundle_files", "unused_loose_resource", "unused_xcasset"]
+    }
+}
+
+test "dead code comes with the certain first, and is found by every name that it has" {
+    provide { std.tasks.PoolTasks } {
+        let a = plain_app([])
+        a.project = .Some(ir.Project { root_path: "./A", scanned_source_files: 1, scanned_xcassets: 0, dynamic_reference_warnings: 0 })
+        let row = ir.DeadCode { id: "dead_code:1", kind: .Class, name: "Plugin", also_called: ["LGPlugin"], confidence: .High, places: [ir.CodePlace { path: "App/Plugin.swift", line: 1, end_line: 2 }], lines: 2, reason: "Nothing refers to it", check: "", doubts: [], needs: [] }
+        a.dead_code = .Some(ir.DeadCodeScan { sdk: .None, read_files: 1, skipped_files: 0, doubts: [], all: [
+            ir.DeadCode { id: "dead_code:2", name: "Low", also_called: [], confidence: .Low, lines: 900, ..row.clone() },
+            ir.DeadCode { id: "dead_code:3", name: "Medium", also_called: [], confidence: .Medium, lines: 90, ..row.clone() },
+            ir.DeadCode { id: "dead_code:5", name: "Clear", also_called: [], confidence: .Medium, lines: 9, clear: true, ..row.clone() },
+            ir.DeadCode { id: "dead_code:4", name: "Longer", also_called: [], lines: 9, ..row.clone() },
+            row,
+        ] })
+        assert [d.name.clone() for d in rows_of<ir.DeadCode>(a, about(.DeadCode))?] == ["Longer", "Plugin", "Clear", "Medium", "Low"]
+        // The list of the scan itself has the same order.
+        let listed = if a.dead_code is .Some(scan) { scan.all.clone() } else { [] }
+        listed.sort_by { x, y => x.cmp_rank(y) }
+        assert [d.name.clone() for d in listed] == ["Longer", "Plugin", "Clear", "Medium", "Low"]
+        assert [d.name.clone() for d in rows_of<ir.DeadCode>(a, Query { sort: .Name, ..about(.DeadCode) })?] == ["Clear", "Longer", "Low", "Medium", "Plugin"]
+        assert [d.name.clone() for d in rows_of<ir.DeadCode>(a, Query { search: .Some("LGPl"), ..about(.DeadCode) })?] == ["Plugin"]
+    }
+}
+
+test "an answer the snapshot cannot give is refused, and never an empty page" {
+    provide { std.tasks.PoolTasks } {
+        let app = plain_app([file("a", .OtherResource, 5)])
+        assert refusal(app, about(.Module)) == "--kind module comes from LinkMaps: save the snapshot with --linkmap PATH"
+        assert refusal(app, about(.Symbol)) == "--kind symbol comes from LinkMaps: save the snapshot with --linkmap PATH"
+        assert refusal(app, about(.BuildSetting)) == "--kind build_setting comes from the sources: save the snapshot with --project PATH"
+        assert refusal(app, about(.SourceRedundancy)).starts_with("--kind source_redundancy comes from the sources")
+        assert refusal(app, about(.Owner)).starts_with("this snapshot has no owners")
+        assert refusal(app, Query { owner: .Some("@x"), ..about(.File) }).starts_with("this snapshot has no owners")
+        // No catalogs is an answer. Catalogs that could not be read are not.
+        assert refusal(app, about(.Asset)) == "[]"
+        let blind = app.clone()
+        blind.capabilities.assets_car = .Unavailable
+        blind.warnings.push(ir.Warning { code: ir.W_ASSETUTIL_FAILED, message: "Assets.car: no Xcode" })
+        assert refusal(blind, about(.Asset)) == "--kind asset comes from the asset catalogs, and they could not be read (Assets.car: no Xcode)"
+        let left = app.clone()
+        left.warnings.push(ir.Warning { code: ir.W_LINKMAP_UNMATCHED, message: "m.txt: from another build" })
+        assert refusal(left, about(.Module)) == "--kind module comes from LinkMaps, and the one given was left out (m.txt: from another build)"
+        let folder = app.clone()
+        if folder.artifact is .Some(x) { folder.artifact = .Some(ir.Artifact { download_bytes: .None, ..x.clone() }) }
+        assert refusal(folder, Query { sort: .DownloadBytes, ..about(.File) }).starts_with("this snapshot has no download_bytes")
+        let project = app.clone()
+        project.artifact = .None
+        for kind in [ir.Kind.File, ir.Kind.Asset, ir.Kind.Duplicate, ir.Kind.Macho] {
+            assert refusal(project, about(kind)) == "--kind ${kind.name()} lists parts of an app, and this snapshot is of a project alone"
+        }
+        assert refusal(project, about(.Finding)) == "[]"
+    }
+}
+
+test "a page says when rows may be missing from it" {
+    provide { std.tasks.PoolTasks } {
+        let a = one_of_each()
+        a.warnings = [ir.Warning { code: ir.W_LINKMAP_UNMATCHED, message: "m" }, ir.Warning { code: ir.W_ASSETUTIL_TIMEOUT, message: "a" }, ir.Warning { code: ir.W_BUILD_SETTING_UNRESOLVED, message: "s" }, ir.Warning { code: ir.W_OUTSIDE_PAYLOAD, message: "o" }, ir.Warning { code: ir.W_PROJECT_DYNAMIC_REFS, message: "d" }, ir.Warning { code: ir.W_MACHO_MALFORMED, message: "b" }]
+        let s = saved(a)?
+        let said: Vec<str> = []
+        for kind in ir.ALL_KINDS { if kind != .Symbol { said.push("${kind.name()} ${std.text.join([w.message.clone() for w in answer(s, [], about(kind), "0.1.0")?.warnings], "")}") } }
+        assert said == ["file ", "module m", "asset a", "duplicate ", "macho b", "owner ", "finding asdbm", "source_redundancy d", "build_setting s", "dead_code d"]
+        for i in 0u64..20 { a.warnings.push(ir.Warning { code: ir.W_MACHO_MALFORMED, message: "$i" }) }
+        assert answer(saved(a)?, [], about(.Macho), "0.1.0")?.warnings.len() == 10
+    }
+}
+
+test "a cursor goes on with its own question alone" {
+    provide { std.tasks.PoolTasks } {
+        let s = saved(plain_app([file("f$i", .OtherResource, i) for i in 0u64..5]))?
+        let q = Query { limit: 2, ..about(.File) }
+        let first = answer(s, [], q, "0.1.0")?
+        let .Some(cursor) = first.next_cursor else { assert false }
+        assert first.rows_total == 5 && cursor.starts_with("2.") && cursor.len() == 10
+        // The size of a page may change on the way.
+        let rest = answer(s, [], Query { limit: 200, cursor: .Some(cursor.clone()), ..q.clone() }, "0.1.0")?
+        assert rest.next_cursor.is_none() && rest.rows_total == 5
+        assert [f.path.clone() for f in std.json.decode<Vec<ir.FileNode>>(rest.rows)?] == ["f2", "f1", "f0"]
+        let elsewhere = saved(plain_app([file("f$i", .OtherResource, i) for i in 0u64..6]))?
+        let next = Query { cursor: .Some(cursor.clone()), ..q.clone() }
+        for (snapshot, other) in [(elsewhere.clone(), next.clone()), (s.clone(), Query { sort: .Name, ..next.clone() }), (s.clone(), Query { search: .Some("f"), ..next.clone() }), (s.clone(), Query { min_bytes: 1, ..next.clone() }), (s.clone(), Query { kind: .Macho, ..next.clone() })] {
+            assert is_stale(snapshot, other)
+        }
+        for bad in ["", "2", ".", "x.${cursor[2..]}", "2.${cursor[2..]}.", "-1.${cursor[2..]}"] {
+            assert is_stale(s, Query { cursor: .Some(bad.clone()), ..q.clone() })
+        }
+        // A position past the end is an empty last page, however far.
+        let far = answer(s, [], Query { cursor: .Some("18446744073709551615.${cursor[2..]}"), ..q.clone() }, "0.1.0")?
+        assert far.rows == "[]" && far.next_cursor.is_none() && far.rows_total == 5
+    }
+}
+
+/// Whether the cursor of `q` is refused.
+priv fn is_stale(s: Saved, q: Query) -> bool needs { std.tasks.Tasks } {
+    try { answer(s, [], q, "0.1.0")?.rows.is_empty() } catch {
+        QueryError.Cursor => true,
+        QueryError.Missing { .. } => false,
+        parsers.symbols.Error.NotASymbolFile | parsers.symbols.Error.Damaged => false,
+    }
+}
+
+/// Every row `q` gets, page after page.
+priv fn all_pages(s: Saved, q: Query, symbols: [u8]) -> Vec<ir.FileNode> needs { std.tasks.Tasks } fails { QueryError, parsers.symbols.Error, std.json.Bad } {
+    let out: Vec<ir.FileNode> = []
+    let ask = q.clone()
+    loop {
+        let r = answer(s, symbols, ask, "0.1.0")?
+        let rows = std.json.decode<Vec<ir.FileNode>>(r.rows)?
+        assert rows.len() <= q.limit
+        out.append_move(rows)
+        assert r.next_cursor.is_some() == (out.len() < r.rows_total)
+        if r.next_cursor.is_none() { return out }
+        ask.cursor = r.next_cursor
+    }
+}
+
+test "the pages of a question are all of its rows, in order, each once" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        // Few sizes, so that many rows tie.
+        let files = [file("${["App/", "PlugIns/", ""][t.pick(3)]}f$i", if t.bool() { .Localization } else { .OtherResource }, t.pick(6) * 100) for i in 0u64..t.pick(40)]
+        let a = plain_app(files.clone())
+        let q = Query {
+            sort: [ir.SortKey.InstallBytes, ir.SortKey.DownloadBytes, ir.SortKey.Name][t.pick(3)],
+            limit: 1 + t.pick(9),
+            min_bytes: t.pick(4) * 100,
+            category: if t.bool() { .Some(.Localization) } else { .None },
+            path_prefix: if t.bool() { .Some("App/") } else { .None },
+            search: if t.bool() { .Some("1") } else { .None },
+            ..about(.File)
+        }
+        let got = all_pages(saved(a)?, q, [])?
+        let want = [f.clone() for f in files if f.install_bytes >= q.min_bytes && (q.category.is_none() || f.category == .Localization) && (q.path_prefix.is_none() || f.path.starts_with("App/")) && (q.search.is_none() || f.path.contains("1"))]
+        want.sort_by { x, y =>
+            let bytes: std.Ordering = match q.sort {
+                .InstallBytes => y.install_bytes.cmp(x.install_bytes),
+                .DownloadBytes => (y.download_bytes ?? 0).cmp(x.download_bytes ?? 0),
+                _ => .Equal,
+            }
+            bytes.then(x.path.cmp(y.path))
+        }
+        assert got == want
+    }
+}
+
+test "deep pages come in the same order as the first ones" {
+    provide { std.tasks.PoolTasks } {
+        // Page 6 is past where the rows are no longer picked out one by one.
+        let files = [file("f${i * 7_919 % 2_500}", .OtherResource, i % 10) for i in 0u64..2_500]
+        let got = all_pages(saved(plain_app(files))?, Query { limit: 200, ..about(.File) }, [])?
+        assert got.len() == 2_500
+        for i in 1..got.len() {
+            let (x, y) = (got[i - 1].clone(), got[i].clone())
+            assert x.install_bytes > y.install_bytes || (x.install_bytes == y.install_bytes && x.path < y.path)
+        }
+    }
+}
+
+/// The symbols `q` gets out of `data`, page after page, as `name bytes`.
+priv fn symbols_of(data: [u8], q: Query) -> Vec<str> needs { std.tasks.Tasks } fails { QueryError, parsers.symbols.Error, std.json.Bad } {
+    let a = plain_app([])
+    a.modules.push(ir.Module { name: "A", binary: "A", install_bytes: 1, symbols: 1, dead_stripped_bytes: 0, runs_at_load: false, package: .None, owner: .None })
+    a.capabilities.ownership = .Ok
+    let s = Saved { snapshot: ir.Snapshot { schema_version: "1.0", tool_version: "0.1.0", symbols: .Some(ir.SymbolsRef { file: "x", blake3_hex: "", rows: 0 }), analysis: a }, digest: "d" }
+    let out: Vec<str> = []
+    let ask = q.clone()
+    loop {
+        let r = answer(s, data, ask, "0.1.0")?
+        for hit in std.json.decode<Vec<ir.SymbolHit>>(r.rows)? { out.push("${hit.name} ${hit.install_bytes}") }
+        if r.next_cursor.is_none() {
+            assert out.len() == r.rows_total
+            return out
+        }
+        ask.cursor = r.next_cursor
+    }
+}
+
+test "symbols are filtered by what their object file is, and by their own name and size" {
+    provide { std.tasks.PoolTasks } {
+        let request = full_request()
+        let data = symbol_bytes(full_run(request, [], true)?, request)
+        assert symbols_of(data, about(.Symbol))? == ["_play 5000", "_home 3000", "_tail 200", "_zero 0"]
+        assert symbols_of(data, Query { limit: 1, sort: .Name, ..about(.Symbol) })? == ["_home 3000", "_play 5000", "_tail 200", "_zero 0"]
+        assert symbols_of(data, Query { module: .Some("A"), min_bytes: 200, ..about(.Symbol) })? == ["_home 3000", "_tail 200"]
+        assert symbols_of(data, Query { owner: .Some("@motion"), ..about(.Symbol) })? == ["_play 5000"]
+        assert symbols_of(data, Query { search: .Some("_home"), module: .Some("Lottie"), ..about(.Symbol) })? == []
+        // The path of the object file counts as well as the name.
+        assert symbols_of(data, Query { search: .Some("libLottie"), ..about(.Symbol) })? == ["_play 5000"]
+        assert symbols_of(data, Query { search: .Some("ome"), ..about(.Symbol) })? == ["_home 3000", "_tail 200", "_zero 0"]
+        assert symbols_of(data, Query { search: .Some("_t"), ..about(.Symbol) })? == ["_tail 200"]
+    }
+}
+
+test "a symbol file for several workers gives every match once, in order" {
+    provide { std.tasks.PoolTasks } {
+        let symbols = [harness.Symbol { bytes: i * 31 % 1_000, object: (i % 3).to_u32(), name: "_s${i * 7_919 % 70_000}" } for i in 0u64..70_000]
+        let f = harness.SymbolFile { sections: [("__TEXT,__text", true)], objects: [("a.o", "A", 0, .None), ("b.o", "B", 0, .None), ("c.o", "C", 0, .None)], symbols }
+        let data = f.bytes()
+        let got = symbols_of(data, Query { module: .Some("B"), search: .Some("7"), limit: 200, ..about(.Symbol) })?
+        let want = [(s.bytes, s.name.clone()) for s in f.symbols if s.object == 1 && s.name.contains("7")]
+        want.sort_by { x, y => y.0.cmp(x.0).then(x.1.cmp(y.1)) }
+        assert want.len() > 1_000 && got == ["${w.1} ${w.0}" for w in want]
+    }
+}
+
+test "a name that is not UTF-8 is shown as well as it can be" {
+    provide { std.tasks.PoolTasks } {
+        let data = harness.SymbolFile { sections: [("__TEXT,__text", true)], objects: [("a.o", "A", 0, .None)], symbols: [harness.Symbol { bytes: 1, name: "ab?" }] }.bytes()
+        data[data.len() - 1] = 0xff
+        assert symbols_of(data, about(.Symbol))? == ["ab\u{fffd} 1"]
+    }
+}

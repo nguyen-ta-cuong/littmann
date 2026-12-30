@@ -1,0 +1,141 @@
+/// The size history of an app as a chart: one step for each build, from the size of the
+/// build before it to its own. A step is as high as the change is large wherever the chart begins, so
+/// it need not begin at zero, where most changes would be too small to see.
+namespace viewer
+
+/// The sizes at the bottom and at the top of a chart, and the lines across it with what they say.
+@derive(Eq, Show)
+pub struct Scale {
+    pub from: u64,
+    pub to: u64,
+    pub lines: Vec<(u64, str)>,
+}
+
+/// No app is larger than this, and up to here numbers can be multiplied.
+priv const MOST_BYTES: u64 = 1_125_899_906_842_624
+
+/// The scale for sizes from `least` to `most`. It covers at least a twentieth of the size: where
+/// nothing else is shown, a small change would look like a large one.
+pub fn Scale.of(least: u64, most: u64) -> Scale {
+    let high = std.num.clamp(most, 1, MOST_BYTES)
+    let low = std.num.min(least, high)
+    let span = std.num.max(std.num.max(high - low, high / 20), 1)
+    let from = std.u64.saturating_sub(low, (span - (high - low)) / 2)
+    let to = from + span
+    let (unit, name) = if high >= ir.MB { (ir.MB, "MB") } else if high >= ir.KB { (ir.KB, "KB") } else { (1u64, "bytes") }
+    // From one line to the next it is 1, 2, 5, 10, 20, 50 and so on, in tenths of the unit. Only
+    // megabytes are told in tenths.
+    let step: u64 = if unit == ir.MB { 1 } else { 10 }
+    let turns: u64 = 0
+    while step * unit * 5 < span * 10 {
+        step = if turns % 3 == 1 { step * 5 / 2 } else { step * 2 }
+        turns += 1
+    }
+    let first = from * 10 / (step * unit)
+    let last = std.num.max((to * 10 + step * unit - 1) / (step * unit), first + 1)
+    let lines: Vec<(u64, str)> = []
+    for i in first..=last {
+        let tenths = i * step
+        // Rounded up, so that an app of this size says the same as the line.
+        lines.push(((tenths * unit + 9) / 10, "${engine.grouped(tenths / 10)}${if step % 10 == 0 { "" } else { ".${tenths % 10}" }} $name"))
+    }
+    Scale { from: lines[0].0, to: lines[lines.len() - 1].0, lines }
+}
+
+/// Where `bytes` is between the bottom, which is 0, and the top, which is 1.
+pub fn Scale.at(c: Scale, bytes: u64) -> f32 { ((std.num.clamp(bytes, c.from, c.to) - c.from).to_f64() / (c.to - c.from).to_f64()).to_f32() }
+
+/// A build on the chart.
+@derive(Copy)
+pub struct Mark {
+    /// The middle of its room.
+    pub x: f32,
+    /// How high its size is, and how high that of the build before it, as far as they are known.
+    pub y: Option<f32>,
+    pub from: Option<f32>,
+}
+
+pub struct Chart {
+    /// Where the steps are. Around it is room for what the lines and the builds are called.
+    pub plot: ui.Rect,
+    /// How wide the room of each build is.
+    pub wide: f32,
+    pub scale: Scale,
+    pub marks: Vec<Mark>,
+}
+
+/// The room around the steps.
+priv const BESIDE: f32 = 58.0
+priv const ABOVE: f32 = 30.0
+priv const BELOW: f32 = 30.0
+priv const BEHIND: f32 = 14.0
+
+/// The chart of builds of these sizes, the first one first, in a room of `w` by `h` points. Without any
+/// size there is nothing to draw.
+pub fn Chart.of(sizes: [Option<u64>], w: f32, h: f32) -> Option<Chart> {
+    let known = [size ?? 0 for size in sizes if size.is_some()]
+    if known.is_empty() { return .None }
+    let (least, most) = (known[0], known[0])
+    for n in known {
+        least = std.num.min(least, n)
+        most = std.num.max(most, n)
+    }
+    let scale = Scale.of(least, most)
+    let plot = ui.Rect { x: BESIDE, y: ABOVE, w: std.num.max(w - BESIDE - BEHIND, 20.0), h: std.num.max(h - ABOVE - BELOW, 20.0) }
+    let wide = plot.w / sizes.len().to_f32()
+    let marks: Vec<Mark> = Vec.with_capacity(sizes.len())
+    for i in 0..sizes.len() {
+        let y: Option<f32> = if sizes[i] is .Some(n) { .Some(plot.y + plot.h * (1.0 - scale.at(n))) } else { .None }
+        marks.push(Mark { x: plot.x + wide * (i.to_f32() + 0.5), y, from: if i > 0 { marks[i - 1].y } else { .None } })
+    }
+    .Some(Chart { plot, wide, scale, marks })
+}
+
+/// The build in whose room `x` is. The room goes from the top to the bottom, so nobody has to hit
+/// anything.
+pub fn Chart.build_at(c: Chart, x: f32) -> Option<u64> {
+    if x < c.plot.x || x >= c.plot.x + c.plot.w { return .None }
+    .Some(std.num.min(((x - c.plot.x) / c.wide).to_u64(), c.marks.len() - 1))
+}
+
+/// How wide a step is drawn.
+pub fn Chart.step(c: Chart) -> f32 { std.num.clamp(c.wide * 0.5, 1.0, 24.0) }
+
+/// How much more or less the build at `i` takes than the one before it.
+pub fn State.grown(s: State, i: u64) -> Option<i64> {
+    if i == 0 || i >= s.history.len() { return .None }
+    if s.history[i].bytes is .Some(now) && s.history[i - 1].bytes is .Some(was) { .Some(ir.signed_delta(was, now)) } else { .None }
+}
+
+/// The build that grew the most, the latest one of several.
+pub fn State.leap(s: State) -> Option<u64> {
+    let best: Option<u64> = .None
+    let most: i64 = 1
+    for i in 0..s.history.len() {
+        if s.grown(i) is .Some(net) && net >= most {
+            best = .Some(i)
+            most = net
+        }
+    }
+    best
+}
+
+/// How many builds grew, shrank, or stayed as large as the one before, and by how much together.
+pub fn State.steps(s: State) -> [(u64, i64); 3] {
+    let out: [(u64, i64); 3] = [(0, 0); 3]
+    for i in 0..s.history.len() {
+        let .Some(net) = s.grown(i) else { continue }
+        let k: u64 = if net > 0 { 0 } else if net < 0 { 1 } else { 2 }
+        out[k] = (out[k].0 + 1, std.i64.saturating_add(out[k].1, net))
+    }
+    out
+}
+
+/// The app on screen in its own history.
+pub fn State.shown_build(s: State) -> Option<u64> {
+    if s.inputs.artifact.is_none() { return .None }
+    s.history.find_index({ b => b.inputs.artifact == s.inputs.artifact })
+}
+
+/// What is said about a build of which nothing but the size is left.
+pub const GONE_ABOUT: str = "Only its size is left"

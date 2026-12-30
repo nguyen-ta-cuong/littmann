@@ -1,0 +1,142 @@
+/// A ZIP writer that can also write the variants readers get wrong: ZIP64 records, sizes kept in
+/// a data descriptor, an archive comment, and local headers whose lengths differ from the central
+/// directory's.
+namespace harness
+
+/// How an entry's bytes are kept.
+@derive(Eq, Show, Copy)
+pub enum Pack { Stored, Deflated }
+
+/// What the archive looks like beyond its files.
+pub struct ZipStyle {
+    /// Saturate every 32-bit field and write ZIP64 records, whatever the sizes are.
+    pub zip64: bool = false,
+    /// Leave the local header's CRC and sizes zero and write them after the data.
+    pub descriptors: bool = false,
+    /// The archive comment.
+    pub comment: str = "",
+}
+
+/// An archive being written.
+pub struct Zip {
+    priv style: ZipStyle,
+    priv out: std.bytes.Bytes,
+    priv dir: std.bytes.Bytes,
+    priv count: u64,
+}
+
+/// An empty archive.
+pub fn Zip.new(move style: ZipStyle) -> Zip {
+    Zip { style, out: std.bytes.Bytes.new(), dir: std.bytes.Bytes.new(), count: 0 }
+}
+
+/// Bytes every local header carries as an extra field and no central record does.
+priv const LOCAL_EXTRA: [u8; 9] = [0x55, 0x54, 5, 0, 1, 0, 0, 0, 0]
+
+priv const SATURATED: u32 = 0xffff_ffff
+
+/// Writes one entry. `mode` is the Unix `st_mode`, which is how an archive marks a link.
+priv fn put(mut z: Zip, path: str, data: [u8], pack: Pack, mode: u32) {
+    let packed: Vec<u8> = if pack == .Deflated { std.compress.deflate.deflate(data) } else { data.to_vec() }
+    let method: u16 = if pack == .Deflated { 8 } else { 0 }
+    let crc = std.hash.crc32(data)
+    let at = z.out.len()
+    let flags: u16 = if z.style.descriptors { 0x0808 } else { 0x0800 }
+    let now = !z.style.descriptors
+    z.out.push_u32_le(0x0403_4b50)
+    z.out.push_u16_le(20)
+    z.out.push_u16_le(flags)
+    z.out.push_u16_le(method)
+    z.out.push_u32_le(0)
+    z.out.push_u32_le(if now { crc } else { 0 })
+    z.out.push_u32_le(if now { packed.len().to_u32() } else { 0 })
+    z.out.push_u32_le(if now { data.len().to_u32() } else { 0 })
+    z.out.push_u16_le(path.len().to_u16())
+    z.out.push_u16_le(LOCAL_EXTRA.len().to_u16())
+    z.out.push_str(path)
+    z.out.push_bytes(LOCAL_EXTRA)
+    z.out.push_bytes(packed)
+    if z.style.descriptors {
+        z.out.push_u32_le(0x0807_4b50)
+        z.out.push_u32_le(crc)
+        z.out.push_u32_le(packed.len().to_u32())
+        z.out.push_u32_le(data.len().to_u32())
+    }
+    let big = z.style.zip64
+    z.dir.push_u32_le(0x0201_4b50)
+    z.dir.push_u16_le(0x0314)
+    z.dir.push_u16_le(if big { 45 } else { 20 })
+    z.dir.push_u16_le(flags)
+    z.dir.push_u16_le(method)
+    z.dir.push_u32_le(0)
+    z.dir.push_u32_le(crc)
+    z.dir.push_u32_le(if big { SATURATED } else { packed.len().to_u32() })
+    z.dir.push_u32_le(if big { SATURATED } else { data.len().to_u32() })
+    z.dir.push_u16_le(path.len().to_u16())
+    z.dir.push_u16_le(if big { 28 + 6 } else { 0 })
+    z.dir.push_u16_le(0)
+    z.dir.push_u16_le(0)
+    z.dir.push_u16_le(0)
+    z.dir.push_u32_le(mode << 16)
+    z.dir.push_u32_le(if big { SATURATED } else { at.to_u32() })
+    z.dir.push_str(path)
+    if big {
+        // An unrelated field first: readers must walk the list to find id 1.
+        z.dir.push_u16_le(0x7875)
+        z.dir.push_u16_le(2)
+        z.dir.push_u16_le(0)
+        z.dir.push_u16_le(1)
+        z.dir.push_u16_le(24)
+        z.dir.push_u64_le(data.len())
+        z.dir.push_u64_le(packed.len())
+        z.dir.push_u64_le(at)
+    }
+    z.count += 1
+}
+
+/// Adds a regular file.
+pub fn Zip.file(mut z: Zip, path: str, data: [u8], pack: Pack) { put(mut z, path, data, pack, 0o100644) }
+
+/// Adds a symbolic link to `target`.
+pub fn Zip.link(mut z: Zip, path: str, target: str) { put(mut z, path, target, .Stored, 0o120755) }
+
+/// Adds a folder entry. `path` ends with `/`.
+pub fn Zip.folder(mut z: Zip, path: str) { put(mut z, path, b"", .Stored, 0o040755) }
+
+/// Bytes written so far, without the central directory.
+pub fn Zip.len(z: Zip) -> u64 { z.out.len() }
+
+/// Writes the central directory and its end records, and answers the whole archive.
+pub fn Zip.finish(move z: Zip) -> Vec<u8> {
+    let at = z.out.len()
+    let size = z.dir.len()
+    z.out.push_bytes(z.dir)
+    if z.style.zip64 {
+        let end64 = z.out.len()
+        z.out.push_u32_le(0x0606_4b50)
+        z.out.push_u64_le(44)
+        z.out.push_u16_le(45)
+        z.out.push_u16_le(45)
+        z.out.push_u32_le(0)
+        z.out.push_u32_le(0)
+        z.out.push_u64_le(z.count)
+        z.out.push_u64_le(z.count)
+        z.out.push_u64_le(size)
+        z.out.push_u64_le(at)
+        z.out.push_u32_le(0x0706_4b50)
+        z.out.push_u32_le(0)
+        z.out.push_u64_le(end64)
+        z.out.push_u32_le(1)
+    }
+    let big = z.style.zip64
+    z.out.push_u32_le(0x0605_4b50)
+    z.out.push_u16_le(0)
+    z.out.push_u16_le(0)
+    z.out.push_u16_le(if big { 0xffff } else { z.count.to_u16() })
+    z.out.push_u16_le(if big { 0xffff } else { z.count.to_u16() })
+    z.out.push_u32_le(if big { SATURATED } else { size.to_u32() })
+    z.out.push_u32_le(if big { SATURATED } else { at.to_u32() })
+    z.out.push_u16_le(z.style.comment.len().to_u16())
+    z.out.push_str(z.style.comment)
+    z.out.view_of().to_vec()
+}

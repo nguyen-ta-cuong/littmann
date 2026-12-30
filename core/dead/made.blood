@@ -1,0 +1,264 @@
+/// Names that nobody writes in one piece: `$(BRAND)SceneDelegate` in an `Info.plist`, `@"Legacy" SUFFIX` in Objective-C, and
+/// `Legacy ## name` in a macro. What can be worked out counts as written, and the rest leaves a pattern that names are compared with.
+namespace dead
+
+/// A pattern has at least this many letters of its own. Fewer say nothing.
+priv const MIN_LETTERS: u64 = 3
+
+/// Names with this many variables come to more words than anybody has in mind.
+priv const MOST_WORDS: u64 = 64
+
+/// The longest name of a variable that is worth looking for.
+priv const MOST_LETTERS: u64 = 512
+
+/// Whether `c` can stand in a name.
+priv fn in_name(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c >= 0x80 }
+
+/// Whether `pattern` says enough to be compared with names.
+priv fn says_enough(pattern: str) -> bool {
+    let n: u64 = 0
+    for c in std.bytes.of_str(pattern) { if std.text.is_ascii_alpha(c) || c >= 0x80 { n += 1 } }
+    n >= MIN_LETTERS && pattern.contains("*")
+}
+
+/// What the names in a text with variables in them come to.
+priv struct Made {
+    /// Words, as they are once the variables are put in.
+    words: Vec<str> = [],
+    /// With `*` for what is not known.
+    patterns: Vec<str> = [],
+}
+
+/// Reads the names with variables of build settings in them, `$(BRAND)Banner` and `$${BRAND}Banner`, in the text `src`. `values` has what
+/// each variable can be.
+priv fn made_in_text(src: [u8], values: Map<str, Vec<str>>) -> Made {
+    let out = Made {}
+    let at: u64 = 0
+    while at < src.len() {
+        let open = src.find_byte(at, src.len(), '$')
+        if open + 1 >= src.len() { break }
+        at = open + 1
+        if !(src[open + 1] is '(' | '{') { continue }
+        // Back to where the name begins.
+        let from = open
+        while from > 0 && in_name(src[from - 1]) { from -= 1 }
+        let all: Vec<str> = [""]
+        let pattern = ""
+        let (i, known, pieces): (u64, bool, u64) = (from, true, 0)
+        while i < src.len() {
+            if in_name(src[i]) {
+                let end = i
+                while end < src.len() && in_name(src[end]) { end += 1 }
+                let text = std.text.from_utf8_lossy(src[i..end])
+                for a in mut all { a.push(text) }
+                pattern.push(text)
+                i = end
+                continue
+            }
+            if src[i] != '$' || i + 1 >= src.len() || !(src[i + 1] is '(' | '{') { break }
+            // No name of a variable is longer. Somebody may have written thousands of these without an end.
+            let last = std.num.min(src.len(), i + MOST_LETTERS)
+            let end = src.find_byte(i, last, if src[i + 1] == '(' { ')' } else { '}' })
+            if end >= last { break }
+            let name = std.text.from_utf8_lossy(src[i + 2..end])
+            let plain = name[0..name.find(":") ?? name.len()].clone()
+            let can_be: Vec<str> = []
+            for v in values.get_cloned(plain) ?? [] { if parsers.variants.changed_by(name[plain.len()..].clone(), v) is .Some(x) { can_be.push(x) } }
+            if can_be.is_empty() || all.len() * can_be.len() > MOST_WORDS { known = false } else {
+                let longer: Vec<str> = []
+                for a in all { for v in can_be { longer.push("$a$v") } }
+                all = longer
+            }
+            pattern.push("*")
+            pieces += 1
+            i = end + 1
+        }
+        at = std.num.max(i, open + 1)
+        // A variable alone is no name of anything here.
+        if pieces == 0 || pattern == "*" { continue }
+        if known { out.words.append_move(all) } else if says_enough(pattern) { out.patterns.push(pattern) }
+    }
+    out
+}
+
+/// Where the property list `src` names a class or an interface file with nothing but a setting that has no value: `$(SCREEN)`, which somebody
+/// gives when they build it.
+priv fn unset_names(src: [u8], values: Map<str, Vec<str>>) -> Vec<(parsers.lookups.Kind, u64)> {
+    let out: Vec<(parsers.lookups.Kind, u64)> = []
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(src, at, src.len(), "<string>")
+        if at >= src.len() { return out }
+        let from = at + "<string>".len()
+        let end = std.num.min(std.bytes.find(src, from, src.len(), "</string>"), src.len())
+        at = end
+        let value = std.text.from_utf8_lossy(src[from..end])
+        let last = if (try value.rfind(").")).ok() is .Some(dot) { value[dot + 2..].clone() } else { value }
+        if !last.starts_with("$$") || last.len() < 4 || !(last.ends_with(")") || last.ends_with("}")) || last[1..].contains("$$") { continue }
+        let name = last[2..last.len() - 1].clone()
+        let plain = name[0..name.find(":") ?? name.len()].clone()
+        if values.contains(plain) { continue }
+        // What it is for stands in the key in front of it.
+        let line = std.text.from_utf8_lossy(src[std.u64.saturating_sub(from, 200)..from])
+        let key = if (try line.rfind("<key>")).ok() is .Some(k) { line[k..].clone() } else { "" }
+        if key.contains("Class") { out.push((.Class, from)) } else if key.contains("Storyboard") || key.contains("NibFile") { out.push((.Nib, from)) }
+    }
+}
+
+/// Where a script leaves room for something that it works out, by how that begins and ends: Ruby, a server of GitHub, templates, and Python.
+priv const HOLES: [(str, str); 6] = [("$${{", "}}"), ("#{", "}"), ("{{", "}}"), ("<%=", "%>"), ("%(", ")s"), ("$${", "}")]
+
+/// The end of the hole that begins at `at` in the script `src`, or `at` when none does: `#{brand}`, `%s`, `$BRAND`, and `{brand}` in Python.
+priv fn hole_at(src: [u8], at: u64, in_python: bool) -> u64 {
+    let rest = src[at..]
+    if rest.is_empty() || !(rest[0] is '$' | '#' | '{' | '<' | '%') { return at }
+    for (open, close) in HOLES {
+        if !rest.starts_with(std.bytes.of_str(open)) { continue }
+        let end = std.bytes.find(src, at + open.len(), std.num.min(src.len(), at + 200), close)
+        if end < std.num.min(src.len(), at + 200) { return end + close.len() }
+    }
+    if rest.len() < 2 { return at }
+    if rest[0] == '%' && rest[1] is 's' | 'd' | '@' { return at + 2 }
+    if rest[0] == '$' && (in_name(rest[1]) || rest[1] is '@' | '*') {
+        let end = at + 2
+        while end < src.len() && in_name(rest[1]) && !std.text.is_ascii_digit(rest[1]) && in_name(src[end]) { end += 1 }
+        return end
+    }
+    // `f"{brand}ShareScreen"`, and nothing with room in it, which is a block.
+    if in_python && rest[0] == '{' && in_name(rest[1]) {
+        let end = at + 1
+        while end < src.len() && end < at + 60 && (in_name(src[end]) || src[end] is '.' | '[' | ']' | '\'' | '(' | ')' | '!' | ':') { end += 1 }
+        if end < src.len() && src[end] == '}' { return end + 1 }
+    }
+    at
+}
+
+/// The names that the script `src` puts together, with `*` for what it works out: `#{brand}ShareScreen`, `"$BRAND"ShareScreen`, and
+/// `brand + "ShareScreen"`. Names with nothing in them but `values`, which are known, are made by [[made_in_text]].
+priv fn made_in_script(src: [u8], values: Map<str, Vec<str>>) -> Vec<str> {
+    let out: Vec<str> = []
+    let name = std.bytes.Bytes.new()
+    let first = src[0..std.num.min(src.find_byte(0, src.len(), '\n'), src.len())]
+    let in_python: bool = std.bytes.find(first, 0, first.len(), "python") < first.len() || std.bytes.find(src, 0, src.len(), ".format(") < src.len() || std.bytes.find(src, 0, src.len(), " f\"") < src.len() || std.bytes.find(src, 0, src.len(), "(f\"") < src.len()
+    let is_known: bool = false
+    let at: u64 = 0
+    while at <= src.len() {
+        let end = if at < src.len() { hole_at(src, at, in_python) } else { at }
+        if end > at {
+            name.push_byte('*')
+            let inner = std.text.from_utf8_lossy(src[at..end]).replace("$$", "").replace("{", "").replace("}", "")
+            is_known = is_known || (src[at] == '$' && values.contains(inner))
+            at = end
+            continue
+        }
+        if at < src.len() && in_name(src[at]) {
+            name.push_byte(src[at])
+            at += 1
+            continue
+        }
+        // `f"{brand}Screen"`
+        if in_python && at < src.len() && src[at] is '"' | '\'' && name.len() < 3 { name.clear() }
+        // Quotes around a part of a word are no part of it: `"$BRAND"ShareScreen`.
+        if at < src.len() && src[at] == '"' && name.len() > 0 && at + 1 < src.len() && (name.byte(name.len() - 1) == '*' && in_name(src[at + 1]) || hole_at(src, at + 1, in_python) > at + 1) {
+            at += 1
+            continue
+        }
+        if name.len() > 0 {
+            let text = std.text.from_utf8_lossy(name)
+            // What is in quotes can be put before or behind something else.
+            let from = at - std.num.min(at, name.len())
+            let whole: bool = !text.contains("*") && at < src.len() && src[at] is '"' | '\'' && from > 0 && src[from - 1] is '"' | '\''
+            if whole {
+                if next_mark(src, at + 1) is '+' { out.push("$text*") }
+                if mark_before(src, from - 1) is '+' { out.push("*$text") }
+            } else if says_enough(text) && !is_known { out.push(text) }
+            name.clear()
+            is_known = false
+        }
+        at += 1
+    }
+    out.retain { p => says_enough(p) }
+    tidy(out)
+}
+
+/// The first byte from `at` on that is no blank, and the last one before `at`, both on the same line.
+priv fn next_mark(src: [u8], at: u64) -> u8 {
+    let i = at
+    while i < src.len() && src[i] is ' ' | '\t' { i += 1 }
+    if i < src.len() { src[i] } else { 0 }
+}
+priv fn mark_before(src: [u8], at: u64) -> u8 {
+    let i = at
+    while i > 0 && src[i - 1] is ' ' | '\t' { i -= 1 }
+    if i > 0 { src[i - 1] } else { 0 }
+}
+
+/// What a scheme of Xcode does or says besides what it builds: its scripts, and what it gives the app. `Set :Class AcmeScreen` can stand there.
+priv fn told_by_scheme(src: [u8]) -> str {
+    let out = ""
+    for key in ["scriptText = \"", "argument = \"", "value = \""] {
+        let at: u64 = 0
+        loop {
+            at = std.bytes.find(src, at, src.len(), key)
+            if at >= src.len() { break }
+            let from = at + key.len()
+            let end = src.find_byte(from, src.len(), '"')
+            out.push(std.text.from_utf8_lossy(src[from..end]).replace("&quot;", "\"").replace("&apos;", "'").replace("&#10;", "\n").replace("&amp;", "&"))
+            out.push("\n")
+            at = end
+        }
+    }
+    out
+}
+
+/// Whether the token `t` is a macro or a constant, by how it is written: `SUFFIX`, `kSuffix`.
+priv fn is_macro_name(src: [u8], t: parsers.lexer.Token) -> bool {
+    if t.kind != .Word { return false }
+    let w = src[t.from..t.to]
+    std.text.is_ascii_upper(w[0]) || (w[0] == 'k' && w.len() > 1 && std.text.is_ascii_upper(w[1])) || w[0] == '_'
+}
+
+/// The patterns that the preprocessor of C leaves: a text beside a macro, and `#name` beside a text. Names with `##` in them are read by
+/// [[parsers.macros]].
+priv fn made_in_code(src: [u8]) -> Vec<str> {
+    let out: Vec<str> = []
+    if src.find_byte(0, src.len(), '"') >= src.len() { return out }
+    let l = parsers.lexer.lexer(src, 0, .C)
+    let none = parsers.lexer.Token { kind: .End, from: 0, to: 0 }
+    // The last tokens, without the `@` in front of a text.
+    let (before, last) = (none, none)
+    loop {
+        let t = l.next()
+        if t.kind == .End { break }
+        if t.mark == '@' { continue }
+        let text = if t.kind == .Text { std.text.from_utf8_lossy(src[t.from..t.to]) } else { "" }
+        // `@"Legacy" SUFFIX`, and `PREFIX @"Banner"`.
+        if last.kind == .Text && is_macro_name(src, t) { out.push("${std.text.from_utf8_lossy(src[last.from..last.to])}*") }
+        if t.kind == .Text && is_macro_name(src, last) && !last.fresh { out.push("*$text") }
+        // `"Legacy" #name`, and `#name "Banner"`.
+        if last.mark == '#' && before.kind == .Text && t.kind == .Word && t.from == last.to { out.push("${std.text.from_utf8_lossy(src[before.from..before.to])}*") }
+        if t.kind == .Text && last.kind == .Word && before.mark == '#' && last.from == before.to && !before.fresh { out.push("*$text") }
+        before = last
+        last = t
+    }
+    // Only names are compared, so a text with room in it is no part of one.
+    out.retain { p => says_enough(p) && std.bytes.of_str(p).view_of().all({ c => c == '*' || in_name(c) }) }
+    tidy(out)
+}
+
+/// What each variable of the build settings can be, in any target.
+priv fn values_of(b: parsers.build.Build) -> Map<str, Vec<str>> {
+    let out: Map<str, Vec<str>> = Map.new()
+    for t in b.targets {
+        let keys: Set<str> = Set.new()
+        for l in t.levels { for s in l.settings { let _ = keys.insert(s.key.clone()) } }
+        for key in ["TARGET_NAME", "PROJECT_NAME", "PRODUCT_NAME"] { let _ = keys.insert(key.clone()) }
+        let values = t.spelled_out(keys.items_view())
+        // What a target is called when only a build knows it is as good as its own name.
+        for i in 0..values.len() { note_value(mut out, keys.items_view()[i], if keys.items_view()[i] == "PRODUCT_NAME" && values[i].is_empty() { t.name } else { values[i] }) }
+        note_value(mut out, "PRODUCT_MODULE_NAME", t.module)
+    }
+    out
+}
+
+priv fn note_value(mut into: Map<str, Vec<str>>, key: str, value: str) { if !value.is_empty() && !(into.get_cloned(key) ?? []).contains(value) { into.push_entry(key.clone(), value.clone()) } }

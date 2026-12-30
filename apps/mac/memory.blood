@@ -1,0 +1,161 @@
+/// What the app knows from the last times: which apps were open, and with which files beside them.
+/// It is one small file in the user's Library. A damaged one is like none.
+namespace viewer.mac
+
+/// An app that was open.
+@derive(Eq, Show, std.Json)
+priv struct Visit {
+    /// What the app calls itself. A later build of it has the same name, wherever it lies.
+    name: str,
+    artifact: Option<str> = Option<str>.None,
+    project: Option<str> = Option<str>.None,
+    workspace: Option<str> = Option<str>.None,
+    linkmaps: Vec<str> = [],
+    resolved: Option<str> = Option<str>.None,
+    owners: Option<str> = Option<str>.None,
+    /// The build that it was compared with, and the LinkMaps of that one.
+    base: Option<str> = Option<str>.None,
+    base_linkmaps: Vec<str> = [],
+    /// The snapshot that was kept of that build.
+    base_kept: Option<str> = Option<str>.None,
+    /// Seconds since 1970.
+    opened: u64,
+}
+
+@derive(Eq, Show, std.Json)
+priv struct Memory {
+    version: u64 = 1,
+    /// The latest first.
+    visits: Vec<Visit> = [],
+    /// The ids of the apps whose LinkMaps are added without a question. Any two builds of an app have
+    /// the same id, whatever their files are called.
+    finds_maps: Vec<str> = [],
+    /// Whether archives that Xcode makes are analyzed by themselves.
+    watches: bool = true,
+    /// Which sidebars the user wants to see.
+    sides: viewer.Sides = viewer.Sides {},
+    /// Until when nothing is left to do about archives, in seconds since 1970. Those that Xcode made
+    /// later were made while the app was closed, or it was closed before their turn.
+    caught_up: u64 = 0,
+    /// Whether the app looks for newer versions of itself once a day, once the user has said so. When it did that the last
+    /// time, in seconds since 1970, and the newer version that it found.
+    looks: Option<bool> = Option<bool>.None,
+    looked: u64 = 0,
+    newer: Option<Release> = Option<Release>.None,
+}
+
+/// Since when archives may have been missed, or `.None` when nobody wants to know, or the app was
+/// never used before.
+priv fn away_since(m: Memory, now: u64) -> Option<u64> {
+    if !m.watches { return .None }
+    // Before the app kept track of that, the last thing that was opened is the last that is known.
+    let last = if m.caught_up == 0 && m.visits.len() > 0 { m.visits[0].opened } else { m.caught_up }
+    // A clock that was wrong once must not hide what comes after it.
+    if last == 0 { .None } else { .Some(std.num.min(last, now)) }
+}
+
+/// How many are kept.
+priv const KEPT: u64 = 20
+
+/// Where the app keeps what is its own.
+priv fn own_folder(home: str) -> str { "$home/Library/Application Support/${viewer.APP}" }
+
+priv fn memory_file(home: str) -> str { "${own_folder(home)}/recent.json" }
+
+priv fn read_memory(home: str) -> Memory needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(memory_file(home)) ?? (return Memory {})
+    let kept = (try std.json.decode<Memory>(text)).ok() ?? (return Memory {})
+    if kept.version != 1 { return Memory {} }
+    kept
+}
+
+/// Answers whether it could.
+priv fn write_memory(home: str, m: Memory) -> bool needs { std.sys.Fs } { write_whole(memory_file(home), std.json.encode(m)) }
+
+/// Writes `text` to a file of the app, all of it or nothing, and answers whether it could.
+priv fn write_whole(file: str, text: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+        std.sys.Fs.write_atomic_os(std.path.OsPath.from_str(file), std.bytes.of_str(text))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Notes that `name` was open with these files, and answers whether it could. Nothing depends on
+/// it: without it, the next start costs a click more.
+priv fn remember(home: str, name: str, i: viewer.Inputs, base_kept: Option<str>, now: u64) -> bool needs { std.sys.Fs } {
+    let visits: Vec<Visit> = [Visit { name: name.clone(), artifact: i.artifact.clone(), project: i.project.clone(), workspace: i.workspace.clone(), linkmaps: i.linkmaps.clone(), resolved: i.resolved.clone(), owners: i.owners.clone(), base: i.base.clone(), base_linkmaps: i.base_linkmaps.clone(), base_kept: base_kept.clone(), opened: now }]
+    let m = read_memory(home)
+    for v in m.visits { if v.artifact != i.artifact && visits.len() < KEPT { visits.push(v.clone()) } }
+    write_memory(home, Memory { visits, ..m })
+}
+
+/// Notes whether the LinkMaps of the app at `artifact` are to be added without a question, for all
+/// of its builds. One that does not say its id is asked about every time.
+priv fn agree(home: str, artifact: str, yes: bool) -> bool needs { std.sys.Fs } {
+    let .Some(id) = host.macos.build_at(artifact).bundle_id else { return false }
+    let m = read_memory(home)
+    m.finds_maps.retain { x => x != id }
+    if yes { m.finds_maps.push(id) }
+    write_memory(home, m)
+}
+
+/// Whether the file or folder called `file` is a build of the app `name`: `Nimbus-7.4.0.ipa` is one
+/// of `Nimbus`, and `NimbusKit.ipa` is not.
+priv fn is_build_of(file: str, name: str) -> bool {
+    let (f, n) = (std.text.ascii_lower_str(file), std.text.ascii_lower_str(name))
+    if n.is_empty() || !f.starts_with(n) { return false }
+    let next = std.bytes.of_str(f).get(n.len()) ?? '.'
+    !(next >= 'a' && next <= 'z')
+}
+
+priv fn if_there(path: Option<str>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(p) = path else { return .None }
+    if std.sys.Fs.exists(p) ?? false { .Some(p.clone()) } else { .None }
+}
+
+/// Those of the LinkMaps at `paths` that still belong to the build at `artifact`, beside which they
+/// were given at the time `opened`. Xcode writes the one of the next build over the last one.
+priv fn still_right(paths: [str], artifact: str, opened: u64) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    // An app that was built again as well has a LinkMap that is as new.
+    let rebuilt = host.macos.built(artifact).ns / 1_000_000_000 > opened.to_i64()
+    for p in paths { if (std.sys.Fs.exists(p) ?? false) && (rebuilt || host.macos.changed(p).ns / 1_000_000_000 <= opened.to_i64()) { out.push(p.clone()) } }
+    out
+}
+
+/// What was given the last time beside the app at `artifact`, as far as it is still there. A
+/// LinkMap belongs to one build, so it only comes back with that. Whether to look for LinkMaps is
+/// about the app.
+priv fn companions(home: str, m: Memory, artifact: str) -> viewer.Inputs needs { Dates, std.sys.Fs } {
+    let finds_maps = m.finds_maps.len() > 0 && host.macos.build_at(artifact).bundle_id is .Some(id) && m.finds_maps.contains(id)
+    let visits = m.visits
+    let file = host.macos.app_name(artifact)
+    let exact = visits.find_index({ v => v.artifact == .Some(artifact.clone()) })
+    let found = if exact.is_some() { exact } else { visits.find_index({ v => is_build_of(file, v.name) }) }
+    let .Some(i) = found else { return viewer.Inputs { artifact: .Some(artifact.clone()), finds_maps } }
+    let v = visits[i]
+    let out = viewer.Inputs { artifact: .Some(artifact.clone()), project: if_there(v.project), workspace: if_there(v.workspace), linkmaps: if exact.is_some() { still_right(v.linkmaps, artifact, v.opened) } else { [] }, resolved: if_there(v.resolved), owners: if_there(v.owners), finds_maps }
+    // An app that was compared with a release is compared with that again, unless it is that one.
+    // When that is gone, its snapshot takes its place.
+    let there = if_there(v.base)
+    let base = if there.is_some() || v.base.is_none() { there } else { if_there(v.base_kept) }
+    if base is .Some(path) && path != artifact {
+        out.base = .Some(path.clone())
+        out.base_linkmaps = if there.is_some() { still_right(v.base_linkmaps, path, v.opened) } else { [] }
+        out.base_when = when_kept(home, path)
+    }
+    out
+}
+
+/// When the build was open that the snapshot at `path` is of, or nothing when the app does not keep
+/// it.
+priv fn when_kept(home: str, path: str) -> str needs { Dates, std.sys.Fs } { if is_kept(home, path) { time_text(host.macos.changed(path)) } else { "" } }
+
+priv fn time_text(at: std.time.Timestamp) -> str needs { Dates } { date_text((std.num.max(at.ns, 0) / 1_000_000_000).to_u64()) }
+
+/// The LinkMaps that were given with the app at `artifact` when it was open itself.
+priv fn linkmaps_of(visits: [Visit], artifact: str) -> Vec<str> needs { std.sys.Fs } {
+    let i = visits.find_index({ v => v.artifact == .Some(artifact.clone()) }) ?? (return [])
+    still_right(visits[i].linkmaps, artifact, visits[i].opened)
+}

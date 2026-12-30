@@ -1,0 +1,141 @@
+/// Tokens of both languages, and strings with expressions in them.
+namespace parsers.lexer
+
+/// Every token of `text` on one line: words as they are, strings in brackets, marks alone.
+priv fn tokens(text: str, language: Language) -> str {
+    let src: [u8] = text
+    let l = lexer(src, 0, language)
+    let out: Vec<str> = []
+    loop {
+        let t = l.next()
+        match t.kind {
+            .End => break,
+            .Word => out.push(std.text.from_utf8_lossy(src[t.from..t.to])),
+            .Text => out.push("[${std.text.from_utf8_lossy(src[t.from..t.to])}]"),
+            .Mark => out.push(std.text.from_utf8_lossy(src[t.from..t.from + 1])),
+        }
+    }
+    std.text.join(out, " ")
+}
+
+test "names, marks and strings" {
+    assert tokens("let x = UIImage(named: \"hero\")", .Swift) == "let x = UIImage ( named : [hero] )"
+    assert tokens("a_long_identifier_of_more_than_16_bytes.é1+2", .Swift) == "a_long_identifier_of_more_than_16_bytes . é1 + 2"
+    assert tokens("[UIImage imageNamed:@\"a\\\"b\"]", .C) == "[ UIImage imageNamed : @ [a\\\"b] ]"
+    assert tokens("char c = '\"'; x", .C) == "char c = ' ; x"
+}
+
+test "comments are left out, and Swift's nest" {
+    assert tokens("a // b \"c\n/* d /* e */ f */ g", .Swift) == "a g"
+    assert tokens("a /* d /* e */ f */ g", .C) == "a f * / g"
+    assert tokens("a /*/ b */ c", .Swift) == "a c" && tokens("a /* never closed", .Swift) == "a"
+}
+
+test "each sign of a comment counts once" {
+    // The slash that ends the inner one begins no other, and a pattern for files is a comment in a comment.
+    assert tokens("a /* b /* c */****\n ***/ d", .Swift) == "a d" && tokens("a /* Docs/**/*.md */ b", .Swift) == "a b" && tokens("a /*/**/*/ b", .Swift) == "a b" && tokens("a /* b /*/**/*/ c */ d", .Swift) == "a d"
+    assert tokens("a /* b */* c */ d", .C) == "a * c * / d"
+    for (src, is_open) in [("/* a /**/*.md */", false), ("/* a /* b */*", true), ("a // b\r/* c", true)] { assert "$src ${ends_in_comment(src, .Swift)}" == "$src $is_open" }
+}
+
+test "a line ends with a comment over several lines, and with every kind of line end" {
+    for (src, last) in [("a /* b\n c */ d", true), ("a /* b */ d", false), ("a // b\rd", true), ("a\rd", true), ("a /* b\r c */ d", true)] {
+        let l = lexer(src, 0, .Swift)
+        let _ = l.next()
+        assert "$src ${l.next().fresh}" == "$src $last"
+    }
+    assert tokens("// a\rlet b = 1 // c\rd", .Swift) == "let b = 1 d" && tokens("\"no end\rnext", .Swift) == "[no end] next"
+    assert tokens("a // b \\\r\n c\r\nd", .C) == "a d" && tokens("a // b \\\r c\rd", .C) == "a d" && tokens("\"a\\\r\nb\" c", .C) == "[a\\\r\nb] c"
+}
+
+test "room and operators outside of ASCII, and letters of any script" {
+    // Option and Space type a room that looks like any other. Compilers only warn about it.
+    assert tokens("return\u{a0}OldThing()\u{3000}+\u{2009}a", .Swift) == "return OldThing ( ) + a"
+    assert tokens("\u{a0}\u{a0}next", .Swift) == "next"
+    assert tokens("90.0\u{b0} \u{221a}oldSide 2\u{d7}3 a\u{2192}\u{2192}b", .Swift) == "90 . 0 \u{b0} \u{221a} oldSide 2 \u{d7} 3 a \u{2192}\u{2192} b"
+    // What makes a picture of a sign belongs to that, and a mark above a letter to the letter.
+    assert tokens("\u{2600}\u{fe0f}Titles.home cafe\u{301}s", .Swift) == "\u{2600}\u{fe0f} Titles . home cafe\u{301}s"
+    // Names in other scripts, and what is no character at all.
+    assert tokens("gr\u{f6}\u{df}e = \u{65e5}\u{672c}.caf\u{e9} \u{1f600}\u{1f44d}", .Swift) == "gr\u{f6}\u{df}e = \u{65e5}\u{672c} . caf\u{e9} \u{1f600}\u{1f44d}"
+    assert word_end(b"ab\xc2", 0) == 3 && word_end(b"ab\xe2\x88", 0) == 4 && word_end(b"\xa0x", 0) == 2 && room_end(b"\xc2\xa0", 0) == 2 && room_end(b"\xc2", 0) == 0
+}
+
+test "a comment that nothing closes" {
+    for (src, is_open) in [("let a = 1\n/* b", true), ("let a = 1\n/* b */", false), ("let a = 1 // b", false), ("/* a /* b */", true), ("/* a /* b */ */", false), ("let a = \"/*\"", false), ("let a = 1\n/*\n Older.\n", true)] { assert "$src ${ends_in_comment(src, .Swift)}" == "$src $is_open" }
+    assert !ends_in_comment("int a; /* a /* b */", .C)
+}
+
+test "raw, block and unfinished strings" {
+    assert tokens("#\"a \"quoted\" \\n\"# b", .Swift) == "[a \"quoted\" \\n] b"
+    assert tokens("\"\"\"\n one \"two\"\n\"\"\" b", .Swift) == "[\n one \"two\"\n] b"
+    // A quote alone, and one that begins like something over several lines.
+    assert tokens("a(#\"\"\"#, b) + #\"\"\"x\"# + c", .Swift) == "a ( [\"] , b ) + [\"\"x] + c" && tokens("#\"\"\"\n a \"#\n\"\"\"# b", .Swift) == "[\n a \"#\n] b"
+    assert tokens("\"no end\nnext", .Swift) == "[no end] next"
+    assert tokens("\"\" x \"\"", .Swift) == "[] x []" && tokens("\"", .Swift) == "[]" && tokens("#", .Swift) == "#"
+}
+
+/// The parts of the first string of `text`, expressions in angle brackets.
+priv fn parts(text: str) -> str {
+    let src: [u8] = text
+    let l = lexer(src, 0, .Swift)
+    let t = l.next()
+    assert t.kind == .Text
+    let shown: Vec<str> = []
+    for p in pieces(src, t) {
+        let part = std.text.from_utf8_lossy(src[p.from..p.to])
+        shown.push(if p.computed { "<$part>" } else { part })
+    }
+    std.text.join(shown, "|")
+}
+
+test "an expression in a string may hold strings and brackets of its own" {
+    assert parts("\"icon_\\(size.name)_dark\"") == "icon_|<size.name>|_dark"
+    assert parts("\"\\(a ? \"x)\" : f(\"\\(b)\"))-z\"") == "<a ? \"x)\" : f(\"\\(b)\")>|-z"
+    assert parts("#\"a\\(b)\\#(c)\"#") == "a\\(b)|<c>"
+    assert parts("\"plain \\n\"") == "plain \\n" && parts("\"\\(open\"") == "<open>"
+}
+
+test "the first token on a line says so" {
+    let src: [u8] = "a b\n c"
+    let l = lexer(src, 0, .Swift)
+    assert l.next().fresh && !l.next().fresh && l.next().fresh
+}
+
+test "strings nested without end cost a bounded stack" {
+    let deep = std.text.repeat("\"\\(", 20_000)
+    assert tokens(deep, .Swift).len() > 0
+}
+
+test "raw strings, numbers with separators and continued comments of C++" {
+    assert tokens("a = R\"js(\"it's\" /* )js\"; b", .C) == "a = R [\"it's\" /* ] ; b" && tokens("R\"(x)\" y", .C) == "R [x] y"
+    // A name that ends with an R is none, and in Swift there is nothing like that.
+    assert tokens("LGR\"(x)\" y", .C) == "LGR [(x)] y" && tokens("R\"(x)\" y", .Swift) == "R [(x)] y"
+    assert tokens("int a = 10'000; b", .C) == "int a = 10 ' 000 ; b" && tokens("c = 'x'; d", .C) == "c = ' ; d"
+    assert tokens("a // b \\\n c\nd", .C) == "a d" && tokens("a // b \\\n c\nd", .Swift) == "a c d"
+}
+
+test "a number with more separators, and a string with more signs in front of it, than anybody writes" {
+    // What stands behind it is no part of a letter between two quotes.
+    let long = tokens("a = 1${std.text.repeat("'1", 100_001)} + b;", .C)
+    assert long.starts_with("a = 1 ' 1 ' 1 ' 1") && long.ends_with("' 1 ' 1 + b ;")
+    assert tokens("a = 0b1111'0000'1111'0000'1111'0000'1111'0000'1111'0000'1111'0000'1111'0000'1111'0000; b", .C).ends_with("' 0000 ; b")
+    assert tokens("let a = ${std.text.repeat("#", 100_000)}\nlet b", .Swift) == "let a = # # let b"
+    for n in [30u64, 1_000] { let signs = std.text.repeat("#", n) ; assert tokens("$signs\"a\"${signs[1..].clone()} b\"$signs c $signs/d/${signs[1..].clone()} e/$signs f", .Swift) == "[a\"${signs[1..].clone()} b] c [d/${signs[1..].clone()} e] f" }
+}
+
+test "regular expressions of Swift" {
+    // Two slashes in one are no comment, and a quote or a bracket in it opens nothing.
+    assert tokens("if a(#/^https?://x\\./#) { b }", .Swift) == "if a ( [^https?://x\\.] ) { b }"
+    assert tokens("a(#//*$/#, c)", .Swift) == "a ( [/*$] , c )" && tokens("#/[\"{]/# b", .Swift) == "[[\"{]] b"
+    assert tokens("##/a/# b/## c", .Swift) == "[a/# b] c" && tokens("#/\n a // b\n/# c", .Swift) == "[\n a // b\n] c"
+    assert tokens("a(/^\\/x\\//) { b }", .Swift) == "a ( [^\\/x\\/] ) { b }" && tokens("a(/[\"{]/) { b }", .Swift) == "a ( [[\"{]] ) { b }"
+    // With a `#` in it, it would begin one of the other kind, or a string, that goes on up to the next one like it.
+    assert tokens("let a = /^#/\nlet b = c\nlet d = /#\\w+/\ne", .Swift) == "let a = [^#] let b = c let d = [#\\w+] e"
+    // One that reads the same as code is read as code, so that nothing in it is lost.
+    assert tokens("a(/b+/, \"c\")", .Swift) == "a ( / b + / , [c] )"
+    // An operator that stands in front of a name, which older code has, and a division.
+    assert tokens("f(/A.b, then: { x(/C.d) })", .Swift) == "f ( / A . b , then : { x ( / C . d ) } )"
+    assert tokens("a / b \"c\" / d", .Swift) == "a / b [c] / d" && tokens("a/b", .Swift) == "a / b" && tokens("#/ no end\n b", .Swift) == "# / no end b"
+    // C has no such thing.
+    assert tokens("a = b /c\"/\"; d", .C) == "a = b / c [/] ; d"
+}

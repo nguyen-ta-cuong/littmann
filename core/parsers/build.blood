@@ -1,0 +1,743 @@
+/// What a project builds: its targets, the files that go into each one, and the build settings in
+/// effect. `parsers.xcode` fills it from Xcode projects and
+/// `parsers.swiftpm` from package manifests, so a rule need not know which one built a file.
+namespace parsers.build
+
+/// What a target produces.
+@derive(Eq, Show, Copy)
+pub enum Product { App, Extension, Framework, Library, Bundle, Test, Other }
+
+/// Which app a target is part of, once somebody opened one ([[parsers.apps.settle]]).
+@derive(Eq, Show, Copy)
+pub enum Whose {
+    /// Nothing says so: a tool, or what the project does not say all about.
+    Nobody,
+    /// The opened one, and maybe others.
+    Opened,
+    /// Only others.
+    Others,
+}
+
+/// One assignment of a build setting.
+@derive(Eq, Show)
+pub struct Setting {
+    pub key: str,
+    /// It holds for some SDKs or architectures only: `KEY[sdk=...] = value`.
+    pub conditional: bool,
+    pub value: str,
+    /// What is between the brackets: `sdk=iphoneos*`.
+    pub when: str = "",
+}
+
+/// One place a target's settings come from: the target, the project, or a file either is based on.
+@derive(Eq, Show)
+pub struct Level {
+    /// Path of the file that holds it.
+    pub place: str,
+    pub settings: Vec<Setting>,
+    /// It includes a file that could not be read, and that file may set anything not found here.
+    pub incomplete: bool,
+    /// The files that it was read from, with those that they include.
+    pub files: Vec<str> = [],
+    /// Those that are not there and without which Xcode builds nothing, each behind the one that includes it, or behind nothing.
+    pub gone: Vec<(str, str)> = [],
+}
+
+/// What a build setting comes to.
+@derive(Eq, Show)
+pub enum Value {
+    /// No file sets it, so Xcode's own default holds.
+    Default,
+    /// Only a build could tell.
+    Unresolved,
+    Set { value: str, place: str },
+}
+
+/// A package product that a target asks for.
+@derive(Eq, Show)
+pub struct Use {
+    pub product: str,
+    /// The package's URL, path, or name, or nothing when the project does not say.
+    pub package: str,
+    /// The systems for which it does so, with nothing for iOS, when that is not for all of them. When nobody here knows which these are, there are none.
+    pub on: Option<Vec<str>> = .None,
+}
+
+/// What an app is called in one of the configurations that it is built with.
+@derive(Eq, Show)
+pub struct Calling {
+    /// Its bundle id, or nothing when only a build knows it.
+    pub id: str,
+    /// The name of its folder: `Nimbus.app`.
+    pub file: str,
+}
+
+/// One target.
+@derive(Eq, Show)
+pub struct Target {
+    pub name: str,
+    pub product: Product,
+    /// What Xcode calls that, `application.watchapp2`. Of a package, only an app has it.
+    pub kind: str = "",
+    /// Something of it can put a program into the product: `cp Shop "$TARGET_BUILD_DIR/$EXECUTABLE_PATH"`.
+    pub is_filled: bool = false,
+    /// Path of the `project.pbxproj` or `Package.swift` that defines it.
+    pub defined_in: str,
+    /// What code imports it as.
+    pub module: str,
+    /// The file or folder it becomes in an app, such as `Share.appex`, or nothing when it is
+    /// linked into another target.
+    pub bundle: str,
+    /// The file name of a library that it becomes, as far as the project says: `libKit.a`.
+    pub library: str = "",
+    /// It is a library somebody else compiled, so its files do not say what it can be imported as.
+    pub opaque: bool,
+    /// Its product is part of an iOS app. Until [[Build.finish]] it only says that it could be.
+    pub ships: bool,
+    pub whose: Whose = Whose.Nobody,
+    /// What it is called, when it makes an app: in a Release build first.
+    pub called: Vec<Calling> = [],
+    /// What it runs on, when that is neither a phone nor a Watch: `Mac`, `TV` or `Vision`.
+    pub device: str = "",
+    /// It also builds for the Mac or for Apple TV.
+    pub other_platforms: bool,
+    /// The systems that a package says it is for, as a condition calls them, `macOS`, with nothing for iOS.
+    pub systems: Vec<str> = [],
+    /// It is a part of a package that runs on the Mac while something is made: a program, a macro or a plug-in.
+    pub is_tool: bool = false,
+    /// Targets it builds first, among them the ones it links and embeds.
+    pub depends_on: Vec<u64>,
+    /// Those of them that it is only built on for some systems, each with these the way [[Use.on]] has them.
+    pub partly: Vec<(u64, Vec<str>)> = [],
+    /// Nobody here knows all that it is built on: its manifest works some of that out.
+    pub hides_some: bool = false,
+    /// The folder with the headers that its module has, when it is one of a package: `Kit/include`, or whatever the manifest calls that. The folder of the project itself has no name.
+    pub headers: Option<str> = .None,
+    /// File names of the products it links or embeds, such as `Kit.framework`.
+    pub embeds: Vec<str>,
+    /// The frameworks of the system that it is linked with whatever its code imports: `MapKit`.
+    pub links: Vec<str> = [],
+    pub uses: Vec<Use>,
+    /// Where its Release settings come from, the strongest first, and what the project calls that configuration. Empty for a package.
+    pub levels: Vec<Level>,
+    pub config: str = "",
+    /// What a package says about how a target is linked, as flags: `-framework VendorSDK`. And what of that is for some systems alone, each with these the way [[Use.on]] has them, until [[Build.finish]] knows for which ones it is built.
+    pub flags: str = "",
+    pub flags_for: Vec<(str, Vec<str>)> = [],
+    /// What its code is compiled with, in each configuration that it can be built with.
+    pub variants: Vec<Variant> = [],
+}
+
+/// What the code of a target is compiled with in one of the ways to build it, as far as a condition can ask for it ([[parsers.variants]]), and what it is then called.
+@derive(Eq, Show)
+pub struct Variant {
+    /// `Release`
+    pub name: str,
+    /// The flags for its code in Swift, and for that in C: `SHOP`, `LG_REGION=2`, and `LG_REGION=?` for one of whose value nobody here knows all. For C, they stand in the order in
+    /// which Clang gets them, with others that a condition can ask for as they are: see [[parsers.variants.hear]].
+    pub swift: Vec<str> = [],
+    pub c: Vec<str> = [],
+    /// The same for code in C++, when that has others.
+    pub cpp: Option<Vec<str>> = .None,
+    /// The version of Swift that it is written in, 50000 for 5.0, and the oldest iOS that it is for, 130400 for 13.4. 0 when nobody says it.
+    pub version: u64 = 0,
+    pub oldest: u64 = 0,
+    /// Whether it has automatic reference counting, and whether it has modules of C, when a setting says so.
+    pub arc: Option<bool> = .None,
+    pub modules: Option<bool> = .None,
+    /// The C that it is written in, `gnu99`, or nothing when nobody says it.
+    pub dialect: str = "",
+    /// The header that every file in C begins with, and the one that Swift reads, the way the settings say their paths.
+    pub prefix: str = "",
+    pub bridge: str = "",
+    /// It is an app for the simulator.
+    pub in_simulator: bool = false,
+    /// The system that it is for, when that is another one than iOS: `watchOS`, `macOS`, `macCatalyst`.
+    pub system: str = "",
+    /// The flags for the headers in C that Swift reads, when these are others than those for the code in C: see [[parsers.variants.for_headers]].
+    pub in_headers: Option<Vec<str>> = .None,
+    /// The sources of its target that it does not have, as patterns, `EXCLUDED_SOURCE_FILE_NAMES`, and those that it has all the same: see [[parsers.variants.leaves_out]].
+    pub without: Vec<str> = [],
+    pub again: Vec<str> = [],
+    /// Flags of which nobody here knows whether it has them, for Swift and for C: `.define("SHOP", .when(traits: ["Shop"]))`.
+    pub maybe_in_swift: Vec<str> = [],
+    pub maybe_in_c: Vec<str> = [],
+    /// Nobody here knows all of its flags for Swift, or for C, or for C++ when that has others.
+    pub open_in_swift: bool = false,
+    pub open_in_c: bool = false,
+    pub open_in_cpp: bool = false,
+    /// What other code imports it as, with `*` for what only a build knows: `*Kit`. Nothing for a package, where that is always the same.
+    pub module: str = "",
+    /// The modules that its flags import into every source of Swift: `-import-module SwiftUI`.
+    pub imports: Vec<str> = [],
+}
+
+/// A file that goes into a target. Both are indexes: of the tree's files, and of the targets.
+@derive(Eq, Ord, Show, Copy)
+pub struct Member {
+    pub file: u64,
+    pub target: u64,
+    /// It is copied with the folder around it, so its name need not appear anywhere.
+    pub in_folder: bool,
+}
+
+/// The flags that a target has for one source alone: `-fno-objc-arc`.
+@derive(Eq, Show)
+pub struct Single {
+    /// Index in the tree's files, and of the target.
+    pub file: u64,
+    pub target: u64,
+    pub flags: str,
+}
+
+/// An asset catalog that goes into a target.
+@derive(Eq, Show)
+pub struct CatalogUse {
+    pub catalog: str,
+    pub target: u64,
+}
+
+/// A file that an Xcode project has by its name. Without the file, the project would look for it, and a build would fail.
+@derive(Eq, Ord, Show, Copy)
+pub struct Listed {
+    /// Index in the tree's files.
+    pub file: u64,
+    /// Which project it is, among [[Build.lists]].
+    pub by: u64,
+}
+
+/// A product that a package in the project offers.
+@derive(Eq, Show)
+pub struct PackageProduct {
+    pub name: str,
+    /// Indexes of the targets it is made of.
+    pub targets: Vec<u64>,
+}
+
+/// Something that a target needs and that the walk did not find.
+@derive(Eq, Show)
+pub struct Wanted {
+    /// Its path, as seen from the project folder.
+    pub path: str,
+    /// It is a folder, as far as the project says.
+    pub folder: bool = false,
+    /// Index of the target, or [[NOBODY]] when the project does not say which one it is.
+    pub target: u64,
+    /// The target itself is made of it. Otherwise it is a package that the target uses.
+    pub own: bool,
+}
+
+/// In place of a target.
+pub const NOBODY: u64 = std.u64.MAX
+
+/// Where the files of a project say that its other parts are. `parsers.gaps` compares it with what is there.
+@derive(Eq, Show)
+pub struct Neighbours {
+    /// Folders of local packages.
+    pub packages: Vec<str> = [],
+    /// Folders in the navigator of Xcode, which may be packages too.
+    pub folders: Vec<str> = [],
+    /// Other Xcode projects.
+    pub projects: Vec<str> = [],
+    /// Pods, by name.
+    pub pods: Vec<str> = [],
+    /// Those that need no other pod, so that there is nothing to them but their files.
+    pub whole_pods: Vec<str> = [],
+    /// Those of them that lie in a folder of their own, each with that: `../node_modules/react-native`.
+    pub placed: Vec<(str, str)> = [],
+}
+
+/// Everything the project builds.
+@derive(Eq, Show)
+pub struct Build {
+    pub targets: Vec<Target> = [],
+    /// Source files, by file.
+    pub compiled: Vec<Member> = [],
+    /// Resources, by file.
+    pub copied: Vec<Member> = [],
+    pub catalogs: Vec<CatalogUse> = [],
+    pub products: Vec<PackageProduct> = [],
+    /// Files that targets are made of and the tree leaves out, such as generated ones that `.gitignore` names: sources, and what goes into a target with its folder.
+    pub unlisted: Vec<Wanted> = [],
+    /// Resources in a phase of a target that are not in the tree.
+    pub gone: Vec<Wanted> = [],
+    /// Sources, and folders of such, that a target takes out of the synchronized folder of another one, and that are not in the tree.
+    pub unlent: Vec<Wanted> = [],
+    /// The folders of targets of packages, and what such a target calls a resource, that are nowhere: SwiftPM looks for them.
+    pub homeless: Vec<Wanted> = [],
+    pub hollow: Vec<Wanted> = [],
+    /// Files, folders and packages that targets need from outside of the project folder, and packages that
+    /// are missing in it.
+    pub away: Vec<Wanted> = [],
+    pub neighbours: Neighbours = Neighbours {},
+    /// Xcode projects and manifests that the ones read so far refer to. Those in the project folder are read
+    /// anyway, and in an annex only these count: it may have examples and tools of its own.
+    pub leads: Vec<str> = [],
+    /// File names of what the targets of Xcode projects make.
+    pub made: Vec<str> = [],
+    /// Some package computes what it offers, so its products are not known.
+    pub vague: bool = false,
+    /// The names of folders in packages that work out what their targets are called, as far as no target takes the code in there: each can be a module.
+    pub hinted: Vec<str> = [],
+    /// The files that Xcode projects have by name, and those projects: the path of each `project.pbxproj`.
+    pub listed: Vec<Listed> = [],
+    pub lists: Vec<str> = [],
+    /// Folders whose content is for previews and never ships.
+    pub previews: Vec<str> = [],
+    /// Text that may name a resource: the values of every build setting, and build scripts.
+    pub texts: Vec<str> = [],
+    /// Every setting of every configuration in an Xcode project, by its key, with what it is set to there, and the flags of single files, `COMPILER_FLAGS`.
+    pub said: Vec<(str, str)> = [],
+    pub singles: Vec<Single> = [],
+    /// The files with settings that a configuration of an Xcode project is based on, with those that they include.
+    pub configs: Vec<str> = [],
+    /// Those that are not there, each with the one that includes it, or nothing, and with the target that is built with it.
+    pub configs_gone: Vec<(str, str, u64)> = [],
+    /// Those of them that are scripts.
+    pub scripts: Vec<str> = [],
+    /// Code that a build writes itself, by a rule, a plugin, or in a folder of its own, each with the target that is made of it. Nobody
+    /// can read it before that.
+    pub written: Vec<Wanted> = [],
+    /// Folders of which a target takes everything: those that Xcode reads by itself, and those of packages.
+    pub whole: Vec<Wanted> = [],
+    /// Files that a project refers to and the tree leaves out, since they are in a folder that is not the project's by its name, or that git
+    /// ignores: property lists, headers, and other text.
+    pub named: Vec<str> = [],
+    /// Paths of what build scripts say that they read. A build stops when one of these files is missing.
+    pub inputs: Vec<str> = [],
+    /// Paths of what build scripts say that they write.
+    pub outputs: Vec<str> = [],
+    /// Paths of `.xcfilelist` files with more of these.
+    pub output_lists: Vec<str> = [],
+    /// Paths of files and folders that Xcode only knows once it has put in a setting, with `*` for that: `Brands/*/Theme.swift`.
+    pub guessed: Vec<str> = [],
+    /// Source files, by file, that a target only compiles for some of its platforms, and patterns of those that some configuration leaves out.
+    pub filtered: Vec<u64> = [],
+    pub excluded: Vec<str> = [],
+    /// Libraries in files of their own that targets are linked with, wherever these are.
+    pub linked: Vec<Wanted> = [],
+    /// Libraries without their code that a package gets from a server, by the names that it has for them.
+    pub fetched: Vec<Wanted> = [],
+    /// How many Xcode projects and package manifests were read.
+    pub projects: u64 = 0,
+    /// Files that define targets and were not understood in full, with the reason.
+    pub partial: Vec<ir.SourceError> = [],
+    /// What targets are made of and nobody could look at to its end, with the reason.
+    pub unread: Vec<ir.SourceError> = [],
+    /// The apps that are not the opened one, and not inside of another.
+    pub others: Vec<u64> = [],
+    /// It makes several apps, and nobody can tell which one was opened.
+    pub unknown: bool = false,
+}
+
+/// What `key` comes to for the target `name`, whose settings come from `levels`. `$(inherited)`
+/// goes on to the next level, and any other variable is left for a build to resolve.
+pub fn resolve(levels: [Level], key: str, name: str) -> Value {
+    let found = written(levels, key, name)
+    if found is .Set { value, .. } && value.contains("$(") { .Unresolved } else { found }
+}
+
+/// The same with other variables as they are.
+priv fn written(levels: [Level], key: str, name: str) -> Value {
+    if levels.len() == 0 { return .Default }
+    let here = levels[0]
+    let below = levels[1..]
+    let found: Option<str> = .None
+    for s in here.settings {
+        if s.key == key {
+            if s.conditional { return .Unresolved }
+            found = .Some(s.value.clone())
+        }
+    }
+    let .Some(raw) = found else { return if here.incomplete { .Unresolved } else { written(below, key, name) } }
+    let value = raw.replace("$${", "$(").replace("}", ")").replace("$(TARGET_NAME)", name)
+    if value.contains("$(inherited)") {
+        let rest = value.replace("$(inherited)", "").trim()
+        match written(below, key, name) {
+            .Unresolved => return .Unresolved,
+            .Default => if rest.is_empty() { return .Default } else { value = rest },
+            .Set { value: lower, place } => {
+                if rest.is_empty() { return .Set { value: lower.clone(), place: place.clone() } }
+                value = value.replace("$(inherited)", lower)
+            },
+        }
+    }
+    .Set { value, place: here.place.clone() }
+}
+
+/// What each setting of `keys` comes to in the first configuration of `t` that is for people, with the variables in it put in. Nothing for one of which the files of the project do not say all.
+pub fn Target.spelled_out(t: Target, keys: [str]) -> Vec<str> { parsers.variants.spelled_out(t.levels, keys, t.name, t.project_name(), t.config) }
+
+/// What the Xcode project is called that defines `t`: `Shop` for `Shop.xcodeproj/project.pbxproj`.
+pub fn Target.project_name(t: Target) -> str { parsers.paths.stem(std.path.parent(t.defined_in) ?? "") }
+
+/// The folder of the Xcode project that defines `t`: `ios` for `ios/Shop.xcodeproj/project.pbxproj`.
+pub fn Target.home(t: Target) -> str { std.path.parent(std.path.parent(t.defined_in) ?? "") ?? "" }
+
+/// Whether `t` is a part of a Swift package.
+pub fn Target.is_of_package(t: Target) -> bool { t.defined_in.ends_with("Package.swift") }
+
+/// What `key` comes to for `t`, or `fallback` unless some file sets it to a plain value.
+pub fn Target.setting(t: Target, key: str, fallback: str) -> str {
+    match resolve(t.levels, key, t.name) {
+        .Set { value, .. } => value.clone(),
+        .Default | .Unresolved => fallback.clone(),
+    }
+}
+
+/// A library that a target is linked with by nothing but a flag.
+@derive(Eq, Show)
+pub struct Flagged {
+    /// `VendorSDK` of `-framework VendorSDK`, and `vendor` of `-lvendor`.
+    pub name: str,
+    pub is_framework: bool,
+    /// Where it is, seen from the folder of the project, when the flag says that: `Libs/libvendor.a` of `-force_load $(PROJECT_DIR)/Libs/libvendor.a`.
+    pub path: str = "",
+}
+
+/// The library that `word` is the path of: the path as far as it is known, and the name.
+priv fn library_at(word: str) -> Option<Flagged> {
+    // `Libs/Vendor.framework/Vendor`
+    let path = if (try word.find(".framework/")).ok() is .Some(at) { word[0..at + ".framework".len()].clone() } else { word.clone() }
+    let is_framework: bool = path.ends_with(".framework") || path.ends_with(".xcframework")
+    if !is_framework && !(path.ends_with(".a") || path.ends_with(".dylib") || path.ends_with(".tbd")) || !path.contains("/") { return .None }
+    // What comes with Xcode, or with the system.
+    if path.starts_with("/") || ["SDKROOT", "TOOLCHAIN_DIR", "DEVELOPER_", "DT_", "SDK_DIR"][..].any({ s => path.starts_with("$(") && path[2..].starts_with(s) }) { return .None }
+    let stem = parsers.paths.stem(path)
+    let name = if is_framework { stem } else { std.text.strip_prefix(stem, "lib") ?? stem }.clone()
+    let place = path.clone()
+    for front in ["$(SRCROOT)/", "$(PROJECT_DIR)/", "$(SOURCE_ROOT)/"] { if (try std.text.strip_prefix(path, front)).ok() is .Some(rest) { place = rest.clone() } }
+    if name.is_empty() || name.contains("$") { return .None }
+    .Some(Flagged { name, is_framework, path: if place.contains("$") { "" } else { place } })
+}
+
+/// What the flags for the linker say that `t` is linked with, whatever it is built for.
+pub fn Target.flagged(t: Target) -> Vec<Flagged> {
+    let out: Vec<Flagged> = []
+    let said: Vec<str> = [t.flags.clone()]
+    for l in t.levels { for s in l.settings { if s.key == "OTHER_LDFLAGS" { said.push(s.value.clone()) } } }
+    for flags in said {
+        // `-Wl,-framework,IOKit` is the same, and quotes stand around a name or around both.
+        let words = std.text.split_whitespace(flags.replace("\"", " ").replace("\\", " ").replace(",", " ").replace(";", " "))
+        for i in 0..words.len() {
+            // `-force_load Libs/libvendor.a`, `-weak_library Libs/libvendor.a`, or nothing in front of it.
+            if library_at(words[i].replace("$${", "$(").replace("}", ")")) is .Some(x) {
+                if !out.view_of().any({ y => y.name == x.name && y.is_framework == x.is_framework }) { out.push(x) }
+                continue
+            }
+            let is_framework: bool = i > 0 && words[i - 1] is "-framework" | "-weak_framework" | "-needed_framework" | "-reexport_framework"
+            let name: str = if is_framework { words[i].clone() } else { std.text.strip_prefix(words[i], "-weak-l") ?? std.text.strip_prefix(words[i], "-needed-l") ?? std.text.strip_prefix(words[i], "-l") ?? "" }
+            // Some flags only begin like one: `-ld_classic`.
+            if ["-ld_", "-ld64", "-ld-", "-lto_", "-lazy"][..].any({ f => words[i].starts_with(f) }) { continue }
+            // `-l "z"`
+            if words[i] == "-l" && i + 1 < words.len() { name = words[i + 1].clone() }
+            if name.is_empty() || name.contains("$") || name.starts_with("-") || out.view_of().any({ x => x.name == name && x.is_framework == is_framework }) { continue }
+            out.push(Flagged { name, is_framework })
+        }
+    }
+    out
+}
+
+/// How many settings lead from one to the next, and how long a path gets that they make.
+priv const MOST_NESTED: u64 = 4
+priv const LONGEST_PLACE: u64 = 4_096
+
+/// `said` with what the settings of `t` say for their own variables in it: `$(ADS_ROOT)`, which stands for `$(SRCROOT)/../ads`.
+priv fn with_own(t: Target, said: str) -> str {
+    let out = said.clone()
+    for _ in 0..MOST_NESTED {
+        let next = out.clone()
+        let parts = out.split("$(")
+        for k in 1..parts.len() {
+            let name = parts[k][0..parts[k].find(")") ?? 0].clone()
+            if name.is_empty() || name is "SRCROOT" | "PROJECT_DIR" | "SOURCE_ROOT" | "inherited" || next.len() > LONGEST_PLACE { continue }
+            if written(t.levels, name, t.name) is .Set { value, .. } { next = next.replace("$($name)", value) }
+        }
+        if next == out || next.len() > LONGEST_PLACE { return out }
+        out = next
+    }
+    out
+}
+
+/// The folders in which the linker looks for these, as `t` says it, with `*` for what only a build knows. `**` stands behind one that is searched to its
+/// end. One that begins with something that only a build knows is left out.
+pub fn Target.places_of_libraries(t: Target) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in t.levels {
+        for s in l.settings {
+            if !(s.key is "FRAMEWORK_SEARCH_PATHS" | "LIBRARY_SEARCH_PATHS") { continue }
+            for word in std.text.split_whitespace(with_own(t, s.value.replace("$${", "$(").replace("}", ")")).replace("\"", " ").replace("\\", " ")) {
+                let place: str = word.clone()
+                for front in ["$(SRCROOT)", "$(PROJECT_DIR)", "$(SOURCE_ROOT)"] { if (try std.text.strip_prefix(word, front)).ok() is .Some(rest) { place = (std.text.strip_prefix(rest, "/") ?? rest).clone() } }
+                // `../shared/build/xcode-frameworks/$(CONFIGURATION)/$(SDK_NAME)`
+                if !place.starts_with("$") {
+                    let parts: Vec<str> = [if x.contains("$") { "*" } else { x.clone() } for x in place.split("/")]
+                    place = std.text.join(parts, "/")
+                }
+                if !place.contains("$") && !place.starts_with("/") && !out.contains(place) { out.push(place) }
+            }
+        }
+    }
+    out
+}
+
+/// What people call the app that `t` makes: its target, and what it runs on if that is not in the name.
+pub fn Target.app_name(t: Target) -> str { if t.device.is_empty() || std.text.ascii_lower_str(t.name).contains(std.text.ascii_lower_str(t.device)) { t.name.clone() } else { "${t.name} (${t.device})" } }
+
+/// The targets that `file` is copied into, among `members` sorted by file.
+pub fn targets_of(members: [Member], file: u64) -> [Member] {
+    let from = members.partition_point { m => m.file < file }
+    let to = from
+    while to < members.len() && members[to].file == file { to += 1 }
+    members[from..to]
+}
+
+/// Whether no build of its target has the source `m`: a setting leaves it out of all of them. The file is at `path`.
+pub fn Build.is_in_none(b: Build, m: Member, path: str) -> bool {
+    let t = b.targets[m.target]
+    if t.is_of_package() || t.variants.is_empty() || t.variants.view_of().any({ v => v.without.is_empty() }) { return false }
+    t.variants.view_of().all({ v => parsers.variants.leaves_out(v, path, t.home()) })
+}
+
+/// The projects that have the file at index `file` by its name.
+pub fn Build.lists_of(b: Build, file: u64) -> Vec<str> {
+    let from = b.listed.view_of().partition_point { x => x.file < file }
+    let out: Vec<str> = []
+    let i = from
+    while i < b.listed.len() && b.listed[i].file == file {
+        out.push(b.lists[b.listed[i].by].clone())
+        i += 1
+    }
+    out
+}
+
+/// What building does with a file of a target's folder.
+@derive(Eq, Show, Copy)
+pub enum Role { Source, Resource, Neither }
+
+priv const SOURCES: [str; 14] = [
+    ".swift", ".m", ".mm", ".c", ".cc", ".cpp", ".cxx", ".s", ".S", ".metal", ".intentdefinition", ".xcmappingmodel", ".y", ".l",
+]
+
+priv const LEFT_OUT: [str; 8] = [".h", ".hh", ".hpp", ".pch", ".modulemap", ".entitlements", ".a", ".tbd"]
+
+/// The role of the file at `path` in a folder whose content belongs to a target. Everything that
+/// is neither code nor made for the compiler is copied into the product, whatever it is.
+pub fn role(path: str) -> Role {
+    if path.contains(".xcdatamodeld/") || path.contains(".xcdatamodel/") { return .Source }
+    if path.contains(".docc/") || path.contains(".playground/") || path.ends_with("/.gitignore") || path.ends_with(".DS_Store") { return .Neither }
+    if in_package(path) { return .Resource }
+    for s in SOURCES {
+        if path.ends_with(s) { return .Source }
+    }
+    for s in LEFT_OUT {
+        if path.ends_with(s) { return .Neither }
+    }
+    .Resource
+}
+
+/// Folders that are copied whole and opened by their own name.
+priv const PACKAGES: [str; 11] = [".bundle/", ".atlas/", ".rtfd/", ".scnassets/", ".rkassets/", ".reality/", ".rcproject/", ".mlpackage/", ".mlmodelc/", ".realitycomposerpro/", ".xcstickers/"]
+
+/// Whether `path` is inside a folder that is one resource.
+priv fn in_package(path: str) -> bool {
+    for p in PACKAGES {
+        if path.contains(p) { return true }
+    }
+    false
+}
+
+/// Folders that are one thing for macOS, so that Xcode can copy these whole as well. Whoever needs something in there asks for the folder.
+priv const OPAQUE: [str; 16] = [".pkpass/", ".momd/", ".app/", ".appex/", ".plugin/", ".framework/", ".xcframework/", ".xcarchive/", ".swiftpm/", ".nib/", ".storyboardc/", ".sceneproj/", ".xctheme/", ".xcappdata/", ".pages/", ".key/"]
+
+/// The asset catalog `path` is in, or `.None`.
+pub fn catalog_of(path: str) -> Option<view str> {
+    let marker = ".xcassets"
+    let at: u64 = 0
+    while at < path.len() {
+        let end = (path.find_from(marker, at) ?? path.len()) + marker.len()
+        if end > path.len() { return .None }
+        if end == path.len() || path.byte(end) == '/' { return .Some(path[0..end]) }
+        at = end
+    }
+    .None
+}
+
+/// Adds the file at index `file`, whose path is `path`, to `target`.
+pub fn Build.add(mut b: Build, file: u64, path: str, target: u64, role: Role, in_folder: bool) {
+    // Xcode makes an app icon of all that is in a document of Icon Composer, and copies none of it.
+    if path.contains(".icon/") { return }
+    if catalog_of(path) is .Some(catalog) {
+        b.add_catalog(catalog, target)
+    } else if role == .Source {
+        b.compiled.push(Member { file, target, in_folder })
+    } else if role == .Resource {
+        b.copied.push(Member { file, target, in_folder: in_folder || in_package(path) || OPAQUE[..].any({ x => path.contains(x) }) })
+    }
+}
+
+/// Whether the file at `path` can ask for a resource, or holds some that a scan has to know. A license or a
+/// font does neither.
+pub fn matters(path: str) -> bool { role(path) == .Source || parsers.refs.syntax_of(path).is_some() || path.ends_with(".xcassets") }
+
+/// Adds to `target` what it takes out of a folder although the walk has left it out ([[parsers.tree.Tree.rest_in]]). A file of a kind that nobody here knows can
+/// have a name in it too.
+pub fn Build.add_rest(mut b: Build, move rest: parsers.tree.Rest, target: u64) {
+    for f in rest.files { if role(f) != .Neither || matters(f) { b.unlisted.push(Wanted { path: f.clone(), target, own: true }) } }
+    b.unread.append_move(rest.unread)
+}
+
+/// Adds the asset catalog at `catalog` to `target`, once.
+pub fn Build.add_catalog(mut b: Build, catalog: view str, target: u64) {
+    // The files of a catalog arrive together, so the last one added is the one to compare.
+    if b.catalogs.len() > 0 {
+        let last = b.catalogs[b.catalogs.len() - 1]
+        if last.target == target && last.catalog == catalog { return }
+    }
+    b.catalogs.push(CatalogUse { catalog: catalog.to_owned(), target })
+}
+
+/// Puts the members in order, connects targets to the products they embed, whichever project
+/// builds those, and works out which targets ship.
+pub fn Build.finish(mut b: Build) {
+    b.compiled.sort_unstable()
+    b.compiled.dedup()
+    b.copied.sort_unstable()
+    b.copied.dedup()
+    b.listed.sort_unstable()
+    b.listed.dedup()
+    b.filtered.sort_unstable()
+    b.filtered.dedup()
+    let makers: Map<str, Vec<u64>> = Map.new()
+    for i in 0..b.targets.len() {
+        for name in [b.targets[i].bundle.clone(), b.targets[i].library.clone()] { if !name.is_empty() { makers.push_entry(name.clone(), i) } }
+    }
+    for i in 0..b.targets.len() {
+        for name in b.targets[i].embeds.clone() {
+            if makers.get_view_str(name) is .Some(found) {
+                let others = [m for m in found.view_of() if m != i]
+                // The project that makes it itself does not mean what another one calls the same.
+                let own = [m for m in others if b.targets[m].defined_in == b.targets[i].defined_in]
+                // One that is only there for some systems is there with what is made for these.
+                b.targets[i].depends_on.append_copy([m for m in if own.is_empty() { others } else { own } if !b.targets[i].partly.view_of().any({ x => x.0 == m })])
+            }
+        }
+        for used in b.targets[i].uses.clone() {
+            for p in b.products {
+                if p.name != used.product { continue }
+                if used.on is .Some(some) { for t in p.targets { b.targets[i].partly.push((t, some.clone())) } } else { b.targets[i].depends_on.append_copy(p.targets) }
+            }
+        }
+        // Whatever is said without a condition as well is there for all systems.
+        let always: Set<u64> = Set.new()
+        for t in b.targets[i].depends_on { let _ = always.insert(t) }
+        b.targets[i].partly.retain { x => !always.contains(x.0) }
+        for x in b.targets[i].partly.clone() { b.targets[i].depends_on.push(x.0) }
+        b.targets[i].depends_on.sort_unstable()
+        b.targets[i].depends_on.dedup()
+    }
+    // What a Mac app is made of is for the Mac as well.
+    let elsewhere = reach(b, [i for i in 0..b.targets.len() if b.targets[i].other_platforms && b.targets[i].product == .App])
+    for i in 0..b.targets.len() { b.targets[i].other_platforms = b.targets[i].other_platforms || elsewhere[i] }
+    // A project without an app may be a library, and then everything it makes counts. Of what an annex makes,
+    // only that does which something here needs. It may be in apps of its own too.
+    let own = [i for i in 0..b.targets.len() if b.targets[i].ships && !parsers.tree.is_outside(b.targets[i].defined_in)]
+    let apps = [i for i in own if b.targets[i].product == .App]
+    let reached = reach(b, if apps.is_empty() { own } else { apps })
+    for i in 0..b.targets.len() { b.targets[i].ships = b.targets[i].ships && reached[i] }
+    if !b.targets.view_of().any({ t => t.flags_for.len() > 0 }) { return }
+    let systems = b.systems()
+    for i in 0..b.targets.len() { for (flags, on) in std.mem.take(mut b.targets[i].flags_for) { if on.view_of().any({ s => systems[i].contains(s) }) { b.targets[i].flags.push(" $flags") } } }
+}
+
+/// By target, the systems that it is built for, with nothing for iOS: those that its settings name, and for one of a package those of all that is built on it. The tools of a package run on the Mac, and so do
+/// its tests when it is for that. A library that no app here is built on is for iOS, as far as anybody here knows, unless whatever is built on it says for which systems that is. And without any app here, it is for
+/// whatever its package names, or for the Mac when that names nothing.
+pub fn Build.systems(b: Build) -> Vec<Vec<str>> {
+    let (apps, tools, tests, rest): (Vec<(u64, str)>, Vec<(u64, str)>, Vec<(u64, str)>, Vec<(u64, str)>) = ([], [], [], [])
+    for i in 0..b.targets.len() {
+        let t = b.targets[i]
+        if !t.is_of_package() { for v in t.variants { apps.push((i, v.system.clone())) } } else if t.product == .App { apps.push((i, "")) } else if t.is_tool { tools.push((i, "macOS")) } else if t.product == .Test && is_for_mac(t) { tests.push((i, "macOS")) }
+    }
+    let is_alone: bool = apps.is_empty()
+    let (of_apps, of_tools, of_tests) = (b.handed_down(apps), b.handed_down(tools), b.handed_down(tests))
+    // What libraries are built on for some systems, each with these, and what one is built on for all of its own: `.target(name: "KitAppKit", condition: .when(platforms: [.macOS]))`.
+    let (some, always): (Map<u64, Vec<str>>, Set<u64>) = (Map.new(), Set.new())
+    // The packages in which nobody here knows all of that.
+    let hiding: Set<str> = Set.new()
+    for t in b.targets {
+        if t.hides_some { let _ = hiding.insert(t.defined_in.clone()) }
+        if t.is_tool || t.product == .Test { continue }
+        for d in t.depends_on { if !t.partly.view_of().any({ x => x.0 == d }) { let _ = always.insert(d) } }
+        for (d, on) in t.partly { if on.is_empty() { let _ = always.insert(d) } else { for s in on { some.push_entry(d, s.clone()) } } }
+    }
+    for i in 0..b.targets.len() {
+        let t = b.targets[i]
+        // What only tools are built on is a part of these, unless the package offers it to others, or works out what it offers.
+        let is_for_tools: bool = !of_tools[i].is_empty() && !b.vague && !b.products.view_of().any({ p => p.targets.contains(i) })
+        if !t.is_of_package() || t.is_tool || t.product == .Test || !of_apps[i].is_empty() || is_for_tools { continue }
+        if always.contains(i) {
+            // Whatever is built on it hands down its own.
+            if !is_alone { continue }
+        } else if some.get_cloned(i) is .Some(all) {
+            for s in all { rest.push((i, s.clone())) }
+            if !hiding.contains(t.defined_in) { continue }
+        }
+        rest.push((i, ""))
+        if is_alone && t.systems.is_empty() { rest.push((i, "macOS")) }
+        if is_alone { for s in t.systems { rest.push((i, s.clone())) } }
+    }
+    let of_rest = b.handed_down(rest)
+    let out: Vec<Vec<str>> = []
+    for i in 0..b.targets.len() {
+        let all = [x.clone() for x in of_apps[i]]
+        for more in [of_tools[i].view_of(), of_tests[i].view_of(), of_rest[i].view_of()] { all.append_cloned(more.to_vec()) }
+        // The tests of a package run in a simulator as well.
+        if all.is_empty() || b.targets[i].is_of_package() && b.targets[i].product == .Test { all.push("") }
+        all.sort()
+        all.dedup()
+        out.push(all)
+    }
+    out
+}
+
+/// Whether the package of `t` is for the Mac: it says so, or it says nothing.
+priv fn is_for_mac(t: Target) -> bool { t.systems.is_empty() || t.systems.contains("macOS") }
+
+/// By target, the systems that the packages have from `left`, targets with a system each: whatever something is built for, that is what it is built on.
+priv fn Build.handed_down(b: Build, move left: Vec<(u64, str)>) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = [[] for _ in b.targets]
+    while (try left.pop()).ok() is .Some(x) {
+        // Whatever an app is for, its macros run on the Mac.
+        if out[x.0].contains(x.1) || b.targets[x.0].is_tool && x.1 != "macOS" { continue }
+        out[x.0].push(x.1.clone())
+        for d in b.built_on(x.0) { if b.targets[d].is_of_package() && b.is_built_on(x.0, d, x.1) != .Some(false) { left.push((d, x.1.clone())) } }
+    }
+    out
+}
+
+/// The targets that the target `t` is built on, by itself, for some system or for all: those that it depends on, and those in the products of packages that it uses.
+pub fn Build.built_on(b: Build, t: u64) -> Vec<u64> { b.targets[t].depends_on.clone() }
+
+/// Whether the target `t` is built on the target `d`, which is one of these, for the system `system`. Nothing when nobody here knows that.
+pub fn Build.is_built_on(b: Build, t: u64, d: u64, system: str) -> Option<bool> {
+    let (is_partly, is_open): (bool, bool) = (false, false)
+    for (x, some) in b.targets[t].partly {
+        if x != d { continue }
+        if some.contains(system) { return .Some(true) }
+        is_partly = true
+        is_open = is_open || some.is_empty()
+    }
+    if is_open { .None } else { .Some(!is_partly) }
+}
+
+/// Which targets `pending` are made of, themselves included.
+pub fn reach(b: Build, move pending: Vec<u64>) -> Vec<bool> {
+    let out = [false for _ in b.targets]
+    while (try pending.pop()).ok() is .Some(i) {
+        if out[i] { continue }
+        out[i] = true
+        for d in b.targets[i].depends_on { pending.push(d) }
+    }
+    out
+}

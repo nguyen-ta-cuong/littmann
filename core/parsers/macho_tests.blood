@@ -1,0 +1,221 @@
+/// Mach-O headers built field by field, read back through an archive entry.
+namespace parsers.macho
+
+/// Inspects `bytes` as the one file of an `.ipa`, packed as `pack`.
+priv fn inspect_packed(bytes: Vec<u8>, pack: harness.Pack) -> Result<Option<ir.Binary>, str> {
+    let z = harness.Zip.new(harness.ZipStyle {})
+    z.file("Payload/A.app/A", bytes, pack)
+    provide { ir.ArtifactSource.Memory(harness.Zip.finish(move z)) } {
+        try {
+            let b = parsers.bundle.open(.Ipa, "A.ipa", parsers.bundle.Limits {})?
+            .Ok(inspect(b.members[0])?)
+        } catch {
+            Error.Truncated => .Err("truncated"),
+            Error.BadSlices => .Err("slices"),
+            Error.BadCommand { index } => .Err("command $index"),
+            Error.CommandsTooLarge { .. } => .Err("commands"),
+            _ => .Err("not read"),
+        }
+    }
+}
+
+/// The same answer whether the file is stored or deflated.
+priv fn inspected(bytes: Vec<u8>) -> Result<Option<ir.Binary>, str> {
+    let a = inspect_packed(bytes, .Stored)
+    assert a == inspect_packed(bytes, .Deflated)
+    a
+}
+
+priv fn only_image(bytes: Vec<u8>) -> ir.Image {
+    let .Ok(.Some(b)) = inspected(bytes) else { assert false }
+    assert b.slices.len() == 1
+    let .Some(i) = b.slices[0].image else { assert false }
+    i.clone()
+}
+
+test "a thin device image reports its platform, sizes, sections and symbols" {
+    let m = harness.Macho {
+        sections: [("__text", 5_000), ("__swift5_typeref", 11), ("__swift5_fieldmd", 22), ("__swift5_protos", 3), ("__objc_classlist", 44), ("__objc_const", 5)],
+        text_bytes: 40_000,
+        data_bytes: 20_000,
+        linkedit_bytes: 9_000,
+        local_symbols: 321,
+    }
+    let i = only_image(m.bytes())
+    assert i.platform == ir.Platform.Device && !i.encrypted
+    assert i.file_bytes == 69_000
+    // __DATA maps 4,096 zero-filled bytes more than it stores, and __PAGEZERO is left out.
+    assert i.vm_bytes == 69_000 + 4_096
+    assert i.text_bytes == 40_000 && i.linkedit_bytes == 9_000
+    assert i.local_symbols == 321
+    assert i.bytes_in(ir.SWIFT_REFLECTION) == 36
+    assert i.bytes_in(ir.OBJC_METADATA) == 49 && i.bytes_in([ir.CODE]) == 5_000
+    assert [s.name.clone() for s in i.sections] == ["__text", "__swift5_typeref", "__swift5_fieldmd", "__swift5_protos", "__objc_classlist", "__objc_const"]
+    assert i.uuid == .Some("00112233-4455-6677-8899-AABBCCDDEEFF")
+}
+
+test "architectures are named as lipo names them" {
+    let arm64: u32 = 0x0100_000c
+    let cases = [
+        (harness.CPU_ARM64, "arm64"), ((arm64, 1u32), "arm64"), (harness.CPU_ARM64E, "arm64e"), ((arm64, 2u32), "arm64e"),
+        ((arm64, 3u32), "arm64.x1"), ((arm64, 4u32), "arm64.x2"), ((arm64, 0x8000_000cu32), "arm64e.x1"), ((arm64, 13u32), "unknown"),
+        (harness.CPU_X86_64, "x86_64"), ((0x0100_0007u32, 8u32), "x86_64h"), ((99u32, 0u32), "unknown"),
+    ]
+    for c in cases {
+        let .Ok(.Some(b)) = inspected(harness.Macho { cpu: c.0 }.bytes()) else { assert false }
+        assert b.slices[0].arch.name() == c.1
+    }
+    for c in [(harness.CPU_ARMV7, "armv7"), (harness.CPU_ARM64_32, "arm64_32")] {
+        let .Ok(.Some(b)) = inspected(harness.macho32(c.0, 900)) else { assert false }
+        assert b.slices[0] == ir.Slice { arch: b.slices[0].arch, bytes: 900, image: .None }
+        assert b.slices[0].arch.name() == c.1
+    }
+}
+
+test "an arm64 simulator slice is told from a device slice by its platform" {
+    assert only_image(harness.Macho { platform: harness.IOS_SIMULATOR }.bytes()).platform == ir.Platform.Simulator
+    assert only_image(harness.Macho { platform: 1 }.bytes()).platform == ir.Platform.Mac
+    assert only_image(harness.Macho { platform: 77 }.bytes()).platform == ir.Platform.Unknown
+}
+
+test "binaries from before LC_BUILD_VERSION fall back to LC_VERSION_MIN_IPHONEOS" {
+    let old = harness.Macho { platform_command: .VersionMinIphoneos }
+    assert only_image(old.bytes()).platform == ir.Platform.Device
+    let old_simulator = harness.Macho { cpu: harness.CPU_X86_64, platform_command: .VersionMinIphoneos }
+    assert only_image(old_simulator.bytes()).platform == ir.Platform.Simulator
+    assert only_image(harness.Macho { platform_command: .Missing }.bytes()).platform == ir.Platform.Unknown
+}
+
+test "FairPlay encryption is reported" {
+    assert only_image(harness.Macho { encrypted: true }.bytes()).encrypted
+}
+
+test "universal files report every slice, in both table widths" {
+    let device = harness.Macho { local_symbols: 7, seed: 1 }.bytes()
+    let simulator = harness.Macho { cpu: harness.CPU_X86_64, platform: harness.IOS_SIMULATOR, seed: 2 }.bytes()
+    let old = harness.macho32(harness.CPU_ARMV7, 5_000)
+    let images = [(harness.CPU_ARM64, device.clone()), (harness.CPU_X86_64, simulator.clone()), (harness.CPU_ARMV7, old)]
+    for wide in [false, true] {
+        let .Ok(.Some(b)) = inspected(harness.universal(images, wide)) else { assert false }
+        assert [s.arch.name() for s in b.slices] == ["arm64", "x86_64", "armv7"]
+        assert [s.bytes for s in b.slices] == [device.len(), simulator.len(), 5_000]
+        assert [s.is_simulator() for s in b.slices] == [false, true, false]
+        let .Some(first) = b.slices[0].image else { assert false }
+        assert first.local_symbols == 7
+        assert b.slices[2].image.is_none()
+    }
+}
+
+test "load commands longer than the first read are read in full" {
+    // 1,000 sections take 80,000 bytes, more than FIRST_READ.
+    let sections: Vec<(str, u64)> = [("__pad", 1) for _ in 0..999]
+    sections.push(("__swift5_types", 4_321))
+    let long = harness.Macho { sections, text_bytes: 200_000 }.bytes()
+    assert commands_end(long) > FIRST_READ
+    assert only_image(long).bytes_in(ir.SWIFT_REFLECTION) == 4_321
+    let pair = harness.universal([(harness.CPU_X86_64, harness.Macho { cpu: harness.CPU_X86_64 }.bytes()), (harness.CPU_ARM64, long)], false)
+    let .Ok(.Some(b)) = inspected(pair) else { assert false }
+    let .Some(second) = b.slices[1].image else { assert false }
+    assert second.bytes_in(ir.SWIFT_REFLECTION) == 4_321
+}
+
+/// What the symbols of the only slice in `bytes` tell, and their names.
+priv fn told_by(bytes: [u8]) -> str {
+    let .Some(all) = names_in(bytes) else { return "no binary" }
+    assert all.len() == 1
+    let n = all[0]
+    let words = [w.clone() for w in std.text.from_utf8_lossy(bytes[n.from..n.to]).split("\x00") if !w.is_empty()]
+    let is: Vec<str> = []
+    for (w, is_so) in [("full", n.is_full), ("has Swift", n.has_swift), ("names Swift", n.names_swift), ("closed", n.is_closed)] { if is_so { is.push(w.clone()) } }
+    "${std.text.join(is, ", ")}: ${std.text.join(words, " ")}"
+}
+
+test "the names of its functions are where the symbols of a binary are, and one that was stripped has lost them" {
+    let (code, types): ((str, u64), (str, u64)) = (("__text", 500), ("__swift5_types", 4))
+    let names: Vec<str> = ["_$$s4Shop5OrderV5totalSiyF", "-[LGMain start]", "_main", "_objc_msgSend"]
+    let shop = harness.Macho { sections: [code.clone(), types], symbols: names, local_symbols: 2 }
+    assert told_by(shop.bytes()) == "full, has Swift, names Swift: _$$s4Shop5OrderV5totalSiyF -[LGMain start] _main _objc_msgSend"
+    // `strip -T` takes only those of Swift, and `strip` leaves one of its own.
+    assert told_by(harness.Macho { symbols: ["-[LGMain start]", "-[LGMain stop]", "_main"], ..shop.clone() }.bytes()) == "full, has Swift: -[LGMain start] -[LGMain stop] _main"
+    assert told_by(harness.Macho { symbols: ["radr://5614542", "_main", "_$$s4Shop5OrderV5totalSiyF"], local_symbols: 1, ..shop.clone() }.bytes()) == "has Swift: radr://5614542 _main _$$s4Shop5OrderV5totalSiyF"
+    // One without code has nothing to name, and what only starts a debug build has no type of Swift.
+    assert told_by(harness.Macho { sections: [("__text", 0)] }.bytes()) == "full: " && told_by(harness.Macho { sections: [code.clone(), ("__swift5_entry", 8)], symbols: ["_a", "_b"], local_symbols: 2 }.bytes()) == "full: _a _b"
+    // A file for debuggers does not say which of them are local.
+    assert told_by(harness.Macho { file_type: 10, ..shop.clone() }.bytes()) == "full, has Swift, names Swift: _$$s4Shop5OrderV5totalSiyF -[LGMain start] _main _objc_msgSend"
+    assert told_by(harness.Macho { encrypted: true, ..shop.clone() }.bytes()).starts_with("full, has Swift, names Swift, closed: ")
+    // An older watch has one with 32 bits.
+    let watch = harness.Macho { cpu: harness.CPU_ARM64_32, ..shop.clone() }
+    assert told_by(watch.bytes32()) == "full, has Swift, names Swift: _$$s4Shop5OrderV5totalSiyF -[LGMain start] _main _objc_msgSend"
+    let .Some(both) = names_in(harness.universal([(harness.CPU_ARM64_32, watch.bytes32()), (harness.CPU_ARM64, harness.Macho { sections: [code] }.bytes())], false)) else { assert false }
+    assert both.len() == 2 && both[0].names_swift && both[0].from > 16_384 && !both[1].is_full
+    assert told_by(b"nib") == "no binary" && told_by(b"\xcf\xfa\xed\xfe\x00\x00\x00\x00\x00\x00\x00\x00\x00") == "has Swift: "
+}
+
+test "a table of symbols that lies about where it is has no names, and the code can be of Swift" {
+    let good = harness.Macho { sections: [("__text", 500)], symbols: ["_a", "_b"], local_symbols: 2, text_bytes: 1_000, data_bytes: 100, linkedit_bytes: 100 }.bytes()
+    assert told_by(good) == "full: _a _b"
+    let at = std.bytes.find(good, 32, good.len(), b"\x02\x00\x00\x00\x18\x00\x00\x00")
+    // Where the table is, how many it has, and where the texts are and end.
+    for (field, value) in [(8u64, 0xffff_ffffu32), (12, 0xffff_ffff), (12, 1), (16, 0xffff_ffff), (20, 0xffff_ffff), (4, 0)] {
+        let bad = good.clone()
+        for i in 0..4 { bad[at + field + i] = (value >> (8 * i.to_u32()) & 0xff).to_u8() }
+        assert "$field $value ${told_by(bad)}" == "$field $value has Swift: "
+    }
+    for len in 0..good.len() { let _ = names_in(good[0..len]) }
+}
+
+test "files that are not Mach-O are not errors" {
+    assert inspected(b"") == .Ok(.None)
+    assert inspected(b"APPL????") == .Ok(.None)
+    assert inspected(harness.filler(5_000, 3)) == .Ok(.None)
+    // A Java class file: the same magic, then version 52 where a slice count would be.
+    let class: Vec<u8> = b"\xca\xfe\xba\xbe\x00\x00\x00\x34"
+    class.push_bytes(harness.filler(2_000, 4))
+    assert inspected(class) == .Ok(.None)
+}
+
+/// Why `bytes` with `patch` written at `at` is refused, or `ok`.
+priv fn refusal(bytes: Vec<u8>, at: u64, patch: [u8]) -> str {
+    let bad = bytes.clone()
+    for i in 0..patch.len() { bad[at + i] = patch[i] }
+    match inspected(bad) {
+        .Ok(_) => "ok",
+        .Err(why) => why.clone(),
+    }
+}
+
+test "malformed load commands are typed failures" {
+    let good = harness.Macho {}.bytes()
+    assert refusal(good, 0, b"") == "ok"
+    // The header claims more commands, or more command bytes, than there are.
+    assert refusal(good, 16, b"\xff") == "command 7"
+    assert refusal(good, 20, b"\xff\xff\xff\x7f") == "commands"
+    assert refusal(good, 20, b"\xff\xff\x01\x00") == "truncated"
+    // The first command, __PAGEZERO: its size, its file range and its section count.
+    assert refusal(good, 36, b"\x00") == "command 0"
+    assert refusal(good, 36, b"\x4a") == "command 0"
+    assert refusal(good, 32 + 48, b"\xff\xff\xff\xff\xff\xff\xff\xff") == "command 0"
+    assert refusal(good, 32 + 40, b"\xff\xff\xff\xff\xff\xff\xff\xff") == "command 0"
+    assert refusal(good, 32 + 64, b"\xff\xff\xff\xff") == "command 0"
+}
+
+test "malformed universal tables are typed failures" {
+    let one = harness.Macho {}.bytes()
+    let good = harness.universal([(harness.CPU_ARM64, one.clone()), (harness.CPU_X86_64, one)], false)
+    assert refusal(good, 0, b"") == "ok"
+    // The first row's offset (16..20) and size (20..24), and the second row's offset (36..40).
+    assert refusal(good, 16, b"\x7f") == "slices"
+    assert refusal(good, 16, b"\x00\x00\x00\x04") == "slices"
+    assert refusal(good, 20, b"\x7f") == "slices"
+    assert refusal(good, 36, b"\x00\x00\x40\x00") == "slices"
+    // The first slice does not start with a Mach-O header.
+    assert refusal(good, 16_384, b"nope") == "slices"
+}
+
+test "every truncation of a binary is refused or read without trapping" {
+    let whole = harness.Macho { text_bytes: 1_000, data_bytes: 100, linkedit_bytes: 100 }.bytes()
+    for len in 0..whole.len() {
+        let got = inspect_packed(whole.view_of()[0..len].to_vec(), .Stored)
+        if len < 12 { assert got == .Ok(.None) } else { assert got.is_err() }
+    }
+}

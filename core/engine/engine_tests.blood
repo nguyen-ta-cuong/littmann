@@ -1,0 +1,300 @@
+/// The sample app from end to end, each rule at and around its thresholds, and what happens when
+/// part of an app cannot be read.
+namespace engine
+
+priv fn analyze_ipa(move bytes: Vec<u8>) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    let request = Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "Sample.ipa" }) }
+    provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } {
+        analyze(request, Options {})?
+    }
+}
+
+/// The `artifact` of an analysis that has one.
+priv fn artifact(a: ir.Analysis) -> ir.Artifact {
+    let .Some(found) = a.artifact else { assert false }
+    found.clone()
+}
+
+/// An `.ipa` of the app `A.app` whose main executable is `main`, plus `more`.
+priv fn app_with(main: Vec<u8>, more: [(str, Vec<u8>)]) -> Vec<u8> {
+    let files: Vec<(str, Vec<u8>)> = [("Info.plist", harness.bplist([("CFBundleExecutable", "A")])), ("A", main.clone())]
+    for m in more { files.push((m.0.clone(), m.1.clone())) }
+    harness.ipa("A.app", files, harness.ZipStyle {})
+}
+
+priv fn codes(a: ir.Analysis) -> str { std.text.join([w.code.clone() for w in a.warnings], " ") }
+
+/// The findings of `rule`.
+priv fn found(a: ir.Analysis, rule: ir.Rule) -> Vec<ir.Finding> { a.findings.filter { f => f.rule == rule } }
+
+test "the sample app reports its metadata, totals and architectures" {
+    provide { std.tasks.PoolTasks } {
+        let a = analyze_ipa(harness.sample_ipa())?
+        assert artifact(a).bundle_id == .Some("com.acme.sample")
+        assert artifact(a).version == .Some("4.12.0") && artifact(a).build == .Some("1842")
+        assert artifact(a).min_os_version == .Some("16.0")
+        assert artifact(a).architectures == ["arm64"]
+        assert !artifact(a).download_bytes_estimated
+        // The link "latest" weighs the 9 bytes of its target's path.
+        let want: u64 = 9
+        for f in harness.sample_files() { want += f.1.len() }
+        assert artifact(a).install_bytes == want
+        let packed: u64 = 0
+        for f in a.files { packed += f.download_bytes ?? 0 }
+        assert artifact(a).download_bytes == .Some(packed) && packed < want
+        assert a.capabilities.bundle_zip == ir.Capability.Ok && a.capabilities.macho == ir.Capability.Ok
+        assert a.capabilities.assets_car == ir.Capability.Unavailable
+        assert a.capabilities.linkmap == ir.Capability.NotProvided
+    }
+}
+
+test "every binary of the sample app is found, in every kind of container" {
+    provide { std.tasks.PoolTasks } {
+        let a = analyze_ipa(harness.sample_ipa())?
+        let paths = [b.path.clone() for b in a.binaries]
+        assert paths == ["Frameworks/Kit.framework/Kit", "PlugIns/Share.appex/Share", "PlugIns/Widget.appex/Widget", "Sample", "Watch/SampleWatch.app/SampleWatch"]
+        assert [s.arch.name() for s in a.binaries[0].slices] == ["arm64", "x86_64"]
+        assert a.binaries[2].slices[0].arch == ir.Arch.Arm64e
+        assert a.binaries[4].slices[0].image.is_none()
+    }
+}
+
+test "the sample app's problems are found and ranked" {
+    provide { std.tasks.PoolTasks } {
+        let a = analyze_ipa(harness.sample_ipa())?
+        let rules = [f.rule for f in a.findings]
+        assert rules[0] == ir.Rule.ExcessiveLinkeditRatio
+        let copies = found(a, .DuplicateBundleFiles)
+        assert copies.len() == 1
+        assert copies[0].reclaimable_install_bytes == 2 * harness.SAMPLE_COPY_BYTES
+        assert copies[0].bundle_paths == ["Lottie.json", "PlugIns/Share.appex/Lottie.json", "PlugIns/Widget.appex/Lottie.json"]
+        assert copies[0].summary == "3 identical copies of Lottie.json, 60 KB each"
+        let stray = found(a, .StraySimulatorSlice)
+        assert stray.len() == 1 && stray[0].bundle_paths == ["Frameworks/Kit.framework/Kit"]
+        let unstripped = found(a, .ExcessiveLinkeditRatio)
+        assert unstripped.len() == 1 && unstripped[0].bundle_paths == ["Sample"]
+        assert unstripped[0].reclaimable_install_bytes == harness.SAMPLE_LOCAL_SYMBOLS.to_u64() * 16
+        assert codes(a) == "${ir.W_OUTSIDE_PAYLOAD} ${ir.W_ASSETUTIL_FAILED}"
+        assert a.mode == ir.Mode.Artifact && a.project.is_none() && a.owners.len() == 0
+    }
+}
+
+test "the same input gives the same analysis" {
+    provide { std.tasks.PoolTasks } {
+        assert analyze_ipa(harness.sample_ipa())? == analyze_ipa(harness.sample_ipa())?
+    }
+}
+
+test "categories add up to the app, and shares to about 100" {
+    provide { std.tasks.PoolTasks } {
+        let a = analyze_ipa(harness.sample_ipa())?
+        let r = summarize(a, "0.1.0", Page {}, .None)
+        let install: u64 = 0
+        let download: u64 = 0
+        let share: u64 = 0
+        for row in r.breakdown_by_category {
+            install += row.install_bytes
+            download += row.download_bytes ?? 0
+            share += row.share_pct
+        }
+        assert install == artifact(a).install_bytes
+        assert artifact(a).download_bytes == .Some(download)
+        assert share >= 95 && share <= 105
+        assert r.breakdown_by_category.len() == 10
+        for i in 1..10 { assert r.breakdown_by_category[i - 1].install_bytes >= r.breakdown_by_category[i].install_bytes }
+    }
+}
+
+test "a page cuts every ranked list and says how many findings there are" {
+    provide { std.tasks.PoolTasks } {
+        let main = harness.Macho {}.bytes()
+        let more: Vec<(str, Vec<u8>)> = []
+        for i in 0..6 {
+            for copy in 0..5 { more.push(("d$copy/f$i.bin", harness.filler(20_000 + i, 100 + i))) }
+        }
+        let a = analyze_ipa(app_with(main, more))?
+        assert a.findings.len() == 6
+        // A list that is cut has first what limits most of the answers, and last what nobody needed.
+        let warned = a.clone()
+        warned.warnings = [ir.Warning { code: code.clone(), message: "$i" } for (i, code) in [(1u64, ir.W_LINKMAP_UNMATCHED), (2, ir.W_ASSETUTIL_FAILED), (3, ir.W_PROJECT_DYNAMIC_REFS), (4, ir.W_PROJECT_PARTIAL), (5, ir.W_LINKMAP_UNMATCHED)]]
+        for (rows, expected) in [(9u64, "4 2 3 1 5"), (2, "4 2")] { assert std.text.join([w.message.clone() for w in summarize(warned, "0.1.0", Page { rows }, .None).warnings], " ") == expected }
+        let r = summarize(a, "0.1.0", Page { rows: 2, paths: 3 }, .None)
+        assert r.findings.len() == 2 && r.findings_total == 6
+        assert r.breakdown_by_category.len() == 2
+        assert r.findings[0].bundle_paths == ["d0/f5.bin", "d1/f5.bin", "d2/f5.bin"]
+        assert r.findings[0].bundle_paths_total == 5
+    }
+}
+
+test "duplicates below 50 KB of waste are listed but not a finding" {
+    provide { std.tasks.PoolTasks } {
+        let main = harness.Macho {}.bytes()
+        let below = analyze_ipa(app_with(main, [("a", harness.filler(51_199, 1)), ("b", harness.filler(51_199, 1))]))?
+        assert below.duplicates.len() == 1 && below.findings.len() == 0
+        let at = analyze_ipa(app_with(main, [("a", harness.filler(51_200, 1)), ("b", harness.filler(51_200, 1))]))?
+        assert at.findings.len() == 1 && at.findings[0].severity == ir.Severity.Medium
+        let big = analyze_ipa(app_with(main, [("a", harness.filler(1_048_576, 1)), ("b", harness.filler(1_048_576, 1))]))?
+        assert big.findings[0].severity == ir.Severity.High
+    }
+}
+
+/// What to do about two copies of one file at `paths`.
+priv fn advice(paths: [str]) -> str needs { std.tasks.Tasks } fails { Error } {
+    let copy = harness.filler(60_000, 1)
+    found(analyze_ipa(app_with(harness.Macho {}.bytes(), [(p.clone(), copy.clone()) for p in paths]))?, .DuplicateBundleFiles)[0].remediation.clone()
+}
+
+test "copies in one part of the app need no framework to share them" {
+    provide { std.tasks.PoolTasks } {
+        let keep = "Keep one copy, and load that one wherever the others are used"
+        assert advice(["a.json", "Kit.bundle/b.json"])? == keep && advice(["PlugIns/W.appex/a.json", "PlugIns/W.appex/x/b.json"])? == keep
+        for paths in [["a.json", "PlugIns/W.appex/a.json"], ["PlugIns/V.appex/a.json", "PlugIns/W.appex/a.json"], ["a.json", "Frameworks/K.framework/a.json"]] { assert advice(paths)?.starts_with("Ship one copy in a framework") }
+    }
+}
+
+/// The duplicate findings of an app with `files`, as `bytes paths summary`.
+priv fn told(files: [(str, Vec<u8>)]) -> Vec<str> needs { std.tasks.Tasks } fails { Error } {
+    ["${f.reclaimable_install_bytes} ${f.bundle_paths.len()} ${f.summary}" for f in found(analyze_ipa(app_with(harness.Macho {}.bytes(), files))?, .DuplicateBundleFiles)]
+}
+
+test "the translations of one file are one finding, whose id does not depend on the languages" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = []
+        for i in 0u64..5 {
+            // Each language is too small for a finding of its own.
+            let text = harness.filler(20_000 + i, 100 + i)
+            for place in ["", "PlugIns/W.appex/"] { files.push(("$place${["de", "el", "fr", "ta", "zh-Hans"][i]}.lproj/L.strings", text.clone())) }
+        }
+        assert told(files)? == ["100010 10 L.strings is the same in 2 places, in 5 languages: 97 KB of copies"]
+        let all = found(analyze_ipa(app_with(harness.Macho {}.bytes(), files))?, .DuplicateBundleFiles)[0].clone()
+        let fewer = found(analyze_ipa(app_with(harness.Macho {}.bytes(), files[0..8]))?, .DuplicateBundleFiles)[0].clone()
+        assert all.id == fewer.id && all.remediation.starts_with("Ship one copy in a framework")
+        // Another table, and the same table in a third place, are problems of their own.
+        files.push(("de.lproj/M.strings", harness.filler(60_000, 7)))
+        files.push(("PlugIns/W.appex/de.lproj/M.strings", harness.filler(60_000, 7)))
+        files.push(("PlugIns/V.appex/de.lproj/L.strings", harness.filler(20_000, 100)))
+        assert told(files)? == ["80010 8 L.strings is the same in 2 places, in 4 languages: 78 KB of copies", "60000 2 2 identical copies of M.strings, 58 KB each"]
+    }
+}
+
+test "languages that agree in one place are not translations of a file that ships twice" {
+    provide { std.tasks.PoolTasks } {
+        let a = harness.filler(60_000, 1)
+        let b = harness.filler(70_000, 2)
+        let files = [("en.lproj/L.strings", a.clone()), ("en-GB.lproj/L.strings", a), ("pt.lproj/L.strings", b.clone()), ("pt-PT.lproj/L.strings", b)]
+        assert told(files)? == ["70000 2 2 identical copies of L.strings, 68 KB each", "60000 2 2 identical copies of L.strings, 58 KB each"]
+    }
+}
+
+test "a simulator build has no stray slices, and a device build does" {
+    provide { std.tasks.PoolTasks } {
+        let simulator = harness.Macho { platform: harness.IOS_SIMULATOR }.bytes()
+        let device = harness.Macho {}.bytes()
+        let intel = harness.Macho { cpu: harness.CPU_X86_64, platform: harness.IOS_SIMULATOR }.bytes()
+        assert found(analyze_ipa(app_with(simulator, [("Frameworks/K.framework/K", simulator.clone())]))?, .StraySimulatorSlice).len() == 0
+        // An arm64 simulator framework in a device app: only the platform gives it away.
+        let mixed = analyze_ipa(app_with(device, [("Frameworks/K.framework/K", simulator.clone())]))?
+        let stray = found(mixed, .StraySimulatorSlice)
+        assert stray.len() == 1 && stray[0].reclaimable_install_bytes == simulator.len()
+        assert stray[0].summary == "K ships simulator code (arm64), 33 KB"
+        let both = harness.universal([(harness.CPU_ARM64, device.clone()), (harness.CPU_X86_64, intel)], false)
+        assert found(analyze_ipa(app_with(both, []))?, .StraySimulatorSlice)[0].bundle_paths == ["A"]
+    }
+}
+
+/// The link data findings for an executable of `total` bytes.
+priv fn linked(total: u64, linkedit_bytes: u64, local_symbols: u32) -> Vec<ir.Finding> needs { std.tasks.Tasks } fails { Error } {
+    let main = harness.Macho { text_bytes: total - linkedit_bytes - 10_000, data_bytes: 10_000, linkedit_bytes, local_symbols }
+    found(analyze_ipa(app_with(main.bytes(), []))?, .ExcessiveLinkeditRatio)
+}
+
+test "more than 10,000 local symbols is a finding that says to strip" {
+    provide { std.tasks.PoolTasks } {
+        assert linked(100_000, 1_000, 10_000)?.len() == 0
+        let got = linked(100_000, 1_000, 10_001)?
+        assert got.len() == 1 && got[0].reclaimable_install_bytes == 160_016
+        assert got[0].confidence == ir.Confidence.High && got[0].remediation.contains("STRIP_STYLE")
+    }
+}
+
+test "link data above 18% is a finding only in a slice of 1 MB or more" {
+    provide { std.tasks.PoolTasks } {
+        // 18% of 1,048,576 is 188,743.68.
+        assert linked(1_048_576, 188_743, 5)?.len() == 0
+        let got = linked(1_048_576, 188_744, 5)?
+        assert got.len() == 1 && got[0].confidence == ir.Confidence.Medium
+        // There is nothing to strip, so stripping is not the advice and no saving is claimed.
+        assert got[0].reclaimable_install_bytes == 0 && !got[0].remediation.contains("STRIP")
+        assert linked(1_048_575, 500_000, 5)?.len() == 0
+    }
+}
+
+/// An app whose executable keeps `fields` bytes of field metadata and `types` of type records.
+priv fn reflective(fields: u64, types: u64, text_bytes: u64) -> Vec<ir.Finding> needs { std.tasks.Tasks } fails { Error } {
+    let main = harness.Macho { sections: [("__swift5_fieldmd", fields), ("__swift5_types", types)], text_bytes }
+    found(analyze_ipa(app_with(main.bytes(), []))?, .SwiftReflectionBloat)
+}
+
+test "reflection metadata is a finding above 5% of __TEXT, and never one to act on unattended" {
+    provide { std.tasks.PoolTasks } {
+        assert reflective(4_000, 1_000, 100_000)?.len() == 0
+        let small = reflective(4_001, 1_000, 100_000)?
+        assert small.len() == 1 && small[0].severity == ir.Severity.Low
+        // Removing it breaks SwiftUI and Mirror without a build error, which a header cannot rule out.
+        assert small[0].confidence == ir.Confidence.Medium
+        // Only what the build setting removes counts as reclaimable.
+        assert small[0].reclaimable_install_bytes == 4_001
+        assert reflective(2_000_000, 200_000, 3_000_000)?[0].severity == ir.Severity.Medium
+    }
+}
+
+test "an unreadable Info.plist costs the metadata, not the analysis" {
+    provide { std.tasks.PoolTasks } {
+        let files = [("A", harness.Macho {}.bytes()), ("Info.plist", harness.filler(500, 1))]
+        let a = analyze_ipa(harness.ipa("A.app", files, harness.ZipStyle {}))?
+        assert codes(a) == "${ir.W_INFO_PLIST_UNREADABLE} ${ir.W_OUTSIDE_PAYLOAD}"
+        assert artifact(a).bundle_id.is_none() && artifact(a).version.is_none()
+        // The executable is still found, by the app folder's name.
+        assert artifact(a).architectures == ["arm64"]
+        let none = analyze_ipa(harness.ipa("A.app", [("A", harness.Macho {}.bytes())], harness.ZipStyle {}))?
+        assert none.warnings[0].message == "the app has no Info.plist; bundle_id, version, build and min_os_version are null"
+    }
+}
+
+test "a malformed binary is a warning, and the rest is still read" {
+    provide { std.tasks.PoolTasks } {
+        let broken = harness.Macho {}.bytes()
+        broken[36] = 3
+        let a = analyze_ipa(app_with(harness.Macho {}.bytes(), [("Frameworks/K.framework/K", broken)]))?
+        assert a.capabilities.macho == ir.Capability.Partial
+        assert a.warnings[0] == ir.Warning { code: ir.W_MACHO_MALFORMED, message: "Frameworks/K.framework/K: load command 0 is malformed" }
+        assert a.binaries.len() == 1
+        let not_code = analyze_ipa(app_with(b"#!/bin/sh and then some more text", []))?
+        assert not_code.warnings[0].message == "A: the main executable is not a Mach-O file"
+    }
+}
+
+test "encrypted binaries are flagged" {
+    provide { std.tasks.PoolTasks } {
+        let a = analyze_ipa(app_with(harness.Macho { encrypted: true }.bytes(), []))?
+        assert a.warnings[1].code == ir.W_FAIRPLAY_ENCRYPTED
+    }
+}
+
+test "a damaged archive is a failure that names the damage" {
+    provide { std.tasks.PoolTasks } {
+        let whole = harness.sample_ipa()
+        assert (try analyze_ipa(whole.view_of()[0..whole.len() - 1].to_vec())) == .Err(Error.Archive { error: .NoDirectory })
+        let no_app = harness.Zip.new(harness.ZipStyle {})
+        no_app.file("readme", b"x", .Stored)
+        let .Err(e) = try analyze_ipa(harness.Zip.finish(move no_app)) else { assert false }
+        assert e.message() == "it contains no app at Payload/*.app"
+    }
+}
+
+test "finding text is cut to its bound at a character" {
+    assert cut("short", 10) == "short"
+    assert cut("0123456789ab", 10) == "0123456..."
+    assert cut("012345é789ab", 10) == "012345..."
+    assert size_text(512) == "512 bytes" && size_text(61_440) == "60 KB" && size_text(14_820_352) == "14.1 MB"
+}

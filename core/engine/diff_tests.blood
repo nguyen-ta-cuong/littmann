@@ -1,0 +1,472 @@
+/// `diff`: what counts as a change, what cannot be compared and is left out, and the budgets.
+namespace engine
+
+priv fn between(base: ir.Analysis, head: ir.Analysis, budgets: Budgets) -> ir.DiffReport fails { Unmeasured } {
+    compare(Side { source: "base.json", analysis: base.clone() }, Side { source: "head.json", analysis: head.clone() }, budgets, Page {}, "0.1.0")?
+}
+
+/// Rows of a dimension as `name change delta`.
+priv fn moves(c: Option<ir.Changes>) -> Vec<str> {
+    let .Some(changes) = c else { return ["not compared"] }
+    ["${r.name} ${ir.wire_name(r.change)} ${r.install_delta}" for r in changes.rows]
+}
+
+priv fn messages(d: ir.DiffReport) -> Vec<str> { [w.message.clone() for w in d.warnings] }
+
+priv fn copies_of(paths: [str], digest: str, unit: u64) -> ir.DuplicateGroup { ir.DuplicateGroup { blake3_hex: digest.clone(), unit_install_bytes: unit, paths: paths.to_vec(), owner: .None } }
+
+test "sizes, categories and files are compared, the largest changes first" {
+    let base = plain_app([file("a", .OtherResource, 100), file("b", .OtherResource, 100), file("c", .Localization, 7), file("same", .OtherResource, 9)])
+    let head = plain_app([file("a", .OtherResource, 150), file("d", .WatchApp, 300), file("c", .Localization, 6), file("same", .OtherResource, 9), file("empty", .OtherResource, 0)])
+    let d = between(base, head, Budgets {})?
+    assert d.install_delta == .Some(249) && d.base.install_bytes == .Some(216) && d.head.install_bytes == .Some(465)
+    assert moves(d.files) == ["d added 300", "b removed -100", "a changed 50", "c changed -1", "empty added 0"]
+    assert moves(d.categories) == ["watch_app added 300", "other_resource changed -50", "localization changed -1"]
+    let cut = compare(Side { source: "x", analysis: base }, Side { source: "y", analysis: head }, Budgets {}, Page { rows: 2 }, "0.1.0")?
+    assert cut.files is .Some(f) && f.changed == 5 && f.rows.len() == 2
+}
+
+test "a new duplicate is a copy that was not there before" {
+    let base = plain_app([file("a", .OtherResource, 1)])
+    let head = base.clone()
+    base.duplicates = [copies_of(["a", "b"], "D1", 5_000), copies_of(["x/f", "y/f"], "D2", 9_000), copies_of(["gone", "went"], "D3", 2_000)]
+    head.duplicates = [
+        // One more copy of a file that had two already.
+        copies_of(["a", "b", "c"], "D1", 5_000),
+        // The same two places with other content, and the same content in other places.
+        copies_of(["x/f", "y/f"], "D9", 9_500), copies_of(["p", "q"], "D8", 40_000),
+    ]
+    base.duplicates.push(copies_of(["old/p", "old/q"], "D8", 40_000))
+    let d = between(base, head, Budgets {})?
+    assert ["${x.copies} ${x.waste_install_bytes} ${std.text.join(x.paths, "+")}" for x in d.new_duplicates] == ["1 5000 a+b+c"]
+    assert d.new_duplicates_total == 1 && d.new_duplicate_bytes == 5_000
+    assert ["${x.copies} ${x.waste_install_bytes} ${std.text.join(x.paths, "+")}" for x in d.resolved_duplicates] == ["1 2000 gone+went"]
+    // Two groups that became one: three copies more than one, and two of them are old.
+    base.duplicates = [copies_of(["a", "b"], "D1", 2_000), copies_of(["c", "d"], "D2", 2_000)]
+    head.duplicates = [copies_of(["a", "b", "c", "d"], "D3", 2_000)]
+    assert between(base, head, Budgets {})?.new_duplicate_bytes == 2_000
+}
+
+test "duplicates that one side did not look for are not new" {
+    let base = plain_app([file("a", .OtherResource, 1)])
+    let head = base.clone()
+    base.min_dup_bytes = 100_000
+    head.duplicates = [copies_of(["a", "b"], "D1", 60_000)]
+    head.findings = [made(Draft { rule: .DuplicateBundleFiles, severity: .Low, confidence: .High, subject: ["a", "b"], bundle_paths: ["a", "b"], summary: "s", remediation: "r" })]
+    let d = between(base, head, Budgets {})?
+    assert d.new_duplicates_total == 0 && d.new_findings_total == 0
+    // One translation that both sides looked at is enough to compare the finding about all of them.
+    head.duplicates.push(copies_of(["de.lproj/L", "P/de.lproj/L"], "D2", 60_000))
+    head.duplicates.push(copies_of(["fr.lproj/L", "P/fr.lproj/L"], "D3", 200_000))
+    head.findings.push(made(Draft { rule: .DuplicateBundleFiles, severity: .Low, confidence: .High, subject: ["*.lproj/L", "P/*.lproj/L"], summary: "s", remediation: "r" }))
+    let partly = between(base, head, Budgets {})?
+    assert partly.new_duplicates_total == 1 && partly.new_findings_total == 1
+    head.duplicates.truncate(1)
+    head.findings.truncate(1)
+    base.min_dup_bytes = 1_024
+    let e = between(base, head, Budgets {})?
+    assert e.new_duplicates_total == 1 && e.new_findings_total == 1
+}
+
+test "two runs with the same inputs are compared in everything" {
+    provide { std.tasks.PoolTasks } {
+        let base = full_run(full_request(), [], false)?.analysis
+        let bigger = full_request()
+        let map = harness.LinkMap {
+            path: "/b/A.app/A",
+            objects: ["/b/A.build/Objects-normal/arm64/Home.o", "libLottie.a(P.o)", "/b/New.o"],
+            symbols: [("__text", 1, 3_500, "_home"), ("__text", 2, 5_000, "_play"), ("__text", 3, 40, "_new")],
+            dead: [(2, 700, "_gone")],
+        }
+        bigger.linkmaps = [Companion { name: "maps/A.txt", data: map.bytes() }]
+        let head = full_run(bigger, [("PlugIns/X.appex/intro.json", harness.filler(60_000, 3))], false)?.analysis
+        let d = between(base, head, Budgets {})?
+        assert d.warnings.len() == 0 && d.install_delta == .Some(60_000)
+        assert moves(d.modules) == ["A changed 300", "New added 40"] && moves(d.assets) == []
+        // What a module takes is not what remains of the binary for the owner of the file.
+        assert moves(d.owners) == ["@app changed 60000", "@home changed -40", "@unowned changed 40"]
+        assert d.new_duplicate_bytes == 60_000 && d.new_duplicates[0].paths_total == 3
+        // One copy more is a problem that got worse, and the one before is not solved by that.
+        assert [ir.wire_name(f.rule) for f in d.new_findings] == ["duplicate_bundle_files"] && d.resolved_findings.is_empty()
+        assert d.base.bundle_id == .Some("com.acme.a") && d.base.build == .Some("7") && d.base.source == "base.json"
+    }
+}
+
+test "what only one side looked into is left out, and a warning says so" {
+    provide { std.tasks.PoolTasks } {
+        let full = full_run(full_request(), [], false)?.analysis
+        // The same app, analyzed alone.
+        let bare = ir.Analysis { mode: .Artifact, project: .None, modules: [], owners: [], assets: [], findings: [f.clone() for f in full.findings if f.rule == .DuplicateBundleFiles], ..full.clone() }
+        bare.capabilities.linkmap = .NotProvided
+        bare.capabilities.ownership = .NotProvided
+        bare.capabilities.assets_car = .Unavailable
+        let d = between(full, bare, Budgets {})?
+        assert d.install_delta == .Some(0) && d.files is .Some(f) && f.changed == 0
+        assert d.modules.is_none() && d.assets.is_none() && d.owners.is_none()
+        assert d.resolved_findings_total == 0 && d.new_findings_total == 0
+        assert messages(d) == [
+            "modules not compared: HEAD has no LinkMap that matches it", "assets not compared: the asset catalogs of HEAD could not be read",
+            "owners not compared: HEAD has no ownership data", "findings about sources and assets not compared: HEAD has no project",
+        ]
+        for w in d.warnings { assert w.code == ir.W_DIFF_CAPABILITY_MISMATCH }
+        // However few rows somebody wants.
+        let short = compare(Side { source: "x", analysis: full.clone() }, Side { source: "y", analysis: bare.clone() }, Budgets {}, Page { rows: 1 }, "0.1.0")?
+        assert messages(short) == messages(d)
+        // The other way round it is the other side.
+        assert messages(between(bare, full, Budgets {})?)[0] == "modules not compared: BASE has no LinkMap that matches it"
+        // What neither side has is no mismatch.
+        let neither = bare.clone()
+        neither.capabilities.assets_car = .NotApplicable
+        assert between(neither, neither, Budgets {})?.warnings.len() == 0
+        assert messages(between(bare, bare, Budgets {})?) == ["assets not compared: the asset catalogs of either side could not be read"]
+    }
+}
+
+test "a file that only one side can see into is left out of its dimension" {
+    provide { std.tasks.PoolTasks } {
+        let base = full_run(full_request(), [], false)?.analysis
+        let head = base.clone()
+        let kit = ir.Module { binary: "PlugIns/W.appex/intro.json", ..base.modules[0].clone() }
+        head.modules.push(kit)
+        head.assets = []
+        let d = between(base, head, Budgets {})?
+        assert d.modules is .Some(m) && m.changed == 0
+        assert d.assets is .Some(x) && x.changed == 0 && d.owners.is_none()
+        assert messages(d)[0..2] == ["modules of 1 file not compared: only one side looked into PlugIns/W.appex/intro.json", "assets of 1 file not compared: only one side looked into Assets.car"]
+        // One catalog that one side could not read is enough to move bytes between owners.
+        head.modules = base.modules.clone()
+        let partly = between(base, head, Budgets {})?
+        assert partly.modules.is_some() && partly.owners.is_none() && messages(partly).len() == 2 && messages(partly)[1].starts_with("owners not compared")
+        // A framework that is new brings its modules with it.
+        head.files.push(file("Frameworks/N.framework/N", .DynamicFramework, 900))
+        head.modules = base.modules.clone()
+        head.modules.push(ir.Module { name: "N", binary: "Frameworks/N.framework/N", install_bytes: 900, ..base.modules[0].clone() })
+        assert moves(between(base, head, Budgets {})?.modules) == ["N added 900"]
+    }
+}
+
+test "projects without an app are compared by their findings" {
+    provide { std.tasks.PoolTasks } {
+        let full = full_run(full_request(), [], false)?.analysis
+        let base = ir.Analysis { mode: .Project, artifact: .None, files: [], duplicates: [], binaries: [], assets: [], ..full.clone() }
+        let head = ir.Analysis { findings: base.findings[1..].to_vec(), ..base.clone() }
+        let d = between(base, head, Budgets {})?
+        assert d.install_delta.is_none() && d.files.is_none() && d.warnings.len() == 0
+        assert [ir.wire_name(f.rule) for f in d.resolved_findings] == ["unused_loose_resource"] && d.new_findings_total == 0
+        let mixed = between(base, full, Budgets {})?
+        assert messages(mixed)[0] == "sizes, files and duplicates not compared: BASE is a project alone" && mixed.new_findings_total == 0
+    }
+}
+
+/// The messages of the budgets that a growth from 1,000 to 1,500 bytes breaks, or why one could
+/// not be checked.
+priv fn verdict(budgets: Budgets) -> Vec<str> {
+    let base = plain_app([file("a", .OtherResource, 1_000)])
+    let head = plain_app([file("a", .OtherResource, 1_500)])
+    head.duplicates = [copies_of(["a", "b"], "D1", 2_000)]
+    try { [v.message.clone() for v in between(base, head, budgets)?.budget_violations] } catch { Unmeasured { reason } => [reason] }
+}
+
+test "budgets are kept up to their limit, and broken past it" {
+    assert verdict(Budgets {}) == []
+    assert verdict(Budgets { install_delta: .Some(500), total_install: .Some(1_500), new_duplicate_bytes: .Some(2_001), download_delta: .Some(250) }) == []
+    assert verdict(Budgets { install_delta: .Some(499) }) == ["install_bytes changed by 500, and the budget is 499 at most"]
+    assert verdict(Budgets { install_delta: .Some(-100) }) == ["install_bytes changed by 500, and the budget is -100 at most"]
+    assert verdict(Budgets { download_delta: .Some(249) }) == ["download_bytes changed by 250, and the budget is 249 at most"]
+    assert verdict(Budgets { total_install: .Some(1_499) }) == ["install_bytes is 1500, and the budget is 1499 at most"]
+    assert verdict(Budgets { new_duplicate_bytes: .Some(2_000) }) == ["new duplicates waste 2000 bytes, and the build fails from 2000 on"]
+    assert verdict(Budgets { new_duplicate_bytes: .Some(0), total_install: .Some(0) }).len() == 2
+    // No new duplicate is none too many.
+    let a = plain_app([file("a", .OtherResource, 5)])
+    let kept = between(a, a, Budgets { new_duplicate_bytes: .Some(0), install_delta: .Some(0) })?
+    assert kept.budget_violations.len() == 0
+    // What was checked is on record, so that a pass is no accident.
+    assert ["${b.budget} ${b.limit} ${b.actual} ${b.kept}" for b in kept.budgets] == ["--budget-install-delta 0 0 true", "--fail-on-new-duplicate-bytes 0 0 true"]
+    assert between(a, a, Budgets { install_delta: .Some(-1) })?.budget_violations[0].budget == "--budget-install-delta"
+    assert between(a, a, Budgets { install_delta: .Some(-1) })?.budgets == [ir.Budget { budget: "--budget-install-delta", limit: -1, actual: 0, kept: false }]
+    assert between(a, a, Budgets {})?.budgets.len() == 0
+}
+
+test "new findings can be forbidden by how sure they are" {
+    let base = plain_app([file("a", .OtherResource, 5)])
+    let head = base.clone()
+    for (id, confidence) in [("a", ir.Confidence.High), ("b", ir.Confidence.Medium), ("c", ir.Confidence.Medium), ("d", ir.Confidence.Low)] {
+        head.findings.push(ir.Finding { confidence, ..made(Draft { rule: .StraySimulatorSlice, severity: .Low, confidence: .High, subject: [id.clone()], summary: "s", remediation: "r" }) })
+    }
+    assert gate(base, head, .High) == ["1 new finding of high confidence, and the build allows none"]
+    assert gate(base, head, .Medium) == ["3 new findings of medium or high confidence, and the build allows none"]
+    assert gate(base, head, .Low) == ["4 new findings, and the build allows none"]
+    // Problems that went away, and those that are still there, break nothing.
+    assert gate(head, base, .Low) == [] && gate(head, head, .Low) == []
+    head.findings = head.findings[1..].to_vec()
+    assert gate(base, head, .High) == []
+    let d = between(base, head, Budgets { new_findings: .Some(.High) })?
+    assert d.budgets == [ir.Budget { budget: "--fail-on-new-findings", limit: 0, actual: 0, kept: true }] && d.new_findings_total == 3
+    // Findings that only one side could make are not counted, so the gate cannot be passed either.
+    let project = ir.Project { root_path: ".", scanned_source_files: 1, scanned_xcassets: 0, dynamic_reference_warnings: 0 }
+    let both = ir.Analysis { mode: .Combined, project: .Some(project), ..head.clone() }
+    assert gate(base, both, .Low) == ["--fail-on-new-findings needs two sides that looked into the same things: BASE has no project"]
+    let blind = head.clone()
+    blind.capabilities.assets_car = .Unavailable
+    assert gate(base, blind, .Low) == ["--fail-on-new-findings needs two sides that looked into the same things: the asset catalogs of HEAD could not be read"]
+}
+
+/// What `--fail-on-new-findings` says about `head`: the violations, or why it cannot tell.
+priv fn gate(base: ir.Analysis, head: ir.Analysis, level: ir.Confidence) -> Vec<str> {
+    try { [v.message.clone() for v in between(base, head, Budgets { new_findings: .Some(level) })?.budget_violations] } catch { Unmeasured { reason } => [reason] }
+}
+
+test "what only one scan read along is in no difference between two builds" {
+    // Two findings about sources, one in the project and one about a copy in a package beside it.
+    let app = plain_app([file("a", .OtherResource, 5)])
+    let found = [
+        made(Draft { rule: .UnusedXcasset, severity: .High, confidence: .High, subject: ["App/old"], source_paths: ["App/old"], summary: "s", remediation: "r" }),
+        made(Draft { rule: .UnusedXcasset, severity: .High, confidence: .Medium, subject: ["../Kit/glyph"], source_paths: ["../Kit/glyph"], summary: "s", remediation: "r" }),
+        made(Draft { rule: .DuplicateSourceResource, severity: .High, confidence: .Medium, subject: ["../Kit/x", "App/x"], source_paths: ["../Kit/x", "App/x"], summary: "s", remediation: "r" }),
+    ]
+    let bare = ir.Analysis { mode: .Combined, ..app }
+    for (was, now, findings, said) in cases_beside() {
+        let base = ir.Analysis { project: .Some(project_with(was)), ..bare.clone() }
+        let head = ir.Analysis { project: .Some(project_with(now)), findings: found.to_vec(), ..bare.clone() }
+        let d = between(base, head, Budgets { new_findings: .Some(.Medium) })?
+        assert d.new_findings_total == findings && messages(d) == said && d.budgets[0].actual == findings.to_i64()
+        // What the app itself shows is there on both sides, whichever of them knows where it is from.
+        let twice = made(Draft { rule: .DuplicateBundleFiles, severity: .High, confidence: .High, subject: ["x", "y"], bundle_paths: ["x", "y"], summary: "s", remediation: "r" })
+        let known = ir.Analysis { findings: [ir.Finding { source_paths: ["../Kit/x"], ..twice.clone() }], ..head.clone() }
+        for (one, other) in [(ir.Analysis { findings: [twice.clone()], ..base.clone() }, known.clone()), (known.clone(), ir.Analysis { findings: [twice.clone()], ..base.clone() })] {
+            let same = between(one, other, Budgets {})?
+            assert same.new_findings_total == 0 && same.resolved_findings_total == 0
+        }
+        // Seen from the other side, they are not solved either.
+        let back = between(head, base, Budgets {})?
+        assert back.resolved_findings_total == findings && messages(back) == [m.replace("BASE", "HEAD") for m in said]
+    }
+}
+
+/// A project whose scan read the folders `beside` along.
+priv fn project_with(beside: [str]) -> ir.Project { ir.Project { root_path: ".", scanned_source_files: 1, scanned_xcassets: 0, dynamic_reference_warnings: 0, also_scanned: beside.to_vec(), also_scanned_total: beside.len() } }
+
+/// What the two scans read along, how many of three findings count then, and what is said about it.
+priv fn cases_beside() -> Vec<(Vec<str>, Vec<str>, u64, Vec<str>)> {
+    [
+        (["../Kit"], ["../Kit"], 3, []),
+        ([], ["../Kit"], 1, ["findings in ../Kit not compared: the scan of BASE did not read it"]),
+        ([], ["../Core", "../Kit", "../Look"], 1, ["findings in ../Core and 2 more folders not compared: the scan of BASE did not read them"]),
+        // A folder with a similar name is another one, and one more file of the same folder is not.
+        (["../Kit-old"], ["../Kit-old", "../Kit"], 1, ["findings in ../Kit not compared: the scan of BASE did not read it"]),
+        (["../Kit/x"], ["../Kit"], 3, []),
+    ]
+}
+
+/// An app with its project, from which `others` were left out, and in which `found` is unused.
+priv fn beside_apps(others: [str], found: [str]) -> ir.Analysis {
+    let project = ir.Project { other_apps: others.to_vec(), other_apps_total: others.len(), ..project_with([]) }
+    let findings = [made(Draft { rule: .UnusedXcasset, severity: .High, confidence: .High, subject: [f.clone()], source_paths: [f.clone()], summary: "s", remediation: "r" }) for f in found]
+    ir.Analysis { mode: .Combined, project: .Some(project), findings, ..plain_app([file("a", .OtherResource, 5)]) }
+}
+
+test "findings about one app of a project are not compared with those about all of them" {
+    let (all, one) = (beside_apps([], ["Harbor/old", "Ferry/old"]), beside_apps(["Ferry"], ["Harbor/old", "Harbor/new"]))
+    // An older version said more, and that is not solved. It did not say less because there was nothing.
+    let d = between(all, one, Budgets {})?
+    assert d.resolved_findings_total == 0 && d.new_findings_total == 0 && messages(d) == ["findings about sources not compared: BASE has those of all apps in the project"]
+    let back = between(one, all, Budgets {})?
+    assert back.new_findings_total == 0 && messages(back) == ["findings about sources not compared: HEAD has those of all apps in the project"]
+    assert gate(all, one, .High) == ["--fail-on-new-findings needs two sides that looked into the same things: BASE has the findings of all apps in the project"]
+    // A side without an app is another matter, and one reason is enough.
+    let bare = ir.Analysis { mode: .Project, artifact: .None, ..all.clone() }
+    assert messages(between(bare, one, Budgets {})?).filter({ m => m.contains("sources") && !m.contains("sizes") }) == ["findings about sources not compared: BASE is a project alone"]
+    // With another app less or more in the project, both are still about the one.
+    let later = between(one, beside_apps(["Ferry", "Tram"], ["Harbor/old"]), Budgets {})?
+    assert later.resolved_findings_total == 1 && messages(later).is_empty() && between(all, beside_apps([], ["Harbor/old"]), Budgets {})?.resolved_findings_total == 1
+    // What the app itself shows, both know.
+    let twice = made(Draft { rule: .DuplicateBundleFiles, severity: .High, confidence: .High, subject: ["x", "y"], bundle_paths: ["x", "y"], summary: "s", remediation: "r" })
+    assert between(ir.Analysis { findings: [twice], ..all.clone() }, one, Budgets {})?.resolved_findings_total == 1
+}
+
+/// An app with `findings`, such as `ferry: a b, unused: c` for one about two files that another app needs, and one
+/// about a picture that nobody does.
+priv fn with_findings(findings: str) -> ir.Analysis {
+    let out = beside_apps(["Ferry"], [])
+    for f in findings.split(", ") {
+        let parts = f.split(": ")
+        let rule: ir.Rule = match parts[0] { "ferry" | "tram" => .OtherAppResource, "loose" => .UnusedLooseResource, _ => .UnusedXcasset }
+        out.findings.push(made(Draft { rule, severity: .High, confidence: .Medium, subject: parts[1].split(" "), source_paths: parts[1].split(" "), summary: parts[1].clone(), remediation: "r" }))
+    }
+    out
+}
+
+test "what another app needs is one problem, with a file more or less in it" {
+    for (was, now, new, worse, resolved) in [
+        // One more makes it worse, which is new, and one less is neither new nor solved.
+        ("ferry: a b", "ferry: a b c", "a b c", "a b c", ""), ("ferry: a b c", "ferry: a b", "", "", ""), ("ferry: a b", "ferry: a b", "", "", ""), ("ferry: a b", "ferry: c d", "c d", "", "a b"),
+        // Nobody needed this one before, or nobody does now. It takes the same room all the time.
+        ("ferry: a b, unused: c", "ferry: a b c", "", "", ""), ("ferry: a b c", "ferry: a b, unused: c", "", "", ""),
+        // An older version had one finding for each file.
+        ("unused: a, unused: b, loose: c", "ferry: a b c", "", "", ""), ("unused: a, loose: b", "ferry: a b c", "a b c", "a b c", ""),
+        // A file that is new is one, whether others went to another finding or are gone.
+        ("ferry: a b c", "ferry: a b d, unused: c", "a b d", "a b d", ""), ("ferry: a b c", "ferry: a b, unused: c, unused: d", "d", "", ""),
+        ("ferry: a b c", "ferry: a b, tram: c d", "c d", "c d", ""), ("ferry: a b, tram: c d", "ferry: a b c d", "", "", ""), ("ferry: a b c", "ferry: a b d", "a b d", "a b d", ""),
+        ("ferry: a b, unused: c", "ferry: a d, unused: b, unused: c", "a d", "a d", ""), ("ferry: a b, unused: c", "ferry: b c d", "b c d", "b c d", ""),
+    ] {
+        let (base, head) = (with_findings(was), with_findings(now))
+        let d = differences(base, head)
+        let all = base.findings.clone()
+        all.append_cloned(head.findings)
+        assert "$was -> $now: new ${texts_of(d.new, all)}, worse ${texts_of(d.worse, all)}, resolved ${texts_of(d.resolved, all)}" == "$was -> $now: new $new, worse $worse, resolved $resolved"
+    }
+}
+
+/// The files of the findings with these `ids`, each once.
+priv fn texts_of(ids: [str], all: [ir.Finding]) -> str { std.text.join(tidy([f.summary.clone() for f in all if ids.any({ id => id == f.id })]), "; ") }
+
+test "a budget that cannot be measured is refused" {
+    let app = plain_app([file("a", .OtherResource, 5)])
+    let project = ir.Analysis { mode: .Project, artifact: .None, files: [], ..app.clone() }
+    assert (try between(app, project, Budgets { install_delta: .Some(0) })).err() == .Some(Unmeasured { reason: "--budget-install-delta needs an app on both sides" })
+    assert (try between(app, project, Budgets { total_install: .Some(0) })).err() == .Some(Unmeasured { reason: "--budget-total-install needs an app in HEAD" })
+    assert (try between(project, app, Budgets { new_duplicate_bytes: .Some(9) })).err() == .Some(Unmeasured { reason: "--fail-on-new-duplicate-bytes needs an app on both sides" })
+    // An estimate and a measurement are two different things.
+    let estimated = app.clone()
+    if app.artifact is .Some(x) { estimated.artifact = .Some(ir.Artifact { download_bytes_estimated: true, ..x.clone() }) }
+    assert messages(between(app, estimated, Budgets {})?) == ["download_bytes not compared: it is an estimate in HEAD, and measured in the other"]
+    assert (try between(app, estimated, Budgets { download_delta: .Some(0) })).err().is_some()
+    assert between(estimated, estimated, Budgets { download_delta: .Some(0) })?.download_delta == .Some(0)
+}
+
+/// An app with a few files, modules, owners and duplicates out of a small pool of names.
+priv fn made_up(mut t: std.Tape) -> ir.Analysis {
+    let files: Vec<ir.FileNode> = []
+    for i in 0u64..8 { if t.pick(4) > 0 { files.push(file("f$i", ir.CATEGORIES[t.pick(10)], t.pick(5) * 1_000)) } }
+    let a = plain_app(files)
+    for i in 0u64..4 {
+        if t.bool() { a.modules.push(ir.Module { name: "M$i", binary: "f${t.pick(8)}", install_bytes: t.pick(3) * 10, symbols: 1, dead_stripped_bytes: 0, runs_at_load: false, package: .None, owner: .None }) }
+        if t.bool() { a.owners.push(ir.OwnerTotal { owner: "@$i", install_bytes: t.pick(3) * 10, download_bytes: .None, reclaimable_install_bytes: 0, module_count: 0, file_count: 0 }) }
+        if t.bool() { a.findings.push(made(Draft { rule: .StraySimulatorSlice, severity: .High, confidence: .High, subject: ["f$i"], bundle_paths: ["f$i"], summary: "s", remediation: "r" })) }
+    }
+    // A file is in one group at most.
+    let left = ["d$i" for i in 0u64..9]
+    while left.len() > 3 {
+        let n = 2 + t.pick(3)
+        let group: Vec<str> = []
+        for _ in 0..std.num.min(n, left.len()) { group.push(left.swap_remove(t.pick(left.len())) ?? "") }
+        group.sort()
+        if group.len() > 1 { a.duplicates.push(copies_of(group, "D${t.pick(4)}$n${left.len()}", 2_000)) }
+    }
+    a.capabilities.ownership = if t.bool() { .Ok } else { .NotProvided }
+    a
+}
+
+/// `c` seen from the other side.
+priv fn turned(c: Option<ir.Changes>) -> Option<ir.Changes> {
+    let .Some(changes) = c else { return .None }
+    let rows = [ir.DeltaRow {
+        change: match r.change { .Added => .Removed, .Removed => .Added, .Changed => .Changed },
+        base_install_bytes: r.head_install_bytes, head_install_bytes: r.base_install_bytes, install_delta: -r.install_delta, ..r.clone()
+    } for r in changes.rows]
+    .Some(ir.Changes { changed: changes.changed, rows })
+}
+
+test "a build does not differ from itself" (seed: u64, mut t: std.Tape) {
+    let a = made_up(mut t)
+    let d = between(a, a, Budgets { install_delta: .Some(0), new_duplicate_bytes: .Some(0) })?
+    assert d.install_delta == .Some(0) && d.download_delta == .Some(0) && d.budget_violations.len() == 0
+    for c in [d.categories.clone(), d.files.clone(), d.modules.clone(), d.owners.clone()] { assert c.is_none() || moves(c).len() == 0 }
+    assert d.new_duplicates_total == 0 && d.resolved_duplicates_total == 0 && d.new_findings_total == 0 && d.resolved_findings_total == 0 && d.warnings.len() == 0
+}
+
+test "a diff turned round is the same diff with its signs turned" (seed: u64, mut t: std.Tape) {
+    let a = made_up(mut t)
+    let b = made_up(mut t)
+    let there = between(a, b, Budgets {})?
+    let back = between(b, a, Budgets {})?
+    let .Some(net) = there.install_delta else { assert false }
+    assert back.install_delta == .Some(-net)
+    assert back.categories == turned(there.categories) && back.files == turned(there.files) && back.modules == turned(there.modules) && back.owners == turned(there.owners)
+    assert back.new_duplicates == there.resolved_duplicates && back.resolved_duplicates == there.new_duplicates && back.new_duplicate_bytes == there.resolved_duplicate_bytes
+    assert back.new_findings == there.resolved_findings && back.resolved_findings == there.new_findings
+    // What the files gained and lost is what the app did, and so for categories.
+    for c in [there.files.clone(), there.categories.clone()] {
+        let sum: i64 = 0
+        if c is .Some(changes) { for r in changes.rows { sum += r.install_delta } }
+        assert sum == net
+    }
+}
+
+/// The finding about copies of one file at `paths`, as the rule words it.
+priv fn about_copies(paths: [str]) -> ir.Finding { made(Draft { rule: .DuplicateBundleFiles, severity: .Low, confidence: .High, bytes: (paths.len() - 1) * 5_000, subject: duplicate_subject(paths), bundle_paths: paths.to_vec(), summary: "${paths.len()} identical copies of f, 5 KB each", remediation: "r" }) }
+
+test "fewer copies are no new finding, and more copies are not a problem solved" {
+    let base = plain_app([file("a", .OtherResource, 1)])
+    let head = base.clone()
+    base.duplicates = [copies_of(["a", "b", "c", "d"], "D1", 5_000)]
+    base.findings = [about_copies(["a", "b", "c", "d"])]
+    head.duplicates = [copies_of(["a", "b"], "D1", 5_000)]
+    head.findings = [about_copies(["a", "b"])]
+    let better = between(base, head, Budgets { new_findings: .Some(.High) })?
+    assert better.new_findings_total == 0 && better.resolved_findings_total == 0 && better.budget_violations.is_empty()
+    let worse = between(head, base, Budgets { new_findings: .Some(.High) })?
+    assert worse.new_findings_total == 1 && worse.resolved_findings_total == 0 && worse.budget_violations.len() == 1
+    assert differences(head, base).worse == [base.findings[0].id.clone()] && differences(base, head).worse.is_empty()
+    // The last copy is gone, and that is a problem solved.
+    let none = plain_app([file("a", .OtherResource, 1)])
+    assert between(base, none, Budgets {})?.resolved_findings_total == 1 && between(none, base, Budgets {})?.new_findings_total == 1
+    assert differences(none, base).worse.is_empty()
+}
+
+/// What `differences` makes of two lists of findings, by the starts of their summaries.
+priv fn became(was: [ir.Finding], now: [ir.Finding]) -> str {
+    let base = plain_app([file("a", .OtherResource, 1)])
+    let head = base.clone()
+    base.findings = was.to_vec()
+    head.findings = now.to_vec()
+    let d = differences(base, head)
+    "new ${started(d.new, now)}, worse ${started(d.worse, now)}, solved ${started(d.resolved, was)}"
+}
+
+priv fn started(ids: [str], all: [ir.Finding]) -> str { std.text.join([f.summary.split(",")[0].clone() for f in all if ids.any({ id => id == f.id })], "+") }
+
+priv fn one_of(rule: ir.Rule, subject: [str], bundle_paths: [str], source_paths: [str], summary: str) -> ir.Finding {
+    made(Draft { rule, severity: .Low, confidence: .High, subject: subject.to_vec(), bundle_paths: bundle_paths.to_vec(), source_paths: source_paths.to_vec(), summary: summary.clone(), remediation: "r" })
+}
+
+test "a finding goes on when enough of its places stay, and not because it looks like another" {
+    // Two of three places stay. One of two is another pair of copies.
+    assert became([about_copies(["a", "b", "c"])], [about_copies(["a", "b", "d"])]) == "new , worse , solved "
+    assert became([about_copies(["a", "b"])], [about_copies(["a", "d"])]) == "new 2 identical copies of f, worse , solved 2 identical copies of f"
+    // Two problems that became one have more copies than both had together.
+    assert became([about_copies(["a", "b"]), about_copies(["c", "d"])], [about_copies(["a", "b", "c", "d"])]) == "new 4 identical copies of f, worse 4 identical copies of f, solved "
+    // One picture in more catalogs, and another one in the same catalogs.
+    let in_two = [one_of(.DuplicateCarRenditions, ["A.car/hero", "B.car/hero"], ["A.car", "B.car"], [], "Asset 'hero' is in 2 catalogs of the app")]
+    let in_three = [one_of(.DuplicateCarRenditions, ["A.car/hero", "B.car/hero", "C.car/hero"], ["A.car", "B.car", "C.car"], [], "Asset 'hero' is in 3 catalogs of the app")]
+    let other = [one_of(.DuplicateCarRenditions, ["A.car/logo", "B.car/logo"], ["A.car", "B.car"], [], "Asset 'logo' is in 2 catalogs of the app")]
+    assert became(in_two, in_three) == "new Asset 'hero' is in 3 catalogs of the app, worse Asset 'hero' is in 3 catalogs of the app, solved "
+    assert became(in_three, in_two) == "new , worse , solved "
+    assert became(in_two, other) == "new Asset 'logo' is in 2 catalogs of the app, worse , solved Asset 'hero' is in 2 catalogs of the app"
+    // Something unused was deleted in one of its places.
+    let twice = [one_of(.UnusedXcasset, ["A/old.imageset", "B/old.imageset"], [], ["A/old.imageset", "B/old.imageset"], "'old' is unused")]
+    let once = [one_of(.UnusedXcasset, ["A/old.imageset"], [], ["A/old.imageset"], "'old' is unused")]
+    assert became(twice, once) == "new , worse , solved " && became(once, twice) == "new 'old' is unused, worse 'old' is unused, solved "
+    // Two packages are two problems, though both are named in one file.
+    assert became([one_of(.UnusedSpmDependency, ["P"], [], ["project.pbxproj"], "P")], [one_of(.UnusedSpmDependency, ["Q"], [], ["project.pbxproj"], "Q")]) == "new Q, worse , solved P"
+}
+
+test "copies that moved are the same problem, by what is in them" {
+    let base = plain_app([file("a", .OtherResource, 1)])
+    let head = base.clone()
+    base.duplicates = [copies_of(["Old/a", "Old/b"], "D1", 5_000)]
+    base.findings = [about_copies(["Old/a", "Old/b"])]
+    head.duplicates = [copies_of(["New/a", "New/b"], "D1", 5_000)]
+    head.findings = [about_copies(["New/a", "New/b"])]
+    let moved = between(base, head, Budgets { new_findings: .Some(.High), new_duplicate_bytes: .Some(0) })?
+    assert moved.new_findings_total == 0 && moved.resolved_findings_total == 0 && moved.budget_violations.is_empty()
+    head.duplicates = [copies_of(["New/a", "New/b"], "D2", 5_000)]
+    assert between(base, head, Budgets {})?.new_findings_total == 1
+}
+
+test "the assets of a finding are read from its summary, and a name that was cut is none" {
+    assert named_assets("Asset 'it's is in' is in 3 catalogs of the app") == ["it's is in"]
+    assert named_assets("3 assets hold the same picture: a, b, c") == ["a", "b", "c"]
+    assert named_assets("9 assets hold the same picture: a, b, cut of...") == ["a", "b"]
+    assert named_assets("something else") == []
+}

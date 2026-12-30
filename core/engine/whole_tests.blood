@@ -1,0 +1,289 @@
+/// A scan of a part of the project says so, and is less sure. One of the whole project never does.
+namespace engine
+
+/// A project with an image that nothing in the folder names, a script that ships, and `more`.
+priv fn with_old_image(move more: Vec<(str, Vec<u8>)>) -> Vec<(str, Vec<u8>)> {
+    let files = harness.imageset("App/M.xcassets", "old", ["2x"], 1_000, 1)
+    files.push(("App/a.swift", text("@main struct A {}")))
+    files.push(("App/run.sh", b"123"))
+    files.append_move(more)
+    files
+}
+
+/// The same with `count` more source files, `V0.swift` and so on, which belong to a team.
+priv fn with_sources(count: u64) -> Vec<(str, Vec<u8>)> {
+    let files = with_old_image([("App/V$i.swift", b"") for i in 0..count])
+    files.push(("A.xcodeproj/project.pbxproj", one_app(synced()).bytes()))
+    files.push(("CODEOWNERS", b"/App/ @team"))
+    files
+}
+
+/// The files `files` alone, with the LinkMaps `maps`.
+priv fn scan_files(move files: Vec<(str, Vec<u8>)>, maps: [harness.LinkMap]) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } { scan_in(move files, maps, .None)? }
+
+/// The same in a repository whose root is so many folders `above`.
+priv fn scan_in(move files: Vec<(str, Vec<u8>)>, maps: [harness.LinkMap], above: Option<u64>) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    provide { ir.ArtifactSource.Absent, ir.ProjectSource.Memory(move files), parsers.assetutil.AssetCatalogTool.Absent } {
+        let a = analyze(Request { project: .Some("/work/nimbus/App"), above, linkmaps: [Companion { name: "m.txt", data: m.bytes() } for m in maps] }, Options {})?
+        // Whoever only wants to know the folder gets the same answer, unless it takes the LinkMaps for it.
+        if maps.len() == 0 && a.project is .Some(p) { assert look_ahead("/work/nimbus/App", above, .None) == Outlook { folder: p.suggested_root_path.clone(), needs_workspace: false } }
+        a
+    }
+}
+
+/// The folder that `a` says to scan instead, or nothing.
+priv fn better(a: ir.Analysis) -> str { if a.project is .Some(p) { p.suggested_root_path.clone() ?? "" } else { "" } }
+
+/// The only warning of `a`, which has to be about a project that is not whole, or nothing. A library from a server has a warning of its own, and is no part of the project.
+priv fn gap_in(a: ir.Analysis) -> str {
+    let warnings = [w.clone() for w in a.warnings if w.code != ir.W_PROJECT_LIBRARIES_MISSING]
+    assert (a.capabilities.project_scan == .Partial) == !warnings.is_empty() && warnings.len() <= 1
+    if warnings.is_empty() { return "" }
+    assert warnings[0].code == ir.W_PROJECT_PARTIAL
+    warnings[0].message.clone()
+}
+
+priv fn remedy(a: ir.Analysis) -> str {
+    for f in a.findings { if f.rule == .UnusedXcasset { return f.remediation.clone() } }
+    ""
+}
+
+test "what a part outside of the folder may use is not called unused for sure" {
+    provide { std.tasks.PoolTasks } {
+        let kit = one_app(harness.XcodeTarget { packages: [("Kit", "../Packages/Kit")], ..synced() }).bytes()
+        let a = scan_in(with_old_image([("A.xcodeproj/project.pbxproj", kit.clone())]), [], .Some(1))?
+        assert gap_in(a) == "the scan did not see ../Packages/Kit, a part of the app that may use what looks unused. Scan /work/nimbus instead"
+        assert shown(a, .UnusedXcasset) == "medium 1000 old.imageset" && remedy(a) == "Delete old.imageset only if the code that was not scanned does not name it"
+        // An app can run a script of its own.
+        assert shown(a, .NonAppFileInBundlePhase) == "medium 3 run.sh"
+        let blind = scan_in(with_old_image([("A.xcodeproj/project.pbxproj", kit.clone()), ("App/b.swift", text("UIImage(named: name)"))]), [], .Some(1))?
+        assert codes(blind) == "${ir.W_PROJECT_PARTIAL} ${ir.W_PROJECT_DYNAMIC_REFS}" && shown(blind, .UnusedXcasset) == "medium 1000 old.imageset"
+        assert remedy(blind) == "Delete old.imageset only if neither a lookup by variable nor the code that was not scanned asks for it"
+        let built = scan_in(with_old_image([("A.xcodeproj/project.pbxproj", kit), ("App/b.swift", text("UIImage(named: \"ol\\(end)\")"))]), [], .Some(1))?
+        assert shown(built, .UnusedXcasset) == "low 1000 old.imageset" && remedy(built) == "Delete old.imageset only if neither the code that builds the name nor the code that was not scanned asks for it"
+        // With all of it in the folder, the answer is a sure one.
+        let near = harness.XcodeTarget { packages: [("Kit", "Kit")], ..synced() }
+        let package = "let package = Package(name: \"Kit\", products: [.library(name: \"Kit\", targets: [\"Kit\"])], targets: [.target(name: \"Kit\", path: \"S\")])"
+        let whole = scan(one_app(near), with_old_image([("Kit/Package.swift", text(package)), ("Kit/S/k.swift", text("import UIKit"))]))?
+        assert gap_in(whole) == "" && shown(whole, .UnusedXcasset) == "high 1000 old.imageset" && remedy(whole) == "Delete old.imageset"
+    }
+}
+
+/// Parts at these paths, and with a `?` before it, one of which nothing says where it is.
+priv fn parts_at(names: [str]) -> Vec<parsers.gaps.Part> { [parsers.gaps.Part { name: std.text.strip_prefix(n, "?") ?? n.clone(), placed: !n.starts_with("?") } for n in names] }
+
+/// What the warning about `names` says to somebody who scanned the folder `root`.
+priv fn said_of(names: [str], root: str, above: Option<u64>) -> str { doubt_text(missing_parts(parts_at(names), root, above, false)) }
+
+test "the warning names what is missing, how much, and the folder that has it" {
+    let (home, long) = ("/work/nimbus/App", std.text.repeat("x", 90))
+    assert said_of(["../../Core", "../Kit", "Vendor/Lib"], home, .Some(2)) == "the scan did not see ../../Core and 2 more parts of the app, which may use what looks unused. Scan /work instead"
+    assert said_of([".."], home, .None) == "the scan did not see the package in .., a part of the app that may use what looks unused. Scan /work/nimbus instead"
+    assert said_of(["?Kit.framework"], home, .None).ends_with("may use what looks unused. Scan the folder that has all of it")
+    assert doubt_text(missing_parts(parts_at(["?Kit.framework"]), home, .None, true)) == "the scan did not see Kit.framework, a part of the app that may use what looks unused. Scan the folder that has all of it, or add its workspace"
+    // One that should be in the folder is no reason to look elsewhere, and neither is one that would have been
+    // read along if it was there.
+    assert said_of(["Vendor/Lib"], home, .Some(1)) == "the scan did not find Vendor/Lib, a part of the app that may use what looks unused"
+    assert said_of(["../../Core", "Vendor/Lib"], home, .Some(1)) == "the scan did not find ../../Core and 1 more part of the app, which may use what looks unused"
+    assert said_of(["../../Core", "../Kit"], home, .Some(1)) == "the scan did not see ../../Core and 1 more part of the app, which may use what looks unused. Scan /work/nimbus instead"
+    // Without the room for everything, the folder to scan stays as long as it can.
+    assert said_of(["../$long"], home, .Some(1)) == "the scan did not see ../$long, a part of the app. Scan /work/nimbus instead"
+    assert said_of(["../$long$long"], home, .Some(1)) == "the scan did not see ../$long$long, a part of the app that may use what looks unused"
+}
+
+test "the folder to scan is the closest one with everything, in the same repository, and never all that somebody has" {
+    let cases: [(Vec<str>, str, Option<u64>, str); 23] = [
+        (["../Kit"], "/work/nimbus/App", .Some(1), "/work/nimbus"), (["../Kit"], "/work/nimbus/Apps/Main", .Some(2), "/work/nimbus/Apps"),
+        // What lies beside the repository is read along, and so is what lies beside a folder that is in none.
+        (["../Kit"], "/work/nimbus", .Some(0), ""), (["../../Kit", "../Core"], "/work/nimbus/App", .Some(1), "/work/nimbus"), (["../Kit"], "/work/nimbus/App", .None, ""), (["/opt/Kit", "../Core"], "/work/nimbus/App", .Some(1), "/work/nimbus"),
+        // A package around the project is nothing beside it.
+        ([".."], "/work/nimbus/App", .None, "/work/nimbus"), (["../.."], "/work/nimbus/App", .Some(1), ""),
+        // What could be anywhere is in the repository, if there is one.
+        (["../Kit", "?Core.framework"], "/work/nimbus/Apps/Main", .Some(2), "/work/nimbus"), (["?Core.framework"], "/work/nimbus/App", .Some(1), "/work/nimbus"), (["?Core.framework"], "/work/nimbus", .Some(0), ""), (["?Core.framework"], "/work/nimbus/App", .None, ""),
+        // A name that looks like a path to somewhere else is still a name.
+        (["?../Kit"], "/work/nimbus/App", .None, ""), (["Vendor/Lib"], "/work/nimbus/App", .Some(1), ""),
+        // The home folder of somebody, and those in it that are for everything.
+        (["../Kit"], "/Users/mia/App", .Some(9), ""), (["../Kit"], "/Users/mia/Documents/App", .Some(9), ""), (["../Kit"], "/home/mia/Projects/App", .Some(9), ""), (["../Kit"], "/Users/mia/Documents/nimbus/App", .Some(9), "/Users/mia/Documents/nimbus"),
+        (["../Kit"], "/Users/mia/nimbus/App", .Some(9), "/Users/mia/nimbus"), (["../Kit"], "/work/Library/App", .Some(9), "/work/Library"),
+        (["../../../Core"], "/work/nimbus/App", .Some(9), ""), (["../Kit"], ".", .Some(1), ".."), (["../Kit"], "./App/", .Some(1), "."),
+    ]
+    for (names, root, above, expected) in cases { assert (folder_of_all(root, parts_at(names), above) ?? "") == expected }
+}
+
+test "the report has the folder to scan instead, as a path of its own" {
+    provide { std.tasks.PoolTasks } {
+        for (package, above, expected) in [("../Kit", Option<u64>.None, ""), ("../Kit", .Some(1), "/work/nimbus"), ("../Kit", .Some(0), ""), ("Kit", .Some(1), "")] {
+            let files = with_old_image([])
+            files.push(("A.xcodeproj/project.pbxproj", one_app(harness.XcodeTarget { packages: [("Kit", package.clone())], ..synced() }).bytes()))
+            let a = scan_in(move files, [], above)?
+            assert better(a) == expected && gap_in(a).ends_with("Scan $expected instead") == !expected.is_empty()
+        }
+        // Without a project, and without an app, the rest is where the repository begins. Whoever is there
+        // already gets an advice instead.
+        let bare = with_old_image([])
+        assert better(scan_in(bare.clone(), [], .Some(1))?) == "/work/nimbus" && gap_in(scan_in(bare.clone(), [], .Some(1))?) == "no Xcode project in this folder says what the app is made of, so code elsewhere may use what looks unused. Scan /work/nimbus instead"
+        assert better(scan_in(bare.clone(), [], .Some(0))?) == "" && gap_in(scan_in(bare.clone(), [], .Some(0))?).ends_with("or generate it first")
+        let kit = bare.clone()
+        kit.push(("A.xcodeproj/project.pbxproj", one_app(harness.XcodeTarget { kind: "framework", ..synced() }).bytes()))
+        assert better(scan_in(kit.clone(), [], .Some(2))?) == "/work" && better(scan_in(move kit, [], .None)?) == ""
+        // A whole project has none, wherever it is.
+        let whole = bare
+        whole.push(("A.xcodeproj/project.pbxproj", one_app(synced()).bytes()))
+        assert better(scan_in(move whole, [], .Some(3))?) == ""
+        // What only the LinkMap knows can be anywhere in the repository. What is lost is nowhere.
+        assert better(scan_in(with_sources(5), [made_from("A", ["V$i" for i in 0u64..12])], .Some(1))?) == "/work/nimbus"
+    }
+}
+
+test "a folder with too much in it gets no quick answer" {
+    for (package, better) in [("../Kit", "/work/nimbus"), ("https://x.test/kit", "")] {
+        let project = one_app(harness.XcodeTarget { packages: [("Kit", package.clone())], ..synced() })
+        let files: Vec<(str, Vec<u8>)> = [("App/a.swift", b""), ("App/b.swift", b""), ("A.xcodeproj/project.pbxproj", project.bytes())]
+        provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+            // Whoever stops before the project file could take a whole project for a part.
+            assert (look_among("/work/nimbus/App", .Some(1), .None, 100).folder ?? "") == better && look_among("/work/nimbus/App", .Some(1), .None, 2).folder.is_none()
+            // Then nobody knows whether the workspace has something to say either, so it is better to have it.
+            let few = look_among("/work/nimbus/App", .Some(1), .Some("/work/All.xcworkspace"), 2)
+            assert few.needs_workspace
+            let all = look_among("/work/nimbus/App", .Some(1), .Some("/work/All.xcworkspace"), 100)
+            assert !all.needs_workspace && (all.folder ?? "") == better
+        }
+    }
+}
+
+test "a folder that builds no app is a part of one" {
+    provide { std.tasks.PoolTasks } {
+        let sources = with_old_image([])
+        let bare = scan_files(sources.clone(), [])?
+        assert gap_in(bare) == "no Xcode project in this folder says what the app is made of, so code elsewhere may use what looks unused. Scan the folder that has one, or generate it first"
+        assert shown(bare, .UnusedXcasset) == "medium 1000 old.imageset"
+        let elsewhere = "nothing in this folder builds an iOS app, so code elsewhere may use what looks unused. Scan the folder that has all of the app"
+        let package = sources.clone()
+        package.push(("Package.swift", text("let package = Package(name: \"Look\", products: [.library(name: \"Look\", targets: [\"App\"])], targets: [.target(name: \"App\", path: \"App\")])")))
+        let look = scan_files(move package, [])?
+        assert gap_in(look) == elsewhere && shown(look, .UnusedXcasset) == "medium 1000 old.imageset"
+        // Swift Playgrounds makes an app of a package that says so.
+        let played = sources.clone()
+        played.push(("Package.swift", text("let package = Package(name: \"Look\", products: [.iOSApplication(name: \"Look\", targets: [\"App\"], bundleIdentifier: \"com.nimbus.look\")], targets: [.executableTarget(name: \"App\", path: \"App\")])")))
+        let play = scan_files(move played, [])?
+        assert gap_in(play) == "" && shown(play, .UnusedXcasset) == "high 1000 old.imageset"
+        for target in [harness.XcodeTarget { kind: "framework", ..synced() }, harness.XcodeTarget { settings: [("SDKROOT", "macosx")], ..synced() }] { assert gap_in(scan(one_app(target.clone()), sources.clone())?) == elsewhere }
+        // A project that cannot be read has a warning of its own.
+        let broken = sources.clone()
+        broken.push(("A.xcodeproj/project.pbxproj", b"<<<<<<< HEAD"))
+        assert codes(scan_files(move broken, [])?) == ir.W_PBXPROJ_PARSE_PARTIAL
+    }
+}
+
+/// A LinkMap of `A` with the object files `own` of the target `target`, and a package in one piece.
+priv fn made_from(target: str, own: [str]) -> harness.LinkMap {
+    let objects = ["/b/A.build/Release-iphoneos/$target.build/Objects-normal/arm64/$name.o" for name in own]
+    objects.push("/b/Products/Release-iphoneos/Lottie.o")
+    harness.LinkMap { path: "/b/A.app/A", symbols: [("__text", i + 1, 100, "_s$i") for i in 0u64..objects.len()], objects }
+}
+
+test "a LinkMap knows more files than the folder has" {
+    provide { std.tasks.PoolTasks } {
+        let names = ["V$i" for i in 0u64..12]
+        let torn = scan_files(with_sources(5), [made_from("A", names)])?
+        assert gap_in(torn) == "A was linked from 12 source files, and the scan saw 5 of them. The others may use what looks unused"
+        assert shown(torn, .UnusedXcasset) == "medium 1000 old.imageset"
+        // Whose the other seven are, nobody here can say.
+        assert ["${m.name} ${m.owner ?? ""}" for m in torn.modules] == ["A @unowned", "Lottie @unowned"]
+        // It makes no difference that the project lists the others.
+        let listing = harness.XcodeTarget { name: "A", sources: ["App/$n.swift" for n in names], resources: ["App/M.xcassets"] }
+        let listed = with_old_image([("App/V$i.swift", b"") for i in 0u64..5])
+        listed.push(("A.xcodeproj/project.pbxproj", one_app(listing).bytes()))
+        assert gap_in(scan_files(move listed, [made_from("A", names)])?).starts_with("A was linked from 12 source files, and the scan saw 5 of them")
+        // Half of them is enough, and so are a few less than all. What tools make is not counted.
+        let made: Vec<str> = ["V0", "V1", "V2", "V3", "V4", "B", "C", "D", "E", "F", "GeneratedAssetSymbols", "GeneratedStringSymbols_Localizable", "A_vers", "Trip+CoreDataClass"]
+        for (count, linked) in [(6u64, names.clone()), (12, names.clone()), (5, made)] {
+            let whole = scan_files(with_sources(count), [made_from("A", linked)])?
+            assert gap_in(whole) == "" && whole.modules[0].owner == .Some("@team")
+        }
+    }
+}
+
+test "an app that was linked from a target which the project does not have" {
+    provide { std.tasks.PoolTasks } {
+        let app = [("A", harness.Macho {}.bytes()), ("Frameworks/Kit.framework/Kit", harness.Macho { seed: 5 }.bytes())]
+        let kit = harness.LinkMap { path: "/b/Kit.framework/Kit", ..made_from("Kit-t", ["K"]) }
+        for (target, expected) in [("Forecast", "the scan did not see Forecast, a part of the app that may use what looks unused. Scan the folder that has all of it"), ("A", "")] {
+            // How a framework of a package is made says nothing about the project.
+            let maps: Vec<Companion> = [Companion { name: "a.txt", data: made_from(target, ["a", "b"]).bytes() }, Companion { name: "k.txt", data: kit.bytes() }]
+            let a = scan_both(one_app(synced()), with_old_image([("CODEOWNERS", b"/App/ @team")]), app, [], maps)?
+            assert warned(a, ir.W_PROJECT_PARTIAL) == expected && (a.capabilities.project_scan == .Ok) == expected.is_empty()
+            // The executable is only theirs when it is made of what is here.
+            let main = a.files.filter({ f => f.path == "A" })[0].clone()
+            assert main.owner == .Some(if expected.is_empty() { "@team" } else { "@unowned" })
+        }
+        // Without the app, a LinkMap may be about anything that was linked for it.
+        let piece = harness.LinkMap { path: "/b/Kit.o", ..made_from("Kit-t", ["V$i" for i in 0u64..12]) }
+        assert gap_in(scan_files(with_sources(1), [piece, kit])?) == ""
+    }
+}
+
+test "sources that a target lists and that are nowhere, many or few" {
+    provide { std.tasks.PoolTasks } {
+        let listed: Vec<str> = ["App/a.swift"]
+        for i in 0u64..12 { listed.push("Vendor/Lib/f$i.m") }
+        let target = harness.XcodeTarget { name: "A", sources: listed.clone(), folders: [("App", [])] }
+        let files = with_old_image([])
+        assert gap_in(scan(one_app(target.clone()), files.clone())?) == "12 source files of the app are not there, such as Vendor/Lib/f0.m. They may use what looks unused"
+        // Those of tests are not in the app. In a large one a dozen is not much, and a single one can name an image.
+        let tests = harness.XcodeTarget { name: "T", kind: "bundle.unit-test", sources: listed }
+        assert gap_in(scan(harness.XcodeProject { targets: [synced(), tests] }, files.clone())?) == ""
+        for (more, expected) in [(119u64, "12 source files of the app are not there, such as Vendor/Lib/f0.m. They may use what looks unused"), (120, "the scan did not find Vendor/Lib/f0.m and 11 more parts of the app, which may use what looks unused")] {
+            let large = files.clone()
+            for i in 0..more { large.push(("App/S$i.swift", b"")) }
+            assert gap_in(scan(one_app(target.clone()), move large)?) == expected
+        }
+        // Git ignores them, and they are there.
+        let hidden = files.clone()
+        hidden.push((".gitignore", b"Vendor/"))
+        for i in 0u64..12 { hidden.push(("Vendor/Lib/f$i.m", b"")) }
+        assert gap_in(scan(one_app(target.clone()), move hidden)?) == ""
+        // The next build may make the last one, and until then nobody knows what is in it.
+        for i in 0u64..11 { files.push(("Vendor/Lib/f$i.m", b"")) }
+        assert gap_in(scan(one_app(target.clone()), files.clone())?) == "the scan did not find Vendor/Lib/f11.m, a part of the app that may use what looks unused"
+        files.push(("Vendor/Lib/f11.m", b""))
+        assert gap_in(scan(one_app(target), move files)?) == ""
+    }
+}
+
+test "an owner gets no module of which a part is outside of the folder" {
+    provide { std.tasks.PoolTasks } {
+        // A package that it uses is no part of the module.
+        let all: [(Vec<str>, Vec<(str, str)>, str); 3] = [(["App/a.swift"], [], "@team"), (["App/a.swift", "../Shared/s.swift"], [], "@unowned"), (["App/a.swift"], [("Kit", "../Kit")], "@team")]
+        for (sources, packages, owner) in all {
+            let target = harness.XcodeTarget { name: "A", sources: sources.clone(), resources: ["App/M.xcassets"], packages: packages.clone() }
+            // Neither is a pod, of which nothing says who uses it.
+            let files = with_old_image([("CODEOWNERS", b"/App/ @team"), ("Podfile.lock", text("EXTERNAL SOURCES:\n  Kit:\n    :path: ../Modules/Kit\n"))])
+            files.push(("A.xcodeproj/project.pbxproj", one_app(target).bytes()))
+            let a = scan_files(move files, [made_from("A", ["main"])])?
+            assert a.modules[0].name == "A" && a.modules[0].owner == .Some(owner.clone()) && gap_in(a).contains("the scan did not find ../")
+            // Its files are still whose they were.
+            assert a.findings[0].owner == .Some("@team")
+        }
+    }
+}
+
+test "what somebody has decided about code says nothing about an image that a missing source may ask for" {
+    provide { std.tasks.PoolTasks } {
+        let target = harness.XcodeTarget { name: "A", sources: ["App/Lost.swift"], folders: [("App", [])] }
+        let files = with_old_image([])
+        let first = scan(one_app(target.clone()), files.clone())?
+        let .Some(dead) = first.dead_code else { assert false }
+        let answer = "{\"settled\":[{\"doubt\":\"${dead.doubts[0].id}\",\"names\":[],\"because\":\"looked\"}]}"
+        for (decided, what) in [("{}", "a list with nothing in it"), (answer, "an answer to the very doubt"), ("{\"kept\":[]}", "a list with a slip in it")] {
+            let all = files.clone()
+            all.push((".littmann-dead-code.json", text(decided)))
+            let a = scan(one_app(target.clone()), move all)?
+            let said = [w.message.clone() for w in a.warnings if w.code == ir.W_PROJECT_PARTIAL]
+            assert "$what: ${std.text.join(said, "; ")}" == "$what: the scan did not find App/Lost.swift, a part of the app that may use what looks unused"
+            assert "$what: ${shown(a, .UnusedXcasset)}" == "$what: medium 1000 old.imageset"
+            // Only a list that can be read has a say in what is dead.
+            assert a.dead_code.is_none() == (what == "a list with a slip in it")
+        }
+    }
+}

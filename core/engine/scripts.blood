@@ -1,0 +1,437 @@
+/// What the scripts of a project do with files, as far as that says which sources they write, or that somebody has one which is not here. A shell has ways of its own with quotes and variables, and a
+/// script says the names of many files with which it does nothing.
+///
+/// Do not teach it more of a shell: behind each form is the next one. And a source that is found here by mistake holds back a whole target. In WordPress-iOS, a file that a build phase only reads once
+/// cost 11 of 52 certain entries.
+namespace engine
+
+/// `line` with an `x` in place of each byte in quotes or in `$( )`, so that a sign with a meaning for the shell is only found where it has that. One that nothing closes has none: `Don't`.
+priv fn bare_of(line: str) -> Vec<u8> {
+    let src: [u8] = line
+    let loose: Vec<u64> = []
+    for _ in 0..3 {
+        let (out, open): (Vec<u8>, Vec<(u8, u64)>) = ([], [])
+        for i in 0..src.len() {
+            let c = src[i]
+            let inner: u8 = if open.is_empty() { 0 } else { open[open.len() - 1].0 }
+            let is_escaped: bool = inner != '\'' && i > 0 && src[i - 1] == '\\' && !(i > 1 && src[i - 2] == '\\')
+            let means: bool = !is_escaped && !(inner == '\'' && c != '\'') && !loose.contains(i)
+            let is_end: bool = means && (c is '"' | '\'' && c == inner || c == ')' && inner == '(')
+            if is_end { open.truncate(open.len() - 1) }
+            out.push(if open.len() > 0 || !means || c >= 0x80 { 'x' } else { c })
+            if means && !is_end && (c == '"' || c == '\'' && inner != '"' || c == '(' && (inner == '(' || i > 0 && src[i - 1] == '$')) { open.push((c, i)) }
+        }
+        if open.is_empty() { return out }
+        loose.push(open[0].1)
+    }
+    [if c < 0x80 { c } else { 'x' } for c in src]
+}
+
+/// Where the commands begin and end in a line that `bare` is [[bare_of]]: `;`, `|`, `&&` and `||` part them, and a remark ends the last one.
+priv fn commands_at(bare: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let (from, i): (u64, u64) = (0, 0)
+    while i < bare.len() && !(bare[i] == '#' && i > 0 && bare[i - 1] is ' ' | '\t') {
+        let is_two: bool = i + 1 < bare.len() && bare[i] is '&' | '|' && bare[i + 1] == bare[i]
+        let is_end: bool = is_two || bare[i] == ';' || bare[i] == '|' && !(i > 0 && bare[i - 1] == '>')
+        if is_end { out.push((from, i)) }
+        i += if is_two { 2 } else { 1 }
+        if is_end { from = i }
+    }
+    out.push((from, i))
+    out
+}
+
+/// What a shell, a list of jobs and a file for `make` have in front of a command.
+priv const FRONTS: [str; 14] = ["- ", "run: ", "@", "! ", "if ", "elif ", "then ", "else ", "do ", "while ", "until ", "{ ", "( ", "sudo "]
+
+/// `part` without these: `rm a` of `then rm a`, and of `- run: rm a`.
+priv fn command_of(part: str) -> str {
+    let out = part.trim().clone()
+    for _ in 0..8 {
+        let front = FRONTS[..].find_index({ f => out.starts_with(f) }) ?? (return out)
+        out = out[FRONTS[front].len()..].trim().clone()
+    }
+    out
+}
+
+/// Commands that throw away what they name, or only ask whether it is there: `rm -rf App/Made`, `find App -name '*.generated.swift' -delete`, `shutil.rmtree(OUT)`.
+priv const DENIES: [str; 14] = ["rm", "rmdir", "rmtree", "rm_r", "rm_f", "rm_rf", "rmSync", "rmdirSync", "rimraf", "unlink", "unlinkSync", "-delete", "existsSync", "isfile"]
+
+/// The same for ordinary words, which only count behind a dot or as the first one: `OUT.remove()`, `os.path.exists(OUT)`, and not `gen --stale delete`.
+priv const DENYING: [str; 6] = ["remove", "removeItem", "delete", "exists", "exist?", "is_dir"]
+
+/// What a command begins with that tells people something, in a script and in a file with settings.
+priv const TELLS: [str; 26] = [
+    "print(", "puts ", "puts(", "console.", "UI.", "logger.", "logging.", "log(", "raise ", "throw ", "abort ", "abort(", "fail ", "fatalError(", "warn ", "warn(", "say ", "name:", "\"name\":", "description:", "\"description\":", "title:", "\"title\":", "message:", "summary:", "comment:",
+]
+
+/// Whether the command `part` is one of these, asks something, `if "Made" in root:`, passes over what it names, `next if x.include?("Made")`, or only tells people about it.
+priv fn is_denial(part: str) -> bool {
+    let (plain, whole): (str, str) = (command_of(part), part.trim().clone())
+    let is_question: bool = ["if ", "elif ", "elsif ", "unless ", "} else if ", "guard "][..].any({ f => whole.starts_with(f) }) && (whole.ends_with(":") || whole.ends_with("{") || whole.contains("include?(") || whole.contains("=="))
+    if is_question || TELLS[..].any({ t => plain.starts_with(t) }) && !plain.contains("file=") || plain.starts_with("next if ") || std.text.split_whitespace(plain).view_of().any({ w => w == "continue" }) { return true }
+    if ["[ ", "[[ ", "test ", "ls ", "git clean"][..].any({ f => plain.starts_with(f) }) { return true }
+    let words = paths_in(plain)
+    for i in 0..words.len() { for x in words[i] { if DENIES[..].any({ d => x == d || x.ends_with(".$d") }) || DENYING[..].any({ d => x == d && i == 0 || x.ends_with(".$d") }) { return true } } }
+    false
+}
+
+/// The paths in the command `c`, each as its parts: `"$ROOT"/App/Made`, `os.path.join(ROOT, "App", "Made")` and `ROOT / "App" / "Made"` all have `App` in front of `Made`. A part with a `$` in it is what only a variable says. Several words in
+/// quotes can be a path, `"Case Watch App/Made"`, or a command, `sh("gen --into App/Made")`, and otherwise they are for people, `"Made anew"`. The key in front of a value is no path.
+priv fn paths_in(c: str) -> Vec<Vec<str>> {
+    // `App/Derived\ Sources`
+    let pieces = c.replace("\\ ", "\u{1}").replace("'", "\"").split("\"")
+    let whole: Vec<str> = []
+    for i in 0..pieces.len() {
+        let x = pieces[i].trim().clone()
+        // Behind the last one, there is no quote.
+        if i % 2 == 0 || i + 1 == pieces.len() || !x.contains(" ") { continue }
+        if x.contains("/") { whole.push(x) } else if !x.contains(" -") && !["cd ", "mkdir ", "pushd "][..].any({ w => x.starts_with(w) }) { pieces[i] = "" }
+    }
+    let said = std.text.join(pieces, "\"").trim().clone()
+    let end = said.find(": ") ?? 0
+    if end > 0 && !(said[0..end].contains(" ") || said[0..end].contains("/")) { said = said[end + 1..].clone() }
+    let text = said.replace("$${", "$").replace("$(", "$").replace("\", \"", "/").replace("\" / \"", "/").replace(", \"", "$/").replace(" / \"", "$/").replace("\"/", "/").replace("/\"", "/")
+    for end in [")", "}", "]", "`"] { text = text.replace("$end/", "$$/") }
+    for end in ["\"", "=", ":", "(", ")", ",", ";", "<", ">", "[", "]", "{", "}", "`", "\\"] { text = text.replace(end, " ") }
+    let out = [[x.replace("\u{1}", " ") for x in w.split("/")] for w in std.text.split_whitespace(text)]
+    for x in whole { out.push(x.split("/")) }
+    out
+}
+
+/// Whether an option, a variable or a key that is called `name` says which files a tool passes over: `--exclude-dir`, `paths-ignore`, `SKIPPED`. `--skip-validation` is about something else.
+priv fn passes_over(name: str) -> bool {
+    let low = std.text.ascii_lower_str(name).replace("-", "").replace("_", "")
+    ["exclu", "ignore", "skip"][..].any { w =>
+        let parts = low.split(w)
+        let rest = parts[parts.len() - 1].clone()
+        parts.len() > 1 && (w == "exclu" || rest is "" | "d" | "s" | "ped" | "list" || ["path", "file", "dir", "folder", "pattern", "glob", "name"][..].any({ x => rest.contains(x) }))
+    }
+}
+
+/// `part` without the words that a tool passes over because of the option or the key in front of them: `swiftformat App --exclude` of `swiftformat App --exclude Pods,App/Made`, and nothing of `paths-ignore: [App/Made]`. The second
+/// is whether that goes on in the lines below.
+priv fn without_passed(part: str) -> (str, bool) {
+    let (out, last): (str, str) = ("", "")
+    // How many of the next words are passed over, and whether `!` or `-not` stands in front.
+    let (left, is_not): (u64, bool) = (0, false)
+    for word in std.text.split_whitespace(part) {
+        let plain = std.text.trim_matches(word, "\"'([{,").clone()
+        if plain is "!" | "-not" {
+            is_not = true
+            continue
+        }
+        // `grep -v Pods` passes over all that it says, and `find` whatever stands in front of `-prune`.
+        if plain == "--invert-match" || plain.starts_with("-") && !plain.starts_with("--") && plain.contains("v") && out.contains("grep ") { return ("", false) }
+        if plain == "-prune" { out = "" }
+        let end = std.num.min((try word.find("=")).ok() ?? word.len(), (try word.find(":")).ok() ?? word.len())
+        let (front, behind): (str, str) = (word[0..end].clone(), word[std.num.min(end + 1, word.len())..].clone())
+        let key: str = std.text.trim_matches(front, "\"'([{,").clone()
+        let rest: str = std.text.trim_matches(behind, "=>|,").clone()
+        let is_key: bool = end < word.len() && !rest.starts_with("//") && std.bytes.of_str(key).view_of().all({ c => std.text.is_ascii_alnum(c) || c is '_' | '-' | '.' })
+        if is_key || plain.len() > 1 && plain.starts_with("-") {
+            let is_out: bool = is_not || passes_over(if key.is_empty() { last } else { key })
+            // `--exclude=Pods` and `EXCLUDE="Pods"` end there. `exclude=["Pods",` and `exclude:` go on up to the next one.
+            let is_open: bool = is_key && (word.byte(end) == ':' || rest.is_empty() || [("(", ")"), ("[", "]"), ("{", "}"), ("\"", "\""), ("'", "'")][..].any({ x => rest.starts_with(x.0) && !(rest.len() > 1 && rest.ends_with(x.1)) }))
+            left = if !is_out || is_key && !is_open { 0 } else if is_key { std.u64.MAX } else { 1 }
+            if is_out && is_key { continue }
+        } else if left > 0 {
+            left -= 1
+            continue
+        }
+        is_not = false
+        last = plain
+        out.push("$word ")
+    }
+    (out, left > std.u32.MAX.to_u64())
+}
+
+/// What the command `part` is about, when `bare` is [[bare_of]] it: of `echo "from a > b" > App/Keys.swift`, only where that goes. All else is for people.
+priv fn done_by(part: str, bare: [u8]) -> str {
+    for word in ["echo", "printf"] {
+        let at = std.bytes.find(bare, 0, bare.len(), word)
+        let end = at + word.len()
+        if at >= bare.len() || at > 0 && !(bare[at - 1] is ' ' | '\t' | '@' | '(' | '{') || end < bare.len() && !(bare[end] is ' ' | '\t') { continue }
+        while end < bare.len() && bare[end] != '>' { end += 1 }
+        return "${part[0..at]}${part[end..]}"
+    }
+    part.clone()
+}
+
+/// The commands in the script `text`, one after the other, as far as they do something with files. This is the one place that says what is none of that: a remark, what people are told by `echo` or behind `cat <<END`, a command that
+/// throws something away or asks for it ([[is_denial]]), and what a tool passes over ([[without_passed]]), in a script as in a file with settings.
+priv fn commands_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let lines = text.replace("\\\r\n", " ").replace("\\\n", " ").lines()
+    // Where a word stands alone on a line for the last time.
+    let last: Map<str, u64> = Map.new()
+    for i in 0..lines.len() { if lines[i].trim().len() < 32 { last.insert(lines[i].trim().clone(), i) } }
+    // How far in the key stands whose lines are passed over.
+    let passed: Option<u64> = Option<u64>.None
+    let i: u64 = 0
+    while i < lines.len() {
+        let line: str = lines[i].trim().clone()
+        let depth = lines[i].len() - lines[i].trim_start().len()
+        i += 1
+        if line.is_empty() || line.starts_with("#") || line.starts_with("//") { continue }
+        if passed is .Some(at) && (depth > at || depth == at && line.starts_with("- ")) { continue }
+        passed = .None
+        let told = line.replace("1>&2", "").replace(">&2", "").replace("> /dev/stderr", "").replace(">/dev/stderr", "")
+        if (try told.find("<<")).ok() is .Some(at) && told[0..at].trim().ends_with("cat") && !told.contains(">") && !told.contains("|") {
+            // `<<- 'EOF'`
+            let behind: str = told[at + 2..].clone()
+            let word = std.text.split_whitespace(behind.replace("'", " ").replace("\"", " ").replace("\\", " ").replace("-", " ")).get_cloned(0) ?? ""
+            if !word.is_empty() && (last.lookup_str(word) ?? 0) >= i {
+                while lines[i].trim() != word { i += 1 }
+                i += 1
+                continue
+            }
+        }
+        let bare = bare_of(line)
+        for (from, to) in commands_at(bare) {
+            let part = line[from..to].clone()
+            // `sh("rm -rf App/Made && swiftgen")` has several in its quotes.
+            for piece in done_by(part, bare.view_of()[from..to]).replace("&&", "\n").replace("||", "\n").replace(";", "\n").lines() {
+                if piece.trim().is_empty() || is_denial(piece) { continue }
+                let (rest, goes_on) = without_passed(piece)
+                if goes_on { passed = .Some(depth) }
+                if !rest.is_empty() { out.push(rest) }
+            }
+        }
+    }
+    out
+}
+
+/// What stands in a command that writes a file.
+priv const WRITES: [str; 16] = [">", "-o ", "output", "tee ", "write", "cp ", "mv ", "curl ", "wget ", "ln -", "touch ", "generate", "copy", "dest", "install ", "unzip "]
+
+/// The commands that copy or move something, in a shell and in other languages: the last path in one is what it writes, and all others it only reads.
+priv const COPIES: [str; 11] = ["cp", "mv", "ln", "install", "ditto", "copy", "copy2", "copyfile", "copyFile", "copyFileSync", "cp_r"]
+
+/// The commands that only write what stands behind `-o`, and read all other sources.
+priv const COMPILERS: [str; 5] = ["swiftc", "clang", "clang++", "gcc", "cc"]
+
+/// What such a command writes with the words `said` behind it: `App/Keys.swift` of `cp Keys.example.swift App/Keys.swift`, and of `cp "$SECRETS/Keys.swift" App/`.
+priv fn copied_to(said: [str]) -> str {
+    let paths = [w.clone() for w in said if !w.starts_with("-") && std.bytes.of_str(w).view_of().any({ c => std.text.is_ascii_alnum(c) })]
+    if paths.len() < 2 { return std.text.join(paths, " ") }
+    let to = paths[paths.len() - 1].clone()
+    let name: str = to[(if (try to.rfind("/")).ok() is .Some(at) { at + 1 } else { 0 })..].clone()
+    // `"$SCRIPT_OUTPUT_FILE_0"` says that it is a file as well.
+    if name.contains(".") || std.text.ascii_lower_str(name).contains("file") { return to }
+    std.text.join([parsers.tree.join(to, base_name(w)) for w in paths.view_of()[0..paths.len() - 1]], " ")
+}
+
+/// The commands of the script `text` that write something, each on a line of its own, with what `sets` says in place of its variables.
+priv fn lines_that_write(text: str, sets: Map<str, str>) -> str {
+    let out = ""
+    for part in commands_in(text) {
+        // Whoever throws messages away writes nothing.
+        let plain = part.replace("2>/dev/null", "").replace("2> /dev/null", "").replace("&>/dev/null", "").replace("&> /dev/null", "").replace(">/dev/null", "").replace("> /dev/null", "").replace("2>&1", "")
+        let low = std.text.ascii_lower_str(plain)
+        if !WRITES[..].any({ w => low.contains(w) }) { continue }
+        if plain.contains("$") { plain = std.text.join([filled_in(w, sets) for w in plain.split(" ")], " ") }
+        let words = std.text.split_whitespace(plain.replace("\"", " ").replace("'", " ").replace(",", " "))
+        let copy = words.view_of().find_index({ w => {
+            let bare = std.text.trim_matches(w, "(@").clone()
+            COPIES[..].any({ c => bare == c || bare.ends_with(".$c") || bare.ends_with("/$c") })
+        } })
+        // `grep -c TODO App/Strings.swift > todo.txt` only reads what stands in front of the arrow.
+        let arrow = plain.find(">") ?? plain.len()
+        let is_arrow: bool = arrow < plain.len() && (arrow == 0 || !(plain.byte(arrow - 1) is '=' | '-')) && WRITES[1..].all({ w => !low.contains(w) })
+        let is_compiler: bool = words.view_of().any({ w => COMPILERS[..].any({ c => base_name(w) == c }) })
+        out.push(if copy is .Some(k) { copied_to(words.view_of()[k + 1..]) } else if is_arrow { plain[arrow..].clone() } else if is_compiler { words.get_cloned((words.view_of().find_index({ w => w == "-o" }) ?? words.len()) + 1) ?? "" } else { plain })
+        out.push("\n")
+    }
+    out
+}
+
+/// The variable that begins at the `$` at `at` of `text`, `WORK` of `$WORK`, `${WORK}` and `$(WORK)`, and where it ends. Nothing for anything else.
+priv fn variable_at(text: str, at: u64) -> (str, u64) {
+    let from = at + 1
+    let close: u8 = if from < text.len() && text.byte(from) == '{' { '}' } else if from < text.len() && text.byte(from) == '(' { ')' } else { 0 }
+    if close != 0 { from += 1 }
+    let end = from
+    while end < text.len() && (std.text.is_ascii_alnum(text.byte(end)) || text.byte(end) == '_') { end += 1 }
+    if end == from || std.text.is_ascii_digit(text.byte(from)) || close != 0 && (end == text.len() || text.byte(end) != close) { return ("", at + 1) }
+    (text[from..end].clone(), if close != 0 { end + 1 } else { end })
+}
+
+/// Whether `text` has something in it that whoever runs a script says behind its name: `$1`, `${2}`, `$@`.
+priv fn has_argument(text: str) -> bool {
+    let at: u64 = 0
+    while (try text.find_from("$", at)).ok() is .Some(i) {
+        at = i + 1
+        let k = if at < text.len() && text.byte(at) == '{' { at + 1 } else { at }
+        if k < text.len() && (text.byte(k) is '@' | '*' || std.text.is_ascii_digit(text.byte(k)) && text.byte(k) != '0') || text[k..].starts_with("OPTARG") { return true }
+    }
+    false
+}
+
+/// What stands in a command by which a script finds the place where it lies itself, or that of the repository.
+priv const OF_ITSELF: [str; 7] = ["dirname", "pwd", "rev-parse", "BASH_SOURCE", "realpath", "MAKEFILE_LIST", "abspath"]
+
+/// What a variable is worth that a script sets to `said`: see [[variables_in]].
+priv fn worth_of(said: str) -> str {
+    if said.len() > LONGEST_PATH { return "" }
+    let out = said.replace("\"", "").replace("'", "")
+    // `${OUT:-App/Made}` is the second one as long as nobody says the first.
+    if out.starts_with("$${") && (try out.find(":-")).ok() is .Some(at) && (try out.rfind("}")).ok() is .Some(end) && end > at { out = "${out[at + 2..end]}${out[end + 1..]}" }
+    if ["mktemp", "TMPDIR", "/tmp", "TEMP"][..].any({ w => out.replace("TEMPLATE", "").contains(w) }) { return "$$TMPDIR" }
+    let is_worked_out: bool = out.contains("`")
+    let at: u64 = 0
+    while (try out.find_from("$$(", at)).ok() is .Some(i) {
+        is_worked_out = is_worked_out || variable_at(out, i).0.is_empty()
+        at = i + 1
+    }
+    if is_worked_out {
+        if has_argument(out) { return "$$1" }
+        let end = std.num.max(if (try out.rfind(")")).ok() is .Some(i) { i + 1 } else { 0 }, if (try out.rfind("`")).ok() is .Some(i) { i + 1 } else { 0 })
+        return if OF_ITSELF[..].any({ w => out.contains(w) }) { "$$SRCROOT${out[end..]}" } else { "" }
+    }
+    for front in ["$$PWD", "$${PWD}", "$$(PWD)", "$$(CURDIR)"] { if (try std.text.strip_prefix(out, front)).ok() is .Some(rest) { return "$$SRCROOT$rest" } }
+    if std.bytes.of_str(out).view_of().all({ c => std.text.is_ascii_alnum(c) || c is '_' | '.' | '/' | '-' | '+' | '@' | '$' | '{' | '}' | '(' | ')' }) { out } else { "" }
+}
+
+/// Notes that a script sets the variable `name` to `value`. Of several values, a place counts more than what somebody can say in its stead, and nobody here knows which of two places it is.
+priv fn note_variable(mut out: Map<str, str>, name: str, value: str) {
+    let old = out.get_cloned(name) ?? {
+        out.insert(name.clone(), value.clone())
+        return
+    }
+    if old == value || value.contains("$$$name") || value.contains("$${$name") { return }
+    if old == "$$1" { out.insert(name.clone(), value.clone()) } else if value != "$$1" { out.insert(name.clone(), "") }
+}
+
+/// What the script `text` sets its variables to, by their names, as far as that is a place: `build/bench` for `WORK=build/bench`, `$SRCROOT` for what it works out from where it lies itself, `$TMPDIR` for a folder that is only there
+/// for a while, and `$1` for what whoever runs it has to say. Nothing for one that it sets to something else.
+priv fn variables_in(text: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    for l in text.replace("\\\r\n", " ").replace("\\\n", " ").lines() {
+        let line: str = l.trim().clone()
+        if line.starts_with("#") || !(line.contains("=") || line.contains("read ") || line.contains("for ")) { continue }
+        let bare = bare_of(line)
+        for (from, to) in commands_at(bare) {
+            let words = std.text.split_whitespace(command_of(line[from..to].clone()))
+            // `read -p "Name: " NAME`, and `for NAME in "$@"`. A loop over a file is something else: `while read NAME`.
+            if words.len() > 1 && words[0] == "read" && !line[from..to].trim().starts_with("while") { note_variable(mut out, words[words.len() - 1], "$$1") }
+            if words.len() > 2 && words[0] == "for" && words[2] == "in" { note_variable(mut out, words[1], if has_argument(line[from..to]) { "$$1" } else { "" }) }
+            for i in from..to {
+                if bare[i] != '=' || i + 1 < to && bare[i + 1] == '=' || i > from && bare[i - 1] is '=' | '!' | '<' | '>' { continue }
+                // `WORK := build` in a file for `make`.
+                let end = i
+                while end > from && bare[end - 1] is ':' | '?' | '+' | ' ' { end -= 1 }
+                let begin = end
+                while begin > from && (std.text.is_ascii_alnum(bare[begin - 1]) || bare[begin - 1] == '_') { begin -= 1 }
+                if begin == end || std.text.is_ascii_digit(bare[begin]) || begin > from && !(bare[begin - 1] is ' ' | '\t') { continue }
+                let k = i + 1
+                while k < to && bare[k] == ' ' { k += 1 }
+                let stop = k
+                while stop < to && !(bare[stop] is ' ' | '\t') { stop += 1 }
+                note_variable(mut out, line[begin..end].clone(), worth_of(line[k..stop].clone()))
+            }
+        }
+    }
+    out
+}
+
+/// No path is longer than this, however many variables are in it.
+priv const LONGEST_PATH: u64 = 1_024
+
+/// `path` with what its variables are worth in place of them, as far as `sets` says it.
+priv fn filled_in(path: str, sets: Map<str, str>) -> str {
+    let out = path.clone()
+    for _ in 0..4 {
+        let (next, at, is_same): (str, u64, bool) = ("", 0, true)
+        while (try out.find_from("$", at)).ok() is .Some(i) {
+            let (name, end) = variable_at(out, i)
+            let value = sets.lookup_str(name) ?? ""
+            next.push(out[at..i])
+            if value.is_empty() { next.push(out[i..end]) } else {
+                next.push(value)
+                is_same = false
+            }
+            if next.len() > LONGEST_PATH { return out }
+            at = end
+        }
+        next.push(out[at..])
+        if is_same { return out }
+        out = next
+    }
+    out
+}
+
+/// The sources of Swift in the commands `said` whose folder only a variable says: `$OUTPUT/PluginList.swift`. Nothing other than Swift can use what is certain, so no other file matters.
+priv fn sources_somewhere(said: str) -> Vec<str> {
+    let (out, seen): (Vec<str>, Set<str>) = ([], Set.new())
+    for word in said.replace("\"", " ").replace("'", " ").replace("\\", " ").replace(">", " ").replace(";", " ").replace("=", " ").replace("\n", " ").replace("\t", " ").split(" ") {
+        let name = base_name(word)
+        if !without_home(word).contains("$") || name == word || !name.ends_with(".swift") || !std.bytes.of_str(name).view_of().all({ c => std.text.is_ascii_alnum(c) || c is '_' | '-' | '+' | '.' }) || !seen.insert(word.clone()) { continue }
+        out.push(word.clone())
+    }
+    out
+}
+
+/// Whether the folder in front of `path` is one for a while, so that what is in there is for no app: `$TMPDIR/x.swift`.
+priv fn is_for_a_while(path: str) -> bool {
+    let front = std.text.ascii_lower_str(path[0..path.find("/") ?? path.len()].clone()).replace("template", "")
+    front.contains("$") && (front.contains("tmp") || front.contains("temp"))
+}
+
+/// Whether nobody but the one who runs the script at `path` knows where `word` leads: there is an argument in it, `App/Features/$1`, or a variable that a file for `make` never sets, `App/Features/$(NAME)`. `sets` is what it sets.
+priv fn is_asked_for(word: str, path: str, sets: Map<str, str>) -> bool {
+    if has_argument(word) { return true }
+    if !(std.text.ascii_lower_str(base_name(path)) is "makefile" | "gnumakefile") && !path.ends_with(".mk") { return false }
+    let at: u64 = 0
+    while (try word.find_from("$", at)).ok() is .Some(i) {
+        let (name, end) = variable_at(word, i)
+        if !name.is_empty() && !sets.contains(name) { return true }
+        at = end
+    }
+    false
+}
+
+/// Whether the file at `path` is a job of a server.
+priv fn is_of_server(path: str) -> bool {
+    let low = std.text.ascii_lower_str(path)
+    [".github/workflows/", ".github/actions/", ".circleci/", ".buildkite/", "ci_scripts/"][..].any({ w => low.contains(w) }) || base_name(low) is ".gitlab-ci.yml" | "bitrise.yml" | ".travis.yml" | "azure-pipelines.yml" | "codemagic.yaml" | "appcircle.yml" | "fastfile"
+}
+
+/// What runs the script behind it.
+priv const RUNNERS: [str; 15] = ["sh", "bash", "zsh", "source", ".", "python", "python3", "ruby", "perl", "node", "swift", "make", "exec", "env", "xcrun"]
+
+/// The names of what the commands in `text` run: a path that a command begins with, or one behind `bash` or `python3`. A tool that reads a script, `shellcheck scripts/new.sh`, runs none.
+priv fn run_in(text: str) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for part in commands_in(text.replace("&quot;", "\"").replace("&#10;", "\n")) {
+        let (is_first, is_behind): (bool, bool) = (true, false)
+        for word in std.text.split_whitespace(command_of(part).replace("\"", " ").replace("'", " ").replace("(", " ").replace(")", " ").replace("@", " ")) {
+            // `CI=1 ./scripts/new.sh`, `script: scripts/new.sh`, `scriptText = "scripts/new.sh"`
+            is_first = is_first || word.ends_with("=") || word.ends_with(":")
+            if word.starts_with("-") || word.contains("=") || word.ends_with(":") || word == "$" { continue }
+            let name = base_name(word)
+            if is_first || is_behind { let _ = out.insert(name.clone()) }
+            is_first = false
+            is_behind = is_behind || RUNNERS[..].any({ r => r == name })
+        }
+    }
+    out
+}
+
+/// Which of the scripts `runs` a build runs: a build phase, a scheme, a server, or another one of these that does. All others are for people, who say something behind the name.
+priv fn run_by_builds(p: Project, runs: [(str, str)]) -> Vec<bool> needs { ir.ProjectSource } {
+    let by_name: Map<str, Vec<u64>> = Map.new()
+    for i in 0..runs.len() { by_name.push_entry(base_name(runs[i].0), i) }
+    let out = [is_of_server(r.0) for r in runs]
+    let left = p.build.scripts.clone()
+    for i in 0..runs.len() { if out[i] { left.push(runs[i].1.clone()) } }
+    for f in p.tree.files.view_of()[0..p.tree.own()] { if f.ends_with(".xcscheme") { left.push(project_text(f) ?? "") } }
+    while (try left.pop()).ok() is .Some(text) {
+        for name in run_in(text).items_view() { for k in by_name.get_cloned(name) ?? [] { if !out[k] {
+            out[k] = true
+            left.push(runs[k].1.clone())
+        } } }
+    }
+    out
+}

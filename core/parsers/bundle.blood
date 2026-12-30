@@ -1,0 +1,233 @@
+/// The app bundle inside an artifact: the files under its one `.app` folder, whether
+/// they come from an `.ipa`, an `.xcarchive` or a folder, and their bytes. Paths are relative to
+/// the `.app`, so the same build looks the same in every container.
+namespace parsers.bundle
+
+/// Why an artifact holds no app to analyze.
+@derive(Eq, Show)
+pub enum Error {
+    NoApp { place: str },
+    SeveralApps { first: str, second: str },
+    TooManyFiles { limit: u64 },
+    TooLarge { limit: u64 },
+}
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NoApp { place } => "it contains no app at $place",
+        .SeveralApps { first, second } => "it contains more than one app: $first and $second",
+        .TooManyFiles { limit } => "the app holds more than $limit files",
+        .TooLarge { limit } => "the app unpacks to more than $limit bytes",
+    }
+}
+
+/// Bounds on one analysis. The App Store refuses apps over 4 GB unpacked.
+@derive(Copy)
+pub struct Limits {
+    pub archive: parsers.zip.Limits = parsers.zip.Limits {},
+    pub max_files: u64 = 500_000,
+    pub max_install_bytes: u64 = 8_589_934_592,
+}
+
+/// Where a member's bytes are.
+@derive(Eq, Show)
+priv enum Place {
+    /// An entry of the `.ipa`.
+    Entry { entry: parsers.zip.Entry },
+    /// A file of a folder artifact, by its path in the artifact.
+    Disk { path: str },
+}
+
+/// One regular file or link of the app.
+@derive(Eq, Show)
+pub struct Member {
+    pub path: str,
+    pub kind: ir.ItemKind,
+    pub install_bytes: u64,
+    /// Compressed bytes in the archive, or `.None` in a folder.
+    pub download_bytes: Option<u64>,
+    priv place: Place,
+}
+
+/// An opened artifact.
+@derive(Eq, Show)
+pub struct Bundle {
+    /// The app folder's name without `.app`.
+    pub app_name: str,
+    /// Every file and link of the app, sorted by path.
+    pub members: Vec<Member>,
+    /// Files of the archive that are not in the app, such as `SwiftSupport` and `Symbols`.
+    pub outside_files: u64,
+    pub outside_bytes: u64,
+}
+
+/// The checksum the archive keeps for `m`, or `.None` in a folder.
+pub fn Member.crc32(m: Member) -> Option<u32> {
+    match m.place {
+        .Entry { entry } => .Some(entry.crc32),
+        .Disk { .. } => .None,
+    }
+}
+
+/// Hands the bytes of `m` to `sink` in order, at most 1 MB at a time, until the file ends or
+/// `sink` answers `false`.
+pub fn Member.stream(m: Member, sink: [u8] -> bool) needs { ir.ArtifactSource } fails { parsers.zip.Error, ir.SourceError } {
+    match m.place {
+        .Entry { entry } => entry.stream(sink)?,
+        .Disk { path } => stream_file(path, m.install_bytes, sink)?,
+    }
+}
+
+priv fn stream_file(path: str, bytes: u64, sink: [u8] -> bool) needs { ir.ArtifactSource } fails { ir.SourceError } {
+    let buf = std.bytes.Bytes.new()
+    let done: u64 = 0
+    while done < bytes {
+        let want = std.num.min(1_048_576, bytes - done)
+        buf.clear()
+        if ir.ArtifactSource.read_at(path, done, want, mut buf)? != want {
+            fail ir.SourceError { path: path.clone(), reason: "it changed while it was being read" }
+        }
+        done += want
+        if !sink(buf.view_of()) { return }
+    }
+}
+
+/// The bytes of `m` in each of `wants`, which are sorted and do not overlap. A window past the
+/// end comes back short.
+pub fn Member.windows(m: Member, wants: [parsers.zip.Window]) -> Vec<Vec<u8>> needs { ir.ArtifactSource } fails { parsers.zip.Error, ir.SourceError } {
+    match m.place {
+        .Entry { entry } => entry.windows(wants)?,
+        .Disk { path } => {
+            let outs: Vec<Vec<u8>> = []
+            for w in wants {
+                let b = std.bytes.Bytes.new()
+                let _ = ir.ArtifactSource.read_at(path, w.at, w.len, mut b)?
+                outs.push(b.into_vec())
+            }
+            outs
+        },
+    }
+}
+
+/// The member at `path`.
+pub fn Bundle.member(b: Bundle, path: str) -> Option<view Member> {
+    for m in b.members {
+        if m.path == path { return .Some(m) }
+    }
+    .None
+}
+
+/// Opens the artifact. `name` is its file name, which names the app of a bare `.app` folder.
+pub fn open(kind: ir.ArtifactKind, name: str, limits: Limits) -> Bundle needs { ir.ArtifactSource } fails { Error, parsers.zip.Error, ir.SourceError } {
+    match kind {
+        .Ipa => open_ipa(limits)?,
+        .App => open_folder("", name, limits)?,
+        .Xcarchive => {
+            let place = "Products/Applications"
+            let apps = [item.name.clone() for item in ir.ArtifactSource.list(place)? if item.kind == .Folder && item.name.ends_with(".app")]
+            let app = only(apps, "$place/*.app")?
+            open_folder("$place/$app", app, limits)?
+        },
+    }
+}
+
+/// The single name in `apps`.
+priv fn only(apps: [str], place: str) -> str fails { Error } {
+    if apps.len() == 0 { fail .NoApp { place: place.clone() } }
+    if apps.len() > 1 { fail .SeveralApps { first: apps[0].clone(), second: apps[1].clone() } }
+    apps[0].clone()
+}
+
+priv fn stem(app: str) -> str { std.text.strip_suffix(app, ".app") ?? app.clone() }
+
+/// Adds `m` unless the app outgrows `limits`. `total` is the install size so far.
+priv fn admit(mut members: Vec<Member>, mut total: u64, move m: Member, limits: Limits) fails { Error } {
+    if members.len() >= limits.max_files { fail .TooManyFiles { limit: limits.max_files } }
+    if m.install_bytes > limits.max_install_bytes - total { fail .TooLarge { limit: limits.max_install_bytes } }
+    total += m.install_bytes
+    members.push(m)
+}
+
+priv const PAYLOAD: str = "Payload/"
+
+/// The `X.app` of a path `Payload/X.app/...`.
+priv fn app_of(path: str) -> Option<view str> {
+    if !path.starts_with(PAYLOAD) { return .None }
+    let end = std.text.find_byte_in(path, PAYLOAD.len(), path.len(), '/')
+    if end == path.len() { return .None }
+    let app: view str = path[PAYLOAD.len()..end]
+    if app.ends_with(".app") { .Some(app) } else { .None }
+}
+
+priv fn open_ipa(limits: Limits) -> Bundle needs { ir.ArtifactSource } fails { Error, parsers.zip.Error, ir.SourceError } {
+    let entries = parsers.zip.read_directory(limits.archive)?
+    let apps: Vec<str> = []
+    for e in entries {
+        if app_of(e.path) is .Some(app) {
+            if !apps.contains(app) { apps.push(app.to_owned()) }
+        }
+    }
+    let app = only(apps, "Payload/*.app")?
+    let root = "$PAYLOAD$app/"
+    let members: Vec<Member> = Vec.with_capacity(entries.len())
+    let total: u64 = 0
+    let outside_files: u64 = 0
+    let outside_bytes: u64 = 0
+    for e in move entries {
+        if e.kind == .Folder { continue }
+        let .Some(path) = (try std.text.strip_prefix(e.path, root)).ok() else {
+            outside_files += 1
+            outside_bytes = std.u64.saturating_add(outside_bytes, e.compressed_bytes)
+            continue
+        }
+        let m = Member {
+            path,
+            kind: e.kind,
+            install_bytes: e.install_bytes,
+            download_bytes: .Some(e.compressed_bytes),
+            place: Place.Entry { entry: e },
+        }
+        admit(mut members, mut total, move m, limits)?
+    }
+    members.sort_by { a, b => a.path.cmp(b.path) }
+    for i in 1..members.len() {
+        if members[i].path == members[i - 1].path {
+            fail parsers.zip.Error.DuplicateName { path: members[i].path.clone() }
+        }
+    }
+    Bundle { app_name: stem(app), members, outside_files, outside_bytes }
+}
+
+/// Walks the app folder at `root` in the artifact. Links are members of their own and are never
+/// followed, so nothing is counted twice and no cycle is entered.
+priv fn open_folder(root: str, name: str, limits: Limits) -> Bundle needs { ir.ArtifactSource } fails { Error, ir.SourceError } {
+    let members: Vec<Member> = []
+    let total: u64 = 0
+    let pending: Vec<str> = [""]
+    while (try pending.pop()).ok() is .Some(folder) {
+        for item in ir.ArtifactSource.list(join(root, folder))? {
+            let path = join(folder, item.name)
+            if item.kind == .Folder {
+                pending.push(path)
+            } else if item.kind != .Other {
+                let m = Member {
+                    path: path.clone(),
+                    kind: item.kind,
+                    install_bytes: item.bytes,
+                    download_bytes: .None,
+                    place: Place.Disk { path: join(root, path) },
+                }
+                admit(mut members, mut total, move m, limits)?
+            }
+        }
+    }
+    members.sort_by { a, b => a.path.cmp(b.path) }
+    Bundle { app_name: stem(name), members, outside_files: 0, outside_bytes: 0 }
+}
+
+priv fn join(folder: str, name: str) -> str {
+    if folder.is_empty() { return name.clone() }
+    if name.is_empty() { return folder.clone() }
+    "$folder/$name"
+}

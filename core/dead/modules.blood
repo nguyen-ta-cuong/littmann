@@ -1,0 +1,237 @@
+/// What the modules are called that the code imports. The folder of a library often has another name, `lottie-ios` for `Lottie`, and what
+/// is imported can be a part of Xcode that no SDK of iOS has. Whatever is here must not be called missing: nobody could fetch it.
+namespace dead
+
+/// Whether the file at `path` says what a module is called: a module map, a manifest, or the description of a pod.
+priv fn tells_modules(path: str) -> bool { parsers.paths.base_name(path) == "Package.swift" || parsers.paths.has_ending(path, [".modulemap", ".podspec", ".podspec.json"]) }
+
+/// The names of modules that the file at `path` with the text `text` gives, each as Swift says it.
+priv fn modules_told(path: str, text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if path.ends_with(".modulemap") {
+        let words = std.text.split_whitespace(text.replace("{", " { ").replace("[", " ["))
+        for i in 1..words.len() {
+            // `framework module Lottie [system] {`, and `module Kit.Inner`, which is a part of `Kit`.
+            if words[i - 1] != "module" || (i > 1 && words[i - 2] == "export") { continue }
+            let name = std.text.trim_matches(words[i], "\"").split(".")[0].clone()
+            if name != "*" && !name.is_empty() { out.push(name) }
+        }
+        return tidy(out)
+    }
+    if path.ends_with(".swift") {
+        // `.target(name: "Lottie")`, and not `.product(name: "Player", package: "player-ios")`, which is what somebody has to fetch.
+        let src: [u8] = text
+        let l = parsers.lexer.lexer(src, 0, .Swift)
+        let (before, earlier): (bool, bool) = (false, false)
+        let (last, called): (str, str) = ("", "")
+        let closed: Vec<str> = []
+        loop {
+            let t = l.next()
+            if t.kind == .End { break }
+            if t.kind == .Text && earlier && !(called is "product" | "package" | "byName") {
+                let name = module_word(std.text.from_utf8_lossy(src[t.from..t.to]))
+                // A library without its code says itself that it is here, by its folder. Its manifest can come without it.
+                if called == "binaryTarget" { closed.push(name) } else { out.push(name) }
+            }
+            earlier = before && t.mark == ':'
+            before = t.kind == .Word && src[t.from..t.to].eq(b"name")
+            if t.mark == '(' { called = last.clone() }
+            last = if t.kind == .Word { std.text.from_utf8_lossy(src[t.from..t.to]) } else { "" }
+        }
+        // Its product is mostly called the same.
+        return tidy([m.clone() for m in out if !closed.contains(m)])
+    }
+    // What Flutter writes for CocoaPods describes nothing: its engine comes from somewhere else, and is not here.
+    if text.contains("path/to/nothing") { return out }
+    for line in text.lines() {
+        for key in ["module_name", "name"] {
+            // `s.module_name = "Lottie"`, and `"module_name": "Lottie",`
+            let at = (try line.find(if path.ends_with(".json") { "\"$key\"" } else { ".$key" })).ok() ?? continue
+            let rest: str = line[at + key.len()..].clone().replace("'", "\"")
+            let sign = (try rest.find(if path.ends_with(".json") { ":" } else { "=" })).ok() ?? continue
+            let open = (try rest.find_from("\"", sign)).ok() ?? continue
+            let end = (try rest.find_from("\"", open + 1)).ok() ?? continue
+            out.push(module_word(rest[open + 1..end].clone()))
+            break
+        }
+    }
+    tidy(out)
+}
+
+/// What a module map says about a header, or about a folder with some.
+@derive(Eq, Copy)
+priv enum InMap {
+    /// `header "a.h"`: Clang reads it for whoever imports the module.
+    Begins,
+    /// `textual header "a.h"`: only whoever takes it in gets it.
+    Textual,
+    /// `umbrella "include"`: all headers in that folder, but for those that it leaves out, `exclude header "a.h"`.
+    Folder,
+    LeftOut,
+}
+
+/// The headers that the module map `text` names, each behind the module that somebody imports to get it. Those of a framework are not among them, since Xcode finds them wherever they lie, and neither are those of a part that
+/// `requires` something: not every build has that.
+priv fn headers_of_map(text: str) -> Vec<(str, str, InMap)> {
+    let src: [u8] = text
+    let all = tokens_of(src, .C)
+    let out: Vec<(str, str, InMap)> = []
+    // The modules that are open, each with the outermost one, whether its headers count, and these.
+    let open: Vec<(str, bool, Vec<(str, InMap)>)> = []
+    let (coming, counts): (str, bool) = ("", false)
+    for i in 0..all.len() {
+        let t = all[i]
+        let next = if i + 1 < all.len() { std.text.trim_matches(std.text.from_utf8_lossy(src[all[i + 1].from..std.num.max(all[i + 1].from, all[i + 1].to)]), "\"").clone() } else { "" }
+        let is_behind: bool = i > 0 && is_word(src, all[i - 1], ["extern", "export"])
+        if is_word(src, t, ["module"]) && !is_behind {
+            coming = if open.is_empty() { next.clone() } else { open[0].0.clone() }
+            counts = !(i > 0 && is_word(src, all[i - 1], ["framework"])) && open.view_of().all({ x => x.1 })
+        }
+        let k = open.len()
+        if is_word(src, t, ["requires"]) && k > 0 { open[k - 1].1 = false }
+        if is_word(src, t, ["header", "umbrella"]) && k > 0 && i + 1 < all.len() && all[i + 1].kind == .Text { open[k - 1].2.push((next.clone(), if is_word(src, t, ["umbrella"]) { .Folder } else if is_word(src, all[i - 1], ["exclude"]) { .LeftOut } else if is_word(src, all[i - 1], ["textual"]) { .Textual } else { .Begins })) }
+        if t.mark == '{' {
+            open.push((coming.clone(), counts, []))
+            counts = false
+        } else if t.mark == '}' && (try open.pop()).ok() is .Some((name, is_counted, headers)) && is_counted { for (h, how) in headers { out.push((name.clone(), h.clone(), how)) } }
+    }
+    out
+}
+
+/// The headers that module maps of the project name and that are not there, each with the map and with the targets whose code imports the module: Clang makes nothing of that without all of them. `system` has
+/// the modules of iOS, some of which old projects bring along, and of a module with several maps nobody knows here which one counts.
+priv fn maps_without_headers(c: Code, p: Input, system: Names, theirs: Theirs) -> Vec<(str, str, Vec<u64>)> needs { ir.ProjectSource } {
+    let out: Vec<(str, str, Vec<u64>)> = []
+    let maps = [f.clone() for f in c.files if f.ends_with(".modulemap")]
+    if maps.is_empty() { return out }
+    let told: Map<str, u64> = Map.new()
+    for f in maps { for m in modules_told(f, std.text.from_utf8_lossy(text_at(f))) { one_more_of(mut told, m) } }
+    // By module, the targets whose code imports it.
+    let users: Map<str, Vec<u64>> = Map.new()
+    for i in 0..c.makers_of.len() { for x in c.imports[i] { if module_of(x) is .Some(m) && told.contains(first_module(m)) { for t in c.makers_of[i] { if p.build.targets[t].product != .Test && !(users.get_cloned(first_module(m)) ?? []).contains(t) { users.push_entry(first_module(m), t) } } } } }
+    for f in maps {
+        if p.tree.index_of(f).is_none() || parsers.tree.is_outside(f) { continue }
+        // Which map a target of Xcode has, a setting says, and its headers can lie anywhere. A target of a package has the one in its folder.
+        let own = [w.target for w in p.build.whole if p.build.targets[w.target].is_of_package() && parsers.tree.is_in(f, w.path)]
+        for (module, header, how) in headers_of_map(std.text.from_utf8_lossy(text_at(f))) {
+            if how is .Folder | .LeftOut { continue }
+            let path = std.path.normalize(parsers.tree.join(std.path.parent(f) ?? "", header))
+            if header.starts_with("/") || header.contains("$$") || is_made_here(c, module) && !own.view_of().any({ t => is_module_of_target(c, t, module) }) || system.modules.contains(module) || theirs.names.contains(module) || (told.get_cloned(module) ?? 0) > 1 { continue }
+            if users.get_cloned(module) is .Some(who) && (try ir.ProjectSource.size(path)).is_err() { out.push((path, f.clone(), who)) }
+        }
+    }
+    out
+}
+
+/// Modules of C and of the compiler that no file calls by their names.
+priv const OF_THE_COMPILER: [str; 5] = ["SwiftShims", "TargetConditionals", "ICU", "unwind", "sys_types"]
+
+/// Those of `names` that are modules of Xcode itself, whose SDKs are at `sdks`: of another system, like `AppKit` in a file that a Mac has too, of the
+/// compiler, like `Playgrounds`, and of the library of C, like `notify`.
+priv fn modules_of_xcode(sdks: [str], names: [str]) -> Vec<str> needs { ir.ProjectSource, std.tasks.Tasks } {
+    if names.is_empty() || sdks.is_empty() { return [] }
+    let at = sdks[0].find("/iPhoneOS.platform/") ?? (return [])
+    let platforms = sdks[0][0..at].clone()
+    let places: Vec<str> = []
+    for s in ["iPhoneOS", "MacOSX", "WatchOS", "AppleTVOS", "XROS"] {
+        let there = "$platforms/$s.platform/Developer"
+        places.append_move(["$there/SDKs/$s.sdk/System/Library/Frameworks", "$there/SDKs/$s.sdk/usr/lib/swift", "$there/Library/Frameworks", "$there/usr/lib"])
+    }
+    for s in ["iphoneos", "macosx", "host"] { places.push("${std.path.parent(platforms) ?? ""}/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$s") }
+    let maps = places.len()
+    for s in sdks { places.push("$s/usr/include") }
+    let lists = std.tasks.par_map_dynamic(places, 4) { folder => ir.ProjectSource.list(folder) ?? [] }
+    let there: Set<str> = Set.new()
+    for i in 0..places.len() {
+        for item in lists[i] {
+            for end in [".framework", ".swiftmodule"] { if item.name.ends_with(end) { let _ = there.insert(item.name[0..item.name.len() - end.len()].clone()) } }
+            if i >= maps && item.name.ends_with(".modulemap") { for m in modules_told(item.name, std.text.from_utf8_lossy(text_at(parsers.tree.join(places[i], item.name)))) { let _ = there.insert(m.clone()) } }
+        }
+    }
+    [n.clone() for n in names if there.contains(n) || n.starts_with("_Builtin") || OF_THE_COMPILER[..].any({ x => x == n })]
+}
+
+/// Whether Xcode has the library that a flag for the linker calls `name`, for the system of the SDK at `sdk`: in there, `-lz`, beside the SDKs, where those for tests are, `-weak-lXCTestSwiftSupport`, or in the
+/// toolchain, with what an older system lacks, `-lswiftCompatibility56`.
+priv fn is_library_of_xcode(sdk: str, name: str) -> bool needs { ir.ProjectSource } {
+    // `Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS.sdk`
+    let up: Vec<str> = [std.path.parent(sdk) ?? ""]
+    for i in 0..4 { up.push(std.path.parent(up[i]) ?? "") }
+    let system = std.text.ascii_lower_str(parsers.paths.stem(up[2]))
+    let places: Vec<str> = ["$sdk/usr/lib", "$sdk/usr/lib/swift", "${up[1]}/usr/lib", "${up[4]}/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$system"]
+    places.view_of().any({ at => [".tbd", ".dylib", ".a"][..].any({ end => (try ir.ProjectSource.size("$at/lib$name$end")).is_ok() }) })
+}
+
+/// Whether Xcode writes the header called `base` while it builds: that for the code in Swift of a target, whatever a setting calls it, those of what
+/// `makings` names, models and intents, the one with the names of pictures and colors, and `LGProbes.h` for the probes in `LGProbes.d`.
+priv fn is_written_by_xcode(c: Code, p: Input, base: str, makings: [str]) -> bool {
+    if is_swift_header(c, base) || base == "GeneratedAssetSymbols.h" { return true }
+    let stem = parsers.paths.stem(base)
+    for end in ["+CoreDataClass", "+CoreDataProperties", "+CoreDataModel"] { if stem.ends_with(end) { return true } }
+    if base.ends_with(".h") && c.places.contains(std.text.ascii_lower_str("$stem.d")) { return true }
+    if base.ends_with(".h") && makings.any({ m => m == stem || stem == "${m}Intent" || stem == "${m}IntentHandling" }) { return true }
+    p.build.texts.view_of().any({ t => t.contains(base) && t.contains(SWIFT_HEADER) })
+}
+
+/// The headers that conditions ask for, by their names, which can be there although no file is called so: Xcode writes one, git ignores it by its name, or something else writes it before the app is compiled. For the last one it is
+/// enough that a script of the project says the name, or a phase or a setting of a target. Whether it does so for a build, nobody knows here.
+priv fn headers_made(c: Code, p: Input, asked: Set<str>) -> Set<str> needs { ir.ProjectSource, std.tasks.Tasks } {
+    let (out, names): (Set<str>, Set<str>) = (Set.new(), Set.new())
+    for w in asked.items_view() { if w.starts_with("\"") || w.starts_with("<") { let _ = names.insert(parsers.paths.base_name(w[1..].clone()).clone()) } }
+    if names.len() == 0 { return out }
+    for f in p.kept_headers { let _ = out.insert(parsers.paths.base_name(f)) }
+    let made_of = makings(c)
+    // By its first word, `LGOrder` of `LGOrder.pbobjc.h`.
+    let fronts: Map<str, Vec<str>> = Map.new()
+    for x in names.items_view() {
+        if is_written_by_xcode(c, p, x, made_of) { let _ = out.insert(x.clone()) }
+        fronts.push_entry(x[0..x.find(".") ?? x.len()].clone(), x.clone())
+    }
+    for (_, value) in p.build.said { for x in headers_written("", std.bytes.of_str(value), names, Map.new()) { let _ = out.insert(x.clone()) } }
+    let texts = p.build.scripts.clone()
+    texts.append_cloned(p.build.outputs)
+    for text in texts { for x in headers_written("", std.bytes.of_str(text), names, fronts) { let _ = out.insert(x.clone()) } }
+    let files = [f.clone() for f in c.files if (can_set_flags(f) || is_script(f) && !parsers.paths.has_ending(f, [".json", ".ts"]) || f.ends_with(".xcfilelist") || f.ends_with(".swift") && is_for_tools(f)) && (try ir.ProjectSource.size(f)).ok() is .Some(n) && n <= MAX_SCRIPT_BYTES]
+    let found = std.tasks.par_map_dynamic(files, 8) { f => headers_written(f, bytes_at(f), names, fronts) }
+    for all in found { for x in all { let _ = out.insert(x.clone()) } }
+    out
+}
+
+/// Which of the headers called `names` the script `text` at `path` can write. It says one of them, `> "$OUT/LGBuildInfo.h"`. Or it has a variable in front of the ending, `> "$OUT/$name.h"`, and then each counts whose first word it says or puts
+/// together, by `fronts`.
+priv fn headers_written(path: str, text: [u8], names: Set<str>, fronts: Map<str, Vec<str>>) -> Vec<str> {
+    let said = std.text.join(without_words_for_people(path, std.text.from_utf8_lossy(text)), "\n")
+    let src: [u8] = said
+    let (out, words): (Vec<str>, Set<str>) = ([], Set.new())
+    let is_open: bool = false
+    let i: u64 = 0
+    while i < src.len() {
+        let end = i
+        while end < src.len() && (in_name(src[end]) || src[end] is '-' | '+' | '.') { end += 1 }
+        if end == i {
+            i += 1
+            continue
+        }
+        let word = src[i..end]
+        if names.contains_bytes(word) { out.push(std.text.from_utf8_lossy(word)) } else if fronts.contains_bytes(word) { let _ = words.insert(std.text.from_utf8_lossy(word)) } else if i > 0 && word.find_byte(0, word.len(), '.') < word.len() {
+            // `$name.h`, `$${name}Info.h`, `%s.h`, and `name + ".h"`
+            let is_cut: bool = src[i - 1] is '$' | '}' | ')' | '%' || word[0] == '.' && src[i - 1] != '*'
+            is_open = is_open || is_cut && parsers.paths.has_ending(std.text.from_utf8_lossy(word), OF_HEADERS[..])
+        }
+        i = end
+    }
+    if !is_open || fronts.len() == 0 { return out }
+    let made = made_in_script(src, Map.new())
+    for (front, all) in fronts.entries() { if words.contains(front) || made.view_of().any({ x => parsers.refs.can_be(x, front) }) { out.append_cloned(all) } }
+    out
+}
+
+/// Whether the header `what` is the one that Xcode writes for the code in Swift of a target: `Shop-Swift.h`, or whatever a setting calls it.
+priv fn is_swift_header(c: Code, what: str) -> bool { what.ends_with("-Swift.h") || c.swift_headers.contains(parsers.paths.base_name(what)) }
+
+/// What the settings call the header that Xcode writes for the code in Swift of a target, where that has a name of its own: `Shop-Bridge.h` of `$(SWIFT_MODULE_NAME)-Bridge.h`.
+priv fn swift_headers(p: Input) -> Set<str> {
+    let out: Set<str> = Set.new()
+    for t in p.build.targets { for name in t.spelled_out([SWIFT_HEADER]) { if !name.is_empty() { let _ = out.insert(name.clone()) } } }
+    out
+}

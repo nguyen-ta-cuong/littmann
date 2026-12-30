@@ -1,0 +1,195 @@
+/// An analysis on its way to disk and back, with the symbols beside it.
+namespace engine
+
+/// An app with something of every kind in it, its project, its LinkMap and its owners.
+priv fn full_request() -> Request {
+    let map = harness.LinkMap {
+        path: "/b/A.app/A",
+        objects: ["/b/A.build/Objects-normal/arm64/Home.o", "libLottie.a(P.o)"],
+        symbols: [("__text", 1, 3_000, "_home"), ("__text", 2, 5_000, "_play"), ("__text", 1, 200, "_tail"), ("__bss", 1, 99_999, "_zero")],
+        dead: [(2, 700, "_gone")],
+    }
+    Request {
+        artifact: .Some(ArtifactRef { kind: .Ipa, name: "A.ipa" }),
+        project: .Some("./A"),
+        linkmaps: [Companion { name: "maps/A.txt", data: map.bytes() }],
+        owners: .Some(Companion { name: "o.json", data: text("{\"rules\":[{\"path\":\"App\",\"owner\":\"@app\"},{\"module\":\"Lottie\",\"owner\":\"@motion\"},{\"path\":\"App/Home.swift\",\"owner\":\"@home\"}]}") }),
+    }
+}
+
+/// `request` run on the app and the project it is about. `more` goes into the app as well.
+priv fn full_run(request: Request, move more: Vec<(str, Vec<u8>)>, keep_symbols: bool) -> Run needs { std.tasks.Tasks } fails { Error } {
+    let files = harness.imageset("App/M.xcassets", "old", ["2x"], 150_000, 1)
+    files.append_move(harness.imageset("App/M.xcassets", "used", ["2x"], 1_000, 2))
+    files.push(("App/Home.swift", text("Image(.used)")))
+    files.push(("App/intro.json", harness.filler(60_000, 3)))
+    files.push(("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", folders: [("App", [])], settings: [("DEAD_CODE_STRIPPING", "NO")] }] }.bytes()))
+    let info = harness.car_info([harness.CarImage { name: "old", bytes: 90_000 }, harness.CarImage { name: "used", bytes: 700 }])
+    let app: Vec<(str, Vec<u8>)> = [
+        ("Info.plist", harness.bplist([("CFBundleExecutable", "A"), ("CFBundleIdentifier", "com.acme.a"), ("CFBundleVersion", "7")])),
+        ("A", harness.Macho {}.bytes()), ("Assets.car", harness.filler(100_000, 4)), ("intro.json", harness.filler(60_000, 3)),
+        ("PlugIns/W.appex/intro.json", harness.filler(60_000, 3)), ("en.lproj/A.strings", harness.filler(500, 5)),
+    ]
+    app.append_move(more)
+    let bytes = harness.ipa("A.app", app, harness.ZipStyle {})
+    provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Memory(move files), Printed([("Assets.car", info)]) } {
+        run(request, Options { keep_symbols })?
+    }
+}
+
+/// The symbol file of `r`, put together from its pieces.
+priv fn symbol_bytes(r: Run, request: Request) -> Vec<u8> {
+    let out: Vec<u8> = []
+    r.write_symbols(request) { piece => out.push_bytes(piece) }
+    out
+}
+
+/// `a` as a snapshot that was written and read back.
+priv fn saved(a: ir.Analysis) -> Saved needs { std.tasks.Tasks } fails { SnapshotError } {
+    read_snapshot(write_snapshot(ir.Snapshot { schema_version: ir.SCHEMA_VERSION, tool_version: "0.1.0", symbols: .None, analysis: a.clone() }))?
+}
+
+test "a snapshot holds the whole analysis, and reading it gives the same one" {
+    provide { std.tasks.PoolTasks } {
+        let a = full_run(full_request(), [], true)?.analysis
+        // Something of every kind, or the comparison would say little.
+        assert a.files.len() == 7 && a.binaries.len() == 1 && a.duplicates.len() == 1 && a.modules.len() == 2 && a.assets.len() == 2 && a.owners.len() == 4 && a.findings.len() == 3
+        let s = saved(a)?
+        assert s.snapshot.analysis == a && s.snapshot.tool_version == "0.1.0"
+        assert write_snapshot(s.snapshot) == write_snapshot(saved(a)?.snapshot)
+    }
+}
+
+test "every row names its owner, and somebody has what nobody claims" {
+    provide { std.tasks.PoolTasks } {
+        let a = full_run(full_request(), [], false)?.analysis
+        assert ["${f.path} ${f.owner ?? "none"}" for f in a.files if f.owner != .Some("@unowned")] == ["A @home", "PlugIns/W.appex/intro.json @app", "intro.json @app"]
+        assert ["${m.name} ${m.owner ?? "none"}" for m in a.modules] == ["Lottie @motion", "A @home"]
+        assert ["${x.name} ${x.install_bytes} ${x.renditions} ${std.text.join(x.source_paths, ",")} ${x.owner ?? "none"}" for x in a.assets] == ["old 90000 1 App/M.xcassets/old.imageset @app", "used 700 1 App/M.xcassets/used.imageset @app"]
+        assert a.duplicates[0].owner == .Some("@app")
+        for f in a.findings { assert f.owner.is_some() }
+        // An asset whose sources belong to nobody goes with the catalog it is in, and so do its bytes.
+        let shared = Request { owners: .Some(Companion { name: "o.json", data: text("{\"rules\":[{\"bundle\":\"Assets.car\",\"owner\":\"@design\"},{\"path\":\"App/M.xcassets/old.imageset\",\"owner\":\"@promo\"}]}") }), ..full_request() }
+        let c = full_run(shared, [], false)?.analysis
+        assert ["${x.name} ${x.owner ?? "none"}" for x in c.assets] == ["old @promo", "used @design"]
+        assert ["${o.owner} ${o.install_bytes}" for o in c.owners if o.owner != "@unowned"] == ["@promo 90000", "@design 10000"]
+        // Without rules there is no owner, which is not the same as nobody.
+        let plain = Request { owners: .None, ..full_request() }
+        let b = full_run(plain, [], false)?.analysis
+        assert b.files[0].owner.is_none() && b.modules[0].owner.is_none() && b.assets[0].owner.is_none() && b.duplicates[0].owner.is_none() && b.owners.len() == 0
+    }
+}
+
+test "the symbol file is laid out as docs/formats.md says" {
+    provide { std.tasks.PoolTasks } {
+        let request = full_request()
+        let r = full_run(request, [], true)?
+        assert r.has_symbols() && r.symbol_rows() == 4
+        let want = harness.SymbolFile {
+            sections: [("__TEXT,__text", true), ("__DATA,__bss", false)],
+            objects: [
+                ("linker synthesized", "linker synthesized", 0, .None), ("/b/A.build/Objects-normal/arm64/Home.o", "A", 0, .Some("@home")), ("libLottie.a(P.o)", "Lottie", 0, .Some("@motion")),
+            ],
+            symbols: [
+                harness.Symbol { address: 0x1_0000_4000, bytes: 3_000, object: 1, name: "_home" }, harness.Symbol { address: 0x1_0000_4bb8, bytes: 5_000, object: 2, name: "_play" },
+                harness.Symbol { address: 0x1_0000_5f40, bytes: 200, object: 1, name: "_tail" }, harness.Symbol { address: 0x1_0000_7000, bytes: 99_999, object: 1, section: 1, name: "_zero" },
+            ],
+        }
+        assert symbol_bytes(r, request) == want.bytes()
+    }
+}
+
+test "symbols of several LinkMaps share one file, without the maps that were left out" {
+    provide { std.tasks.PoolTasks } {
+        let request = full_request()
+        let stray = harness.LinkMap { path: "/b/Other", objects: ["/b/O.o"], symbols: [("__text", 1, 9, "_other")] }
+        let kit = harness.LinkMap { path: "/b/Kit", objects: ["/b/x.o", "/b/K.o"], symbols: [("__const", 2, 11, "_k1"), ("__text", 1, 13, "_k2")] }
+        request.linkmaps = [Companion { name: "s.txt", data: stray.bytes() }, request.linkmaps[0].clone(), Companion { name: "k.txt", data: kit.bytes() }]
+        let r = full_run(request, [("Frameworks/Kit.framework/Kit", harness.Macho { seed: 5 }.bytes())], true)?
+        let data = symbol_bytes(r, request)
+        let t = parsers.symbols.open(data)?
+        assert t.directory.binaries == ["A", "Frameworks/Kit.framework/Kit"] && t.rows == 6
+        let shown = ["${std.text.from_utf8_lossy(t.name(data, i))} ${t.section(data, i)} ${t.directory.objects[t.object(data, i)].path} ${t.install_bytes(data, i)}" for i in 4..6]
+        assert shown == ["_k1 __DATA,__const /b/K.o 11", "_k2 __TEXT,__text /b/x.o 13"]
+    }
+}
+
+test "without a LinkMap, or without being asked, a run keeps no symbols" {
+    provide { std.tasks.PoolTasks } {
+        assert !full_run(full_request(), [], false)?.has_symbols()
+        assert !full_run(Request { linkmaps: [], ..full_request() }, [], true)?.has_symbols()
+    }
+}
+
+test "what is not a snapshot of this version is refused" {
+    provide { std.tasks.PoolTasks } {
+        for text in ["", "{}", "[1]", "PK", "{\"schema_version\":1}", "{\"schema_version\":\"1.0\"}", "{\"schema_version\":\"1.0\",\"mode\":\"artifact\",\"findings\":[]}"] {
+            assert (try read_snapshot(text)).err() == .Some(SnapshotError.NotASnapshot)
+        }
+        let later = (try read_snapshot("{\"schema_version\":\"2.0\",\"files\":7}")).err()
+        assert later == .Some(SnapshotError.Version { found: "2.0" })
+        assert SnapshotError.Version { found: "2.0" }.message() == "its schema_version is 2.0, and this build reads 1.0"
+    }
+}
+
+test "a snapshot of a later version that says more names the version that wrote it" {
+    provide { std.tasks.PoolTasks } {
+        let text = write_snapshot(ir.Snapshot { schema_version: ir.SCHEMA_VERSION, tool_version: "0.9.0", symbols: .None, analysis: one_of_each() })
+        assert text.contains("\"unused_xcasset\"") && (try read_snapshot(text)).is_ok()
+        for other in [text.replace("\"unused_xcasset\"", "\"rule_of_tomorrow\""), text[0..text.len() / 2].clone(), text.replace("\"unused_xcasset\"", "7")] {
+            assert (try read_snapshot(other)).err() == .Some(SnapshotError.Unknown { tool: "0.9.0" })
+        }
+        assert SnapshotError.Unknown { tool: "0.9.0" }.message() == "Littmann 0.9.0 wrote it, and this version cannot read it: it is from a later one, or damaged"
+        // Whatever it calls itself is no reason for a long message.
+        assert SnapshotError.Unknown { tool: "9".repeat(500) }.message().len() < 130
+    }
+}
+
+test "hashing in parallel gives the same digest" {
+    provide { std.tasks.PoolTasks } {
+        let data = harness.filler(3 * 1_048_576 + 5, 1)
+        for n in [0u64, 1, 1_024, 1_048_575, 1_048_576, 1_048_577, 2 * 1_048_576, 3 * 1_048_576 + 5] {
+            assert digest_hex(data.view_of()[0..n]) == hex_of(std.hash.blake3(data.view_of()[0..n]))
+        }
+    }
+}
+
+test "the beginning of a snapshot says which build it is, and anything else is no snapshot" {
+    provide { std.tasks.PoolTasks } {
+        let a = full_run(full_request(), [], false)?.analysis
+        let text = write_snapshot(ir.Snapshot { schema_version: ir.SCHEMA_VERSION, tool_version: "0.1.0", symbols: .None, analysis: a.clone() })
+        let label = Label { tool_version: "0.1.0", name: "A.ipa", bundle_id: .Some("com.acme.a"), version: .None, build: .Some("7"), install_bytes: artifact_bytes(a) ?? 0 }
+        assert read_label(text) == .Some(label.clone()) && read_label(std.bytes.of_str(text)[0..600]) == .Some(label)
+        // Cut short before its artifact ends, of another version, about sources alone, or something else.
+        for part in [text[0..80].clone(), text.replace("\"1.0\"", "\"2.0\""), "{\"schema_version\":\"1.0\",\"tool_version\":\"0.1.0\",\"symbols\":null,\"mode\":\"project\",\"artifact\":null}", "{}", "", "[1]", "{\"schema_version\":3}"] { assert read_label(part).is_none() }
+    }
+}
+
+test "a build is the same in every file and with any companions, and another one when its code is" {
+    provide { std.tasks.PoolTasks } {
+        let a = full_run(full_request(), [], false)?.analysis
+        let id = build_id(a)
+        assert id.len() == 16
+        // Neither the LinkMap, the project nor the kind of file makes it another build.
+        let bare = ir.Analysis { modules: [], owners: [], findings: [], project: .None, mode: .Artifact, ..a.clone() }
+        if bare.artifact is .Some(x) { bare.artifact = .Some(ir.Artifact { name: "A.xcarchive", kind: .Xcarchive, download_bytes: .None, ..x.clone() }) }
+        assert build_id(bare) == id
+        let numbered = a.clone()
+        if numbered.artifact is .Some(x) { numbered.artifact = .Some(ir.Artifact { build: .Some("8"), ..x.clone() }) }
+        let larger = a.clone()
+        larger.files[0].install_bytes += 1
+        // The same sizes and the same number, as after a small change without a new one.
+        let relinked = a.clone()
+        if relinked.binaries[0].slices[0].image is .Some(m) { relinked.binaries[0].slices[0].image = .Some(ir.Image { uuid: .Some("another"), ..m.clone() }) }
+        // An app that was only opened has the same id.
+        let bytes = harness.sample_ipa()
+        provide { ir.ArtifactSource.Memory(bytes.clone()), ir.ProjectSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } {
+            let request = Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "S.ipa" }) }
+            let (opened, whole) = (open(.Ipa, "S.ipa", parsers.bundle.Limits {})?, analyze(request, Options {})?)
+            assert opened.build_id()? == build_id(whole) && artifact_bytes(whole) == .Some(opened.install_bytes())
+        }
+        let ids: Vec<str> = [id, build_id(numbered), build_id(larger), build_id(relinked)]
+        ids.sort()
+        for i in 1..ids.len() { assert ids[i] != ids[i - 1] }
+    }
+}

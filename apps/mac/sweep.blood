@@ -1,0 +1,269 @@
+/// Files that nothing uses go to the Trash, and come back. All of it happens on a click, and only after the
+/// project was read once more: since the analysis on screen, somebody may have written the line that needs one of them.
+namespace viewer.mac
+
+/// Where files go that nobody wants anymore.
+pub shareable service Trash {
+    /// Moves the file or folder at `path` there. Answers where it is now, or `.None` when it is still where it was.
+    fn take(path: str) -> Option<str>;
+}
+
+/// The Trash of the Finder, whose "Put Back" works as well.
+pub layer Trash.OfFinder: Trash needs { Bin } {
+    fn take(path: str) -> Option<str> {
+        // The longest path that macOS allows takes 1,024 bytes.
+        let room = [0u8; 4_096]
+        let len = Bin.throw_away(path, mut room)
+        if len == 0 { .None } else { .Some(std.text.from_utf8_lossy(room[0..len])) }
+    }
+}
+
+/// All that happened for one finding, and what it takes to undo it.
+@derive(Eq, Show)
+priv struct Swept {
+    finding: str,
+    /// The folder of its project. Two projects can have findings with one id.
+    root: str,
+    /// Where each file was, and where it is now.
+    files: Vec<(str, str)> = [],
+    /// The Xcode projects that changed, by their full paths.
+    rewrites: Vec<engine.Rewrite> = [],
+}
+
+/// What became of the findings that somebody asked for: those that are done, and why others are not.
+priv struct Sweeping {
+    done: Vec<Swept> = [],
+    stay: Vec<(str, viewer.Stay)> = [],
+}
+
+/// The name of the Xcode project that the file at `path` is in: `Nimbus.xcodeproj`.
+priv fn project_name(path: str) -> str { std.path.file_name(std.path.parent(path) ?? "") ?? path.clone() }
+
+/// Moves what the findings `wanted` are about to the Trash, as far as that is still certain to be right.
+priv fn sweep(job: host.macos.Job, wanted: [(str, ir.Confidence)]) -> Sweeping needs { std.sys.Fs, std.tasks.Tasks, Trash } {
+    let out = Sweeping {}
+    let plans = try {
+        let request = job.request()?
+        job.plan_removals(request, wanted)?
+    } catch { _ => [(x.0.clone(), Result<engine.Removal, engine.Obstacle>.Err(.Changed)) for x in wanted] }
+    // Links on the way would lead somewhere other than their names say.
+    let root = host.macos.real_path(job.project ?? "")
+    // What each project says by now. Each plan assumes that everything before it went well.
+    let said: Map<str, str> = Map.new()
+    for (id, plan) in plans {
+        match plan {
+            .Err(.Changed) => out.stay.push((id.clone(), .Changed)),
+            .Err(.Tangled { path }) => out.stay.push((id.clone(), .Tangled { project: project_name(path) })),
+            .Err(.Last { target }) => out.stay.push((id.clone(), .Last { target: target.clone() })),
+            .Ok(r) => {
+                let rewrites = [w.of(said.lookup_str(w.path) ?? w.before.clone()) for w in r.rewrites]
+                if rewrites.view_of().any({ w => w.is_none() }) {
+                    out.stay.push((id.clone(), .Refused))
+                    continue
+                }
+                let now = engine.Removal { paths: r.paths.clone(), rewrites: [w.clone() for x in rewrites if x is .Some(w)] }
+                let s = carry_out(root, id, now)
+                for w in now.rewrites { said.insert(w.path.clone(), if s.is_some() { w.after.clone() } else { w.before.clone() }) }
+                if s is .Some(all) { out.done.push(all.clone()) } else { out.stay.push((id.clone(), .Refused)) }
+            },
+        }
+    }
+    out
+}
+
+/// Whether what is at `full` is what the engine meant by `path`: a set of a catalog, or a file, in the project at `root`.
+priv fn is_meant(root: str, path: str, full: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(full) ?? (return false)
+    let folder = host.macos.real_path(std.path.parent(full) ?? "")
+    (folder == root || folder.starts_with("$root/")) && if path.contains(".xcassets/") { stat.kind is .Dir } else { stat.kind is .File }
+}
+
+/// Does all of `r` in the project at `root`, or nothing. The files go first: a project without its entries for a moment is
+/// no trouble, but one that nobody can write to would be.
+priv fn carry_out(root: str, finding: str, r: engine.Removal) -> Option<Swept> needs { std.sys.Fs, Trash } {
+    if root.is_empty() || r.paths.is_empty() { return .None }
+    for p in r.paths { if !is_meant(root, p, "$root/$p") { return .None } }
+    let out = Swept { finding: finding.clone(), root: root.clone() }
+    for w in r.rewrites {
+        let there = host.macos.real_path("$root/${w.path}")
+        if (std.sys.Fs.read_text(there) ?? "") != w.before { return .None }
+        out.rewrites.push(engine.Rewrite { path: there, ..w.clone() })
+    }
+    for p in r.paths {
+        let from = "$root/$p"
+        if Trash.take(from) is .Some(to) { out.files.push((from, to)) } else {
+            files_back(out.files)
+            return .None
+        }
+    }
+    for i in 0..out.rewrites.len() {
+        if write_over(out.rewrites[i].path, out.rewrites[i].after) { continue }
+        for k in 0..i { let _ = write_over(out.rewrites[k].path, out.rewrites[k].before) }
+        files_back(out.files)
+        return .None
+    }
+    .Some(out)
+}
+
+/// Writes `text` over the file at `path`, all of it or nothing, and leaves it to those who could read and write it before.
+priv fn write_over(path: str, text: str) -> bool needs { std.sys.Fs } { write_bytes(path, std.bytes.of_str(text)) }
+
+/// The same for a file that need not be text.
+priv fn write_bytes(path: str, data: [u8]) -> bool needs { std.sys.Fs } {
+    let beside = "$path.littmann-${std.perf.now_ns()}"
+    try {
+        // The copy has the permissions of the file, and keeps them.
+        let _ = std.sys.Fs.copy_file(path, beside)?
+        std.sys.Fs.write(beside, data.to_vec())?
+        std.sys.Fs.rename(beside, path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Fs.remove(beside) ?? ()
+            false
+        },
+    }
+}
+
+/// Moves a file or folder, and answers whether it is there.
+priv fn move_file(from: str, to: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(to) ?? "/")?
+        std.sys.Fs.rename(from, to)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Moves files from where they are now to where they were.
+priv fn files_back(files: [(str, str)]) needs { std.sys.Fs } { for (from, to) in files { let _ = move_file(to, from) } }
+
+/// What is left of a sweep once some of it came back.
+@derive(Eq, Show)
+priv struct Return {
+    /// All that is still in the Trash, the first one first.
+    rest: Vec<Swept>,
+    /// The findings whose files are back, and those that should be and are not.
+    back: Vec<str> = [],
+    stay: Vec<str> = [],
+}
+
+/// Takes back what the findings `wanted` of the project at `root` moved out of it. `all` is everything that went, in the
+/// order in which it did. The Xcode projects get back what is about these files, and nothing else: what went after them stays
+/// away. Each finding comes back as a whole, or everything about it stays as it is and can come back another time.
+priv fn put_back(all: [Swept], root: str, wanted: [str]) -> Return needs { std.sys.Fs } {
+    let going: Vec<u64> = []
+    let out = Return { rest: [] }
+    for i in 0..all.len() {
+        if all[i].root != root || !wanted.any({ id => id == all[i].finding }) { continue }
+        // Something else may be in the old place by now, or the Trash is empty.
+        let free: bool = all[i].files.view_of().all({ f => !(std.sys.Fs.exists(f.0) ?? true) && (std.sys.Fs.exists(f.1) ?? false) })
+        if free { going.push(i) } else { out.stay.push(all[i].finding.clone()) }
+    }
+    loop {
+        let (texts, stuck) = texts_without(all, going)
+        let lost = if stuck.len() > 0 { stuck } else { undo(all, going, texts) }
+        if lost.is_empty() {
+            for i in 0..all.len() { if !going.contains(i) { out.rest.push(moved_on(all[i], i, texts)) } }
+            out.back = [all[i].finding.clone() for i in going]
+            return out
+        }
+        for i in lost { out.stay.push(all[i].finding.clone()) }
+        going.retain { i => !lost.contains(i) }
+    }
+}
+
+/// An Xcode project once some of what was taken out of it is back: what it says now and then, and by the position of each
+/// sweep that is still done, what that one took out of what.
+priv struct Text {
+    path: str,
+    now: str,
+    then: str,
+    rewrites: Vec<(u64, engine.Rewrite)> = [],
+}
+
+/// What took something out of the Xcode project at `path`, by the positions in `all`, and what each of these did. That goes
+/// back to where somebody else has changed the project: what they did stays, so nothing before it can be undone.
+priv fn chain_of(all: [Swept], path: str) -> Vec<(u64, engine.Rewrite)> needs { std.sys.Fs } {
+    let out: Vec<(u64, engine.Rewrite)> = []
+    for k in 0..all.len() {
+        for w in all[k].rewrites {
+            if w.path != path { continue }
+            if out.len() > 0 && out[out.len() - 1].1.after != w.before { out.clear() }
+            out.push((k, w.clone()))
+        }
+    }
+    if out.len() > 0 && (std.sys.Fs.read_text(path) ?? "") != out[out.len() - 1].1.after { out.clear() }
+    out
+}
+
+/// Those of `going` that took something out of the Xcode project at `path`.
+priv fn who_changed(all: [Swept], going: [u64], path: str) -> Vec<u64> { [g for g in going if all[g].rewrites.view_of().any({ w => w.path == path })] }
+
+/// What the Xcode projects say without what `all` took out of them, but for the sweeps at `going`. Or else those of `going`
+/// that cannot be undone.
+priv fn texts_without(all: [Swept], going: [u64]) -> (Vec<Text>, Vec<u64>) needs { std.sys.Fs } {
+    let out: Vec<Text> = []
+    for i in going {
+        for w in all[i].rewrites {
+            if out.any({ t => t.path == w.path }) { continue }
+            let chain = chain_of(all, w.path)
+            let concerned = who_changed(all, going, w.path)
+            let lost = [g for g in concerned if !chain.any({ c => c.0 == g })]
+            if lost.len() > 0 { return ([], lost) }
+            let t = Text { path: w.path.clone(), now: chain[chain.len() - 1].1.after.clone(), then: chain[0].1.before.clone() }
+            for c in chain {
+                if going.any({ g => g == c.0 }) { continue }
+                let .Some(again) = c.1.of(t.then) else { return ([], concerned) }
+                t.then = again.after.clone()
+                t.rewrites.push((c.0, again))
+            }
+            out.push(t)
+        }
+    }
+    (out, [])
+}
+
+/// Brings back the files of the sweeps at `going`, and has the projects say `texts`. When something does not work, all of it
+/// is as before, and the answer is which of them it was.
+priv fn undo(all: [Swept], going: [u64], texts: [Text]) -> Vec<u64> needs { std.sys.Fs } {
+    let trouble: Vec<u64> = []
+    let written: u64 = 0
+    // The projects first. Nobody can tell whether a folder can be written to but by trying it.
+    for t in texts {
+        if !write_over(t.path, t.then) {
+            trouble = who_changed(all, going, t.path)
+            break
+        }
+        written += 1
+    }
+    let moved: Vec<(str, str)> = []
+    if trouble.is_empty() {
+        for g in going {
+            for f in all[g].files {
+                if !move_file(f.1, f.0) {
+                    trouble = [g]
+                    break
+                }
+                moved.push(f.clone())
+            }
+            if trouble.len() > 0 { break }
+        }
+    }
+    if trouble.is_empty() { return [] }
+    for f in moved { let _ = move_file(f.0, f.1) }
+    for k in 0..written { let _ = write_over(texts[k].path, texts[k].now) }
+    trouble
+}
+
+/// The sweep `s` at the position `i`, with what it took out of the projects as they are now.
+priv fn moved_on(s: Swept, i: u64, texts: [Text]) -> Swept {
+    let out = s.clone()
+    for w in mut out.rewrites { for t in texts { for x in t.rewrites { if x.0 == i && t.path == w.path { w = x.1.clone() } } } }
+    out
+}
+
+/// Where the file at `path` is now, if it went to the Trash.
+priv fn whereabouts(all: [Swept], path: str) -> Option<str> {
+    for s in all { for (from, to) in s.files { if from == path { return .Some(to.clone()) } } }
+    .None
+}

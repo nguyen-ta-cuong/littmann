@@ -1,0 +1,278 @@
+/// Code that nothing uses, as somebody reviews it: what is listed, what is ticked, and the lines of the one that
+/// is on the right. Nothing goes that nobody has ticked.
+namespace viewer
+
+/// Which of it is listed.
+@derive(Eq, Show, Copy)
+pub enum Sure { Certain, Check, All }
+
+/// One line on the right.
+@derive(Eq, Show)
+pub enum CodeLine {
+    /// The file that the lines below are from. A click shows it in the Finder. `preview` says that they are a preview of it, which goes along.
+    File { path: str, line: u64, preview: bool },
+    /// The line with this number. Those that would go are `inside`.
+    Text { number: u64, text: str, inside: bool },
+    /// So many more lines go, and are not listed.
+    More { lines: u64 },
+    /// The file could not be read.
+    Nothing,
+}
+
+/// Why something that was ticked is still there.
+@derive(Eq, Show, Copy)
+pub enum CodeStay {
+    /// The code is not what it was, so what is said about this may be wrong by now.
+    Changed,
+    /// It cannot be taken out by its lines.
+    Tangled,
+    /// A file could not be written.
+    Refused,
+}
+
+pub struct Code {
+    pub sure: Sure = Sure.Certain,
+    pub search: str = "",
+    /// Positions in the scan of what is listed.
+    pub listed: Vec<u32> = [],
+    /// How many of those are certain and can go by themselves, and how many lines they take.
+    pub ready: ir.DeadCount = ir.DeadCount { declarations: 0, lines: 0 },
+    /// Ids of what is ticked.
+    pub ticked: Set<str> = Set.new(),
+    /// The position of the one on the right.
+    pub shown: Option<u32> = Option<u32>.None,
+    pub lines: Vec<CodeLine> = [],
+    /// What the files on the right say, as they came.
+    pub texts: Map<str, str> = Map.new(),
+    /// Something is on its way out of the project, or back.
+    pub busy: bool = false,
+    /// What went together, by ids, the last ones last.
+    pub gone: Vec<Vec<str>> = [],
+}
+
+/// Lines around the ones that would go.
+priv const AROUND: u64 = 3
+
+/// So many lines of one place are listed. Nobody has written a longer declaration, and only those in view are drawn.
+priv const MOST_LINES: u64 = 20_000
+
+/// The scan of the report on screen.
+pub fn State.dead(s: State) -> Option<view ir.DeadCodeScan> from { s } {
+    let .Some(r) = s.report() else { return .None }
+    let scan: view Option<ir.DeadCodeScan> = r.analysis.dead_code
+    match scan { .Some(x) => .Some(x), .None => .None }
+}
+
+/// Whether the declaration with this id was taken out since the project was read.
+pub fn Code.is_gone(c: Code, id: str) -> bool { c.gone.view_of().any({ all => all.contains(id) }) }
+
+/// Lists what the search and the choice above the list leave, and keeps the one on the right while it is among them.
+pub fn State.list_code(mut s: State) {
+    let out: Vec<u32> = []
+    let ready = ir.DeadCount { declarations: 0, lines: 0 }
+    if s.dead() is .Some(scan) {
+        let low = std.text.ascii_lower_str(s.code.search)
+        for i in 0..scan.all.len() {
+            let d = scan.all[i]
+            let fits: bool = match s.code.sure { .Certain => d.confidence == .High, .Check => d.confidence != .High, .All => true }
+            if !fits || s.code.is_gone(d.id) { continue }
+            if !(low.is_empty() || std.text.ascii_lower_str(d.name).contains(low) || d.also_called.view_of().any({ x => std.text.ascii_lower_str(x).contains(low) }) || d.places.view_of().any({ p => std.text.ascii_lower_str(p.path).contains(low) })) { continue }
+            out.push(i.to_u32())
+            if d.confidence == .High && can_go(d) {
+                ready.declarations += 1
+                ready.lines = std.u64.saturating_add(ready.lines, d.lines)
+            }
+        }
+    }
+    let stays: bool = s.code.shown is .Some(at) && out.contains(at)
+    s.code.listed = out
+    s.code.ready = ready
+    if !stays { s.show_code(s.code.listed.get_cloned(0)) }
+}
+
+/// The name of the field that searches the dead code.
+pub fn code_field() -> ui.Id { ui.key("root").child("all").child("body").child("main").child("bar").child("code") }
+
+/// Lists the code of a new report. Without anything certain, what has to be looked at is what there is to see.
+priv fn open_code(mut s: State) {
+    s.code = Code {}
+    s.list_code()
+    if s.code.listed.is_empty() && s.dead() is .Some(scan) && scan.all.len() > 0 {
+        s.code.sure = .All
+        s.list_code()
+    }
+}
+
+/// Puts the one at this position of the scan on the right, and asks for its files.
+pub fn State.show_code(mut s: State, at: Option<u32>) {
+    s.code.shown = at
+    s.code.texts = Map.new()
+    s.scrolled[place_of(.CodeLines)] = 0.0
+    if s.shown_code() is .Some(d) {
+        let paths: Vec<str> = []
+        for p in all_places(d) { if !paths.contains(p.path) { paths.push(p.path.clone()) } }
+        s.orders.push(.ReadCode { paths })
+    }
+    write_code_lines(mut s)
+}
+
+/// All lines that go when `d` goes: its own, and those of its previews.
+pub fn all_places(d: ir.DeadCode) -> Vec<ir.CodePlace> {
+    let out = d.places.clone()
+    out.append_cloned(d.previews)
+    out
+}
+
+/// The declaration on the right.
+pub fn State.shown_code(s: State) -> Option<ir.DeadCode> {
+    let .Some(at) = s.code.shown else { return .None }
+    let .Some(scan) = s.dead() else { return .None }
+    scan.all.get_cloned(at.to_u64())
+}
+
+/// Takes in what a file says.
+priv fn have_code(mut s: State, path: str, text: Option<str>) {
+    if s.shown_code() is .Some(d) && all_places(d).view_of().any({ p => p.path == path }) {
+        s.code.texts.insert(path.clone(), (text ?? "").clone())
+        write_code_lines(mut s)
+    }
+}
+
+/// The lines on the right, as far as their files are here.
+priv fn write_code_lines(mut s: State) {
+    let out: Vec<CodeLine> = []
+    if s.shown_code() is .Some(d) {
+        let all_of = all_places(d)
+        for k in 0..all_of.len() {
+            let p = all_of[k]
+            out.push(.File { path: p.path.clone(), line: p.line, preview: k >= d.places.len() })
+            let .Some(text) = s.code.texts.lookup_str(p.path) else { continue }
+            let all = text.lines()
+            if all.is_empty() || p.line > all.len() {
+                out.push(.Nothing)
+                continue
+            }
+            let from = std.u64.saturating_sub(p.line, AROUND + 1)
+            let end = std.num.min(std.num.min(std.u64.saturating_add(p.end_line, AROUND), all.len()), from + MOST_LINES)
+            for i in from..end { out.push(.Text { number: i + 1, text: all[i].replace("\t", "    "), inside: i + 1 >= p.line && i + 1 <= p.end_line }) }
+            let last = std.num.min(p.end_line, all.len())
+            if last > end { out.push(.More { lines: last - end }) }
+        }
+    }
+    s.code.lines = out
+}
+
+/// Ticks the declaration with this id with all that has to go along, or takes the tick away from it and from all that needs it.
+priv fn tick_code(mut s: State, id: str) {
+    let more: Vec<str> = []
+    let on = s.code.ticked.contains(id)
+    if s.dead() is .Some(scan) { for d in scan.all { if d.id == id && !on { more.append_cloned(d.needs) } else if on && d.needs.contains(id) { more.push(d.id.clone()) } } }
+    more.push(id.clone())
+    for x in more { if on { let _ = s.code.ticked.remove(x) } else { let _ = s.code.ticked.insert(x.clone()) } }
+}
+
+/// Whether the patch can take `d` out by itself.
+pub fn can_go(d: ir.DeadCode) -> bool { d.removable }
+
+/// Ticks everything certain that is listed, or takes all ticks away when there are any.
+priv fn tick_all_code(mut s: State) {
+    if s.code.ticked.len() > 0 {
+        s.code.ticked = Set.new()
+        return
+    }
+    let all: Vec<str> = []
+    if s.dead() is .Some(scan) {
+        for at in s.code.listed {
+            let d = scan.all[at.to_u64()]
+            if d.confidence == .High && can_go(d) {
+                all.push(d.id.clone())
+                all.append_cloned(d.needs)
+            }
+        }
+    }
+    for id in all { let _ = s.code.ticked.insert(id.clone()) }
+}
+
+/// How many declarations are ticked, how many lines they take, and whether all of them are certain.
+pub fn State.ticked(s: State) -> (u64, u64, bool) {
+    let (n, lines, sure): (u64, u64, bool) = (0, 0, true)
+    if s.dead() is .Some(scan) {
+        for d in scan.all {
+            if !s.code.ticked.contains(d.id) || s.code.is_gone(d.id) { continue }
+            n += 1
+            lines = std.u64.saturating_add(lines, d.lines)
+            sure = sure && d.confidence == .High
+        }
+    }
+    (n, lines, sure)
+}
+
+/// Orders that what is ticked goes.
+priv fn bury_code(mut s: State) {
+    if s.code.busy { return }
+    let wanted: Vec<(str, ir.Confidence)> = []
+    if s.dead() is .Some(scan) { for d in scan.all { if s.code.ticked.contains(d.id) && !s.code.is_gone(d.id) { wanted.push((d.id.clone(), d.confidence)) } } }
+    if wanted.is_empty() { return }
+    s.code.busy = true
+    s.orders.push(.Bury { wanted })
+}
+
+/// `1 line`, or `1,204 lines`.
+pub fn lines_text(n: u64) -> str { "${engine.grouped(n)} ${if n == 1 { "line" } else { "lines" }}" }
+
+/// Takes in what is gone, and says it.
+priv fn have_buried(mut s: State, gone: Vec<str>, lines: u64, stay: [(str, CodeStay)], previews: [(str, str)], mut cmds: ui.Cmds<Msg>) {
+    let ours = s.code.busy
+    s.code.busy = false
+    let left: Vec<(str, str)> = []
+    if s.dead() is .Some(scan) {
+        for x in stay {
+            let name = [d.name.clone() for d in scan.all if d.id == x.0].get_cloned(0) ?? continue
+            left.push((match x.1 {
+                .Changed => "$name stays, because the code has changed. Refresh to see how",
+                .Tangled => "$name stays. Something else is on its lines, or needs it",
+                .Refused => "$name stays, because a file could not be written",
+            }, ""))
+        }
+    }
+    if gone.is_empty() {
+        if left.len() == 1 { return s.say(left[0].0.clone(), mut cmds) }
+        return s.announce("Nothing was removed", "", left, false, mut cmds)
+    }
+    if !ours { return s.say("Removed the code", mut cmds) }
+    // A static function in C has no reason to stay without the one thing that uses it.
+    let along: Vec<str> = if s.dead() is .Some(scan) { [d.name.clone() for d in scan.all if gone.contains(d.id) && !s.code.ticked.contains(d.id)] } else { [] }
+    if along.len() > 0 { left.push(("${along[0]}${if along.len() == 1 { "" } else { " and ${along.len() - 1} more" }} went along, because nothing else used ${if along.len() == 1 { "it" } else { "them" }}", "")) }
+    // Whoever works on something that stays can miss its preview.
+    if previews.len() > 0 {
+        let others = [p.1.clone() for p in previews if !p.1.is_empty()]
+        left.push(("${if previews.len() == 1 { previews[0].0 } else { "${previews.len()} previews" }} went along${if others.is_empty() { "" } else { ", which also showed ${others[0]}${if others.len() == 1 { "" } else { " and ${others.len() - 1} more" }}" }}", ""))
+    }
+    for id in gone { let _ = s.code.ticked.remove(id) }
+    let n = gone.len()
+    s.code.gone.push(gone.clone())
+    s.list_code()
+    s.undo_code = true
+    // What is only found by its name while the app runs, neither this program nor a compiler can see.
+    left.push(("Build the app and run its tests before you commit", ""))
+    s.announce("Removed ${engine.grouped(n)} ${if n == 1 { "declaration" } else { "declarations" }}, ${lines_text(lines)}", "", left, true, mut cmds)
+}
+
+/// Orders that what went last comes back.
+priv fn unbury_code(mut s: State) {
+    if s.code.busy || s.code.gone.is_empty() { return }
+    s.code.busy = true
+    s.note = ""
+    s.orders.push(.Unbury)
+}
+
+/// Takes in what is back.
+priv fn have_unburied(mut s: State, back: bool, mut cmds: ui.Cmds<Msg>) {
+    if !s.code.busy { return }
+    s.code.busy = false
+    if !back { return s.say("The code stays out. Somebody has changed one of its files since", mut cmds) }
+    let n = if s.code.gone.is_empty() { 0 } else { s.code.gone[s.code.gone.len() - 1].len() }
+    if s.code.gone.len() > 0 { s.code.gone.truncate(s.code.gone.len() - 1) }
+    s.list_code()
+    s.say("${engine.grouped(n)} ${if n == 1 { "declaration is" } else { "declarations are" }} back in the project", mut cmds)
+}

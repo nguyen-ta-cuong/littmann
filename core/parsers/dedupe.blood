@@ -1,0 +1,78 @@
+/// Files with identical content, found in two stages: the sizes and checksums the
+/// directory already holds rule out nearly every pair, and only what is left is read and hashed.
+namespace parsers.dedupe
+
+/// What two files must share to be worth hashing. A folder keeps no checksums, so there it is
+/// the size alone.
+@derive(Eq, Ord, Copy)
+priv struct Key {
+    install_bytes: u64,
+    crc32: u32,
+    index: u64,
+}
+
+/// A hashed file.
+@derive(Eq, Ord, Copy)
+priv struct Hashed {
+    digest: [u8; 32],
+    index: u64,
+}
+
+/// The groups of identical regular files among `members`, largest waste first, then by path.
+/// Files smaller than `min_bytes`, and empty ones, are left out.
+pub fn groups(members: [parsers.bundle.Member], min_bytes: u64) -> Vec<ir.DuplicateGroup> needs { ir.ArtifactSource } fails { parsers.zip.Error, ir.SourceError } {
+    let floor = std.num.max(min_bytes, 1)
+    let keys: Vec<Key> = []
+    for index in 0..members.len() {
+        let m = members[index]
+        if m.kind == .File && m.install_bytes >= floor {
+            keys.push(Key { install_bytes: m.install_bytes, crc32: m.crc32() ?? 0, index })
+        }
+    }
+    keys.sort_unstable()
+    let out: Vec<ir.DuplicateGroup> = []
+    let from: u64 = 0
+    while from < keys.len() {
+        let to = from + 1
+        while to < keys.len() && keys[to].install_bytes == keys[from].install_bytes && keys[to].crc32 == keys[from].crc32 { to += 1 }
+        if to - from > 1 { group_bucket(members, keys.view_of()[from..to], mut out)? }
+        from = to
+    }
+    out.sort_by { a, b => b.waste_install_bytes().cmp(a.waste_install_bytes()).then(a.paths[0].cmp(b.paths[0])) }
+    out
+}
+
+/// Hashes one bucket and appends a group for every digest two or more of its files share.
+priv fn group_bucket(members: [parsers.bundle.Member], bucket: [Key], mut out: Vec<ir.DuplicateGroup>) needs { ir.ArtifactSource } fails { parsers.zip.Error, ir.SourceError } {
+    let hashed: Vec<Hashed> = Vec.with_capacity(bucket.len())
+    for key in bucket {
+        let h = std.hash.Blake3.new()
+        members[key.index].stream { piece =>
+            h.update(piece)
+            true
+        }?
+        hashed.push(Hashed { digest: h.finish(), index: key.index })
+    }
+    hashed.sort_unstable()
+    let from: u64 = 0
+    while from < hashed.len() {
+        let to = from + 1
+        while to < hashed.len() && hashed[to].digest == hashed[from].digest { to += 1 }
+        if to - from > 1 {
+            // Members are sorted by path and equal digests by index, so these paths are sorted.
+            out.push(ir.DuplicateGroup {
+                blake3_hex: hex(hashed[from].digest),
+                unit_install_bytes: bucket[0].install_bytes,
+                paths: [members[hashed[i].index].path.clone() for i in from..to],
+                owner: .None,
+            })
+        }
+        from = to
+    }
+}
+
+priv fn hex(digest: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    for byte in digest { b.push_hex(byte.to_u64(), 2, .Lower) }
+    std.text.from_utf8_lossy(b)
+}

@@ -1,0 +1,363 @@
+/// LinkMap files, as `ld` and `ld-prime` write them. The symbol lines, which are
+/// nearly all of a file, are read in parallel pieces that start at line ends. Tabs and line ends
+/// are found 16 bytes at a time, and numbers are read from the text where it lies.
+namespace parsers.linkmap
+
+/// Why a file is not a LinkMap that can be read.
+@derive(Eq, Show, Copy)
+pub enum Error { NotALinkMap, BadHeader }
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotALinkMap => "not a linker map: it does not start with # Path:",
+        .BadHeader => "its list of object files or sections cannot be read",
+    }
+}
+
+/// One section of the binary.
+@derive(Eq, Show)
+pub struct Section {
+    pub address: u64,
+    pub bytes: u64,
+    pub segment: str,
+    pub name: str,
+}
+
+/// Whether the section takes room in the file. Zero-filled data is made when the app starts.
+pub fn Section.in_file(s: Section) -> bool { !(s.name is "__bss" | "__common" | "__thread_bss" | "__huge") }
+
+/// A LinkMap. Names are ranges of the text it was read from, which the caller keeps: they may
+/// hold bytes that are not UTF-8, and nothing here changes them.
+pub struct LinkMap {
+    /// The binary it describes, as the linker was told to write it.
+    pub path: str,
+    pub arch: str,
+    /// Object files and libraries, by number.
+    pub objects: Vec<str>,
+    pub sections: Vec<Section>,
+    /// Symbols in the binary, in the order of the file. Each part is one table of columns.
+    pub live: Vec<ir.SymbolRow.SoA>,
+    /// Symbols the linker left out.
+    pub dead: Vec<ir.SymbolRow.SoA>,
+    /// Lines that could not be read.
+    pub skipped: u64,
+}
+
+/// The bytes each worker reads at least. Smaller pieces cost more to hand out than to read.
+priv const MIN_PIECE: u64 = 262_144
+
+/// How many object files a LinkMap may list.
+priv const MAX_OBJECTS: u64 = 4_000_000
+
+/// Reads the text of a LinkMap.
+pub fn parse(text: [u8]) -> LinkMap needs { std.tasks.Tasks } fails { Error } {
+    let at: u64 = 0
+    let map = LinkMap { path: "", arch: "", objects: [], sections: [], live: [], dead: [], skipped: 0 }
+    if !read_header(text, mut at, true, mut map)? { fail .BadHeader }
+    let width = std.tasks.Tasks.width()
+    let count = std.num.clamp((text.len() - at) / MIN_PIECE, 1, width * 4)
+    let starts: Vec<u64> = [line_start(text, at, at + (text.len() - at) / count * i) for i in 0..count]
+    let ranges = [(starts[i], if i + 1 < count { starts[i + 1] } else { text.len() }) for i in 0..count]
+    let sections = map.sections.view_of()
+    let objects = map.objects.len()
+    let parts = std.tasks.par_map_dynamic(ranges, 1) { r => read_rows(text, r.0, r.1, sections, objects) }
+    for p in move parts {
+        map.skipped += p.skipped
+        if p.live.len() > 0 { map.live.push(p.live) }
+        if p.dead.len() > 0 { map.dead.push(p.dead) }
+    }
+    map
+}
+
+/// What a LinkMap says before it comes to the symbols: enough to tell which build it is of.
+@derive(Eq, Show)
+pub struct Start {
+    pub path: str,
+    pub arch: str,
+    pub sections: Vec<Section>,
+    /// Whether the text went on until the symbols. If not, what comes last is missing.
+    pub whole: bool,
+}
+
+/// Reads the beginning of a LinkMap without its list of object files, which can be long and says
+/// nothing about the build. `text` may end anywhere after the first line.
+pub fn start_of(text: [u8]) -> Start fails { Error } {
+    // A number that lost its end would be read as another number.
+    let end = text.len()
+    while end > 0 && text[end - 1] != '\n' { end -= 1 }
+    let at: u64 = 0
+    let map = LinkMap { path: "", arch: "", objects: [], sections: [], live: [], dead: [], skipped: 0 }
+    let whole = read_header(text[0..end], mut at, false, mut map)?
+    let LinkMap { path, arch, sections, .. } = move map
+    Start { path, arch, sections, whole }
+}
+
+/// The first position from `at` on where a line starts. `from` is one.
+priv fn line_start(text: [u8], from: u64, at: u64) -> u64 {
+    if at <= from { return from }
+    std.num.min(line_end(text, at - 1) + 1, text.len())
+}
+
+/// The next `\n` from `at` on, or the end of the text.
+priv fn line_end(text: [u8], at: u64) -> u64 {
+    let i = at
+    let newline = std.simd.u8x16.splat('\n')
+    while i + 16 <= text.len() {
+        let mask = (std.simd.u8x16.load_slice(text, i) == newline).bitmask()
+        if mask != 0 { return i + std.u32.trailing_zeros(mask).to_u64() }
+        i += 16
+    }
+    while i < text.len() && text[i] != '\n' { i += 1 }
+    i
+}
+
+/// Reads everything before the symbols into `map`, the object files only when `with_objects` says so.
+/// Answers whether the text went on until the symbols. Then `at` is on the first line after
+/// `# Symbols:`.
+priv fn read_header(text: [u8], mut at: u64, with_objects: bool, mut map: LinkMap) -> bool fails { Error } {
+    if !text.starts_with(b"# Path:") { fail .NotALinkMap }
+    // Which list the lines are in: 0 none, 1 object files, 2 sections.
+    let list: u64 = 0
+    while at < text.len() {
+        let end = line_end(text, at)
+        let line = std.bytes.trim_ascii_end(text[at..end])
+        at = std.num.min(end + 1, text.len())
+        if line.len() == 0 { continue }
+        if line[0] != '#' {
+            if list == 1 { map.objects.push(read_object(line, map.objects.len())?) }
+            if list == 2 { map.sections.push(read_section(line)?) }
+            continue
+        }
+        if line.starts_with(b"# Symbols:") {
+            map.sections.sort_by { a, b => a.address.cmp(b.address) }
+            return true
+        }
+        if line.starts_with(b"# Path:") {
+            map.path = std.text.from_utf8_lossy(std.bytes.trim_ascii(line[b"# Path:".len()..]))
+        } else if line.starts_with(b"# Arch:") {
+            map.arch = std.text.from_utf8_lossy(std.bytes.trim_ascii(line[b"# Arch:".len()..]))
+        } else if line.starts_with(b"# Object files:") {
+            list = 1
+            // The line break before the next list may be the one that ended this line.
+            if !with_objects { at = std.num.min(std.bytes.find(text, end, text.len(), b"\n# Sections:") + 1, text.len()) }
+        } else if line.starts_with(b"# Sections:") {
+            list = 2
+        }
+    }
+    false
+}
+
+/// The path on a line `[  3] path`, whose number has to be `index`.
+priv fn read_object(line: [u8], index: u64) -> str fails { Error } {
+    let at: u64 = 0
+    if index >= MAX_OBJECTS || number(line, mut at) != .Some(index) { fail .BadHeader }
+    std.text.from_utf8_lossy(line[at..])
+}
+
+/// The number in `[ n]` at `at`, which moves past the bracket and the space after it.
+priv fn number(line: [u8], mut at: u64) -> Option<u64> {
+    let i = at
+    if i >= line.len() || line[i] != '[' { return .None }
+    i += 1
+    while i < line.len() && line[i] == ' ' { i += 1 }
+    let n: u64 = 0
+    let from = i
+    // Ten digits are more object files than a file can list, and too few to overflow.
+    while i < line.len() && std.text.is_ascii_digit(line[i]) && i - from < 10 {
+        n = n * 10 + (line[i] - '0').to_u64()
+        i += 1
+    }
+    if i == from || i >= line.len() || line[i] != ']' { return .None }
+    i += 1
+    if i < line.len() && line[i] == ' ' { i += 1 }
+    at = i
+    .Some(n)
+}
+
+/// The number `0x...` at `at`, which moves past it.
+priv fn hex(line: [u8], mut at: u64) -> Option<u64> {
+    if at + 2 >= line.len() || line[at] != '0' || line[at + 1] != 'x' { return .None }
+    let i = at + 2
+    let from = i
+    let n: u64 = 0
+    while i < line.len() && i - from < 16 {
+        let c = line[i]
+        // '0' to '9' are 0x30 on, and letters in either case are 0x41 or 0x61 on.
+        let digit = if std.text.is_ascii_digit(c) { c & 0x0f } else if std.text.is_ascii_hexdigit(c) { (c & 0x0f) + 9 } else { break }
+        n = (n << 4) | digit.to_u64()
+        i += 1
+    }
+    if i == from { return .None }
+    at = i
+    .Some(n)
+}
+
+/// Whether a tab is at `at`, which moves past it. Some linkers put a space before it.
+priv fn tab(line: [u8], mut at: u64) -> bool {
+    while at < line.len() && line[at] == ' ' { at += 1 }
+    if at >= line.len() || line[at] != '\t' { return false }
+    at += 1
+    true
+}
+
+priv fn read_section(line: [u8]) -> Section fails { Error } {
+    let at: u64 = 0
+    let address = hex(line, mut at) ?? (fail .BadHeader)
+    if !tab(line, mut at) { fail .BadHeader }
+    let bytes = hex(line, mut at) ?? (fail .BadHeader)
+    if !tab(line, mut at) { fail .BadHeader }
+    let split = line.find_byte(at, line.len(), '\t')
+    if split == line.len() { fail .BadHeader }
+    Section { address, bytes, segment: std.text.from_utf8_lossy(line[at..split]), name: std.text.from_utf8_lossy(line[split + 1..]) }
+}
+
+/// What one worker read.
+priv struct Rows {
+    live: ir.SymbolRow.SoA,
+    dead: ir.SymbolRow.SoA,
+    skipped: u64,
+}
+
+/// The index of the section that holds `address`. Symbols come in the order of their addresses,
+/// so the answer is nearly always `hint`.
+priv fn section_at(sections: [Section], address: u64, hint: u64) -> u64 {
+    if hint < sections.len() && address >= sections[hint].address && address - sections[hint].address < sections[hint].bytes { return hint }
+    let after = sections.partition_point { s => s.address <= address }
+    // An empty section may start where a full one does, so the last one is not always it.
+    let i = after
+    while i > 0 {
+        i -= 1
+        if address - sections[i].address < sections[i].bytes { return i }
+        if sections[i].bytes > 0 { break }
+    }
+    ir.NO_SECTION.to_u64()
+}
+
+priv const DEAD: [u8; 8] = b"<<dead>>"
+
+/// Reads the lines in `from..to`. Each says itself whether its symbol is in the binary.
+priv fn read_rows(text: [u8], from: u64, to: u64, sections: [Section], objects: u64) -> Rows {
+    // A line is 100 bytes or more in a real app, and 40 at least.
+    let out = Rows { live: ir.SymbolRow.SoA.with_capacity((to - from) / 96), dead: ir.SymbolRow.SoA.new(), skipped: 0 }
+    let hint: u64 = 0
+    let at = from
+    while at < to {
+        let end = line_end(text, at)
+        let line = text[at..end]
+        let start = at
+        at = end + 1
+        if line.len() == 0 || line[0] is '#' | '\r' { continue }
+        let i: u64 = 0
+        let dead = line.starts_with(DEAD)
+        let address: Option<u64> = if dead { .Some(0) } else { hex(line, mut i) }
+        if dead { i = DEAD.len() }
+        if !tab(line, mut i) {
+            out.skipped += 1
+            continue
+        }
+        let bytes = hex(line, mut i)
+        let tabbed = tab(line, mut i)
+        let object = number(line, mut i)
+        if address is .Some(a) && bytes is .Some(b) && object is .Some(o) && tabbed && o < objects {
+            let row = ir.SymbolRow { address: a, bytes: b, object: o.to_u32(), section: ir.NO_SECTION, name_at: start + i, name_len: std.num.min(line.len() - i, 0xffff_ffff).to_u32() }
+            if dead {
+                out.dead.push(row)
+            } else {
+                let section = section_at(sections, a, hint)
+                if section < sections.len() { hint = section }
+                row.section = section.to_u32()
+                out.live.push(row)
+            }
+        } else {
+            out.skipped += 1
+        }
+    }
+    out
+}
+
+/// Where the name of the library ends in `libFoo.a(Bar.o)`, `libFoo.a[3](Bar.o)` or
+/// `Foo.framework/Foo(Bar.o)`. A plain object file is all name.
+priv fn library_end(object: str) -> u64 {
+    for mark in [".a(", ".a["] {
+        if object.contains(mark) { return (object.find(mark) ?? 0) + 2 }
+    }
+    let inside = object.find(".framework/") ?? object.len()
+    for i in inside..object.len() {
+        if object.byte(i) is '(' | '[' { return i }
+    }
+    object.len()
+}
+
+/// The folder of a target in which Xcode puts the object files it compiles.
+priv const OWN_OBJECTS: str = ".build/Objects-normal/"
+
+/// Whether Xcode compiled the object file `object` for a target of the project, which is not how it adds
+/// packages and libraries.
+pub fn is_own(object: str) -> bool { object.contains(OWN_OBJECTS) }
+
+/// The module an object file belongs to: the target Xcode built it for, or the library or
+/// package it came from.
+pub fn module_of(object: str) -> str {
+    if !object.contains(".") && !object.contains("/") { return object.clone() }
+    let path: view str = object[0..library_end(object)]
+    let marker = path.find(OWN_OBJECTS) ?? path.len()
+    if marker < path.len() {
+        let target = path[0..marker].clone()
+        return std.path.file_name(target) ?? target
+    }
+    let name = std.path.file_name(path.to_owned()) ?? path.to_owned()
+    for suffix in [".a", ".o", ".tbd", ".dylib"] {
+        if name.ends_with(suffix) {
+            let stem = name[0..name.len() - suffix.len()]
+            if suffix is ".a" | ".dylib" && stem.starts_with("lib") && stem.len() > 3 { return stem[3..].clone() }
+            return stem.clone()
+        }
+    }
+    name
+}
+
+/// What the symbols of one object file come to.
+@derive(Copy)
+pub struct ObjectTotal {
+    /// Bytes in the file.
+    pub bytes: u64 = 0,
+    pub symbols: u64 = 0,
+    pub dead_bytes: u64 = 0,
+    /// It has a `+load` method or a C++ initializer.
+    pub runs_at_load: bool = false,
+}
+
+/// Adds up the symbols of every object file, by its number.
+pub fn LinkMap.totals(m: LinkMap, text: [u8]) -> Vec<ObjectTotal> {
+    let out = [ObjectTotal {} for _ in m.objects]
+    let in_file = [s.in_file() for s in m.sections]
+    let at_load = [s.name is "__objc_nlclslist" | "__objc_nlcatlist" for s in m.sections]
+    for part in m.live {
+        let rows = part.view_of()
+        for i in 0..part.len() {
+            let o = rows.object[i].to_u64()
+            let s = rows.section[i].to_u64()
+            out[o].symbols += 1
+            if s < in_file.len() {
+                if in_file[s] { out[o].bytes = std.u64.saturating_add(out[o].bytes, rows.bytes[i]) }
+                if at_load[s] { out[o].runs_at_load = true }
+            }
+            if is_initializer(text, rows.name_at[i]) { out[o].runs_at_load = true }
+        }
+    }
+    for part in m.dead {
+        let rows = part.view_of()
+        for i in 0..part.len() {
+            let o = rows.object[i].to_u64()
+            out[o].dead_bytes = std.u64.saturating_add(out[o].dead_bytes, rows.bytes[i])
+        }
+    }
+    out
+}
+
+/// Whether the symbol named at `at` is the function that builds a file's C++ globals.
+priv fn is_initializer(text: [u8], at: u64) -> bool {
+    let name = b"__GLOBAL__sub_I_"
+    at < text.len() && text[at] == '_' && text.len() - at >= name.len() && text[at..at + name.len()].eq(name)
+}

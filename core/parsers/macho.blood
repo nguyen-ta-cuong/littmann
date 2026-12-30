@@ -1,0 +1,377 @@
+/// Mach-O headers: which architectures a file holds, and what each slice's load
+/// commands say about its size. Only the header and load commands are read, never the code.
+namespace parsers.macho
+
+/// Why a file that starts like a Mach-O binary cannot be read as one.
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// The file or slice ends inside its header or load commands.
+    Truncated,
+    /// The universal table names slices that overlap, lie outside the file or are not images.
+    BadSlices,
+    /// Load command `index` is malformed.
+    BadCommand { index: u32 },
+    CommandsTooLarge { bytes: u64 },
+}
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Truncated => "it ends inside its header",
+        .BadSlices => "its architecture table is malformed",
+        .BadCommand { index } => "load command $index is malformed",
+        .CommandsTooLarge { bytes } => "its load commands claim $bytes bytes",
+    }
+}
+
+priv const MAGIC_64: u32 = 0xfeed_facf
+priv const MAGIC_32: u32 = 0xfeed_face
+priv const FAT_MAGIC: u32 = 0xcafe_babe
+priv const FAT_MAGIC_64: u32 = 0xcafe_babf
+priv const FAT_CIGAM: u32 = 0xbeba_feca
+priv const FAT_CIGAM_64: u32 = 0xbfba_feca
+
+priv const HEADER_LEN: u64 = 32
+priv const SEGMENT_LEN: u64 = 72
+priv const SECTION_LEN: u64 = 80
+
+/// The first read of a slice. It holds the load commands of nearly every binary.
+priv const FIRST_READ: u64 = 65_536
+
+/// No linker writes load commands this long.
+priv const MAX_COMMAND_BYTES: u64 = 8_388_608
+
+/// More slices than any universal file has. A Java class file starts with the same magic and has
+/// its version, 45 or more, where the count is.
+priv const MAX_SLICES: u64 = 32
+
+priv const LC_SYMTAB: u32 = 0x02
+priv const LC_DYSYMTAB: u32 = 0x0b
+priv const LC_SEGMENT_64: u32 = 0x19
+priv const LC_UUID: u32 = 0x1b
+priv const LC_VERSION_MIN_MACOSX: u32 = 0x24
+priv const LC_VERSION_MIN_IPHONEOS: u32 = 0x25
+priv const LC_ENCRYPTION_INFO_64: u32 = 0x2c
+priv const LC_VERSION_MIN_TVOS: u32 = 0x2f
+priv const LC_VERSION_MIN_WATCHOS: u32 = 0x30
+priv const LC_BUILD_VERSION: u32 = 0x32
+
+/// One architecture's place in the file.
+@derive(Eq, Show, Copy)
+priv struct Part {
+    at: u64,
+    bytes: u64,
+    cpu: u32,
+    subtype: u32,
+}
+
+priv fn arch_of(cpu: u32, subtype: u32) -> ir.Arch {
+    // The top byte of the subtype holds capability bits.
+    let sub = subtype & 0x00ff_ffff
+    match cpu {
+        0x0100_000c => match sub {
+            0 | 1 => .Arm64,
+            2 => .Arm64e,
+            3 => .Arm64X1,
+            4 => .Arm64X2,
+            12 => .Arm64eX1,
+            _ => .Unknown,
+        },
+        0x0100_0007 => if sub == 8 { .X86_64h } else { .X86_64 },
+        0x0200_000c => .Arm64_32,
+        7 => .I386,
+        12 => match sub {
+            9 => .Armv7,
+            11 => .Armv7s,
+            12 => .Armv7k,
+            _ => .Unknown,
+        },
+        _ => .Unknown,
+    }
+}
+
+/// The platform `LC_BUILD_VERSION` names. Watch, TV and Vision devices count as devices: what
+/// matters is telling them from simulators.
+priv fn platform_of(id: u32) -> ir.Platform {
+    match id {
+        2 | 3 | 4 | 5 | 11 => .Device,
+        7 | 8 | 9 | 12 => .Simulator,
+        1 | 6 | 10 => .Mac,
+        _ => .Unknown,
+    }
+}
+
+priv fn fat_u32(head: [u8], at: u64, swapped: bool) -> u32 {
+    if swapped { std.bytes.load_u32_le(head, at) } else { std.bytes.load_u32_be(head, at) }
+}
+
+priv fn fat_u64(head: [u8], at: u64, swapped: bool) -> u64 {
+    if swapped { std.bytes.load_u64_le(head, at) } else { std.bytes.load_u64_be(head, at) }
+}
+
+/// The slices of the file that starts with `head`, sorted by offset, or `.None` when it is not a
+/// Mach-O file. A thin file is one slice.
+priv fn parts_of(head: [u8], file_bytes: u64) -> Option<Vec<Part>> fails { Error } {
+    if head.len() < 12 { return .None }
+    let magic = std.bytes.load_u32_le(head, 0)
+    if magic == MAGIC_64 || magic == MAGIC_32 {
+        let cpu = std.bytes.load_u32_le(head, 4)
+        let subtype = std.bytes.load_u32_le(head, 8)
+        return .Some([Part { at: 0, bytes: file_bytes, cpu, subtype }])
+    }
+    let fat = std.bytes.load_u32_be(head, 0)
+    let swapped = fat == FAT_CIGAM || fat == FAT_CIGAM_64
+    let wide = fat == FAT_MAGIC_64 || fat == FAT_CIGAM_64
+    if !swapped && !wide && fat != FAT_MAGIC { return .None }
+    let count = fat_u32(head, 4, swapped).to_u64()
+    if count == 0 || count > MAX_SLICES { return .None }
+    let stride: u64 = if wide { 32 } else { 20 }
+    let table_end = 8 + count * stride
+    if head.len() < table_end { fail .Truncated }
+    let parts: Vec<Part> = []
+    for i in 0..count {
+        let row = 8 + i * stride
+        let at = if wide { fat_u64(head, row + 8, swapped) } else { fat_u32(head, row + 8, swapped).to_u64() }
+        let bytes = if wide { fat_u64(head, row + 16, swapped) } else { fat_u32(head, row + 12, swapped).to_u64() }
+        if at < table_end || at > file_bytes || bytes > file_bytes - at { fail .BadSlices }
+        parts.push(Part { at, bytes, cpu: fat_u32(head, row, swapped), subtype: fat_u32(head, row + 4, swapped) })
+    }
+    parts.sort_by { a, b => a.at.cmp(b.at) }
+    for i in 1..parts.len() {
+        if parts[i].at < parts[i - 1].at + parts[i - 1].bytes { fail .BadSlices }
+    }
+    .Some(parts)
+}
+
+/// Where the load commands of the 64-bit slice that starts with `head` end, or 0 for any other.
+priv fn commands_end(head: [u8]) -> u64 {
+    if head.len() < HEADER_LEN || std.bytes.load_u32_le(head, 0) != MAGIC_64 { return 0 }
+    HEADER_LEN + std.bytes.load_u32_le(head, 20).to_u64()
+}
+
+/// A fixed 16-byte name without its NUL padding.
+priv fn trimmed(raw: [u8]) -> [u8] {
+    raw[0..std.bytes.find_byte(raw, 0, raw.len(), 0)]
+}
+
+/// Adds `bytes` to the image's entry for the section `name`.
+priv fn add_section(mut image: ir.Image, name: str, bytes: u64) {
+    for s in mut image.sections {
+        if s.name == name {
+            s.bytes = std.u64.saturating_add(s.bytes, bytes)
+            return
+        }
+    }
+    image.sections.push(ir.SectionSize { name: name.clone(), bytes })
+}
+
+/// Reads one `LC_SEGMENT_64` and answers whether it is well formed.
+priv fn read_segment(c: [u8], slice_bytes: u64, mut image: ir.Image) -> bool {
+    if c.len() < SEGMENT_LEN { return false }
+    let name = trimmed(c[8..24])
+    let vm_bytes = std.bytes.load_u64_le(c, 32)
+    let at = std.bytes.load_u64_le(c, 40)
+    let bytes = std.bytes.load_u64_le(c, 48)
+    let count = std.bytes.load_u32_le(c, 64).to_u64()
+    if bytes > slice_bytes || at > slice_bytes - bytes { return false }
+    if count > (c.len() - SEGMENT_LEN) / SECTION_LEN { return false }
+    image.file_bytes = std.u64.saturating_add(image.file_bytes, bytes)
+    if !name.eq("__PAGEZERO") { image.vm_bytes = std.u64.saturating_add(image.vm_bytes, vm_bytes) }
+    if name.eq("__TEXT") { image.text_bytes = std.u64.saturating_add(image.text_bytes, bytes) }
+    if name.eq("__LINKEDIT") { image.linkedit_bytes = std.u64.saturating_add(image.linkedit_bytes, bytes) }
+    for i in 0..count {
+        let s = c[SEGMENT_LEN + i * SECTION_LEN..SEGMENT_LEN + (i + 1) * SECTION_LEN]
+        let section = trimmed(s[0..16])
+        let size = std.num.min(std.bytes.load_u64_le(s, 40), slice_bytes)
+        if section.eq(ir.CODE) { add_section(mut image, ir.CODE, size) }
+        for known in ir.SWIFT_REFLECTION { if section.eq(known) { add_section(mut image, known, size) } }
+        for known in ir.OBJC_METADATA { if section.eq(known) { add_section(mut image, known, size) } }
+    }
+    true
+}
+
+/// `raw` the way `otool` and crash reports print a UUID.
+priv fn uuid_text(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..raw.len() {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        out.push_hex(raw[i].to_u64(), 2, .Upper)
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// Reads the load commands of a 64-bit slice of `slice_bytes` bytes that starts with `head`.
+priv fn parse_image(head: [u8], slice_bytes: u64, arch: ir.Arch) -> ir.Image fails { Error } {
+    let end = commands_end(head)
+    if end == 0 || end > slice_bytes || end > head.len() { fail .Truncated }
+    let image = ir.Image {
+        platform: .Unknown,
+        encrypted: false,
+        uuid: .None,
+        file_bytes: 0,
+        vm_bytes: 0,
+        text_bytes: 0,
+        linkedit_bytes: 0,
+        local_symbols: 0,
+        sections: [],
+    }
+    let at = HEADER_LEN
+    for index in 0..std.bytes.load_u32_le(head, 16) {
+        if end - at < 8 { fail .BadCommand { index } }
+        let cmd = std.bytes.load_u32_le(head, at)
+        let size = std.bytes.load_u32_le(head, at + 4).to_u64()
+        if size < 8 || size % 4 != 0 || size > end - at { fail .BadCommand { index } }
+        let c = head[at..at + size]
+        if cmd == LC_SEGMENT_64 {
+            if !read_segment(c, slice_bytes, mut image) { fail .BadCommand { index } }
+        } else if cmd == LC_DYSYMTAB {
+            if size < 80 { fail .BadCommand { index } }
+            image.local_symbols = std.bytes.load_u32_le(c, 12).to_u64()
+        } else if cmd == LC_UUID {
+            if size < 24 { fail .BadCommand { index } }
+            image.uuid = .Some(uuid_text(c[8..24]))
+        } else if cmd == LC_ENCRYPTION_INFO_64 {
+            if size < 20 { fail .BadCommand { index } }
+            image.encrypted = std.bytes.load_u32_le(c, 16) != 0
+        } else if cmd == LC_BUILD_VERSION {
+            if size < 24 { fail .BadCommand { index } }
+            if image.platform == .Unknown { image.platform = platform_of(std.bytes.load_u32_le(c, 8)) }
+        } else if cmd == LC_VERSION_MIN_IPHONEOS || cmd == LC_VERSION_MIN_TVOS || cmd == LC_VERSION_MIN_WATCHOS {
+            // These predate simulator platforms, which were told apart by their Intel CPU.
+            if image.platform == .Unknown { image.platform = if arch.is_intel() { .Simulator } else { .Device } }
+        } else if cmd == LC_VERSION_MIN_MACOSX {
+            if image.platform == .Unknown { image.platform = .Mac }
+        }
+        at += size
+    }
+    image
+}
+
+/// The first bytes of each slice, long enough to hold its load commands. `head` is the start of
+/// the file, already read.
+priv fn read_heads(m: parsers.bundle.Member, move head: Vec<u8>, parts: [Part]) -> Vec<Vec<u8>> needs { ir.ArtifactSource } fails { Error, parsers.zip.Error, ir.SourceError } {
+    let wants = [parsers.zip.Window { at: p.at, len: std.num.min(p.bytes, FIRST_READ) } for p in parts]
+    let thin = parts.len() == 1 && parts[0].at == 0
+    let heads: Vec<Vec<u8>> = if thin { [head] } else { m.windows(wants)? }
+    let short = false
+    for i in 0..parts.len() {
+        let end = commands_end(heads[i])
+        if end > MAX_COMMAND_BYTES { fail .CommandsTooLarge { bytes: end - HEADER_LEN } }
+        if end > wants[i].len && wants[i].len < parts[i].bytes {
+            wants[i].len = std.num.min(end, parts[i].bytes)
+            short = true
+        }
+    }
+    if short { m.windows(wants)? } else { heads }
+}
+
+/// What the Mach-O file `m` holds, or `.None` when it is not one.
+pub fn inspect(m: parsers.bundle.Member) -> Option<ir.Binary> needs { ir.ArtifactSource } fails { Error, parsers.zip.Error, ir.SourceError } {
+    let first = m.windows([parsers.zip.Window { at: 0, len: FIRST_READ }])?
+    let head = std.mem.take(mut first[0])
+    let .Some(parts) = parts_of(head, m.install_bytes)? else { return .None }
+    let heads = read_heads(m, move head, parts)?
+    let slices: Vec<ir.Slice> = []
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let arch = arch_of(p.cpu, p.subtype)
+        if heads[i].len() < 4 { fail .Truncated }
+        let image: Option<ir.Image> = match std.bytes.load_u32_le(heads[i], 0) {
+            MAGIC_64 => .Some(parse_image(heads[i], p.bytes, arch)?),
+            MAGIC_32 => .None,
+            _ => fail .BadSlices,
+        }
+        slices.push(ir.Slice { arch, bytes: p.bytes, image })
+    }
+    .Some(ir.Binary { path: m.path.clone(), slices })
+}
+
+/// The type of a file that has nothing but what a debugger needs: `Shop.app.dSYM/Contents/Resources/DWARF/Shop`.
+priv const MH_DSYM: u32 = 10
+
+priv const LC_SEGMENT: u32 = 0x01
+priv const LC_ENCRYPTION_INFO: u32 = 0x21
+
+/// The names of the symbols in one slice of a file.
+@derive(Eq, Show, Copy)
+pub struct Names {
+    /// Where these are in the file, one after the other with a 0 behind each.
+    pub from: u64 = 0,
+    pub to: u64 = 0,
+    /// It names all of its own functions, as nobody has stripped it, or it has none. `strip` leaves a single symbol behind.
+    pub is_full: bool = false,
+    /// It has types of Swift, and names the functions of Swift as well, which `strip -T` takes out by themselves.
+    pub has_swift: bool = false,
+    pub names_swift: bool = false,
+    /// The App Store has encrypted it, so nobody can read what else stands in there.
+    pub is_closed: bool = false,
+}
+
+/// The names in the slice `slice`, which begins at `at` in its file.
+priv fn names_of(slice: [u8], at: u64) -> Names fails { Error } {
+    if slice.len() < HEADER_LEN { fail .Truncated }
+    // An older watch has one with 32 bits, in which a header, a segment, a section and a symbol are shorter.
+    let is_wide: bool = std.bytes.load_u32_le(slice, 0) == MAGIC_64
+    let (header, segment, section, symbol): (u64, u64, u64, u64) = if is_wide { (HEADER_LEN, SEGMENT_LEN, SECTION_LEN, 16) } else { (28, 56, 68, 12) }
+    let end = header + std.bytes.load_u32_le(slice, 20).to_u64()
+    if end > slice.len() { fail .Truncated }
+    let out = Names {}
+    let (table, count, texts, size, first, locals): (u64, u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0, 0)
+    let has_code: bool = false
+    let next = header
+    for index in 0..std.bytes.load_u32_le(slice, 16) {
+        if end - next < 8 { fail .BadCommand { index } }
+        let len = std.bytes.load_u32_le(slice, next + 4).to_u64()
+        if len < 8 || len > end - next { fail .BadCommand { index } }
+        let c = slice[next..next + len]
+        next += len
+        let cmd = std.bytes.load_u32_le(c, 0)
+        if (cmd == LC_SEGMENT_64 || cmd == LC_SEGMENT) && len >= segment {
+            for i in 0..(len - segment) / section {
+                let s = c[segment + i * section..segment + (i + 1) * section]
+                let name = trimmed(s[0..16])
+                let bytes = if is_wide { std.bytes.load_u64_le(s, 40) } else { std.bytes.load_u32_le(s, 36).to_u64() }
+                has_code = has_code || name.eq(ir.CODE) && bytes > 0
+                // What starts a debug build has only that one.
+                out.has_swift = out.has_swift || name.starts_with(b"__swift5_") && !name.eq("__swift5_entry")
+            }
+        } else if cmd == LC_SYMTAB && len >= 24 {
+            table = std.bytes.load_u32_le(c, 8).to_u64()
+            count = std.bytes.load_u32_le(c, 12).to_u64()
+            texts = std.bytes.load_u32_le(c, 16).to_u64()
+            size = std.bytes.load_u32_le(c, 20).to_u64()
+        } else if cmd == LC_DYSYMTAB && len >= 16 {
+            first = std.bytes.load_u32_le(c, 8).to_u64()
+            locals = std.bytes.load_u32_le(c, 12).to_u64()
+        } else if (cmd == LC_ENCRYPTION_INFO || cmd == LC_ENCRYPTION_INFO_64) && len >= 20 {
+            out.is_closed = std.bytes.load_u32_le(c, 16) != 0
+        }
+    }
+    // Those that nobody else needs stand together. In a file for debuggers, there are no others.
+    if std.bytes.load_u32_le(slice, 12) == MH_DSYM { locals = count }
+    if texts > slice.len() || size > slice.len() - texts || table > slice.len() || count > (slice.len() - table) / symbol || first > count || locals > count - first { fail .Truncated }
+    out.from = at + texts
+    out.to = at + texts + size
+    out.is_full = !has_code || locals > 1
+    for i in first..first + locals {
+        let name = std.bytes.load_u32_le(slice, table + i * symbol).to_u64()
+        if name < size && slice[texts + name..texts + size].starts_with(b"_$s") {
+            out.names_swift = true
+            break
+        }
+    }
+    out
+}
+
+/// What is known of a slice that cannot be read: it can have anything, and names nothing.
+priv const UNREAD: Names = Names { has_swift: true }
+
+/// The names of the symbols in each slice of the file `data`, or `.None` when it is no Mach-O file.
+pub fn names_in(data: [u8]) -> Option<Vec<Names>> {
+    let parts = match try parts_of(data, data.len()) {
+        .Ok(.Some(all)) => all,
+        .Ok(.None) => return .None,
+        .Err(_) => return .Some([UNREAD]),
+    }
+    .Some([(try names_of(data[p.at..p.at + p.bytes], p.at)).ok() ?? UNREAD for p in parts])
+}

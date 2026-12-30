@@ -1,0 +1,320 @@
+/// The map on screen: cells, their names, what the pointer is on, and the way up again.
+namespace viewer
+
+/// How far the map is in from the edges of its room.
+priv const EDGE: f32 = 8.0
+
+/// The size of the map in a window that is divided like this.
+priv fn map_size(p: Plan) -> (f32, f32) { (p.w - 2.0 * EDGE, p.h - EDGE) }
+
+/// The map of `t`, which is the app or what changed in it, and the way up again.
+priv fn map_tab(mut v: ui.View<Msg>, s: State, t: Tree, k: Look, p: Plan) {
+    crumbs(mut v, s, t, k, p.w)
+    let (w, h) = map_size(p)
+    v.row("room", ui.Box { h: .Fill, pad: ui.Insets { left: EDGE, top: 0.0, right: EDGE, bottom: EDGE } }) { mut v =>
+        // Each map moves by itself.
+        v.stack(if s.on_changes { "changes" } else { "map" }, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+            let turned = v.spring("zoom", s.zooms.to_f32(), ui.motion.SETTLE)
+            let part = 1.0 - std.num.clamp(s.zooms.to_f32() - turned, 0.0, 1.0)
+            let all = ui.Box { w: .Fill, h: .Fill }
+            if part < 0.995 {
+                v.col("moving", all) { mut v => paint_zoom(mut v, s, t, k, part, w, h) }
+                return
+            }
+            if p.done < 1.0 {
+                v.col("giving-way", all) { mut v => paint_giving_way(mut v, s, t, k, p, w, h) }
+                return
+            }
+            // Thousands of cells are painted once, and shown again until something changes.
+            v.col_rev("still", ui.key("${s.changes} ${s.dark} $w $h").bits, all) { mut v =>
+                paint_cells(mut v, s, t, k, lay_out(t, s.root, ui.Rect { x: 0.0, y: 0.0, w, h }, s.counted()), Placed {}, true)
+            }
+            if s.selected != NOBODY {
+                let cells = lay_out(t, s.root, ui.Rect { x: 0.0, y: 0.0, w, h }, s.counted())
+                if cells.find_index({ c => c.node == s.selected && !(c.kind is .More { .. }) }) is .Some(i) {
+                    v.col("chosen", all) { mut v => let _ = v.paint_rect(ui.PaintRect { at: cells[i].at, fill: k.ink.with_alpha(0.0), radius: 3.0, border_w: 3.0, border_color: k.ink }) }
+                }
+            }
+            if s.hovered is .Some(at) && at.room == (w, h) {
+                v.col("mark", all) { mut v =>
+                    let _ = v.paint_rect(ui.PaintRect { at: at.at, fill: k.ink.with_alpha(0.0), radius: 3.0, border_w: 2.0, border_color: k.ink })
+                }
+                tip(mut v, s, t, k, at, w, h)
+            }
+        }
+        v.on_input { move e => pointed(s, t, e) }
+    }
+}
+
+/// What the pointer does to the map. It asks the same layout that was drawn.
+priv fn pointed(s: State, t: Tree, e: ui.InputEvent) -> ui.Reply<Msg> {
+    if e.kind is .Leave { return .Send(.Hover { cell: .None }) }
+    if !(e.kind is .Move | .Down { button: .Left, .. }) { return .Pass }
+    let cells = lay_out(t, s.root, ui.Rect { x: 0.0, y: 0.0, w: e.rect.w, h: e.rect.h }, s.counted())
+    let .Some(c) = cell_at(cells, e.x, e.y) else { return .Send(.Hover { cell: .None }) }
+    if e.kind is .Move { return .Send(.Hover { cell: .Some(Hovered { node: c.node, more: if c.kind is .More { count } { count } else { 0 }, x: e.x, y: e.y, at: c.at, room: (e.rect.w, e.rect.h) }) }) }
+    // Into a folder by its name, or by any cell that stands for one. Anything else is looked at.
+    if c.kind is .Leaf && t.nodes[c.node.to_u64()].count == 0 { return .Send(.Select(c.node)) }
+    if door(t, s.root, c) is .Some(node) { .Send(.Enter(node)) } else { .Pass }
+}
+
+/// Where a click on `c` leads: into the frame whose name was hit, or else one step from `root`
+/// toward the cell.
+pub fn door(t: Tree, root: u32, c: Cell) -> Option<u32> {
+    if c.kind == .Frame { return .Some(c.node) }
+    let at = c.node
+    while at != NOBODY && t.nodes[at.to_u64()].parent != root { at = t.nodes[at.to_u64()].parent }
+    if at != NOBODY && t.nodes[at.to_u64()].count > 0 { .Some(at) } else { .None }
+}
+
+/// Where a map lies while it grows or shrinks.
+@derive(Copy)
+priv struct Placed {
+    x: f32 = 0.0,
+    y: f32 = 0.0,
+    wide: f32 = 1.0,
+    high: f32 = 1.0,
+    /// How much of it shows through.
+    alpha: f32 = 1.0,
+}
+
+priv fn placed(p: Placed, r: ui.Rect) -> ui.Rect { ui.Rect { x: p.x + r.x * p.wide, y: p.y + r.y * p.high, w: r.w * p.wide, h: r.h * p.high } }
+
+/// What is painted of a cell at `r`. A gap of one point keeps neighbors apart without a line between them.
+priv fn inset(r: ui.Rect) -> ui.Rect { ui.Rect { x: r.x + 0.5, y: r.y + 0.5, w: r.w - 1.0, h: r.h - 1.0 } }
+
+priv fn between(a: f32, b: f32, part: f32) -> f32 { a + (b - a) * part }
+
+/// Paints the map on its way from one folder to another, of which `part` is done: the folder grows
+/// out of its cell or goes back into it, so that nobody loses their place.
+priv fn paint_zoom(mut v: ui.View<Msg>, s: State, t: Tree, k: Look, part: f32, w: f32, h: f32) {
+    let room = ui.Rect { x: 0.0, y: 0.0, w, h }
+    let closer = t.way_to(s.root).contains(s.left)
+    let (outer, inner) = if closer { (s.left, s.root) } else { (s.root, s.left) }
+    let around = lay_out(t, outer, room, s.counted())
+    let .Some(i) = around.find_index({ c => c.node == inner && !(c.kind is .More { .. }) }) else {
+        // It had no cell of its own to come from.
+        return paint_cells(mut v, s, t, k, lay_out(t, s.root, room, s.counted()), Placed { alpha: part }, false)
+    }
+    let from = around[i].at
+    let open = if closer { part } else { 1.0 - part }
+    let now = ui.Rect { x: between(from.x, 0.0, open), y: between(from.y, 0.0, open), w: between(from.w, w, open), h: between(from.h, h, open) }
+    let (wide, high) = (now.w / from.w, now.h / from.h)
+    paint_cells(mut v, s, t, k, around, Placed { x: now.x - from.x * wide, y: now.y - from.y * high, wide, high, alpha: 1.0 - open }, false)
+    paint_cells(mut v, s, t, k, lay_out(t, inner, room, s.counted()), Placed { x: now.x, y: now.y, wide: now.w / w, high: now.h / h, alpha: open }, false)
+}
+
+/// Paints the map while a sidebar comes or goes: how it was turns into how it will be, and both are as wide
+/// as the room is now. With a new place for every cell in every frame, nobody could follow one.
+priv fn paint_giving_way(mut v: ui.View<Msg>, s: State, t: Tree, k: Look, p: Plan, w: f32, h: f32) {
+    // The old one stays below the new one for a while, or the page would shine through both.
+    for (whole, alpha) in [(p.from - 2.0 * EDGE, std.num.min(2.0 - 2.0 * p.done, 1.0)), (p.to - 2.0 * EDGE, p.done)] {
+        paint_cells(mut v, s, t, k, lay_out(t, s.root, ui.Rect { x: 0.0, y: 0.0, w: whole, h }, s.counted()), Placed { wide: w / whole, alpha }, false)
+    }
+}
+
+/// Text on the map is set in points of its own: a cell is no place for much of it.
+priv const NAME: f32 = 11.0
+priv const NUMBER: f32 = 10.0
+
+/// The size of `node` as the map on screen tells it: what it takes, or how much it changed.
+priv fn told_size(s: State, t: Tree, node: u32) -> str {
+    if s.changes_shown() is .Some(c) { signed_text(c.sizes[node.to_u64()].net()) } else { engine.size_text(t.nodes[node.to_u64()].bytes(s.size_by)) }
+}
+
+/// The color of a cell that is all of `node`.
+priv fn told_color(s: State, t: Tree, k: Look, node: u32) -> ui.Color {
+    if s.changes_shown() is .Some(c) { return k.change(c.sizes[node.to_u64()].net()) }
+    // A folder that is one cell looks like most of what is in it.
+    let shown = if t.nodes[node.to_u64()].count > 0 { t.typical(node, s.size_by) } else { node }
+    k.node(t, t.nodes[shown.to_u64()], s.color_by)
+}
+
+/// How much of `node` on the map of the app can go, and how much it takes. With `more`, both are about that many of the
+/// smallest things in it.
+priv fn spare_of(s: State, t: Tree, node: u32, more: u32) -> (u64, u64) {
+    let .Some(r) = s.report() else { return (0, 0) }
+    if s.on_changes { return (0, 0) }
+    if more == 0 { return (r.spare[node.to_u64()], t.nodes[node.to_u64()].install_bytes) }
+    let (red, all) = (0u64, 0u64)
+    let children = t.children(node, s.size_by)
+    for n in children[std.u64.saturating_sub(children.len(), more.to_u64())..] {
+        red = std.u64.saturating_add(red, r.spare[n.to_u64()])
+        all = std.u64.saturating_add(all, t.nodes[n.to_u64()].install_bytes)
+    }
+    (red, all)
+}
+
+/// How much `part.0` is of `part.1`, from 0 to 1.
+priv fn spare_share(part: (u64, u64)) -> f32 { if part.1 == 0 { 0.0 } else { std.num.min((part.0.to_f64() / part.1.to_f64()).to_f32(), 1.0) } }
+
+/// How round the corners of a cell are. Nothing in a body has sharp ones, and a small cell has no room for more.
+priv fn roundness(at: ui.Rect) -> f32 { std.num.clamp(std.num.min(at.w, at.h) * 0.09, 1.5, 6.0) }
+
+/// The height of the name of a cell, and of its size below that.
+priv const NAMED: f32 = 17.0
+priv const SIZED: f32 = 31.0
+
+/// Paints a cell that is one part of the app, or that stands for several. What can go of it is at its bottom, where red
+/// blood cells settle, and takes as much of its height as it takes of its bytes. The first `named` points have a name.
+priv fn paint_leaf(mut v: ui.View<Msg>, k: Look, swarm: Swarm, cell: ui.Rect, fill: ui.Color, share: f32, named: f32, seed: u64, lit: bool) {
+    let p = swarm.placed
+    let (at, red) = (placed(p, cell), red_part(cell, share))
+    let round = roundness(at)
+    let tone = (if lit { fill } else { ui.Color.mix_srgb(k.page, fill, 0.22) }).with_alpha(p.alpha)
+    let edge = k.edge(if share > 0.98 { k.clot } else { fill }).with_alpha(p.alpha)
+    let edged: f32 = if lit && at.w > 4.0 && at.h > 4.0 { 1.0 } else { 0.0 }
+    // The edge is over what is red.
+    let _ = v.paint_rect(ui.PaintRect { at, fill: tone, radius: round, border_w: if red.h == 0.0 { edged } else { 0.0 }, border_color: edge })
+    if red.h == 0.0 { return }
+    if lit { paint_field(mut v, k, swarm, red, std.num.max(named - (cell.h - red.h), 0.0), round, seed) } else { let _ = v.paint_rect(ui.PaintRect { at: placed(p, red), fill: ui.Color.mix_srgb(k.page, k.clot, 0.5).with_alpha(p.alpha), radius: std.num.min(round, red.h * p.high / 2.0) }) }
+    if edged > 0.0 { let _ = v.paint_rect(ui.PaintRect { at, fill: ui.Color.clear(), radius: round, border_w: edged, border_color: edge }) }
+}
+
+/// The part of `cell` that is red when `share` of it can go. Below one point, nobody would see it.
+priv fn red_part(cell: ui.Rect, share: f32) -> ui.Rect {
+    let high = if cell.h * share < 1.0 { 0.0 } else { cell.h * share }
+    ui.Rect { x: cell.x, y: cell.y + cell.h - high, w: cell.w, h: high }
+}
+
+priv fn paint_cells(mut v: ui.View<Msg>, s: State, t: Tree, k: Look, cells: [Cell], p: Placed, labels: bool) {
+    let dimmed = s.lit.len() > 0
+    // How much of each cell can go, and where that is as far as it is in full color.
+    let shares = [if c.kind == .Frame { 0.0f32 } else { spare_share(spare_of(s, t, c.node, if c.kind is .More { count } { count } else { 0 })) } for c in cells]
+    let swarm = swarm_in([red_part(inset(cells[i].at), shares[i]) for i in 0..cells.len() if shares[i] > 0.0 && (!dimmed || s.lit[cells[i].node.to_u64()])], p, !labels)
+    for i in 0..cells.len() {
+        let c = cells[i]
+        let cell = inset(c.at)
+        if cell.w * p.wide < 0.5 || cell.h * p.high < 0.5 { continue }
+        let n = t.nodes[c.node.to_u64()]
+        let lit = !dimmed || s.lit[c.node.to_u64()]
+        if c.kind == .Frame {
+            let _ = v.paint_rect(ui.PaintRect { at: placed(p, cell), fill: k.raised.with_alpha(p.alpha), radius: roundness(placed(p, cell)) })
+            if !labels { continue }
+            let size = told_size(s, t, c.node)
+            let number = v.measure_text(size, plain(NUMBER)) + 8.0
+            let name = fitted(mut v, n.name, strong(NAME), cell.w - 10.0)
+            put(mut v, name, cell.x + 5.0, cell.y + 2.0, cell.w - 8.0, strong(NAME), if lit { k.ink } else { k.soft })
+            if v.measure_text(name, strong(NAME)) + number + 14.0 < cell.w { put(mut v, size, cell.x, cell.y + 2.0, cell.w - 5.0, digits(NUMBER), k.soft) }
+            continue
+        }
+        let share = shares[i]
+        let (fill, name, size) = match c.kind {
+            // Without words, it is only about how much room they take.
+            .More { count } => (k.line, if labels { "${engine.grouped(count.to_u64())} smaller" } else { "" }, ""),
+            _ => (told_color(s, t, k, c.node), if labels && cell.w >= 18.0 && cell.h >= 16.0 { name_in(mut v, n.name, cell.w - 9.0) } else { "" }, if labels && cell.h >= 32.0 { told_size(s, t, c.node) } else { "" }),
+        }
+        // Half a number would be another number.
+        if c.kind is .More { .. } && (cell.h < 16.0 || v.measure_text(name, plain(NUMBER)) > cell.w - 9.0) { name = "" }
+        if name.is_empty() || v.measure_text(size, plain(NUMBER)) > cell.w - 9.0 { size = "" }
+        // On its way, a map has no names, but the room for them.
+        let named: f32 = if labels { if name.is_empty() { 0.0 } else if size.is_empty() { NAMED } else { SIZED } } else if cell.w < 48.0 || cell.h < 16.0 { 0.0 } else if cell.h < 32.0 || c.kind is .More { .. } { NAMED } else { SIZED }
+        paint_leaf(mut v, k, swarm, cell, fill, share, named, c.node.to_u64(), lit)
+        if name.is_empty() { continue }
+        let color = if !lit || (c.kind is .More { .. } && share < 0.5) { k.soft } else { k.ink }
+        let font = if c.kind is .More { .. } { plain(NUMBER) } else { strong(NAME) }
+        put(mut v, name, cell.x + 5.0, cell.y + 2.0, cell.w - 6.0, font, color)
+        put(mut v, size, cell.x + 5.0, cell.y + 16.0, cell.w - 6.0, plain(NUMBER), color)
+    }
+}
+
+/// As much of `name` as `w` points hold, or nothing when that would not tell what it is.
+priv fn name_in(mut v: ui.View<Msg>, name: str, w: f32) -> str {
+    let font = strong(NAME)
+    if v.measure_text(name, font) <= w { return name.clone() }
+    // A folder of translations is known by its language.
+    if name.ends_with(".lproj") {
+        let language = name[0..name.len() - 6]
+        return if v.measure_text(language, font) <= w { language.clone() } else { "" }
+    }
+    let fits = room_for(mut v, name, font, w - v.measure_text("…", font))
+    if fits < 5 { "" } else { "${name[0..fits].trim_end()}…" }
+}
+
+priv fn put(mut v: ui.View<Msg>, text: str, x: f32, y: f32, w: f32, font: ui.Font, color: ui.Color) {
+    if !text.is_empty() { let _ = v.paint_text(text, ui.PaintText { at: ui.Rect { x, y, w, h: 14.0 }, color, font }) }
+}
+
+/// The size of the note beside the pointer.
+priv const TIP_W: f32 = 268.0
+priv const TIP_H: f32 = 84.0
+
+/// What the pointer is on, in full: a cell may have no room for its name.
+priv fn tip(mut v: ui.View<Msg>, s: State, t: Tree, k: Look, at: Hovered, w: f32, h: f32) {
+    let n = t.nodes[at.node.to_u64()]
+    let (red, all) = spare_of(s, t, at.node, at.more)
+    let high = TIP_H + (if red > 0 { 18.0 } else { 0.0 })
+    let x = if at.x + 16.0 + TIP_W > w { std.num.max(at.x - TIP_W - 10.0, 0.0) } else { at.x + 16.0 }
+    let y = if at.y + 18.0 + high > h { std.num.max(at.y - high - 8.0, 0.0) } else { at.y + 18.0 }
+    note_at(mut v, k, x, y, TIP_W, high) { mut v =>
+        let wide = TIP_W - 24.0
+        if at.more > 0 {
+            line(mut v, "size", counted(at.more.to_u64(), "smaller part"), .Fill, 19.0, strong(14.0), k.ink)
+            line(mut v, "name", fitted(mut v, "of ${n.name}, too small to draw one by one", plain(12.0), wide), .Fill, 16.0, plain(12.0), k.ink)
+            if red > 0 { spare_line(mut v, k, red, all) }
+            return
+        }
+        let more = if s.changes_shown() is .Some(c) { step_text(c.sizes[at.node.to_u64()]) } else { share_text(n.bytes(s.size_by), t.nodes[0].bytes(s.size_by)) }
+        line(mut v, "size", "${told_size(s, t, at.node)}, $more", .Fill, 19.0, strong(14.0), k.ink)
+        line(mut v, "name", fitted(mut v, n.name, plain(12.0), wide), .Fill, 16.0, plain(12.0), k.ink)
+        let place = if n.kind is .Module | .Asset | .Rest { "in ${n.path}" } else { n.path.clone() }
+        line(mut v, "path", fitted(mut v, place, plain(11.0), wide), .Fill, 15.0, plain(11.0), k.soft)
+        if n.kind != .Folder {
+            let owner = if n.owner == NOBODY { "" } else { ", ${t.owners[n.owner.to_u64()]}" }
+            line(mut v, "what", fitted(mut v, "${title_of(n.category)}$owner", plain(11.0), wide), .Fill, 15.0, plain(11.0), k.soft)
+        }
+        if red > 0 { spare_line(mut v, k, red, all) }
+    }
+}
+
+/// Says what the red cells in a part of the map are: `1.2 MB of it can go`.
+priv fn spare_line(mut v: ui.View<Msg>, k: Look, red: u64, all: u64) {
+    v.row("spare", ui.Box { h: .Fixed { pt: 17.0 }, align: .Center, gap: 5.0 }) { mut v =>
+        v.stack("cell", ui.Box { w: .Fixed { pt: 11.0 }, h: .Fixed { pt: 11.0 } }) { mut v => paint_cell(mut v, k, 5.5, 5.5, 11.0) }
+        line(mut v, "says", if red >= all { "All of it can go" } else { "${engine.size_text(red)} of it can go" }, .Fill, 16.0, strong(11.5), k.bright)
+    }
+}
+
+/// A note of `w` by `h` points at this place, over everything that is drawn there.
+@inline
+priv fn note_at(mut v: ui.View<Msg>, k: Look, x: f32, y: f32, w: f32, h: f32, body: (mut ui.View<Msg>) -> ()) {
+    v.col("tip", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: x, top: y, right: 0.0, bottom: 0.0 }, style: v.style(ui.Style { overlay: true, blocks_input: false }) }) { mut v =>
+        let card = v.style(ui.Style { bg: .Some(k.panel), radius: 8.0, border_w: 1.0, border: .Some(k.line), pad: ui.Insets.xy(11.0, 8.0), shadow_blur: 14.0, shadow_dy: 3.0, shadow_alpha: 0.25 })
+        v.col("card", ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, gap: 1.0, style: card }) { mut v => body(mut v) }
+    }
+}
+
+/// The width of the search, and of what is said beside it.
+priv const FIND_W: f32 = 170.0
+priv const SAID_W: f32 = 130.0
+
+/// The folders around what is on the map, each of which leads back to it.
+priv fn crumbs(mut v: ui.View<Msg>, s: State, t: Tree, k: Look, w: f32) {
+    let way = t.way_to(s.root)
+    let wide = w >= 440.0
+    // The other build is a button, which has its name.
+    let base = if s.on_changes { fitted(mut v, "vs. ${s.base_name()}", plain(12.0), 140.0) } else { "" }
+    let said = if s.on_changes { v.measure_text(base, plain(12.0)) + 18.0 + (if wide { 62.0 } else { 0.0 }) } else if wide { SAID_W } else { 30.0 }
+    v.row("bar", ui.Box { h: .Fixed { pt: BAR }, align: .Center, gap: 2.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+        for i in 0..way.len() {
+            let n = t.nodes[way[i].to_u64()]
+            let last = i + 1 == way.len()
+            let name = fitted(mut v, n.name, plain(12.0), std.num.max((w - FIND_W - said) / way.len().to_f32() - 24.0, 36.0))
+            v.row_ix(i, ui.Box { w: .Hug, align: .Center, gap: 2.0 }) { mut v =>
+                if i > 0 { line(mut v, "to", "›", .Hug, 18.0, plain(12.0), k.soft) }
+                if last { v.text("here", name, v.style(ui.Style { pad: ui.Insets.xy(6.0, 3.0), font: strong(12.0), color: .Some(k.ink) })) } else { link(mut v, "go", name, k, .Enter(way[i])) }
+            }
+        }
+        v.spacer("push", .Fill, .Fixed { pt: 1.0 })
+        if s.changes_shown() is .Some(c) {
+            if wide { line(mut v, "bytes", signed_text(c.sizes[s.root.to_u64()].net()), .Hug, 18.0, plain(12.0), k.soft) }
+            link(mut v, "base", base, k, .ChooseBase { open: true })
+        } else if wide {
+            let here = if s.find.is_empty() { t.nodes[s.root.to_u64()].bytes(s.size_by) } else { s.matched_bytes }
+            line(mut v, "bytes", "${engine.size_text(here)}, ${share_text(here, t.nodes[0].bytes(s.size_by))}", .Hug, 18.0, plain(12.0), k.soft)
+        }
+        v.spacer("apart", .Fixed { pt: 6.0 }, .Fixed { pt: 1.0 })
+        let field = v.style(ui.Style { bg: .Some(k.panel), border_w: 1.0, border: .Some(if s.find.is_empty() { k.line } else { k.blood }), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0), color: .Some(if s.find.is_empty() { k.soft } else { k.ink }), font: plain(12.0) })
+        v.field("find", "Find a file or module", s.find, ui.FieldSpec { w: .Fixed { pt: FIND_W }, h: .Fixed { pt: 25.0 }, style: field }) { move text => .Find { text } }
+    }
+}

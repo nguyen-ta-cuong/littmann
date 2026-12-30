@@ -1,0 +1,290 @@
+/// The syntax of `project.pbxproj`: a property list in its old text form, whose
+/// `objects` refer to each other by id. What it means is `parsers.xcode`. The reader keeps no
+/// call stack, so nesting costs memory and never depth, and it steps over lines that are not
+/// property-list syntax, such as the markers of an unfinished merge.
+namespace parsers.pbxproj
+
+/// Why there is no project to read.
+@derive(Eq, Show, Copy)
+pub enum Error { NotAProject }
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e { .NotAProject => "not an Xcode project file" }
+}
+
+@derive(Eq, Copy)
+priv enum Kind { Text, List, Dict }
+
+/// One value. `from` and `count` are a range: of the document's text, of `kids` for a list, or of
+/// `kids` in pairs of key and value for a dictionary.
+@derive(Copy)
+priv struct Node {
+    kind: Kind,
+    from: u64,
+    count: u64,
+}
+
+/// A project file. A value is named by its index.
+pub struct Doc {
+    /// Every string in the file, unescaped, one after another.
+    priv text: str,
+    priv nodes: Vec<Node>,
+    priv kids: Vec<u64>,
+    priv objects: Map<str, u64>,
+    priv all: u64,
+    priv root: u64,
+    /// How many places were stepped over.
+    pub skipped: u64,
+}
+
+/// A list or dictionary whose end has not been reached.
+@derive(Copy)
+priv struct Open {
+    kind: Kind,
+    /// Where its values start in the pending ones.
+    base: u64,
+    /// Where its complete entries end in them.
+    settled: u64,
+}
+
+/// The state of one parse.
+priv struct Parse {
+    text: str = "",
+    nodes: Vec<Node> = [],
+    kids: Vec<u64> = [],
+    pending: Vec<u64> = [],
+    open: Vec<Open> = [],
+    skipped: u64 = 0,
+}
+
+priv fn push_node(mut p: Parse, node: Node) {
+    p.pending.push(p.nodes.len())
+    p.nodes.push(node)
+}
+
+/// Whether `c` may be in a string without quotes.
+priv fn is_plain(c: u8) -> bool { std.text.is_ascii_alnum(c) || c is '_' | '$' | '/' | ':' | '.' | '-' }
+
+/// Ends the entry the innermost dictionary is in. Only a key with one value stays.
+priv fn settle(mut p: Parse) {
+    let top = p.open.len() - 1
+    let settled = p.open[top].settled
+    let added = p.pending.len() - settled
+    if added == 0 { return }
+    if added == 2 && p.nodes[p.pending[settled]].kind == .Text {
+        p.open[top].settled = p.pending.len()
+    } else {
+        p.pending.truncate(settled)
+        p.skipped += 1
+    }
+}
+
+/// Closes the innermost list or dictionary into a value of the one around it.
+priv fn close(mut p: Parse) {
+    let top = p.open[p.open.len() - 1]
+    if top.kind == .Dict { settle(mut p) }
+    let from = p.kids.len()
+    for i in top.base..p.pending.len() { p.kids.push(p.pending[i]) }
+    let count = p.kids.len() - from
+    p.pending.truncate(top.base)
+    p.open.truncate(p.open.len() - 1)
+    push_node(mut p, Node { kind: top.kind, from, count: if top.kind == .Dict { count / 2 } else { count } })
+}
+
+/// Appends the quoted string whose quote is at `at`, and answers the position after it.
+priv fn quoted(mut p: Parse, src: str, at: u64) -> u64 {
+    let b: [u8] = src
+    let quote = b[at]
+    let from = p.text.len()
+    let i = at + 1
+    while i < b.len() && b[i] != quote {
+        let run = i
+        while i < b.len() && b[i] != quote && b[i] != '\\' { i += 1 }
+        p.text.push(src[run..i])
+        if i + 1 < b.len() && b[i] == '\\' {
+            i = escape(mut p.text, src, i + 1)
+        } else if i < b.len() && b[i] == '\\' {
+            i += 1
+        }
+    }
+    push_node(mut p, Node { kind: .Text, from, count: p.text.len() - from })
+    std.num.min(i + 1, b.len())
+}
+
+/// Appends what the escape whose letter is at `at` stands for, and answers the position after it.
+priv fn escape(mut out: str, src: str, at: u64) -> u64 {
+    let b: [u8] = src
+    match b[at] {
+        'n' => out.push("\n"),
+        't' => out.push("\t"),
+        'r' => out.push("\r"),
+        'U' => {
+            let end = at + 1
+            let code: u64 = std.bytes.parse_u64(b[0..std.num.min(at + 5, b.len())], 16, mut end) ?? 0xfffd
+            let scalar = if code > 0 && code < 0xd800 { code.to_u32() } else { 0xfffd }
+            out.push(std.text.from_scalar(scalar))
+            return std.num.max(end, at + 1)
+        },
+        c => {
+            // A quote, a backslash, or a character that did not need escaping.
+            let end = at + 1
+            while end < b.len() && (b[end] & 0xc0) == 0x80 { end += 1 }
+            out.push(src[at..end])
+            return end
+        },
+    }
+    at + 1
+}
+
+/// The position after the comment at `at`, or `at` when there is none.
+priv fn past_comment(b: [u8], at: u64) -> u64 {
+    if at + 1 >= b.len() || b[at] != '/' { return at }
+    if b[at + 1] == '/' { return b.find_byte(at, b.len(), '\n') }
+    if b[at + 1] != '*' { return at }
+    let end = std.bytes.find(b, at + 2, b.len(), "*/")
+    std.num.min(end + 2, b.len())
+}
+
+/// Reads a project file.
+pub fn parse(data: [u8]) -> Doc fails { Error } {
+    let src = std.text.from_utf8_lossy(data)
+    let b: [u8] = src
+    let p = Parse {}
+    let at: u64 = 0
+    while at < b.len() {
+        let c = b[at]
+        if std.bytes.is_space(c) {
+            at += 1
+            continue
+        }
+        let after = past_comment(b, at)
+        if after > at {
+            at = after
+            continue
+        }
+        // One value is the whole file. What follows it is not part of the project.
+        if p.open.len() == 0 && p.pending.len() > 0 { break }
+        if c == '{' || c == '(' {
+            let base = p.pending.len()
+            p.open.push(Open { kind: if c == '{' { .Dict } else { .List }, base, settled: base })
+            at += 1
+        } else if c == '"' || c == '\'' {
+            at = quoted(mut p, src, at)
+        } else if is_plain(c) {
+            let end = at
+            while end < b.len() && is_plain(b[end]) { end += 1 }
+            let from = p.text.len()
+            p.text.push(src[at..end])
+            push_node(mut p, Node { kind: .Text, from, count: end - at })
+            at = end
+        } else if accepts(mut p, c) {
+            at += 1
+        } else {
+            p.skipped += 1
+            // A conflict marker takes its whole line, and a stray bracket or comma only itself.
+            at = if c is '<' | '>' | '=' { b.find_byte(at, b.len(), '\n') } else { at + 1 }
+        }
+    }
+    if p.open.len() > 0 { p.skipped += 1 }
+    while p.open.len() > 0 { close(mut p) }
+    if p.pending.len() == 0 || p.nodes[p.pending[0]].kind != .Dict { fail .NotAProject }
+    let root = p.pending[0]
+    index(move p, root)?
+}
+
+/// Takes the punctuation `c` when it fits where the parse is.
+priv fn accepts(mut p: Parse, c: u8) -> bool {
+    if p.open.len() == 0 { return false }
+    let top = p.open[p.open.len() - 1]
+    match c {
+        '=' => top.kind == .Dict && p.pending.len() == top.settled + 1,
+        ';' => {
+            if top.kind == .Dict { settle(mut p) }
+            top.kind == .Dict
+        },
+        ',' => top.kind == .List,
+        ')' => {
+            if top.kind == .List { close(mut p) }
+            top.kind == .List
+        },
+        '}' => {
+            // A list left open inside the dictionary ends with it.
+            while p.open.len() > 1 && p.open[p.open.len() - 1].kind == .List {
+                p.skipped += 1
+                close(mut p)
+            }
+            let dict = p.open[p.open.len() - 1].kind == .Dict
+            if dict { close(mut p) }
+            dict
+        },
+        _ => false,
+    }
+}
+
+/// The finished document, with its objects by id.
+priv fn index(move p: Parse, root: u64) -> Doc fails { Error } {
+    let doc = Doc { text: p.text, nodes: p.nodes, kids: p.kids, objects: Map.new(), all: 0, root, skipped: p.skipped }
+    let .Some(all) = doc.field(root, "objects") else { fail .NotAProject }
+    let n = doc.nodes[all]
+    if n.kind != .Dict { fail .NotAProject }
+    let objects: Map<str, u64> = Map.with_capacity(n.count)
+    for i in 0..n.count {
+        objects.insert(doc.text(doc.kids[n.from + 2 * i]).to_owned(), doc.kids[n.from + 2 * i + 1])
+    }
+    doc.objects = objects
+    doc.all = all
+    doc
+}
+
+/// The text of the value `node`, or nothing when it is a list or a dictionary.
+pub fn Doc.text(d: Doc, node: u64) -> view str {
+    let n = d.nodes[node]
+    if n.kind == .Text { d.text[n.from..n.from + n.count] } else { d.text[0..0] }
+}
+
+/// What the dictionary `node` has for `key`. The last entry wins when a merge left two.
+pub fn Doc.field(d: Doc, node: u64, key: str) -> Option<u64> {
+    let n = d.nodes[node]
+    if n.kind != .Dict { return .None }
+    let i = n.count
+    while i > 0 {
+        i -= 1
+        if d.text(d.kids[n.from + 2 * i]) == key { return .Some(d.kids[n.from + 2 * i + 1]) }
+    }
+    .None
+}
+
+/// The text the dictionary `node` has for `key`, or nothing.
+pub fn Doc.string(d: Doc, node: u64, key: str) -> view str {
+    if d.field(node, key) is .Some(found) { d.text(found) } else { d.text[0..0] }
+}
+
+/// The values of the list `node` has for `key`.
+pub fn Doc.items(d: Doc, node: u64, key: str) -> [u64] {
+    if d.field(node, key) is .Some(found) { d.values(found) } else { d.kids.view_of()[0..0] }
+}
+
+/// The values of the list `node`.
+pub fn Doc.values(d: Doc, node: u64) -> [u64] {
+    let n = d.nodes[node]
+    if n.kind == .List { d.kids.view_of()[n.from..n.from + n.count] } else { d.kids.view_of()[0..0] }
+}
+
+/// The keys and values of the dictionary `node`, in turn.
+pub fn Doc.entries(d: Doc, node: u64) -> [u64] {
+    let n = d.nodes[node]
+    if n.kind == .Dict { d.kids.view_of()[n.from..n.from + 2 * n.count] } else { d.kids.view_of()[0..0] }
+}
+
+/// Every object, as its id and its value in turn.
+pub fn Doc.objects(d: Doc) -> [u64] { d.entries(d.all) }
+
+/// The object whose id is `id`.
+pub fn Doc.object(d: Doc, id: str) -> Option<u64> { d.objects.lookup_str(id) }
+
+/// The object `node` refers to under `key`.
+pub fn Doc.follow(d: Doc, node: u64, key: str) -> Option<u64> { d.object(d.string(node, key)) }
+
+/// The project object everything hangs from.
+pub fn Doc.project(d: Doc) -> Option<u64> { d.follow(d.root, "rootObject") }

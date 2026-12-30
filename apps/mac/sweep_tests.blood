@@ -1,0 +1,318 @@
+/// Real files on their way to a Trash that is a folder of the test, and back.
+namespace viewer.mac
+
+/// Keeps what comes in the folder `dir`, but for files whose name has `stubborn` in it.
+priv layer Basket(dir: str, stubborn: str): Trash needs { std.sys.Fs } {
+    fn take(path: str) -> Option<str> {
+        let name = std.path.file_name(path) ?? ""
+        if !stubborn.is_empty() && name.contains(stubborn) { return .None }
+        let to = "$dir/${std.perf.now_ns()} $name"
+        if (try std.sys.Fs.rename(path, to)).is_ok() { .Some(to) } else { .None }
+    }
+}
+
+/// What Xcode knows of that project, whose target has `more` beside a picture in two sizes, a text and a catalog.
+priv fn list_with(more: [str]) -> Vec<u8> {
+    let target = harness.XcodeTarget { name: "Sample", sources: ["App/main.swift"], resources: ["App/old.png", "App/old@2x.png", "App/used.json", "App/M.xcassets"] }
+    for x in more { target.resources.push(x.clone()) }
+    harness.XcodeProject { targets: [target] }.bytes()
+}
+
+/// The files of a project that lists them by name. Nothing uses the image, the picture in two sizes, or the text.
+priv fn some_project() -> Vec<(str, Vec<u8>)> {
+    let files: Vec<(str, Vec<u8>)> = [
+        (LIST_AT, list_with(["App/tour.json"])), ("App/main.swift", std.bytes.of_str("load(\"used\")")), ("App/used.json", std.bytes.of_str("{}")),
+        ("App/old.png", harness.filler(100, 1)), ("App/old@2x.png", harness.filler(200, 2)), ("App/tour.json", harness.filler(300, 3)),
+    ]
+    files.append_move(harness.imageset("App/M.xcassets", "stale", ["2x"], 1_000, 1))
+    files
+}
+
+priv fn write_project(folder: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in some_project() {
+        std.sys.Fs.make_dir_all(std.path.parent("$folder/${f.0}") ?? "/")?
+        std.sys.Fs.write("$folder/${f.0}", f.1)?
+    }
+}
+
+/// Every file of that project which is not as it was: gone, or with other bytes.
+priv fn differs(folder: str) -> Vec<str> needs { std.sys.Fs } { [f.0.clone() for f in some_project() if (std.sys.Fs.read("$folder/${f.0}") ?? b"?") != f.1] }
+
+/// The ids of the findings about unused files, in the order of their paths: the image, the picture, the text.
+priv fn unused_ids(job: host.macos.Job) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { host.macos.JobError } {
+    let run = job.run(job.request()?, engine.Options {}, "/tmp")?
+    let found = [f.clone() for f in run.analysis.findings if engine.is_removable(f, false)]
+    found.sort_by { a, b => a.source_paths[0].cmp(b.source_paths[0]) }
+    [f.id.clone() for f in found]
+}
+
+/// Those findings, which were certain.
+priv fn sure(ids: [str]) -> Vec<(str, ir.Confidence)> { [(id.clone(), .High) for id in ids] }
+
+priv fn run_tool(name: str, args: Vec<str>) needs { std.sys.Process } {
+    let c = std.sys.command(name)
+    for a in args { c.args.push(a.clone()) }
+    let _: Option<std.sys.Output> = try std.sys.Process.run(c)
+}
+
+const LIST_AT: str = "Sample.xcodeproj/project.pbxproj"
+
+test "unused files go to the Trash with their entries in the project, and come back as they were" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (work, bin) = ("${dir.path()}/work", "${dir.path()}/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        write_project(work)?
+        // Who may write to the project stays as it is.
+        run_tool("/bin/chmod", ["664", "$work/$LIST_AT"])
+        let job = host.macos.Job { project: .Some(work.clone()) }
+        let ids = unused_ids(job)?
+        let root = host.macos.real_path(work)
+        assert ids.len() == 3 && differs(work).is_empty()
+        provide { Basket(bin.clone(), "") } {
+            let s = sweep(job, sure(ids))
+            assert [x.finding.clone() for x in s.done] == ids && s.stay.is_empty()
+            let gone = differs(work)
+            assert gone[0..4].to_vec() == [LIST_AT, "App/old.png", "App/old@2x.png", "App/tour.json"] && gone.len() == 6 && gone[4..].all({ f => f.starts_with("App/M.xcassets/stale.imageset/") })
+            // Five files in four items, and nothing that was left lying around.
+            assert std.sys.Fs.list(bin)?.len() == 4 && std.sys.Fs.list("$work/Sample.xcodeproj")?.len() == 1 && unused_ids(job)?.is_empty()
+            let list = std.sys.Fs.read_text("$work/$LIST_AT")?
+            assert !list.contains("App/old") && !list.contains("tour.json") && list.contains("used.json") && std.sys.Fs.stat("$work/$LIST_AT")?.mode.to_u32() & 0x1ff == 0x1b4
+            assert whereabouts(s.done, "${host.macos.real_path(work)}/App/tour.json") is .Some(to) && to.starts_with(bin) && whereabouts(s.done, "$work/App/used.json").is_none()
+            // Each of them can come back by itself, also from the middle, and what went after it stays away.
+            let one = put_back(s.done, root, [ids[1].clone()])
+            assert one.back == [ids[1].clone()] && one.stay.is_empty() && [x.finding.clone() for x in one.rest] == [ids[0].clone(), ids[2].clone()]
+            let half = std.sys.Fs.read_text("$work/$LIST_AT")?
+            assert half.contains("App/old.png") && half.contains("App/old@2x.png") && !half.contains("tour.json") && differs(work).contains("App/tour.json") && !differs(work).contains("App/old.png")
+            assert unused_ids(job)? == [ids[1].clone()]
+            let two = put_back(one.rest, root, [ids[2].clone(), ids[0].clone()])
+            assert two.back == [ids[0].clone(), ids[2].clone()] && two.stay.is_empty() && two.rest.is_empty() && differs(work).is_empty() && std.sys.Fs.list(bin)?.is_empty()
+            assert std.sys.Fs.stat("$work/$LIST_AT")?.mode.to_u32() & 0x1ff == 0x1b4 && unused_ids(job)? == ids
+        }
+    }
+}
+
+test "a finding goes as a whole or not at all, and only when it is still true" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (work, bin) = ("${dir.path()}/work", "${dir.path()}/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        write_project(work)?
+        let job = host.macos.Job { project: .Some(work.clone()) }
+        let (ids, root) = (unused_ids(job)?, host.macos.real_path(work))
+        // One of two files does not move. If that is the second one, the first one comes back.
+        provide { Basket(bin.clone(), "old@2x.png") } { assert sweep(job, sure([ids[1].clone()])).stay == [(ids[1].clone(), .Refused)] && differs(work).is_empty() }
+        provide { Basket(bin.clone(), "old.png") } { assert sweep(job, sure([ids[1].clone()])).stay == [(ids[1].clone(), .Refused)] && differs(work).is_empty() && std.sys.Fs.list(bin)?.is_empty() }
+        provide { Basket(bin.clone(), "") } {
+            // Nobody can write to the project, so its files stay in it.
+            run_tool("/bin/chmod", ["555", "$work/Sample.xcodeproj"])
+            let s = sweep(job, sure(ids))
+            run_tool("/bin/chmod", ["755", "$work/Sample.xcodeproj"])
+            assert [x.finding.clone() for x in s.done] == [ids[0].clone()] && s.stay == [(ids[1].clone(), .Refused), (ids[2].clone(), .Refused)]
+            assert put_back(s.done, root, ids).back == [ids[0].clone()] && differs(work).is_empty() && std.sys.Fs.list(bin)?.is_empty()
+            // Somebody has used one of them since, and another one is gone. While the project still has that, nobody knows whether it named one of the others.
+            std.sys.Fs.write("$work/App/main.swift", std.bytes.of_str("load(\"used\"); Image(\"stale\")"))?
+            std.sys.Fs.remove("$work/App/tour.json")?
+            assert sweep(job, sure(ids)).stay == [(id.clone(), .Changed) for id in ids]
+            std.sys.Fs.write("$work/$LIST_AT", list_with([]))?
+            let t = sweep(job, sure(ids))
+            assert t.stay == [(ids[0].clone(), .Changed), (ids[2].clone(), .Changed)] && t.done.len() == 1
+            // Something else is in the old place by now, or the project has changed again.
+            std.sys.Fs.write("$work/App/old.png", b"new")?
+            assert put_back(t.done, root, ids) == Return { rest: t.done.clone(), stay: [ids[1].clone()] } && std.sys.Fs.read("$work/App/old.png")? == b"new"
+            std.sys.Fs.remove("$work/App/old.png")?
+            let list = std.sys.Fs.read_text("$work/$LIST_AT")?
+            std.sys.Fs.write("$work/$LIST_AT", std.bytes.of_str("$list\n"))?
+            assert put_back(t.done, root, ids) == Return { rest: t.done.clone(), stay: [ids[1].clone()] } && !std.sys.Fs.exists("$work/App/old.png")?
+            std.sys.Fs.write("$work/$LIST_AT", std.bytes.of_str(list))?
+            // Those of another project with the same ids are left alone.
+            assert put_back(t.done, "$root-2", ids) == Return { rest: t.done.clone() }
+            assert put_back(t.done, root, ids) == Return { rest: [], back: [ids[1].clone()] }
+            // No project, and one that is not there.
+            for lost in [host.macos.Job {}, host.macos.Job { project: .Some("$work/none") }] { assert sweep(lost, sure([ids[0].clone()])).stay == [(ids[0].clone(), .Changed)] }
+        }
+    }
+}
+
+test "nothing but what the engine means can go" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = host.macos.real_path(dir.path())
+        let (work, other, bin) = ("$at/work", "$at/work-2", "$at/bin")
+        for folder in [work.clone(), other.clone()] { write_project(folder)? }
+        std.sys.Fs.make_dir_all(bin)?
+        run_tool("/bin/ln", ["-s", other.clone(), "$work/linked"])
+        run_tool("/bin/ln", ["-s", "$other/App/old.png", "$work/link.png"])
+        provide { Basket(bin.clone(), "") } {
+            // Out of the project, by name or through a link. A link itself. A folder in place of a file, and a file in place of
+            // a set. Nothing at all, and something that is not there beside something that is.
+            for paths in ["../work-2/App/old.png", "linked/App/old.png", "link.png", "App", "App/M.xcassets/stale.imageset/Contents.json", "", "App/old.png App/none.png"] {
+                let named = if paths.is_empty() { [] } else { paths.split(" ") }
+                assert "$paths: ${carry_out(work, "x", engine.Removal { paths: named, rewrites: [] }).is_none()}" == "$paths: true"
+            }
+            assert carry_out("", "x", engine.Removal { paths: ["App/old.png"], rewrites: [] }).is_none()
+            // The project file says something other than what the engine has read.
+            assert carry_out(work, "x", engine.Removal { paths: ["App/old.png"], rewrites: [engine.Rewrite { path: LIST_AT, before: "a", after: "b" }] }).is_none()
+            assert differs(work).is_empty() && differs(other).is_empty() && std.sys.Fs.list(bin)?.is_empty()
+        }
+    }
+}
+
+test "when something cannot come back, all of it stays away and can come back later" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (work, bin) = ("${dir.path()}/work", "${dir.path()}/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        write_project(work)?
+        let job = host.macos.Job { project: .Some(work.clone()) }
+        let (ids, root) = (unused_ids(job)?, host.macos.real_path(work))
+        provide { Basket(bin.clone(), "") } {
+            let s = sweep(job, sure(ids))
+            let (gone, list) = (differs(work), std.sys.Fs.read_text("$work/$LIST_AT")?)
+            assert s.done.len() == 3
+            // Nobody can write to the Xcode project. What is in none of them comes back.
+            run_tool("/bin/chmod", ["555", "$work/Sample.xcodeproj"])
+            let shut = put_back(s.done, root, ids)
+            run_tool("/bin/chmod", ["755", "$work/Sample.xcodeproj"])
+            assert shut.back == [ids[0].clone()] && shut.stay == [ids[1].clone(), ids[2].clone()] && [x.finding.clone() for x in shut.rest] == [ids[1].clone(), ids[2].clone()]
+            assert differs(work) == gone[0..4].to_vec() && std.sys.Fs.read_text("$work/$LIST_AT")? == list
+            // Nobody can write to the folder of the files.
+            run_tool("/bin/chmod", ["555", "$work/App"])
+            let full = put_back(shut.rest, root, ids)
+            run_tool("/bin/chmod", ["755", "$work/App"])
+            assert full.back.is_empty() && full.stay.len() == 2 && full.rest == shut.rest && differs(work) == gone[0..4].to_vec() && std.sys.Fs.read_text("$work/$LIST_AT")? == list
+            // The second file of one finding has something in its place. The other finding comes back, and that one as a whole
+            // once there is room.
+            std.sys.Fs.write("$work/App/old@2x.png", b"new")?
+            let part = put_back(full.rest, root, ids)
+            assert part.back == [ids[2].clone()] && part.stay == [ids[1].clone()] && !std.sys.Fs.exists("$work/App/old.png")?
+            std.sys.Fs.remove("$work/App/old@2x.png")?
+            assert put_back(part.rest, root, ids).back == [ids[1].clone()] && differs(work).is_empty() && std.sys.Fs.list(bin)?.is_empty()
+        }
+    }
+}
+
+test "of two files in two folders, both come back or none does" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (work, bin) = ("${dir.path()}/work", "${dir.path()}/bin")
+        let target = harness.XcodeTarget { name: "Sample", sources: ["App/main.swift"], resources: ["App/de.lproj/tour.json", "App/en.lproj/tour.json"] }
+        let files: Vec<(str, Vec<u8>)> = [(LIST_AT, harness.XcodeProject { targets: [target] }.bytes()), ("App/main.swift", std.bytes.of_str("let a = 1")), ("App/de.lproj/tour.json", harness.filler(300, 3)), ("App/en.lproj/tour.json", harness.filler(400, 4))]
+        std.sys.Fs.make_dir_all(bin)?
+        for f in files {
+            std.sys.Fs.make_dir_all(std.path.parent("$work/${f.0}") ?? "/")?
+            std.sys.Fs.write("$work/${f.0}", f.1)?
+        }
+        let job = host.macos.Job { project: .Some(work.clone()) }
+        let (ids, root) = (unused_ids(job)?, host.macos.real_path(work))
+        provide { Basket(bin.clone(), "") } {
+            let s = sweep(job, sure(ids))
+            let list = std.sys.Fs.read_text("$work/$LIST_AT")?
+            assert s.done.len() == 1 && s.done[0].files.len() == 2 && !list.contains("tour.json")
+            // The first one is on its way back when the second one cannot follow, whichever that is.
+            for at in 0..2u64 {
+                let shut = std.path.parent(s.done[0].files[at].0)?
+                run_tool("/bin/chmod", ["555", shut.clone()])
+                let r = put_back(s.done, root, ids)
+                run_tool("/bin/chmod", ["755", shut])
+                assert r == Return { rest: s.done.clone(), stay: ids.clone() } && std.sys.Fs.list(bin)?.len() == 2 && std.sys.Fs.read_text("$work/$LIST_AT")? == list
+            }
+            assert put_back(s.done, root, ids).back == ids
+            for f in files { assert std.sys.Fs.read("$work/${f.0}")? == f.1 }
+        }
+    }
+}
+
+test "what somebody does to the project between two sweeps stays" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (work, bin) = ("${dir.path()}/work", "${dir.path()}/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        write_project(work)?
+        let job = host.macos.Job { project: .Some(work.clone()) }
+        let (ids, root) = (unused_ids(job)?, host.macos.real_path(work))
+        provide { Basket(bin.clone(), "") } {
+            let one = sweep(job, sure([ids[1].clone()]))
+            // Xcode writes something of its own in between.
+            let list = std.sys.Fs.read_text("$work/$LIST_AT")?
+            std.sys.Fs.write("$work/$LIST_AT", std.bytes.of_str(list.replace("\tobjectVersion = 77;", "\tobjectVersion = 78;")))?
+            let two = sweep(job, sure([ids[2].clone()]))
+            let all = one.done.clone()
+            all.append_cloned(two.done)
+            assert all.len() == 2
+            // The first one would take that away, and stays. The second one is after it.
+            let back = put_back(all, root, ids)
+            assert back.back == [ids[2].clone()] && back.stay == [ids[1].clone()] && back.rest == one.done
+            let now = std.sys.Fs.read_text("$work/$LIST_AT")?
+            assert now.contains("objectVersion = 78;") && now.contains("tour.json") && !now.contains("App/old.png") && differs(work) == [LIST_AT, "App/old.png", "App/old@2x.png"]
+        }
+    }
+}
+
+test "one that cannot go does not keep the others from it" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (work, bin) = ("${dir.path()}/work", "${dir.path()}/bin")
+        std.sys.Fs.make_dir_all(bin)?
+        write_project(work)?
+        let job = host.macos.Job { project: .Some(work.clone()) }
+        let (ids, root) = (unused_ids(job)?, host.macos.real_path(work))
+        provide { Basket(bin.clone(), "old") } {
+            let s = sweep(job, sure(ids))
+            assert [x.finding.clone() for x in s.done] == [ids[0].clone(), ids[2].clone()] && s.stay == [(ids[1].clone(), .Refused)]
+            let list = std.sys.Fs.read_text("$work/$LIST_AT")?
+            assert list.contains("App/old.png") && !list.contains("tour.json") && std.sys.Fs.exists("$work/App/old.png")? && unused_ids(job)? == [ids[1].clone()]
+            assert put_back(s.done, root, ids).back.len() == 2 && differs(work).is_empty()
+        }
+    }
+}
+
+test "in the app, a click moves the files, and the next one brings them back" {
+    provide { Real, ui.WindowHost, ui.desktop.Host.Memory, Dates, Extras, NoUpdates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let (home, work, bin) = ("${dir.path()}/home", "${dir.path()}/work", "${dir.path()}/bin")
+        for folder in [home.clone(), bin.clone()] { std.sys.Fs.make_dir_all(folder)? }
+        write_project(work)?
+        std.sys.Fs.write("${dir.path()}/Sample.ipa", harness.sample_ipa())?
+        provide { Basket(bin.clone(), "") } {
+            with_app(home) { mut d, mut r, todo, news =>
+                give(mut d, mut r, [(.Artifact, "${dir.path()}/Sample.ipa"), (.Project, work.clone())])
+                finish(mut d, mut r, todo, news)
+                let all = d.state.sweepable()
+                assert all.len() == 3
+                tell(mut d, mut r, .Sweep { findings: all })
+                finish(mut d, mut r, todo, news)
+                assert d.swept.len() == 3 && d.state.swept.len() == 1 && d.state.sweepable().is_empty() && !d.state.sweeping && differs(work).len() == 6
+                assert d.state.note.starts_with("Moved 3 unused files to the Trash and out of Sample.xcodeproj")
+                // Nobody waits for anything, so the window can sleep.
+                assert d.asked == 0
+                tell(mut d, mut r, .Reveal { path: "App/tour.json", root: .Project })
+                tell(mut d, mut r, .Reveal { path: "App/used.json", root: .Project })
+                finish(mut d, mut r, todo, news)
+                let seen = ui.desktop.MemoryDesktopCtrl.revealed_files()
+                assert seen.len() == 2 && seen[0].starts_with("$bin/") && seen[0].ends_with(" tour.json") && seen[1].ends_with("/work/App/used.json")
+                // One of them by itself, from the middle, and then the rest.
+                let ids = d.state.swept[0].clone()
+                tell(mut d, mut r, .PutBack { findings: [ids[1].clone()] })
+                finish(mut d, mut r, todo, news)
+                assert d.swept.len() == 2 && d.state.swept == [[ids[0].clone(), ids[2].clone()]] && d.state.sweepable().len() == 1
+                tell(mut d, mut r, .PutBack { findings: d.state.swept[0].clone() })
+                finish(mut d, mut r, todo, news)
+                assert d.swept.is_empty() && d.state.swept.is_empty() && d.state.sweepable().len() == 3 && differs(work).is_empty()
+                // Of two orders at once, the second waits until the first is done.
+                d.state.orders.push(.Sweep { findings: sure(ids) })
+                d.state.orders.push(.PutBack { findings: ids })
+                finish(mut d, mut r, todo, news)
+                assert d.swept.is_empty() && differs(work).is_empty() && !d.sweeping && d.tidying.is_empty()
+            }
+        }
+    }
+}

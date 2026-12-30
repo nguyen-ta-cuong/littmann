@@ -1,0 +1,274 @@
+/// `project.pbxproj` files with chosen targets, in the layout Xcode 16 writes: objects by id that
+/// refer to each other, build phases that list files, and synchronized folders with exception
+/// sets.
+namespace harness
+
+/// A target to put in an [[XcodeProject]].
+pub struct XcodeTarget {
+    pub name: str,
+    /// The end of the product type: `application`, `app-extension`, `framework`, and so on.
+    pub kind: str = "application",
+    pub sources: Vec<str> = [],
+    /// Files and folders in Copy Bundle Resources. Translations of one file make one group.
+    pub resources: Vec<str> = [],
+    /// Synchronized folders it owns, each with what it leaves out.
+    pub folders: Vec<(str, Vec<str>)> = [],
+    /// Files it takes out of synchronized folders that it does not own.
+    pub lent: Vec<(str, Vec<str>)> = [],
+    /// Its Release settings.
+    pub settings: Vec<(str, str)> = [],
+    /// What its Debug configuration sets, besides what every project has there.
+    pub debug: Vec<(str, str)> = [],
+    /// What a third configuration, `Beta`, sets. Without anything there is none.
+    pub beta: Vec<(str, str)> = [],
+    /// Path of the `.xcconfig` that Release is based on.
+    pub config: str = "",
+    /// Package products with the URL of their package, or its path in the project, or nothing: then the
+    /// project does not say where the package is, as Xcode does with local ones.
+    pub packages: Vec<(str, str)> = [],
+    /// Names of targets whose products it embeds.
+    pub embeds: Vec<str> = [],
+    /// Names of targets that are built before it and that it takes nothing from, like the app in which a test runs.
+    pub after: Vec<str> = [],
+    /// File names of products that other projects make, which it links.
+    pub links: Vec<str> = [],
+    /// For which systems it takes a product of a package, or what another target makes, by the name of that: `("Kit", "macos tvos")`.
+    pub filters: Vec<(str, str)> = [],
+    /// Scripts that a build of it runs, each with the files that it says it reads.
+    pub scripts: Vec<(str, Vec<str>)> = [],
+}
+
+/// The settings every iPhone project starts with.
+priv fn iphone_settings() -> Vec<(str, str)> { [("SDKROOT", "iphoneos"), ("IPHONEOS_DEPLOYMENT_TARGET", "16.0")] }
+
+/// A project to write.
+pub struct XcodeProject {
+    pub targets: Vec<XcodeTarget>,
+    pub settings: Vec<(str, str)> = iphone_settings(),
+    /// What its `Beta` configuration sets.
+    pub beta: Vec<(str, str)> = [],
+    pub config: str = "",
+    /// What else is in the navigator, by its type and path: `("wrapper", "../Kit")` for a local package.
+    pub shown: Vec<(str, str)> = [],
+}
+
+/// The project while it is being written.
+priv struct Pbx {
+    objects: str = "",
+    next: u64 = 1,
+    /// Children of the main group.
+    children: Vec<str> = [],
+    /// Paths that have an object, and its id.
+    files: Vec<(str, str)> = [],
+}
+
+/// `text` as the format writes it: bare when it can be, and otherwise quoted.
+priv fn pbx_quote(text: str) -> str {
+    let bare: bool = !text.is_empty()
+    for b in std.bytes.of_str(text) {
+        if !std.text.is_ascii_alnum(b) && !(b is '_' | '$' | '/' | '.') { bare = false }
+    }
+    if bare { return text.clone() }
+    "\"${text.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", "\\n")}\""
+}
+
+priv fn pbx_list(items: [str]) -> str {
+    let out = "(\n"
+    for i in items { out.push("\t\t\t\t${pbx_quote(i)},\n") }
+    out.push("\t\t\t)")
+    out
+}
+
+/// Adds an object whose fields are `fields`, already written, and answers its id.
+priv fn pbx_object(mut p: Pbx, isa: str, fields: str) -> str {
+    let hex = std.bytes.Bytes.new()
+    hex.push_hex(0xAB00_0000 + p.next, 24, .Upper)
+    p.next += 1
+    let id = std.text.from_utf8_lossy(hex)
+    p.objects.push("\t\t$id /* $isa */ = {\n\t\t\tisa = $isa;\n$fields\t\t};\n")
+    id
+}
+
+priv fn pbx_field(key: str, value: str) -> str { "\t\t\t$key = $value;\n" }
+
+/// The id of the reference to `path`, made the first time it is asked for.
+priv fn pbx_file(mut p: Pbx, path: str) -> str {
+    for f in p.files {
+        if f.0 == path { return f.1.clone() }
+    }
+    // Xcode writes the type of a folder that is copied whole.
+    let folder = if (std.path.file_name(path) ?? "").contains(".") { "" } else { pbx_field("lastKnownFileType", if path.ends_with("LICENSE") { "text" } else { "folder" }) }
+    let id = pbx_object(mut p, "PBXFileReference", "$folder${pbx_field("path", pbx_quote(path))}${pbx_field("sourceTree", "\"<group>\"")}")
+    p.files.push((path.clone(), id.clone()))
+    p.children.push(id.clone())
+    id
+}
+
+priv fn pbx_settings(mut p: Pbx, name: str, settings: [(str, str)], config: str) -> str {
+    let body = "{\n"
+    for s in settings { body.push("\t\t\t\t${pbx_quote(s.0)} = ${pbx_quote(s.1)};\n") }
+    body.push("\t\t\t}")
+    let base = if config.is_empty() { "" } else { pbx_field("baseConfigurationReference", pbx_file(mut p, config)) }
+    pbx_object(mut p, "XCBuildConfiguration", "$base${pbx_field("buildSettings", body)}${pbx_field("name", name)}")
+}
+
+/// A configuration list with a Debug build that sets something else, so that reading it by
+/// mistake shows. With `beta` there is a third one.
+priv fn pbx_configurations(mut p: Pbx, settings: [(str, str)], config: str, beta: [(str, str)], more: [(str, str)]) -> str {
+    let mine: Vec<(str, str)> = [("SWIFT_OPTIMIZATION_LEVEL", "-Onone"), ("DEAD_CODE_STRIPPING", "NO"), ("STRIP_INSTALLED_PRODUCT", "NO")]
+    for x in more { mine.push(x.clone()) }
+    let debug = pbx_settings(mut p, "Debug", mine, "")
+    let release = pbx_settings(mut p, "Release", settings, config)
+    let all: Vec<str> = [debug, release]
+    if beta.len() > 0 { all.push(pbx_settings(mut p, "Beta", beta, "")) }
+    pbx_object(mut p, "XCConfigurationList", "${pbx_field("buildConfigurations", pbx_list(all))}${pbx_field("defaultConfigurationName", "Release")}")
+}
+
+priv fn pbx_phase(mut p: Pbx, isa: str, files: [str], extra: str) -> str {
+    let entries: Vec<str> = []
+    for f in files { entries.push(pbx_object(mut p, "PBXBuildFile", f)) }
+    pbx_object(mut p, isa, "${pbx_field("files", pbx_list(entries))}$extra")
+}
+
+/// The fields of build files for `paths`, with translations of one file as one group.
+priv fn pbx_references(mut p: Pbx, paths: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    let groups: Vec<(str, Vec<str>)> = []
+    for path in paths {
+        let id = pbx_file(mut p, path)
+        if !path.contains(".lproj/") {
+            out.push(pbx_field("fileRef", id))
+            continue
+        }
+        let name = std.path.file_name(path) ?? path.clone()
+        let known: bool = false
+        for g in mut groups {
+            if g.0 == name {
+                g.1.push(id.clone())
+                known = true
+            }
+        }
+        if !known { groups.push((name, [id])) }
+    }
+    for g in groups {
+        let id = pbx_object(mut p, "PBXVariantGroup", "${pbx_field("children", pbx_list(g.1))}${pbx_field("name", pbx_quote(g.0))}${pbx_field("sourceTree", "\"<group>\"")}")
+        out.push(pbx_field("fileRef", id))
+    }
+    out
+}
+
+priv fn pbx_products(mut p: Pbx, packages: [(str, str)], mut references: Vec<(str, str)>) -> Vec<str> {
+    let out: Vec<str> = []
+    for used in packages {
+        let id = ""
+        for r in references {
+            if r.0 == used.1 { id = r.1.clone() }
+        }
+        if used.1.is_empty() {
+            out.push(pbx_object(mut p, "XCSwiftPackageProductDependency", pbx_field("productName", pbx_quote(used.0))))
+            continue
+        }
+        if id.is_empty() {
+            let remote = used.1.contains("://")
+            let place = pbx_field(if remote { "repositoryURL" } else { "relativePath" }, pbx_quote(used.1))
+            id = pbx_object(mut p, if remote { "XCRemoteSwiftPackageReference" } else { "XCLocalSwiftPackageReference" }, place)
+            references.push((used.1.clone(), id.clone()))
+        }
+        out.push(pbx_object(mut p, "XCSwiftPackageProductDependency", "${pbx_field("package", id)}${pbx_field("productName", pbx_quote(used.0))}"))
+    }
+    out
+}
+
+/// The filter that `t` has for `name`, as a field, or nothing.
+priv fn pbx_filter(t: XcodeTarget, name: str) -> str {
+    for f in t.filters { if f.0 == name { return if f.1.contains(" ") { pbx_field("platformFilters", pbx_list(f.1.split(" "))) } else { pbx_field("platformFilter", f.1) } } }
+    ""
+}
+
+/// The file name of what `t` builds.
+priv fn product_file(t: XcodeTarget) -> str {
+    let end = if t.kind.starts_with("application") { ".app" } else if t.kind.contains("extension") { ".appex" } else if t.kind == "framework" { ".framework" } else { ".xctest" }
+    if t.kind == "library.static" { return "lib${t.name}.a" }
+    "${t.name}$end"
+}
+
+/// The bytes of the project file.
+pub fn XcodeProject.bytes(project: XcodeProject) -> Vec<u8> {
+    let p = Pbx {}
+    let references: Vec<(str, str)> = []
+    // Products first: a target embeds what another one makes.
+    let made: Vec<str> = []
+    for t in project.targets {
+        made.push(pbx_object(mut p, "PBXFileReference", "${pbx_field("path", pbx_quote(product_file(t)))}${pbx_field("sourceTree", "BUILT_PRODUCTS_DIR")}"))
+    }
+    // One object for each synchronized folder, with the exceptions every target makes in it.
+    let names: Vec<str> = []
+    for t in project.targets {
+        for f in t.folders { if !names.contains(f.0) { names.push(f.0.clone()) } }
+        for f in t.lent { if !names.contains(f.0) { names.push(f.0.clone()) } }
+    }
+    let folders: Vec<(str, str)> = []
+    for name in names {
+        let sets: Vec<str> = []
+        for i in 0..project.targets.len() {
+            let t = project.targets[i]
+            for side in [t.folders.view_of(), t.lent.view_of()] {
+                for f in side {
+                    if f.0 != name || f.1.len() == 0 { continue }
+                    sets.push(pbx_object(mut p, "PBXFileSystemSynchronizedBuildFileExceptionSet", "${pbx_field("membershipExceptions", pbx_list(f.1))}${pbx_field("target", "TARGET$i")}"))
+                }
+            }
+        }
+        let id = pbx_object(mut p, "PBXFileSystemSynchronizedRootGroup", "${pbx_field("exceptions", pbx_list(sets))}${pbx_field("path", pbx_quote(name))}${pbx_field("sourceTree", "\"<group>\"")}")
+        p.children.push(id.clone())
+        folders.push((name.clone(), id))
+    }
+    let targets: Vec<str> = []
+    for i in 0..project.targets.len() {
+        let t = project.targets[i]
+        let phases: Vec<str> = [
+            pbx_phase(mut p, "PBXSourcesBuildPhase", pbx_references(mut p, t.sources), ""),
+            pbx_phase(mut p, "PBXResourcesBuildPhase", pbx_references(mut p, t.resources), ""),
+        ]
+        let products = pbx_products(mut p, t.packages, mut references)
+        let linked = ["${pbx_filter(t, t.packages[k].0)}${pbx_field("productRef", products[k])}" for k in 0..products.len()]
+        for name in t.links { linked.push(pbx_field("fileRef", pbx_object(mut p, "PBXFileReference", "${pbx_field("path", pbx_quote(name))}${pbx_field("sourceTree", "BUILT_PRODUCTS_DIR")}"))) }
+        phases.push(pbx_phase(mut p, "PBXFrameworksBuildPhase", linked, ""))
+        let embedded: Vec<str> = []
+        for name in t.embeds {
+            for j in 0..project.targets.len() {
+                if project.targets[j].name == name { embedded.push("${pbx_filter(t, name)}${pbx_field("fileRef", made[j])}") }
+            }
+        }
+        // With a filter, Xcode writes one more object for it.
+        let needed: Vec<str> = []
+        for j in 0..project.targets.len() { if !pbx_filter(t, project.targets[j].name).is_empty() { needed.push(pbx_object(mut p, "PBXTargetDependency", "${pbx_filter(t, project.targets[j].name)}${pbx_field("target", "TARGET$j")}")) } }
+        phases.push(pbx_phase(mut p, "PBXCopyFilesBuildPhase", embedded, pbx_field("dstSubfolderSpec", "13")))
+        for x in t.scripts { phases.push(pbx_phase(mut p, "PBXShellScriptBuildPhase", [], "${pbx_field("inputPaths", pbx_list(x.1))}${pbx_field("shellScript", pbx_quote(x.0))}")) }
+        let owned: Vec<str> = []
+        for f in t.folders {
+            for known in folders { if known.0 == f.0 { owned.push(known.1.clone()) } }
+        }
+        let body = pbx_field("buildConfigurationList", pbx_configurations(mut p, t.settings, t.config, t.beta, t.debug))
+        body.push(pbx_field("buildPhases", pbx_list(phases)))
+        for name in t.after { for j in 0..project.targets.len() { if project.targets[j].name == name { needed.push(pbx_object(mut p, "PBXTargetDependency", pbx_field("target", "TARGET$j"))) } } }
+        if !needed.is_empty() { body.push(pbx_field("dependencies", pbx_list(needed))) }
+        body.push(pbx_field("fileSystemSynchronizedGroups", pbx_list(owned)))
+        body.push(pbx_field("name", pbx_quote(t.name)))
+        body.push(pbx_field("packageProductDependencies", pbx_list(products)))
+        body.push(pbx_field("productReference", made[i]))
+        body.push(pbx_field("productType", "\"com.apple.product-type.${t.kind}\""))
+        p.objects.push("\t\tTARGET$i /* ${t.name} */ = {\n\t\t\tisa = PBXNativeTarget;\n$body\t\t};\n")
+        targets.push("TARGET$i")
+    }
+    // What it is for, every configuration says.
+    let place = [s.clone() for s in project.settings if s.0 is "SDKROOT" | "SUPPORTED_PLATFORMS"]
+    let beta = project.beta.clone()
+    if beta.len() > 0 { beta.append_cloned(place) }
+    let configurations = pbx_configurations(mut p, project.settings, project.config, beta, place)
+    for s in project.shown { p.children.push(pbx_object(mut p, "PBXFileReference", "${pbx_field("lastKnownFileType", pbx_quote(s.0))}${pbx_field("path", pbx_quote(s.1))}${pbx_field("sourceTree", "\"<group>\"")}")) }
+    let children = p.children.clone()
+    let main = pbx_object(mut p, "PBXGroup", "${pbx_field("children", pbx_list(children))}${pbx_field("sourceTree", "\"<group>\"")}")
+    let root = pbx_object(mut p, "PBXProject", "${pbx_field("buildConfigurationList", configurations)}${pbx_field("mainGroup", main)}${pbx_field("projectDirPath", "\"\"")}${pbx_field("targets", pbx_list(targets))}")
+    std.bytes.of_str("// !$$*UTF8*$$!\n{\n\tarchiveVersion = 1;\n\tclasses = {\n\t};\n\tobjectVersion = 77;\n\tobjects = {\n\n${p.objects}\t};\n\trootObject = $root /* Project object */;\n}\n")
+}

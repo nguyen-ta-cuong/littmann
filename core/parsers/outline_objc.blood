@@ -1,0 +1,1140 @@
+/// The outline of a file in Objective-C, and of the C around it as far as that matters: functions, and the macros that stand
+/// where declarations do.
+namespace parsers.outline
+
+/// Words of C that stand in front of a `(` and are no function.
+priv const C_WORDS: [str; 22] = [
+    "void", "int", "char", "short", "long", "float", "double", "signed", "unsigned", "const", "static", "extern", "inline", "return", "if", "for", "while", "switch", "sizeof", "typeof", "__typeof__", "__attribute__",
+]
+
+/// Whether `word` is written like a macro, `NS_DESIGNATED_INITIALIZER`. A name such as `URL` is not.
+priv fn is_loud(word: [u8]) -> bool {
+    let joined: bool = false
+    for c in word {
+        if c == '_' { joined = true } else if !std.text.is_ascii_upper(c) && !std.text.is_ascii_digit(c) { return false }
+    }
+    joined && word.len() > 3
+}
+
+/// Whether the token `t` says something about an argument, and is not its name: `__unused`, `NS_NOESCAPE`, `_Nonnull`.
+priv fn is_decoration(src: [u8], t: parsers.lexer.Token) -> bool {
+    if t.kind != .Word { return false }
+    let word = src[t.from..t.to]
+    is_loud(word) || word.starts_with(b"__") || word.starts_with(b"_N")
+}
+
+/// Words of C that are a type by themselves, and those that only say something about one.
+priv const PLAIN_TYPES: [str; 10] = ["void", "int", "char", "short", "long", "float", "double", "signed", "unsigned", "bool"]
+priv const ABOUT_TYPES: [str; 12] = ["const", "static", "extern", "inline", "register", "volatile", "auto", "restrict", "nullable", "nonnull", "null_unspecified", "typename"]
+
+/// Words of C behind which something else has to come, so that none of them is a macro.
+priv const BEGINNING: [str; 17] = ["typedef", "struct", "enum", "union", "class", "template", "using", "namespace", "public", "private", "protected", "do", "else", "try", "return", "default", "goto"]
+
+/// How many macros can stand one below the other in front of a class.
+priv const MAX_ABOVE: u64 = 16
+
+/// Whether the word at `now` can only be a macro, however it is written, because nothing goes on behind it: a class begins there, or a method, or
+/// the class around it ends. A type on a line of its own has the name of a function on the next one.
+priv fn stands_alone(src: [u8], r: Reader, p: Place) -> bool {
+    let ahead = r.clone()
+    for _ in 0..MAX_ABOVE {
+        if ahead.now.kind != .Word || is_one_of(src, ahead.now, C_WORDS[..]) || is_one_of(src, ahead.now, ABOUT_TYPES[..]) || is_one_of(src, ahead.now, BEGINNING[..]) { return false }
+        step(mut ahead)
+        if begins_class(src, ahead) || p.outer != TOP && (ahead.now.mark == '{' || ahead.now.fresh && ahead.now.mark is '-' | '+' | '@' | '#') { return true }
+        if !ahead.now.fresh { return false }
+    }
+    false
+}
+
+/// The words between `from` and the name of a function at `to` that are neither its type nor words of C: `LGOnLaunch` of `LGOnLaunch void
+/// LGStart(void)`. Each can be a macro that says who calls it.
+priv fn words_in_front(src: [u8], from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let l = parsers.lexer.lexer(src[..to], from, .C)
+    let deep: u64 = 0
+    let (is_typed, is_tag): (bool, bool) = (false, false)
+    loop {
+        let t = l.next()
+        if t.kind == .End { break }
+        if t.mark == '<' || is_open(t.mark) { deep += 1 } else if t.mark == '>' || is_close(t.mark) { deep = std.u64.saturating_sub(deep, 1) }
+        if t.kind != .Word || deep > 0 || is_decoration(src, t) || is_one_of(src, t, ABOUT_TYPES[..]) { continue }
+        if is_tag || is_one_of(src, t, PLAIN_TYPES[..]) {
+            is_tag = false
+            is_typed = true
+        } else if is_one_of(src, t, ["struct", "enum", "union"]) { is_tag = true } else { out.push(text_of(src, t)) }
+    }
+    // Without any other type, the last one is that.
+    if !is_typed && out.len() > 0 { out.truncate(out.len() - 1) }
+    out
+}
+
+/// Whether the macro `name` stands for itself, and says nothing about what comes after it.
+priv fn is_bracket_macro(name: str) -> bool { name.ends_with("_BEGIN") || name.ends_with("_END") || name.contains("_BEGIN_") || name.contains("_END_") }
+
+/// What stands behind a row of macros and attributes. Each of them asks for that, and thirty thousand can stand on one line. So the first one looks, and the answer
+/// is that of all others in the row.
+@derive(Copy)
+priv struct Row {
+    from: u64 = 0,
+    end: u64 = 0,
+    answer: bool = false,
+}
+
+/// Whether the word at `now` is in the row.
+priv fn Row.has(row: Row, now: parsers.lexer.Token) -> bool { now.from >= row.from && now.from < row.end }
+
+/// Where reading a file of Objective-C is.
+priv struct Place {
+    /// The class, category or protocol that is open, or [[TOP]].
+    outer: u64 = TOP,
+    /// How many `#if` are open, and how many were when `outer` began.
+    conditions: u64 = 0,
+    before: u64 = 0,
+    /// How many brackets of `extern "C" {` and of `namespace x {` are open, and how many were with the first one that has no name. What is in there
+    /// is for this file alone.
+    linkage: u64 = 0,
+    nameless: u64 = 0,
+    /// Where the macros begin that stand in front of the declaration to come, and what they say about its name.
+    front: Option<u64> = Option<u64>.None,
+    also: Vec<str> = [],
+    /// What stands above the declaration to come: the names of macros, with `()` for one that is given something, and the words in
+    /// `__attribute__((...))`.
+    signs: Vec<str> = [],
+    /// What the last `#ifndef` asked for, and whether that is around all of the file.
+    guard: str = "",
+    guarded: bool = false,
+    /// Where the `#if` begins that was opened last, and the last `#else`.
+    branch: u64 = 0,
+    turn: u64 = 0,
+    /// Whether a class comes behind the macros that stand here, over any number of lines, and on this line.
+    goes: Row = Row {},
+    leads: Row = Row {},
+}
+
+/// Reads a file of Objective-C.
+priv fn read_objc(src: [u8], mut out: Outline) {
+    let r = reader(src, .C)
+    let p = Place {}
+    while r.now.kind != .End {
+        if r.now.mark == '#' {
+            read_directive(src, mut r, mut out, mut p)
+        } else if r.now.mark == '@' && r.next.kind == .Word {
+            read_at(src, mut r, mut out, mut p)
+        } else if p.outer != TOP && r.now.mark is '-' | '+' {
+            p.signs.clear()
+            read_method(src, mut r, mut out, p)
+        } else if r.now.mark == ';' {
+            step(mut r)
+        } else if r.now.mark == '}' {
+            if p.linkage > 0 { p.linkage -= 1 } else { doubt(mut out, r, "a bracket closes that nothing opened") }
+            if p.linkage < p.nameless { p.nameless = 0 }
+            step(mut r)
+        } else {
+            read_statement(src, mut r, mut out, mut p)
+        }
+    }
+    if p.outer != TOP || p.linkage > 0 || p.conditions > 0 { doubt(mut out, r, "something is still open at its end") }
+}
+
+/// Goes past a directive, with the comment that may go on after its last line. Answers where it ends.
+priv fn past_directive(src: [u8], mut r: Reader) -> u64 {
+    let from = r.now.from
+    let end = directive_end(src, from)
+    let open = std.bytes.find(src, from, end, "/*")
+    if open < end && std.bytes.find(src, from, open, "//") == open && std.bytes.find(src, open + 2, end, "*/") == end {
+        let close = std.bytes.find(src, open + 2, src.len(), "*/")
+        end = src.find_byte(close, src.len(), '\n')
+    }
+    jump(src, mut r, end)
+    end
+}
+
+/// The next word on the line that `at` is on.
+priv fn word_behind(src: [u8], at: u64) -> str {
+    let i = at
+    while i < src.len() && src[i] is ' ' | '\t' { i += 1 }
+    std.text.from_utf8_lossy(src[i..parsers.lexer.word_end(src, i)])
+}
+
+/// Reads a line for the preprocessor.
+priv fn read_directive(src: [u8], mut r: Reader, mut out: Outline, mut p: Place) {
+    let word = if r.next.kind == .Word { text_of(src, r.next) } else { "" }
+    let conditional: bool = p.conditions > (if p.guarded { 1 } else { 0 })
+    match word {
+        "import" | "include" | "include_next" => {
+            let from = r.now.from
+            let line = directive_end(src, from)
+            step(mut r)
+            step(mut r)
+            if r.now.kind == .Text && r.now.from < line {
+                out.imports.push(Import { what: text_of(src, r.now), from, to: std.num.min(r.now.to + 1, line), is_file: true, quoted: true, conditional })
+            } else if r.now.mark == '<' && r.now.from < line {
+                let end = src.find_byte(r.now.to, line, '>')
+                out.imports.push(Import { what: std.text.from_utf8_lossy(src[r.now.to..end]), from, to: std.num.min(end + 1, line), is_file: true, conditional })
+            }
+            return jump(src, mut r, line)
+        },
+        "if" | "ifdef" | "ifndef" => {
+            p.conditions += 1
+            p.branch = r.now.from
+            p.guard = if word == "ifndef" { word_behind(src, r.next.to) } else { "" }
+        },
+        "define" => {
+            let name = word_behind(src, r.next.to)
+            let end = directive_end(src, r.now.from)
+            let rest = std.bytes.trim_ascii(src[std.num.min(r.next.to, end)..end])
+            // `#ifndef LGBanner_h`, `#define LGBanner_h`
+            if name == p.guard && rest.len() == name.len() { p.guarded = p.guarded || p.conditions == 1 } else { out.defines.push(name) }
+        },
+        "else" | "elif" => p.turn = r.now.from,
+        "endif" => if p.conditions > 0 { p.conditions -= 1 } else { doubt(mut out, r, "an #endif has no #if") },
+        _ => {},
+    }
+    let _ = past_directive(src, mut r)
+}
+
+/// The names between `<` and `>` at `now`, when it is a list of protocols and not one of types.
+priv fn read_protocols(src: [u8], mut r: Reader, mut out: Outline) -> Vec<str> {
+    let found: Vec<str> = []
+    let plain: bool = true
+    let deep: u64 = 0
+    loop {
+        if r.now.kind == .End || r.now.mark is ';' | '{' {
+            doubt(mut out, r, "the types in angle brackets do not end")
+            return []
+        }
+        if r.now.mark == '<' { deep += 1 }
+        let closes: bool = r.now.mark == '>'
+        if r.now.kind == .Word && deep == 1 { found.push(text_of(src, r.now)) }
+        if r.now.kind == .Mark && !(r.now.mark is '<' | '>' | ',') { plain = false }
+        step(mut r)
+        if closes {
+            deep -= 1
+            if deep == 0 { return if plain { found } else { [] } }
+        }
+    }
+}
+
+/// Reads what begins with `@`.
+priv fn read_at(src: [u8], mut r: Reader, mut out: Outline, mut p: Place) {
+    let from = r.now.from
+    let word = text_of(src, r.next)
+    match word {
+        "interface" | "implementation" | "protocol" => {
+            step(mut r)
+            step(mut r)
+            read_class(src, mut r, mut out, mut p, from, word)
+        },
+        "class" => {
+            p.signs.clear()
+            step(mut r)
+            step(mut r)
+            read_forward(src, mut r, mut out, from)
+        },
+        "import" => {
+            p.signs.clear()
+            step(mut r)
+            step(mut r)
+            if r.now.kind != .Word { return doubt(mut out, r, "an import names nothing") }
+            let what = text_of(src, r.now)
+            let member = ""
+            step(mut r)
+            while r.now.mark == '.' && r.next.kind == .Word {
+                step(mut r)
+                member = text_of(src, r.now)
+                step(mut r)
+            }
+            past_semicolon(src, mut r, mut out)
+            out.imports.push(Import { what, from, to: r.done, conditional: p.conditions > (if p.guarded { 1 } else { 0 }), member })
+        },
+        "end" => {
+            step(mut r)
+            step(mut r)
+            if p.outer == TOP { return doubt(mut out, r, "an @end ends nothing") }
+            if p.conditions != p.before { doubt(mut out, r, "an #if begins in a class and ends outside of it") }
+            out.parts[p.outer].to = r.done
+            p.outer = TOP
+            p.signs.clear()
+        },
+        "property" => {
+            step(mut r)
+            step(mut r)
+            read_objc_property(src, mut r, mut out, p, from)
+        },
+        "optional" | "required" | "public" | "private" | "protected" | "package" => {
+            step(mut r)
+            step(mut r)
+        },
+        "synthesize" | "dynamic" | "compatibility_alias" => past_semicolon(src, mut r, mut out),
+        _ => {
+            doubt(mut out, r, "an @$word stands where no code is")
+            step(mut r)
+            step(mut r)
+        },
+    }
+}
+
+/// Goes past the next `;`.
+priv fn past_semicolon(src: [u8], mut r: Reader, mut out: Outline) {
+    loop {
+        if r.now.kind == .End { return doubt(mut out, r, "a line does not end") }
+        let ends: bool = r.now.mark == ';'
+        if is_open(r.now.mark) {
+            if !past_group(src, mut r) { return doubt(mut out, r, "a bracket is never closed") }
+            continue
+        }
+        step(mut r)
+        if ends { return }
+    }
+}
+
+/// Reads the names of `@class A, B;` from the first one on.
+priv fn read_forward(src: [u8], mut r: Reader, mut out: Outline, from: u64) {
+    let names: Vec<str> = []
+    let said: Vec<str> = []
+    while r.now.kind != .End && r.now.mark != ';' {
+        if r.now.kind == .Word {
+            out.silent.push(r.now.from)
+            names.push(text_of(src, r.now))
+            said.push(text_of(src, r.now))
+        }
+        if r.now.mark == '<' {
+            let open = r.now.from
+            let _ = read_protocols(src, mut r, mut out)
+            if said.len() > 0 { said[said.len() - 1].push(std.text.from_utf8_lossy(src[open..std.num.max(open, r.done)])) }
+        } else { step(mut r) }
+    }
+    step(mut r)
+    out.forwards.push(Forward { names, said, from, to: r.done })
+}
+
+/// Reads the beginning of a class, a category or a protocol, whose first word was `word`, and opens it.
+priv fn read_class(src: [u8], mut r: Reader, mut out: Outline, mut p: Place, from: u64, word: str) {
+    if r.now.kind != .Word { return doubt(mut out, r, "an @$word has no name") }
+    // Each branch of an `#if` can have a first line of its own for the class: one for the phone and one for the Mac.
+    let again: bool = p.outer != TOP && p.outer + 1 == out.parts.len() && p.conditions > 0 && p.turn > out.parts[p.outer].from && says(src, r.now, std.bytes.of_str(out.parts[p.outer].name))
+    if p.outer != TOP && !again { doubt(mut out, r, "an @$word begins before the last one ends") }
+    if word == "protocol" && r.next.mark is ';' | ',' { return read_forward(src, mut r, mut out, from) }
+    let part = Part { kind: if word == "protocol" { .ObjcProtocol } else if word == "interface" { .Interface } else { .Implementation }, name: text_of(src, r.now), outer: TOP, from: p.front ?? from, to: from }
+    part.traits.conditional = p.conditions > 0
+    part.traits.defined = word != "interface"
+    part.also = std.mem.take(mut p.also)
+    part.attributes = std.mem.take(mut p.signs)
+    p.front = .None
+    out.silent.push(r.now.from)
+    step(mut r)
+    // The types that a class leaves open come before what it inherits from, and before the name of a category: `NSArray<ObjectType> (Mapping)`.
+    if r.now.mark == '<' {
+        let found = read_protocols(src, mut r, mut out)
+        if word == "protocol" || !(r.now.mark is ':' | '(') { part.supers = found }
+    }
+    if r.now.mark == '(' {
+        step(mut r)
+        if r.now.kind == .Word {
+            part.kind = .Category
+            part.category = text_of(src, r.now)
+            step(mut r)
+        } else { part.traits.extends = true }
+        if r.now.mark == ')' { step(mut r) } else { doubt(mut out, r, "the name of a category does not end") }
+    }
+    if r.now.mark == ':' {
+        step(mut r)
+        if r.now.kind == .Word { part.supers.push(text_of(src, r.now)) }
+        step(mut r)
+    }
+    while r.now.mark == '<' { part.supers.append_move(read_protocols(src, mut r, mut out)) }
+    if r.now.mark == '{' && word != "protocol" {
+        let begins = r.now.to
+        if past_group(src, mut r) { part.ivars = read_ivars(src, begins, std.num.max(begins, r.done - 1)) } else { doubt(mut out, r, "a bracket is never closed") }
+    }
+    if again {
+        for s in part.supers { if !out.parts[p.outer].supers.contains(s) { out.parts[p.outer].supers.push(s.clone()) } }
+        // The `#if` is a part of it, unless something else stands between the two.
+        let first = out.parts[p.outer].from
+        let free: bool = p.branch < first && !out.parts.view_of()[0..p.outer].any({ x => x.to > p.branch }) && !out.imports.view_of().any({ x => x.to > p.branch }) && !out.forwards.view_of().any({ x => x.to > p.branch })
+        if free { out.parts[p.outer].from = p.branch }
+        p.before = p.conditions - 1
+        return
+    }
+    p.outer = out.parts.len()
+    p.before = p.conditions
+    out.parts.push(part)
+}
+
+/// The variables of a class that are declared between `from` and `to`: `NSString *_name, *_place;`, `void (^_done)(BOOL);`, `int _all[4];`.
+priv fn read_ivars(src: [u8], from: u64, to: u64) -> Vec<Ivar> {
+    let out: Vec<Ivar> = []
+    let l = parsers.lexer.lexer(src[..to], from, .C)
+    let begins: Option<u64> = .None
+    // The last word that can be a name, and how many brackets are around it.
+    let last: Option<parsers.lexer.Token> = .None
+    let deep: u64 = 0
+    let is_named: bool = false
+    // Behind a `^` with nothing but words: `(^ _Nullable _done)`.
+    let is_of_block: bool = false
+    let before = parsers.lexer.Token { kind: .End, from: 0, to: 0 }
+    loop {
+        let t = l.next()
+        if t.kind == .End { return out }
+        if begins.is_none() && t.kind == .Word && before.mark != '@' { begins = .Some(t.from) }
+        is_of_block = t.mark == '^' || is_of_block && t.kind == .Word
+        if t.mark is '<' | '(' | '[' | '{' { if deep == 0 && t.mark == '[' { is_named = true } ; deep += 1 } else if t.mark is '>' | ')' | ']' | '}' { deep = std.u64.saturating_sub(deep, 1) }
+        if t.kind == .Word && (is_of_block || deep == 0 && !is_named) && !(last is .Some(x) && deep > 0 && !is_of_block && x.to <= t.from) {
+            last = .Some(t)
+            if is_of_block { is_named = true }
+        }
+        if deep == 0 && t.mark == ':' { is_named = true }
+        if deep == 0 && t.mark is ',' | ';' {
+            if last is .Some(x) && begins is .Some(b) && x.from > b { out.push(Ivar { name: text_of(src, x), from: b, to: x.from }) }
+            is_named = false
+            last = .None
+            if t.mark == ';' { begins = .None }
+        }
+        before = t
+    }
+}
+
+/// The last word in the bracket at `now`, past which this goes: of `(nullable LGUser *)`, that is `LGUser`.
+priv fn past_type(src: [u8], mut r: Reader, mut out: Outline) -> str {
+    let from = r.now.to
+    if !past_group(src, mut r) {
+        doubt(mut out, r, "a bracket is never closed")
+        return ""
+    }
+    let end = std.num.max(from, r.done - 1)
+    let found = ""
+    let l = parsers.lexer.lexer(src[..end], from, .C)
+    loop {
+        let t = l.next()
+        // What stands in the brackets of a block or of a generic type is not the type.
+        if t.kind == .End || t.mark is '<' | '(' | '^' { return found }
+        if t.kind == .Word && !is_decoration(src, t) && !is_one_of(src, t, ["const", "nullable", "nonnull", "null_unspecified"]) { found = text_of(src, t) }
+    }
+}
+
+/// Adds the words of the types between `from` and `to`.
+priv fn note_types(src: [u8], from: u64, to: u64, mut into: Vec<str>) {
+    let l = parsers.lexer.lexer(src[..to], from, .C)
+    loop {
+        let t = l.next()
+        if t.kind == .End { return }
+        if t.kind != .Word && t.mark != '^' { continue }
+        let word = if t.kind == .Word { text_of(src, t) } else { "block" }
+        if !into.contains(word) { into.push(word) }
+    }
+}
+
+/// Adds the name that is written between `from` and `to`, or every word there when it is a list.
+priv fn note_names(src: [u8], from: u64, to: u64, mut into: Vec<str>) {
+    if src.find_byte(from, to, ',') == to { return into.push(std.text.from_utf8_lossy(src[from..to]).trim()) }
+    let l = parsers.lexer.lexer(src[..to], from, .C)
+    loop {
+        let t = l.next()
+        if t.kind == .End { return }
+        if t.kind != .Mark { into.push(text_of(src, t)) }
+    }
+}
+
+/// Whether the macro `name` can give something its name in Swift: `NS_SWIFT_NAME`, `NS_SWIFT_ASYNC_NAME`, or one of the project that is
+/// written with these. It does not when it says where or how something can be used.
+priv fn names_for_swift(name: str) -> bool {
+    if name.ends_with("SWIFT_NAME") || name.ends_with("SWIFT_ASYNC_NAME") { return true }
+    if name.starts_with("__") || !is_loud(std.bytes.of_str(name)) { return false }
+    let low = std.text.ascii_lower_str(name)
+    !["avail", "deprecat", "format", "nonnull", "sentinel", "message", "swift_async", "swift_unavailable", "attribute"][..].any { w => low.contains(w) }
+}
+
+/// The name in `__attribute__((swift_name("Banner")))` or `objc_runtime_name("LGBanner")`, if `text` has one.
+priv fn swift_attribute(text: str) -> Option<str> {
+    for key in ["swift_name(\"", "swift_async_name(\"", "objc_runtime_name(\""] {
+        let .Ok(at) = try text.find(key) else { continue }
+        let from = at + key.len()
+        let end = text.find_from("\"", from) ?? (return .None)
+        return .Some(text[from..end].clone())
+    }
+    .None
+}
+
+/// Whether `[super show` is between `from` and `to`, for a method whose selector begins with `show`.
+priv fn calls_super(src: [u8], from: u64, to: u64, selector: str) -> bool {
+    let first = selector[0..selector.find(":") ?? selector.len()].clone()
+    let at = from
+    loop {
+        at = std.bytes.find(src, at, to, "[super ")
+        if at >= to { return false }
+        at += "[super ".len()
+        while at < to && src[at] == ' ' { at += 1 }
+        if src[at..parsers.lexer.word_end(src, at)].eq(first) { return true }
+    }
+}
+
+/// Reads a method, with its body when it has one.
+priv fn read_method(src: [u8], mut r: Reader, mut out: Outline, p: Place) {
+    let part = Part { kind: .Method, name: "", outer: p.outer, from: r.now.from, to: r.now.from }
+    part.traits.shared = r.now.mark == '+'
+    part.traits.conditional = p.conditions > 0
+    step(mut r)
+    if r.now.mark == '(' {
+        let from = r.now.to
+        part.answers = past_type(src, mut r, mut out)
+        note_types(src, from, r.done, mut part.types)
+    }
+    loop {
+        if r.now.kind == .Word && r.next.mark == ':' {
+            part.name.push("${text_of(src, r.now)}:")
+            out.silent.push(r.now.from)
+            step(mut r)
+        } else if r.now.mark == ':' {
+            part.name.push(":")
+        } else if part.name.is_empty() && is_decoration(src, r.now) && ((r.next.kind == .Word && !r.next.fresh) || r.next.mark == '(') {
+            // `- (void) NS_REQUIRES_SUPER show`, and not `- (void)__show`.
+            step(mut r)
+            if r.now.mark == '(' && !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+            continue
+        } else if r.now.kind == .Word && part.name.is_empty() {
+            part.name = text_of(src, r.now)
+            out.silent.push(r.now.from)
+            step(mut r)
+            break
+        } else {
+            break
+        }
+        step(mut r)
+        // The type of the argument, what else is said about it, and its name.
+        if r.now.mark == '(' {
+            let from = r.now.to
+            let takes = past_type(src, mut r, mut out)
+            if std.bytes.count_byte(part.name, ':') == 1 {
+                part.takes = takes
+                note_types(src, from, r.done, mut part.types)
+            }
+        }
+        while is_decoration(src, r.now) {
+            step(mut r)
+            if r.now.mark == '(' && !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+        }
+        if r.now.kind == .Word { step(mut r) }
+    }
+    if part.name.is_empty() { doubt(mut out, r, "a method has no name") }
+    loop {
+        if r.now.kind == .End || r.now.mark is '}' | '@' {
+            doubt(mut out, r, "a method does not end")
+            break
+        }
+        if r.now.mark == ';' {
+            step(mut r)
+            // An old habit: `- (void)show; {`.
+            if r.now.mark == '{' && p.outer != TOP && out.parts[p.outer].traits.defined && out.parts[p.outer].kind != .ObjcProtocol { continue }
+            break
+        }
+        if r.now.mark == '{' {
+            part.traits.defined = true
+            part.body = r.now.from
+            if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+            part.traits.calls_super = calls_super(src, part.body, r.done, part.name)
+            break
+        }
+        if r.now.mark == '#' {
+            let .Some(ends) = past_branches(src, mut r) else {
+                doubt(mut out, r, "an #if is in the first line of a method")
+                break
+            }
+            if ends { break }
+            continue
+        }
+        if r.now.kind == .Word {
+            let name = text_of(src, r.now)
+            step(mut r)
+            if r.now.mark == '(' && names_for_swift(name) {
+                let from = r.now.to
+                if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+                note_names(src, from, std.num.max(from, r.done - 1), mut part.also)
+            } else if r.now.mark == '(' {
+                let from = r.now.from
+                if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+                if swift_attribute(std.text.from_utf8_lossy(src[from..r.done])) is .Some(n) { part.also.push(n.clone()) }
+            }
+            part.attributes.push(name)
+            continue
+        }
+        if is_open(r.now.mark) { if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") } } else { step(mut r) }
+    }
+    part.to = r.done
+    out.parts.push(part)
+}
+
+/// Reads a property, from what is behind `@property` on.
+priv fn read_objc_property(src: [u8], mut r: Reader, mut out: Outline, p: Place, from: u64) {
+    let also: Vec<str> = []
+    if r.now.mark == '(' {
+        let open = r.now.to
+        if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+        // `getter=isOn, setter=setSwitch:`
+        let l = parsers.lexer.lexer(src[..std.num.max(open, r.done)], open, .C)
+        let before = l.next()
+        while before.kind != .End {
+            let t = l.next()
+            if t.mark == '=' && is_one_of(src, before, ["getter", "setter"]) {
+                let name = l.next()
+                if name.kind == .Word { also.push(text_of(src, name)) }
+            }
+            before = t
+        }
+    }
+    let (typed, types): (u64, Vec<str>) = (r.now.from, [])
+    let names: Vec<parsers.lexer.Token> = []
+    let last: Option<parsers.lexer.Token> = .None
+    // A block has its name in brackets, and so has a pointer to a function: `void (^done)(BOOL)`.
+    let in_block: bool = false
+    loop {
+        if r.now.mark == '#' {
+            let .Some(ends) = past_branches(src, mut r) else { return doubt(mut out, r, "an #if is in a property") }
+            if !ends { continue }
+            if last is .Some(t) { names.push(t) }
+            break
+        }
+        if r.now.kind == .End || r.now.mark is '{' | '}' | '@' { return doubt(mut out, r, "a property does not end") }
+        if r.now.mark is ',' | ';' {
+            if last is .Some(t) { names.push(t) }
+            last = .None
+            in_block = false
+            let ends: bool = r.now.mark == ';'
+            step(mut r)
+            if ends { break }
+            continue
+        }
+        if r.now.mark == '(' && !in_block && named_in_brackets(src, r) is .Some(t) {
+            last = .Some(t)
+            in_block = true
+        }
+        // `NS_SWIFT_NAME(title)`
+        let gives_name: bool = r.next.mark == '(' && r.now.kind == .Word && names_for_swift(text_of(src, r.now))
+        if gives_name || r.next.mark == '(' && says(src, r.now, b"__attribute__") {
+            step(mut r)
+            let open = r.now.to
+            if !past_group(src, mut r) { return doubt(mut out, r, "a bracket is never closed") }
+            let close = std.num.max(open, r.done - 1)
+            if gives_name { note_names(src, open, close, mut also) } else if swift_attribute(std.text.from_utf8_lossy(src[open..close])) is .Some(n) { also.push(n.clone()) }
+            continue
+        }
+        if is_open(r.now.mark) {
+            if !past_group(src, mut r) { return doubt(mut out, r, "a bracket is never closed") }
+            continue
+        }
+        if r.now.mark == '<' {
+            let _ = read_protocols(src, mut r, mut out)
+            continue
+        }
+        if r.now.kind == .Word && !in_block && !is_decoration(src, r.now) { last = .Some(r.now) }
+        step(mut r)
+    }
+    if names.len() > 0 { note_types(src, typed, std.num.max(typed, names[0].from), mut types) }
+    for t in names {
+        out.silent.push(t.from)
+        out.parts.push(Part { kind: .Other, name: text_of(src, t), outer: p.outer, from, to: r.done, traits: Traits { conditional: p.conditions > 0 }, also: also.clone(), types: types.clone() })
+    }
+}
+
+/// The name of a block or of a pointer to a function in the bracket at `now`, whatever stands in there beside it: `done` of `(^done)`, of `(NS_SWIFT_SENDABLE ^ _Nullable done)`, and of
+/// `(^(^done)(int row))`, which answers with a block.
+priv fn named_in_brackets(src: [u8], r: Reader) -> Option<parsers.lexer.Token> {
+    let (ahead, points): (Reader, bool) = (r.clone(), false)
+    let name: Option<parsers.lexer.Token> = .None
+    step(mut ahead)
+    loop {
+        let t = ahead.now
+        if t.kind == .End || t.mark is ')' | ';' | '{' | '}' || t.mark == '(' && name.is_some() { return name }
+        // `(__attribute__((swift_attr("@Sendable"))) ^done)`
+        if t.mark == '(' && !points {
+            if !past_group(src, mut ahead) { return .None }
+            continue
+        }
+        if t.mark is '^' | '*' { points = true } else if t.kind == .Word && points && !is_decoration(src, t) { name = .Some(t) }
+        step(mut ahead)
+    }
+}
+
+/// Goes past an `#if` behind the first line of a method or of a property, up to its `#endif`. Its branches say on which systems there is
+/// one. Answers whether one of them ends the line. `.None` when there is more to it.
+priv fn past_branches(src: [u8], mut r: Reader) -> Option<bool> {
+    let (deep, ends): (u64, bool) = (0, false)
+    loop {
+        if r.now.kind == .End || r.now.mark is '{' | '}' | '@' { return .None }
+        if r.now.mark == '#' && r.now.fresh {
+            let word = if r.next.kind == .Word { text_of(src, r.next) } else { "" }
+            if word is "if" | "ifdef" | "ifndef" { deep += 1 }
+            if deep == 0 { return .None }
+            if word == "endif" { deep -= 1 }
+            // The line of the `#endif` is a part of it.
+            r.done = past_directive(src, mut r)
+            if deep == 0 { return .Some(ends) }
+            continue
+        }
+        if r.now.mark == ';' { ends = true }
+        if is_open(r.now.mark) { if !past_group(src, mut r) { return .None } } else { step(mut r) }
+    }
+}
+
+/// Whether the statement at hand ends in front of `now`, because something begins there that is no part of it.
+priv fn is_next_objc(src: [u8], r: Reader, p: Place) -> bool {
+    if r.now.kind == .End || r.now.mark == '}' { return true }
+    if !r.now.fresh { return false }
+    if r.now.mark == '@' { return is_one_of(src, r.next, ["interface", "implementation", "protocol", "end", "class", "import", "property", "synthesize", "dynamic", "optional", "required"]) }
+    p.outer != TOP && r.now.mark is '-' | '+' && r.next.mark == '('
+}
+
+/// Whether the brackets behind the word at `now` are followed by a body: `NSString *ABOUT_STRING() { ... }` is a function, although its
+/// name looks like that of a macro. Real macros can stand between the two.
+priv fn is_before_body(src: [u8], r: Reader, mut row: Row) -> bool {
+    if row.has(r.now) { return row.answer }
+    let ahead = r.clone()
+    step(mut ahead)
+    let whole: bool = past_group(src, mut ahead)
+    while whole && is_decoration(src, ahead.now) {
+        step(mut ahead)
+        whole = ahead.now.mark != '(' || past_group(src, mut ahead)
+    }
+    row = Row { from: r.now.from, end: ahead.now.from, answer: whole && ahead.now.mark == '{' }
+    row.answer
+}
+
+/// Reads a statement of C: a function, a variable, a type, or a macro.
+priv fn read_statement(src: [u8], mut r: Reader, mut out: Outline, mut p: Place) {
+    let first = r.now
+    // An attribute on a line of its own belongs to what comes below it, as it does everywhere else.
+    if first.kind == .Word && (is_loud(src[first.from..first.to]) || r.next.mark == '(' || stands_alone(src, r, p)) && !(says(src, first, b"__attribute__") && !goes_to_class(src, r, mut p.goes)) && read_macro(src, mut r, mut out, mut p) { return }
+    let above = std.mem.take(mut p.signs)
+    // `[[gnu::constructor]]`, the attributes of newer C.
+    let marked: Vec<str> = []
+    while r.now.mark == '[' && r.next.mark == '[' && r.next.from == r.now.to {
+        let open = r.now.to
+        if !past_group(src, mut r) { return doubt(mut out, r, "a bracket is never closed") }
+        note_words(src, open, std.num.max(open, r.done - 1), mut marked)
+    }
+    // What stands in front of a class belongs to that, and to nothing else.
+    let from = p.front ?? first.from
+    p.front = .None
+    let words: u64 = 0
+    let name: Option<parsers.lexer.Token> = .None
+    let (seen, plain, assigned): (bool, bool, bool) = (false, true, false)
+    // `int LGOpen(int row), LGShut(int row);` announces two, and its line is not that of one.
+    let several: bool = false
+    let deep: u64 = 0
+    if is_one_of(src, first, ["typedef", "struct", "enum", "union", "class", "template", "using", "namespace"]) { plain = false }
+    let has_static: bool = p.nameless > 0
+    // Whether what comes next is the body of a struct or its name, and whether that was there.
+    let (tagged, called): (bool, bool) = (false, false)
+    let kind: Kind = .Other
+    let body: u64 = 0
+    let attributes: Vec<str> = []
+    let also: Vec<str> = std.mem.take(mut p.also)
+    // How far the words in front of a `static` were read, and what comes behind the macros that are read now.
+    let read_to: u64 = first.from
+    let row = Row {}
+    loop {
+        if is_next_objc(src, r, p) { break }
+        if r.now.mark == ';' {
+            step(mut r)
+            if name.is_some() && plain && !assigned && !several { kind = .Prototype }
+            break
+        }
+        if r.now.mark == '#' && r.now.fresh {
+            read_directive(src, mut r, mut out, mut p)
+            continue
+        }
+        if r.now.mark == '{' {
+            // `extern "C" {` and `namespace x {` hold declarations of their own.
+            if !seen && (says(src, first, b"namespace") || (says(src, first, b"extern") && words == 1 && r.done > first.to)) {
+                p.linkage += 1
+                if words == 1 && p.nameless == 0 && says(src, first, b"namespace") { p.nameless = p.linkage }
+                step(mut r)
+                return
+            }
+            // `static struct { int x; } place;` goes on behind that.
+            let is_body: bool = plain && !assigned && !tagged
+            let open = r.now.from
+            if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+            if is_body {
+                // One whose name nobody here finds ends there as well, so that it does not take the next ones with it.
+                if name.is_some() { kind = .CFunction }
+                body = open
+                break
+            }
+            continue
+        }
+        if r.now.mark == '=' { assigned = true }
+        if r.now.mark == '<' { deep += 1 } else if r.now.mark == '>' { deep = std.u64.saturating_sub(deep, 1) }
+        if r.now.mark == ',' && deep == 0 { several = true }
+        if r.now.mark != '{' {
+            if is_one_of(src, r.now, ["struct", "enum", "union"]) {
+                tagged = true
+                called = false
+            } else if tagged && r.now.kind == .Word && !called { called = true } else { tagged = false }
+        }
+        if r.now.kind == .Word {
+            let word = src[r.now.from..r.now.to]
+            // Behind the name and its brackets, nothing else can stand.
+            if seen || is_loud(word) || word.starts_with(b"__") { attributes.push(text_of(src, r.now)) }
+            if r.next.mark == '(' && (names_for_swift(text_of(src, r.now)) || word.eq(b"__attribute__")) && (seen || !is_before_body(src, r, mut row)) {
+                let named = names_for_swift(text_of(src, r.now))
+                step(mut r)
+                let open = r.now.to
+                if !past_group(src, mut r) {
+                    doubt(mut out, r, "a bracket is never closed")
+                    break
+                }
+                let text = std.text.from_utf8_lossy(src[open..std.num.max(open, r.done - 1)])
+                if named { note_names(src, open, std.num.max(open, r.done - 1), mut also) } else {
+                    if swift_attribute(text) is .Some(n) { also.push(n.clone()) }
+                    // What is in the brackets says what it is: `constructor`, `used`, `noinline`.
+                    let l = parsers.lexer.lexer(std.bytes.of_str(text), 0, .C)
+                    loop {
+                        let t = l.next()
+                        if t.kind == .End { break }
+                        if t.kind == .Word { attributes.push(text_of(std.bytes.of_str(text), t)) }
+                    }
+                }
+                words += 1
+                continue
+            }
+            // These are `static inline` by another name.
+            if is_one_of(src, r.now, ["NS_INLINE", "CG_INLINE", "CF_INLINE", "UIKIT_STATIC_INLINE", "FOUNDATION_STATIC_INLINE"]) { has_static = true }
+            if says(src, r.now, b"static") {
+                has_static = true
+                // Whatever stands in front of that can be a macro, however it is written.
+                let l = parsers.lexer.lexer(src[..r.now.from], read_to, .C)
+                read_to = r.now.from
+                loop {
+                    let x = l.next()
+                    if x.kind == .End { break }
+                    if x.kind == .Word && !is_one_of(src, x, ["inline", "extern", "const", "volatile", "unsigned", "signed"]) && !attributes.contains(text_of(src, x)) { attributes.push(text_of(src, x)) }
+                }
+            }
+            if r.next.mark == '(' && !seen && words > 0 && (!is_decoration(src, r.now) || is_before_body(src, r, mut row)) && !is_one_of(src, r.now, C_WORDS[..]) {
+                name = .Some(r.now)
+                seen = true
+            }
+            words += 1
+        }
+        if is_open(r.now.mark) {
+            if !past_group(src, mut r) {
+                doubt(mut out, r, "a bracket is never closed")
+                break
+            }
+            continue
+        }
+        step(mut r)
+    }
+    let to = std.num.max(r.done, from)
+    if kind == .Other && has_static {
+        name = static_name(src, from, to)
+        if name is .Some(t) {
+            kind = .Variable
+            // What stands in its value says nothing about it.
+            attributes.clear()
+            let l = parsers.lexer.lexer(src[..t.from], first.from, .C)
+            loop {
+                let x = l.next()
+                if x.kind == .End { break }
+                if x.kind == .Word && (is_loud(src[x.from..x.to]) || src[x.from..x.to].starts_with(b"__")) { attributes.push(text_of(src, x)) }
+            }
+        }
+    }
+    if name is .Some(t) && kind != .Other { out.silent.push(t.from) }
+    if name is .Some(t) && kind is .CFunction | .Prototype { for w in words_in_front(src, first.from, t.from) { if !attributes.contains(w) { attributes.push(w.clone()) } } }
+    // `LG_RUN_AT_LOAD` above a function can be `__attribute__((constructor))`, and would be left behind without it.
+    if kind != .Other { for a in above { attributes.push("$a above") } }
+    for m in marked { if !attributes.contains(m) { attributes.push(m.clone()) } }
+    let said = if name is .Some(t) && kind != .Other { text_of(src, t) } else { "" }
+    let declares: Vec<str> = if kind == .Other { declared_by(src, from, to) } else { [] }
+    if kind == .Variable { declares.push(said.clone()) }
+    // `static int a = 1, b = 2;` says two names, and uses neither.
+    let alone: Vec<str> = []
+    let constant: Vec<(str, u64)> = []
+    if kind == .Other && has_static { for t in static_names(src, from, to) {
+        out.silent.push(t.from)
+        alone.push(text_of(src, t))
+    } } else if kind == .Other && is_one_of(src, first, ["const", "constexpr"]) { for t in static_names(src, from, to) { constant.push((text_of(src, t), t.from)) } }
+    out.parts.push(Part { kind, name: said, outer: p.outer, from, to, body, traits: Traits { conditional: p.conditions > 0, hidden: has_static, defined: body > 0 }, attributes, also, declares, alone, constant })
+}
+
+/// Whether a class, a category or a protocol begins at `now`.
+priv fn begins_class(src: [u8], r: Reader) -> bool { r.now.mark == '@' && is_one_of(src, r.next, ["interface", "implementation", "protocol"]) }
+
+/// Whether nothing but attributes and macros is in front of a class from `now` on, over any number of lines.
+priv fn goes_to_class(src: [u8], r: Reader, mut row: Row) -> bool { comes_to_class(src, r, false, mut row) }
+
+/// Whether nothing but macros is in front of a class from `now` on, all on one line: `UIKIT_EXTERN API_AVAILABLE(ios(10.0)) @interface`.
+priv fn leads_to_class(src: [u8], r: Reader, mut row: Row) -> bool { comes_to_class(src, r, true, mut row) }
+
+priv fn comes_to_class(src: [u8], r: Reader, on_line: bool, mut row: Row) -> bool {
+    if row.has(r.now) { return row.answer }
+    let ahead = r.clone()
+    let goes_on: bool = true
+    while goes_on && !begins_class(src, ahead) && is_decoration(src, ahead.now) {
+        step(mut ahead)
+        goes_on = (ahead.now.mark != '(' || past_group(src, mut ahead)) && !(on_line && ahead.now.fresh)
+    }
+    row = Row { from: r.now.from, end: ahead.now.from, answer: goes_on && begins_class(src, ahead) }
+    row.answer
+}
+
+/// The name in the statement between `from` and `to` when it is nothing but one `static` variable: `static NSString *const kName = @"x";`.
+priv fn static_name(src: [u8], from: u64, to: u64) -> Option<parsers.lexer.Token> {
+    let l = parsers.lexer.lexer(src[..to], from, .C)
+    let first = l.next()
+    // `const static int kRows = 3;`
+    while is_one_of(src, first, ["const", "volatile"]) { first = l.next() }
+    if !says(src, first, b"static") { return .None }
+    let last: Option<parsers.lexer.Token> = .None
+    let words: u64 = 0
+    loop {
+        let t = l.next()
+        if t.kind == .Word {
+            if is_one_of(src, t, ["struct", "union", "enum", "class", "inline", "thread_local"]) { return .None }
+            last = .Some(t)
+            words += 1
+            continue
+        }
+        if t.mark == '*' {
+            last = .None
+            continue
+        }
+        // `NSDictionary<NSString *, id> *`
+        if t.mark == '<' {
+            let open: u64 = 1
+            while open > 0 {
+                let x = l.next()
+                if x.kind == .End { return .None }
+                if x.mark == '<' { open += 1 } else if x.mark == '>' { open -= 1 }
+            }
+            last = .None
+            continue
+        }
+        if !(t.mark is '=' | ';' | '[') || words < 2 { return .None }
+        let name = last ?? (return .None)
+        if is_decoration(src, name) || is_one_of(src, name, C_WORDS[..]) { return .None }
+        // Behind the value of the first one can stand a second one.
+        let deep: u64 = if t.mark == '[' { 1 } else { 0 }
+        let assigned: bool = t.mark == '='
+        loop {
+            let x = l.next()
+            if x.kind == .End { return .Some(name) }
+            // `static LGInit inits[] __attribute__((used, section("__DATA,__mod_init_func")))` is found without its name, and a macro can say that too.
+            if deep == 0 && x.mark == '=' { assigned = true }
+            if deep == 0 && !assigned && x.kind == .Word { return .None }
+            if is_open(x.mark) { deep += 1 } else if is_close(x.mark) { deep = std.u64.saturating_sub(deep, 1) } else if x.mark == ',' && deep == 0 { return .None }
+        }
+    }
+}
+
+/// The names of the variables in a `static` statement of C between `from` and `to`, in whatever form it has them: `static int a = 1, b;`,
+/// `static struct { int x; } place;`, `static void (*hook)(void);`. None when it says that nobody has to use them.
+priv fn static_names(src: [u8], from: u64, to: u64) -> Vec<parsers.lexer.Token> {
+    let out: Vec<parsers.lexer.Token> = []
+    let l = parsers.lexer.lexer(src[..to], from, .C)
+    let last: Option<parsers.lexer.Token> = .None
+    let (deep, angles): (u64, u64) = (0, 0)
+    // Whether the type was there, a value stands behind the name, and what comes next is the name of a struct.
+    let (typed, assigned, tagged): (bool, bool, bool) = (false, false, false)
+    // Behind a `*` or a `^` with nothing but words: `(^ _Nullable hook)`.
+    let is_pointed: bool = false
+    loop {
+        let t = l.next()
+        if t.kind == .End { break }
+        is_pointed = t.mark is '*' | '^' || is_pointed && t.kind == .Word
+        if t.kind == .Word {
+            if is_one_of(src, t, ["unused", "used", "__unused", "maybe_unused", "typedef", "using", "template"]) { return [] }
+            if assigned || angles > 0 { continue }
+            if deep == 1 && is_pointed { last = .Some(t) } else if deep == 0 {
+                if tagged { tagged = false } else if is_one_of(src, t, ["auto", "constexpr"]) { typed = typed || src[t.from] == 'a' } else if is_one_of(src, t, ["struct", "union", "enum", "class"]) { tagged = true; typed = true } else if is_one_of(src, t, PLAIN_TYPES[..]) || is_one_of(src, t, ["typeof", "__typeof__", "__typeof"]) { typed = true } else if is_one_of(src, t, C_WORDS[..]) || is_one_of(src, t, ABOUT_TYPES[..]) {} else if !typed { typed = true } else if !is_decoration(src, t) || last.is_none() { last = .Some(t) }
+            }
+        } else if is_open(t.mark) {
+            deep += 1
+            tagged = false
+        } else if is_close(t.mark) {
+            deep = std.u64.saturating_sub(deep, 1)
+            if t.mark == '}' { typed = true }
+        } else if deep == 0 {
+            if t.mark == '<' && !assigned { angles += 1 } else if t.mark == '>' { angles = std.u64.saturating_sub(angles, 1) } else if t.mark == '*' && !assigned {
+                typed = true
+                last = .None
+            } else if t.mark is '=' | ',' | ';' && angles == 0 {
+                if !assigned { if last is .Some(x) { out.push(x) } }
+                last = .None
+                assigned = t.mark == '='
+            }
+        }
+    }
+    out
+}
+
+/// What a statement of C between `from` and `to` declares, when it is no function: a variable, a type, or an enum with its values.
+priv fn declared_by(src: [u8], from: u64, to: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let l = parsers.lexer.lexer(src[..to], from, .C)
+    let last: Option<parsers.lexer.Token> = .None
+    // How deep it is in brackets, and which of these hold the values of an enum.
+    let deep: u64 = 0
+    let values: u64 = 0
+    let (listed, assigned, named, takes): (bool, bool, bool, bool) = (false, false, false, false)
+    // The first word in the brackets of a macro like `NS_ENUM`.
+    let first: Option<parsers.lexer.Token> = .None
+    // It has begun, and no name in brackets was found yet.
+    let waits: bool = false
+    // A `^` or a `*` opened these brackets, and the name in them, behind whatever macros stand in front of it.
+    let (points, pointed): (bool, Option<parsers.lexer.Token>) = (false, .None)
+    // A word between its opening bracket and a `*` that does not look like a macro: `(NSException *exception)` holds what a function is given, and `(XMLCALL *LGReader)(int)` is one that has a macro of
+    // its own in front. Only the brackets behind it tell the two apart. In front of a `^`, a word can be nothing else.
+    let (is_round, is_given, is_unsure): (bool, bool, bool) = (false, false, false)
+    let before = parsers.lexer.Token { kind: .End, from: 0, to: 0 }
+    loop {
+        let t = l.next()
+        if t.kind == .End { break }
+        // `#if TARGET_OS_IOS` between two values of an enum is none.
+        if t.mark == '#' && t.fresh {
+            l = parsers.lexer.lexer(src[..to], std.num.min(src.find_byte(t.from, to, '\n'), to), .C)
+            continue
+        }
+        let word = if t.kind == .Word { text_of(src, t) } else { "" }
+        // `NS_ENUM(NSInteger, LGMode)` has the name in its brackets, and `typedef NSString *LGEvent NS_TYPED_ENUM API_AVAILABLE(ios(9.0))` has it in front.
+        let ahead = l
+        if word == "enum" || (word.contains("ENUM") || word.contains("OPTIONS")) && ahead.next().mark == '(' {
+            listed = true
+            named = word != "enum"
+        }
+        if t.kind == .Word {
+            if says(src, before, b"enum") || says(src, before, b"struct") || says(src, before, b"union") || says(src, before, b"class") { out.push(word.clone()) }
+            // The first word of each value: `LGModeOn = 1`.
+            if deep > 0 && deep == values && takes {
+                out.push(word.clone())
+                takes = false
+            }
+            // A block or a pointer to a function has its name in brackets: `typedef void (^LGDone)(BOOL)`, and `typedef void (^ NS_SWIFT_SENDABLE LGDone)(BOOL)`.
+            if deep == 1 && points { pointed = .Some(t) } else if deep == 1 && !is_decoration(src, t) { is_given = true }
+            if deep == 0 && before.kind == .End { waits = true }
+            if deep == 0 && !assigned && !is_decoration(src, t) && !is_one_of(src, t, C_WORDS[..]) && !(word is "typedef" | "enum" | "struct" | "union") { last = .Some(t) }
+            if deep == 1 && named {
+                if first.is_none() { first = .Some(t) }
+                last = .Some(t)
+            }
+        }
+        if deep == 1 && t.mark is '^' | '*' && !assigned && values == 0 && waits && !named && is_round {
+            is_unsure = t.mark == '*' && (is_given || points && is_unsure)
+            points = true
+        }
+        if is_open(t.mark) {
+            deep += 1
+            if deep == 1 {
+                is_round = t.mark == '('
+                is_given = false
+                pointed = .None
+            }
+            if t.mark == '{' && listed && values == 0 && !assigned {
+                values = deep
+                takes = true
+            }
+        } else if is_close(t.mark) {
+            if deep == values && t.mark == '}' { values = 0 }
+            if deep == 1 && points {
+                let behind = l
+                if pointed is .Some(x) && (!is_unsure || behind.next().mark == '(') {
+                    out.push(text_of(src, x))
+                    last = .None
+                    waits = false
+                }
+                points = false
+            }
+            if deep == 1 && named && t.mark == ')' {
+                // `VIMAGE_OPTIONS_ENUM(vImage_Flags, uint32_t)` says it the other way around.
+                if first is .Some(y) && last is .Some(x) && (is_one_of(src, x, PLAIN_TYPES[..]) || src[x.from..x.to].ends_with(b"_t")) && !(is_one_of(src, y, PLAIN_TYPES[..]) || src[y.from..y.to].ends_with(b"_t")) { last = .Some(y) }
+                if last is .Some(x) { out.push(text_of(src, x)) }
+                first = .None
+                last = .None
+                named = false
+            }
+            deep = std.u64.saturating_sub(deep, 1)
+        } else if t.mark == ',' && deep == values && deep > 0 {
+            takes = true
+        } else if deep == 0 && (t.mark is ',' | ';' | '=' ) {
+            if !assigned { if last is .Some(x) { out.push(text_of(src, x)) } }
+            last = if t.mark == ',' { last } else { .None }
+            assigned = t.mark == '='
+        }
+        before = t
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+/// Reads a macro that stands by itself: `NS_ASSUME_NONNULL_BEGIN`, `RCT_EXPORT_MODULE()`, or `RCT_EXPORT_METHOD(show) { ... }`. One
+/// in front of a class says something about that. Answers whether it was one, and is at the next statement then.
+priv fn read_macro(src: [u8], mut r: Reader, mut out: Outline, mut p: Place) -> bool {
+    let from = r.now.from
+    let name = text_of(src, r.now)
+    let loud = is_loud(src[r.now.from..r.now.to]) || stands_alone(src, r, p)
+    let signs: Vec<str> = [if r.next.mark == '(' && name != "__attribute__" { "$name()" } else { name.clone() }]
+    let (inside, given): (Vec<str>, Vec<str>) = ([], [])
+    if r.next.mark == '(' {
+        let done = r.done
+        step(mut r)
+        let open = r.now.to
+        let whole = past_group(src, mut r)
+        let close = std.num.max(open, r.done - 1)
+        // Something of the same statement can come behind the brackets, and then only its spelling says that this is a macro.
+        let alone: bool = r.now.fresh || r.now.kind == .End || r.now.mark is ';' | '{' || leads_to_class(src, r, mut p.leads)
+        if !whole || (!alone && !loud) {
+            jump(src, mut r, from)
+            r.done = done
+            return false
+        }
+        if name == "__attribute__" { note_words(src, open, close, mut signs) }
+        if name.contains("ENUM") || name.contains("DECL") { note_words(src, open, close, mut inside) } else if p.outer == TOP && r.now.mark is ';' | '{' { note_words(src, open, close, mut given) }
+        if names_for_swift(name) { note_names(src, open, close, mut p.also) }
+        if swift_attribute(std.text.from_utf8_lossy(src[open..close])) is .Some(n) { p.also.push(n.clone()) }
+    } else {
+        let behind = r.clone()
+        step(mut behind)
+        // `LG_ON_LAUNCH { ... }` in a class can be `+ (void)load { ... }`. And behind `LG_EXTERN API_AVAILABLE(ios(18.0))`, the class can come some lines further down.
+        if !loud || !(r.next.fresh || r.next.kind == .End || (r.next.mark == '{' && p.outer != TOP) || goes_to_class(src, behind, mut p.goes)) { return false }
+        step(mut r)
+    }
+    if r.now.mark == '{' {
+        let body = r.now.to
+        if !past_group(src, mut r) { doubt(mut out, r, "a bracket is never closed") }
+        // `NS_ERROR_ENUM(LGErrorDomain) { LGErrorOffline = 1 };`
+        if name.contains("ENUM") { note_words(src, body, std.num.max(body, r.done), mut inside) }
+        out.macros.push(Macro { name, part: p.outer, says: inside.clone(), given: given.clone() })
+        p.front = .None
+        return true
+    }
+    if r.now.mark == ';' {
+        step(mut r)
+        out.macros.push(Macro { name, part: p.outer, says: inside.clone(), given: given.clone() })
+        p.front = .None
+        return true
+    }
+    // In front of a class, it belongs to that.
+    let ahead_of_class = p.outer == TOP && !is_bracket_macro(name) && (begins_class(src, r) || stands_alone(src, r, p) || (r.now.kind == .Word && (is_loud(src[r.now.from..r.now.to]) || says(src, r.now, b"__attribute__"))))
+    if ahead_of_class {
+        p.front = .Some(p.front ?? from)
+    } else {
+        p.front = .None
+        // `NS_SWIFT_NAME(sum(of:)) int LGSumOf(int a);` has its name in Swift in front.
+        if !names_for_swift(name) { p.also.clear() }
+    }
+    if !is_bracket_macro(name) { p.signs.append_move(signs) }
+    out.macros.push(Macro { name, part: p.outer, says: inside.clone() })
+    true
+}
+
+/// Adds all words between `from` and `to`.
+priv fn note_words(src: [u8], from: u64, to: u64, mut into: Vec<str>) {
+    let l = parsers.lexer.lexer(src[..to], from, .C)
+    loop {
+        let t = l.next()
+        if t.kind == .End { return }
+        if t.kind == .Word { into.push(text_of(src, t)) }
+    }
+}

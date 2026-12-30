@@ -1,0 +1,130 @@
+/// Which parts of the app a finding is about, and how much of each can go.
+namespace engine
+
+priv fn one_module(name: str, binary: str, install_bytes: u64) -> ir.Module { ir.Module { name: name.clone(), binary: binary.clone(), install_bytes, symbols: 1, dead_stripped_bytes: 0, runs_at_load: false, package: .None, owner: .None } }
+
+priv fn one_picture(name: str, catalog: str, install_bytes: u64, source: str) -> ir.Asset {
+    ir.Asset { name: name.clone(), catalog: catalog.clone(), asset_type: "Image", install_bytes, renditions: 1, compression: "deepmap2", source_paths: if source.is_empty() { [] } else { [source.clone()] }, owner: .None }
+}
+
+/// A finding of `rule` that could free `bytes`, about these files of the app and of the project.
+priv fn one_finding(rule: ir.Rule, bytes: u64, bundle: [str], source: [str], summary: str) -> ir.Finding {
+    ir.Finding { id: "x", rule, severity: .Medium, confidence: .High, reclaimable_install_bytes: bytes, reclaimable_basis: .Artifact, owner: .None, bundle_paths: [p.clone() for p in bundle], source_paths: [p.clone() for p in source], summary: summary.clone(), remediation: "" }
+}
+
+/// An app of 10,000 bytes: a binary with two modules and 1,000 bytes beside them, a catalog with three pictures and 100
+/// bytes beside them, another one with one, and two fonts.
+priv fn small_app(findings: [ir.Finding]) -> ir.Analysis {
+    let out = plain_app([file("App", .MainExecutable, 4_000), file("Assets.car", .AssetCatalog, 2_100), file("W.appex/Assets.car", .AssetCatalog, 900), file("a.ttf", .OtherResource, 1_500), file("W.appex/a.ttf", .OtherResource, 1_500)])
+    out.modules = [one_module("Core", "App", 2_000), one_module("Lottie", "App", 1_000)]
+    out.assets = [one_picture("hero", "Assets.car", 1_000, "M.xcassets/hero.imageset"), one_picture("icon", "Assets.car", 600, "M.xcassets/icon.imageset"), one_picture("old", "Assets.car", 400, "M.xcassets/old.imageset"), one_picture("hero", "W.appex/Assets.car", 900, "W.xcassets/hero.imageset")]
+    out.findings = [f.clone() for f in findings]
+    out
+}
+
+/// What can go where, as far as it is something: `Core 100, old 400, + App 20`. A `+` is what no known part has.
+priv fn loose_in(a: ir.Analysis) -> str { loose_with(a, []) }
+
+/// The same without the findings that are `done`.
+priv fn loose_with(a: ir.Analysis, done: [bool]) -> str {
+    let r = Spots.of(a).reclaimable(a, done)
+    let out: Vec<str> = []
+    for i in 0..a.modules.len() { if r.modules[i] > 0 { out.push("${a.modules[i].name} ${r.modules[i]}") } }
+    for i in 0..a.assets.len() { if r.assets[i] > 0 { out.push("${if a.assets[i].catalog.contains("/") { "W/" } else { "" }}${a.assets[i].name} ${r.assets[i]}") } }
+    for i in 0..a.files.len() { if r.files[i] > 0 { out.push("+ ${a.files[i].path} ${r.files[i]}") } }
+    std.text.join(out, ", ")
+}
+
+priv fn loose_of(f: ir.Finding) -> str { loose_in(small_app([f.clone()])) }
+
+test "of copies, each one is as much too many as the others" {
+    // One of two can go, and nobody says which.
+    assert loose_of(one_finding(.DuplicateBundleFiles, 1_500, ["W.appex/a.ttf", "a.ttf"], ["App/a.ttf"], "")) == "+ a.ttf 750, + W.appex/a.ttf 750"
+    assert loose_of(one_finding(.DuplicateCarRenditions, 900, ["Assets.car", "W.appex/Assets.car"], ["M.xcassets/hero.imageset", "W.xcassets/hero.imageset"], "Asset 'hero' is in 2 catalogs of the app")) == "hero 473, W/hero 427"
+    // Two equal catalogs are copies of files, whatever their pictures were made from.
+    assert loose_of(one_finding(.DuplicateBundleFiles, 1_500, ["Assets.car", "W.appex/Assets.car"], ["M.xcassets/hero.imageset"], "")) == "hero 500, icon 300, old 200, W/hero 450, + Assets.car 50"
+    // Without a project, only the summary says which pictures it is about.
+    assert loose_of(one_finding(.DuplicateCarRenditions, 400, ["Assets.car"], [], "2 assets hold the same picture: icon, old")) == "icon 240, old 160"
+}
+
+test "what nothing uses can go as a whole" {
+    assert loose_of(one_finding(.UnusedXcasset, 400, ["Assets.car"], ["M.xcassets/old.imageset"], "")) == "old 400"
+    assert loose_of(one_finding(.UnusedLooseResource, 1_500, ["a.ttf"], ["App/a.ttf"], "")) == "+ a.ttf 1500"
+    // Several files with the size of each, of which one is no picture and one is in another catalog.
+    let many = ir.Finding { source_paths_install_bytes: [1_500, 900, 600], ..one_finding(.OtherAppResource, 3_000, ["Assets.car", "W.appex/Assets.car", "a.ttf"], ["App/a.ttf", "W.xcassets/hero.imageset", "M.xcassets/icon.imageset"], "") }
+    assert loose_of(many) == "icon 600, W/hero 900, + a.ttf 1500"
+    // One set can be in several catalogs, of which only some are meant.
+    let both = small_app([one_finding(.UnusedXcasset, 400, ["Assets.car"], ["M.xcassets/old.imageset"], "")])
+    both.assets[3].source_paths = ["M.xcassets/old.imageset"]
+    assert loose_in(both) == "old 400"
+    // Only the smallest picture of a set.
+    let pale = ir.Finding { source_paths_install_bytes: [70, 30], ..one_finding(.Redundant1xAsset, 100, ["Assets.car"], ["M.xcassets/hero.imageset/hero.png", "M.xcassets/icon.imageset/icon.png"], "") }
+    assert loose_of(pale) == "hero 70, icon 30"
+}
+
+test "what could be smaller is a part of what it takes" {
+    assert loose_of(one_finding(.UncompressedCarRenditions, 200, ["Assets.car"], ["M.xcassets/hero.imageset"], "Image 'hero' takes 1000 bytes without loss, and lossy compression saves a fifth or more of that")) == "hero 200"
+    // The symbol table is in no module, and what is kept for `Mirror` is everywhere in the code.
+    assert loose_of(one_finding(.ExcessiveLinkeditRatio, 160, ["App"], [], "App was shipped with 10 local symbols")) == "+ App 160"
+    assert loose_of(one_finding(.SwiftReflectionBloat, 400, ["App"], [], "")) == "Core 200, Lottie 100, + App 100"
+    assert loose_of(one_finding(.StraySimulatorSlice, 500, ["App"], [], "")) == "+ App 500"
+}
+
+test "a package is its modules, or the files that it brings" {
+    let summary = "App depends on the package product lottie (1000 bytes), and nothing imports it"
+    assert named_product(summary) == "lottie"
+    assert named_product("App depends on the package product Lottie, and only other apps import it") == "Lottie"
+    assert named_product("something else") == "" && named_product("X depends on the package product Lottie") == "Lottie"
+    assert loose_of(one_finding(.UnusedSpmDependency, 1_000, ["App"], ["App.xcodeproj/project.pbxproj"], summary)) == "Lottie 1000"
+    assert loose_of(one_finding(.UnusedSpmDependency, 2_500, ["App", "a.ttf"], [], summary)) == "Lottie 1000, + a.ttf 1500"
+    // Its modules have other names, so it is somewhere in there.
+    assert loose_of(one_finding(.UnusedSpmDependency, 400, ["App"], [], "App depends on the package product Air, and nothing imports it")) == "Core 200, Lottie 100, + App 100"
+}
+
+test "two findings about the same bytes free them once" {
+    let font = one_finding(.UnusedLooseResource, 1_500, ["a.ttf"], ["App/a.ttf"], "")
+    assert loose_in(small_app([font, one_finding(.DuplicateBundleFiles, 1_500, ["W.appex/a.ttf", "a.ttf"], [], "")])) == "+ a.ttf 1500, + W.appex/a.ttf 750"
+    // Nothing is there of what it is about, or it says no number.
+    assert loose_of(one_finding(.UnusedXcasset, 400, [], ["Gone.xcassets/x.imageset"], "")) == ""
+    assert loose_of(one_finding(.SuboptimalReleaseBuildSetting, 0, [], ["App.xcodeproj/project.pbxproj"], "")) == ""
+    assert loose_of(one_finding(.UnusedLooseResource, std.u64.MAX, ["a.ttf"], [], "")) == "+ a.ttf 1500"
+}
+
+/// Checks that no part of `a` has more to free than it takes, and that all of them together have no more than the findings
+/// say. Answers how much that is.
+priv fn weigh(a: ir.Analysis) -> u64 {
+    let s = Spots.of(a)
+    let r = s.reclaimable(a, [])
+    let (red, said) = (0u64, 0u64)
+    for i in 0..a.files.len() { assert r.files[i] <= s.own[i] && s.own[i] <= a.files[i].install_bytes }
+    for i in 0..a.modules.len() { assert r.modules[i] <= a.modules[i].install_bytes }
+    for i in 0..a.assets.len() { assert r.assets[i] <= a.assets[i].install_bytes }
+    for list in [r.files.view_of(), r.modules.view_of(), r.assets.view_of()] { for n in list { red = std.u64.saturating_add(red, n) } }
+    for f in a.findings { said = std.u64.saturating_add(said, f.reclaimable_install_bytes) }
+    assert red <= said
+    red
+}
+
+test "what can go is never more than the findings say, whatever a snapshot claims" (seed: u64, mut t: std.Tape) {
+    let rules = [ir.Rule.DuplicateBundleFiles, .UnusedXcasset, .SwiftReflectionBloat, .ExcessiveLinkeditRatio, .UnusedSpmDependency, .Redundant1xAsset, .DuplicateCarRenditions]
+    let files = ["App", "Assets.car", "W.appex/Assets.car", "a.ttf", "gone"]
+    let sources = ["M.xcassets/hero.imageset", "M.xcassets/icon.imageset/x.png", "M.xcassets/old.imageset", "nowhere"]
+    let a = small_app([])
+    for x in mut a.assets { if t.pick(6) == 0 { x.install_bytes = some_size(mut t) } }
+    for _ in 0..t.pick(6) {
+        let bundle = [p.clone() for p in files if t.bool()]
+        let source = [p.clone() for p in sources if t.bool()]
+        let bytes = if t.pick(4) == 0 { some_size(mut t) } else { t.pick(5_000) }
+        let f = one_finding(rules[t.pick(rules.len())], bytes, bundle, source, "2 assets hold the same picture: icon, old")
+        f.source_paths_install_bytes = [if t.pick(9) == 0 { some_size(mut t) } else { t.pick(2_000) } for _ in 0..t.pick(source.len() + 2)]
+        a.findings.push(f)
+    }
+    let _ = weigh(a)
+    let _ = weigh(strange(mut t))
+}
+
+test "what is done is not there to go anymore, but for what another finding says about it" {
+    let a = small_app([one_finding(.UnusedXcasset, 400, ["Assets.car"], ["M.xcassets/old.imageset"], ""), one_finding(.UnusedLooseResource, 1_500, ["a.ttf"], ["App/a.ttf"], ""), one_finding(.UncompressedXcasset, 100, ["Assets.car"], ["M.xcassets/old.imageset"], "")])
+    assert loose_with(a, [false, false, false]) == loose_in(a) && loose_in(a) == "old 400, + a.ttf 1500"
+    assert loose_with(a, [true, false, false]) == "old 100, + a.ttf 1500" && loose_with(a, [true, false, true]) == "+ a.ttf 1500" && loose_with(a, [false, true, false]) == "old 400" && loose_with(a, [true, true, true]) == ""
+}

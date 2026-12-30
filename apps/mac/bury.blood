@@ -1,0 +1,143 @@
+/// Code that nothing uses leaves the project, and comes back. All of it happens on a click, and only after the project
+/// was read once more: since the analysis on screen, somebody may have written the line that needs some of it.
+namespace viewer.mac
+
+/// A file whose text changed.
+@derive(Eq, Show)
+priv struct Rewritten {
+    path: str,
+    before: Vec<u8>,
+    after: Vec<u8>,
+}
+
+/// All that went together, and what it takes to undo it.
+@derive(Eq, Show)
+priv struct Buried {
+    ids: Vec<str>,
+    root: str,
+    lines: u64,
+    changed: Vec<Rewritten> = [],
+    /// Where each file was that went as a whole, and where it is now.
+    gone: Vec<(str, str)> = [],
+}
+
+/// What became of the declarations that somebody ticked.
+priv struct Burying {
+    done: Option<Buried> = Option<Buried>.None,
+    stay: Vec<(str, viewer.CodeStay)> = [],
+    /// The previews that went along, each with something in use that it showed as well, or nothing.
+    previews: Vec<(str, str)> = [],
+}
+
+/// How uncertain `c` is, as a number.
+priv fn doubt_of(c: ir.Confidence) -> u64 { match c { .High => 0, .Medium => 1, .Low => 2 } }
+
+/// Looks through the project of `job` once more. `.None` when it cannot be read anymore.
+priv fn look_again(job: host.macos.Job) -> Option<engine.DeadRun> needs { std.sys.Fs, std.tasks.Tasks } {
+    let request = (try job.request()).ok() ?? (return .None)
+    (try job.find_dead(request, ir.Decisions {})).ok()
+}
+
+/// Takes the declarations `wanted` out of the project of `job`, as far as they are still as sure as each was.
+priv fn bury(job: host.macos.Job, wanted: [(str, ir.Confidence)]) -> Burying needs { std.sys.Fs, std.tasks.Tasks, Trash } {
+    let out = Burying {}
+    let .Some(found) = look_again(job) else {
+        out.stay = [(x.0.clone(), viewer.CodeStay.Changed) for x in wanted]
+        return out
+    }
+    let ids: Vec<str> = []
+    for (id, sure) in wanted {
+        let still: bool = found.scan.all.view_of().any({ d => d.id == id && doubt_of(d.confidence) <= doubt_of(sure) })
+        if still { ids.push(id.clone()) } else { out.stay.push((id.clone(), .Changed)) }
+    }
+    // What needs something that nobody has ticked only does so since the code has changed.
+    let whole: Vec<str> = []
+    for id in ids { if found.scan.all.view_of().any({ d => d.id == id && d.needs.view_of().any({ n => !ids.contains(n) }) }) { out.stay.push((id.clone(), .Changed)) } else { whole.push(id.clone()) } }
+    let burial = job.bury(found, whole)
+    // The lines that the list says, and not those of the Xcode project.
+    let lines: u64 = 0
+    for d in found.scan.all { if burial.goes.contains(d.id) { lines = std.u64.saturating_add(lines, d.lines) } }
+    for (id, _) in burial.stays { out.stay.push((id.clone(), .Tangled)) }
+    if burial.goes.is_empty() { return out }
+    let root = host.macos.real_path(job.project ?? "")
+    if carry_code_out(root, burial.edits) is .Some(done) {
+        done.ids = burial.goes.clone()
+        done.lines = lines
+        out.done = .Some(done)
+        out.previews = burial.previews.clone()
+    } else {
+        for id in burial.goes { out.stay.push((id.clone(), .Refused)) }
+    }
+    out
+}
+
+/// The longest file worth showing to somebody who reviews one declaration in it.
+priv const MAX_SHOWN: u64 = 16_777_216
+
+/// What the source file at `path` says, or nothing when it cannot be read.
+priv fn code_at(path: str) -> Option<str> needs { std.sys.Fs } {
+    let stat = std.sys.Fs.stat(path) ?? (return .None)
+    if !(stat.kind is .File) || stat.len > MAX_SHOWN { return .None }
+    let data = std.sys.Fs.read(path) ?? (return .None)
+    .Some(std.text.from_utf8_lossy(data))
+}
+
+/// Whether the file at `full` is a plain file in the folder `root`, wherever links on the way may lead.
+priv fn is_own_file(root: str, full: str) -> bool needs { std.sys.Fs } {
+    let stat = std.sys.Fs.lstat(full) ?? (return false)
+    let folder = host.macos.real_path(std.path.parent(full) ?? "")
+    stat.kind is .File && (folder == root || folder.starts_with("$root/"))
+}
+
+/// Makes all of `edits` in the project at `root`, or none. What changes is written first: a file that nobody imports anymore can wait for a
+/// moment, but one that is imported and gone would stop a build.
+priv fn carry_code_out(root: str, edits: [dead.Edit]) -> Option<Buried> needs { std.sys.Fs, Trash } {
+    if root.is_empty() || edits.is_empty() { return .None }
+    let out = Buried { ids: [], root: root.clone(), lines: 0 }
+    for e in edits { if !is_own_file(root, "$root/${e.path}") || (std.sys.Fs.read("$root/${e.path}") ?? []) != e.before { return .None } }
+    for e in edits {
+        if e.goes { continue }
+        let one = Rewritten { path: "$root/${e.path}", before: e.before.clone(), after: e.after() }
+        if !write_bytes(one.path, one.after) {
+            bring_back(out)
+            return .None
+        }
+        out.changed.push(one)
+    }
+    for e in edits {
+        if !e.goes { continue }
+        let from = "$root/${e.path}"
+        if Trash.take(from) is .Some(to) { out.gone.push((from, to)) } else {
+            bring_back(out)
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Undoes what of `b` was done, as well as that goes.
+priv fn bring_back(b: Buried) needs { std.sys.Fs } {
+    files_back(b.gone)
+    for c in b.changed { let _ = write_bytes(c.path, c.before) }
+}
+
+/// Takes `b` back: all of it, or nothing when somebody has changed one of its files since, or something else is where one of them was.
+priv fn unbury(b: Buried) -> bool needs { std.sys.Fs } {
+    for c in b.changed { if (std.sys.Fs.read(c.path) ?? []) != c.after { return false } }
+    for (from, to) in b.gone { if (std.sys.Fs.exists(from) ?? true) || !(std.sys.Fs.exists(to) ?? false) { return false } }
+    let written: Vec<u64> = []
+    let moved: Vec<(str, str)> = []
+    let fine = for (from, to) in b.gone {
+        if !move_file(to, from) { break false }
+        moved.push((from.clone(), to.clone()))
+    } else { true }
+    for i in 0..b.changed.len() {
+        if !fine { break }
+        fine = write_bytes(b.changed[i].path, b.changed[i].before)
+        if fine { written.push(i) }
+    }
+    if fine { return true }
+    for i in written { let _ = write_bytes(b.changed[i].path, b.changed[i].after) }
+    for (from, to) in moved { let _ = move_file(from, to) }
+    false
+}

@@ -1,0 +1,310 @@
+/// Malformed project files and companions never trap, the way `fuzz_tests.blood`
+/// shows it for the artifact. Each case damages a small valid file, or makes text out of the
+/// pieces that a grammar cares about, and then reads it the way an analysis does.
+namespace parsers.fuzz
+
+/// Up to `max` pieces from `pieces`, one after another: text that is nearly right in every way.
+priv fn scramble(mut t: std.Tape, pieces: [str], max: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..t.pick(max + 1) { out.push_bytes(pieces[t.pick(pieces.len())]) }
+    out
+}
+
+/// Reads a project that holds one file at `path`, with everything that reads projects.
+priv fn read_project(path: str, move data: Vec<u8>) -> bool {
+    let files: Vec<(str, Vec<u8>)> = [
+        (path.clone(), data), ("App/a.swift", b"x"), ("App/en.lproj/L.strings", b"x"), ("App/M.xcassets/i.imageset/i.png", b"x"), ("Sources/B/b.swift", b"x"),
+    ]
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let b = parsers.build.Build {}
+        for f in tree.files {
+            if f.ends_with("project.pbxproj") { parsers.xcode.read(f, tree, mut b) }
+            if f.ends_with("Package.swift") { parsers.swiftpm.read(f, tree, mut b) }
+        }
+        b.finish()
+        for t in b.targets {
+            // Every index a later stage follows is in range.
+            for d in t.depends_on { assert d < b.targets.len() }
+            let _ = t.setting("SWIFT_OPTIMIZATION_LEVEL", "")
+        }
+        for m in b.compiled { assert m.file < tree.files.len() && m.target < b.targets.len() }
+        for m in b.copied { assert m.file < tree.files.len() && m.target < b.targets.len() }
+        for p in b.partial { assert explains(p.reason) }
+        parsers.xcassets.read(tree).len() <= tree.files.len()
+    }
+}
+
+test "fuzz: a damaged Xcode project never traps" (seed: u64, mut t: std.Tape) {
+    let project = harness.XcodeProject { targets: [
+        harness.XcodeTarget { name: "App", folders: [("App", ["a.swift", "/Localized/L.strings"])], settings: [("A", "$(inherited) $(B)")], config: "C.xcconfig", packages: [("B", "https://x.test/b")], embeds: ["Kit"], filters: [("Kit", "ios"), ("B", "macos tvos")] },
+        harness.XcodeTarget { name: "Kit", kind: "framework", sources: ["App/a.swift"], resources: ["App/en.lproj/L.strings", "App/M.xcassets"], lent: [("App", ["a.swift"])] },
+    ] }
+    assert read_project("A.xcodeproj/project.pbxproj", damage(mut t, project.bytes()))
+}
+
+test "fuzz: property-list pieces in any order never trap" (seed: u64, mut t: std.Tape) {
+    let pieces = ["{", "}", "(", ")", ";", "=", ",", "objects", "rootObject", "\"", "\\", "\\U", "/*", "*/", "//", "\n", "<", ">", "a", "isa", "PBXProject", " ", "é", "= {", "};", "targets = (a);"]
+    let text = scramble(mut t, pieces, 60)
+    if (try parsers.pbxproj.parse(text)).ok() is .Some(d) {
+        for id in d.objects() { let _ = d.text(id) }
+    }
+    let whole: Vec<u8> = b"{objects={"
+    whole.push_bytes(text)
+    assert read_project("A.xcodeproj/project.pbxproj", whole)
+}
+
+test "fuzz: a project without some of its files is a project, or it stays as it is" (seed: u64, mut t: std.Tape) {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", resources: ["a.json", "b.png", "en.lproj/c.txt", "vi.lproj/c.txt", "d d.json"], sources: ["m.swift"] }, harness.XcodeTarget { name: "B", kind: "framework", resources: ["b.png"] }] }
+    let whole = parsers.pbxproj.parse(project.bytes())?
+    let all = whole.objects()
+    let ids = [whole.text(all[2 * i]).to_owned() for i in 0..all.len() / 2]
+    let gone = [ids[t.pick(ids.len())].clone() for _ in 0..t.pick(3) + 1]
+    let data = if t.pick(2) == 0 { project.bytes() } else { damage(mut t, project.bytes()) }
+    if parsers.pbxproj.without(data, gone, []) is .Some(left) {
+        let now = parsers.pbxproj.parse(left)?
+        for id in gone { assert now.object(id).is_none() && !left.contains(id) }
+        assert left.len() < data.len() && now.skipped == 0
+    }
+}
+
+test "fuzz: a workspace and a lock file of pods in any state never trap" (seed: u64, mut t: std.Tape) {
+    let tags = ["<Workspace version = \"1.0\">", "<Group ", "<FileRef ", "location = \"", "group:", "container:", "absolute:", "self:", "../Kit", "Kit/Kit.xcodeproj", "\"", ">", "/>", "</Group>", "</FileRef>", "\n", " ", "é", "<", "/", "$(", "location"]
+    let lines = ["PODS:\n", "EXTERNAL SOURCES:\n", "  - ", "\"Kit (1.0)\":", "Kit (1.0)", "\n", "    :path: ", "\"", "../Kit", "    ", "é", ":", "-", " ", "$(X)"]
+    let pieces = [".library(", "name: \"Kit\"", "\"Kit\"", ")", "[", "]", ",", "Package(", "products: [", "targets: [", "+ more", "names", "\n"]
+    let target = harness.XcodeTarget { name: "App", packages: [("Kit", ""), ("Core", "../Core"), ("Look", "https://x.test/look")], links: ["Kit.framework"], sources: ["../Shared/x.swift", "App/a.swift"] }
+    let files: Vec<(str, Vec<u8>)> = [
+        ("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target], shown: [("wrapper", "../Kit"), ("wrapper", "../Look"), ("wrapper.pb-project", "../Kit/Kit.xcodeproj")] }.bytes()),
+        ("../Kit/Package.swift", scramble(mut t, pieces, 20)), ("../Look/Package.swift", scramble(mut t, pieces, 20)), ("../Kit/Kit.xcodeproj/project.pbxproj", damage(mut t, harness.XcodeProject { targets: [harness.XcodeTarget { name: "Kit", kind: "framework" }] }.bytes())),
+        ("A.xcworkspace/contents.xcworkspacedata", scramble(mut t, tags, 60)), ("Podfile.lock", scramble(mut t, lines, 60)),
+    ]
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        let b = parsers.build.Build {}
+        parsers.xcode.read("A.xcodeproj/project.pbxproj", tree, mut b)
+        parsers.xcode.read_workspace("A.xcworkspace/contents.xcworkspacedata", tree, mut b)
+        parsers.pods.read("Podfile.lock", tree, mut b)
+        b.finish()
+        let found = parsers.gaps.find(b, tree)
+        // What the project says itself is missing, whatever else is in the folder.
+        for name in ["../Shared", "../Core"] { assert found.view_of().any({ p => p.placed && p.name == name && p.leads.len() > 0 }) }
+        for i in 1..found.len() { assert found[i - 1].name < found[i].name || (found[i - 1].name == found[i].name && found[i - 1].placed != found[i].placed) }
+        // A look at each of them leaves nothing unknown, and makes nothing missing that was not.
+        let shown = found.clone()
+        shown.append_move(parsers.gaps.stand_ins(b, tree))
+        for p in shown { for l in p.leads { if l.fit == .Unknown && !tree.peeks.view_of().any({ x => x.path == p.name }) { tree.peeks.push(parsers.gaps.peek(p.name, l, tree)) } } }
+        for p in parsers.gaps.find(b, tree) { assert p.leads.view_of().all({ l => l.fit != .Unknown }) && (!p.placed || found.view_of().any({ x => x.name == p.name })) }
+        for p in parsers.gaps.stand_ins(b, tree) { assert p.leads.view_of().all({ l => l.fit != .Unknown }) }
+    }
+}
+
+test "fuzz: whatever a project refers to, a place has one name, and what is read along stays apart" (seed: u64, mut t: std.Tape) {
+    let steps = ["..", "Kit", "nimbus", "work", "Core", ".", "Sources", "", "é", "$$(X)", "k.swift", "opt", "Package.swift", ".build"]
+    let pieces = [".target(", "name: \"Kit\"", "\"Core\"", ")", "[", "]", ",", ".package(path: \"../Core\")", "Package(", "targets: [", "dependencies: [", ".library(", "\n"]
+    let files: Vec<(str, Vec<u8>)> = [
+        ("App/a.swift", b"x"), ("Kit/x.swift", b"x"), ("../Kit/Package.swift", scramble(mut t, pieces, 30)), ("../Kit/Sources/Kit/k.swift", b"x"), ("../Core/Package.swift", b"x"), ("../Core/Sources/k.swift", b"x"),
+        ("/opt/Kit/Package.swift", b"x"), ("/opt/Kit/k.swift", b"x"), ("../../nimbus/Kit/k.swift", b"x"), ("../Core/.build/k.swift", b"x"),
+    ]
+    let rounds: Vec<Vec<str>> = []
+    for _ in 0..3 {
+        let places: Vec<str> = []
+        for _ in 0..t.pick(5) { places.push("${if t.pick(4) == 0 { "/" } else { "" }}${std.text.join([steps[t.pick(steps.len())].clone() for _ in 0..t.pick(5) + 1], "/")}") }
+        rounds.push(places)
+    }
+    let home = ["", "/work/nimbus", "/", "/opt"][t.pick(4)].clone()
+    provide { ir.ProjectSource.Memory(move files), std.tasks.Tasks.Deterministic } {
+        let tree = parsers.tree.walk(parsers.tree.Options {})
+        tree.home = home
+        let own = tree.files.clone()
+        for places in rounds {
+            let found = [p.clone() for place in places if tree.locate("", place) is .Some(p)]
+            for p in found { assert tree.locate("", p) == .Some(p.clone()) }
+            // As the engine asks for them.
+            let more = tree.annex([p.clone() for p in found if parsers.tree.is_outside(p) && !parsers.tree.is_around(p)], parsers.tree.Options {})
+            assert tree.files.view_of()[0..tree.own()].to_vec() == own && (!more || tree.borrowed > 0)
+            for i in 0..tree.files.len() { assert tree.index_of(tree.files[i]) == .Some(i) && tree.covers(tree.files[i]) && (i >= tree.own()) == parsers.tree.is_outside(tree.files[i]) }
+            for i in 1..tree.annexes.len() { assert !tree.annexes.view_of()[0..i].any({ a => parsers.tree.is_in(tree.annexes[i], a) }) }
+        }
+        let b = parsers.build.Build {}
+        for f in tree.files { if f.ends_with("Package.swift") { parsers.swiftpm.read(f, tree, mut b) } }
+        b.finish()
+        for m in b.compiled { assert m.file < tree.files.len() && m.target < b.targets.len() }
+        for p in parsers.gaps.find(b, tree) { assert !p.placed || p.leads.len() > 0 }
+    }
+}
+
+test "fuzz: a damaged package manifest never traps" (seed: u64, mut t: std.Tape) {
+    let pieces = [".target(", "name: \"B\"", "\"", "\\(", ")", "[", "]", ",", ".product(", "let x = ", "Package(", "targets: [", "path: \"Sources/B\"", "+", "\n", ".", "resources: [.process(\"R\")]", "//", "/*", "{", "}", ":", "é"]
+    // More of them can nest deeper than the engine of these tests can copy a value.
+    assert read_project("Package.swift", scramble(mut t, pieces, 24))
+}
+
+test "fuzz: a manifest whose constants lead anywhere never traps, and comes to an end" (seed: u64, mut t: std.Tape) {
+    let pieces = [
+        "let a = ", "let b: [String] = ", "static let c = ", "extension String {\n", "enum K {\n", "}\n", "a", "b", ".c", "String.c", "K.c", "[", "]", " + ", ", ", "\"B\"", "\"\\(a)/x\"", "\"-DA\"", "\n", "(", ")", "func f(_ a: String) -> Target {\n", "for a in b {\n", "b.append(", "b += ",
+        "let package = Package(name: a, products: [.library(name: \"P\", targets: b)], targets: ", ".target(name: ", ".target(name: \"B\")", ", path: ", ", exclude: b", ", sources: ", ", dependencies: [.target(name: \"B\", condition: ", ", swiftSettings: ", ".define(", ".when(platforms: ", "[.macOS]", ", configuration: .debug)", ", traits: ", ".map { ", "$$0", " as [Target]",
+    ]
+    let text = "// swift-tools-version:${["5.9", "6.1", "", "99999999999999999999"][t.pick(4)]}\n"
+    for _ in 0..t.pick(60) { text.push(pieces[t.pick(pieces.len())]) }
+    assert read_project("Package.swift", std.bytes.of_str(text))
+}
+
+test "fuzz: damaged catalogs and settings files never trap" (seed: u64, mut t: std.Tape) {
+    let contents = harness.imageset_json([("i.png", "2x"), ("j.png", "")], "\"compression-type\" : \"lossy\"")
+    assert read_project("App/M.xcassets/i.imageset/Contents.json", damage(mut t, contents))
+    let pieces = ["#include ", "\"C.xcconfig\"", "A", "=", "[", "]", " ", "\n", "//", "$(", ")", "inherited", ";", "\"", "#include? \"x\""]
+    let files: Vec<(str, Vec<u8>)> = [("C.xcconfig", scramble(mut t, pieces, 60))]
+    provide { ir.ProjectSource.Memory(move files) } {
+        let level = parsers.xcconfig.load("C.xcconfig", "", parsers.tree.Tree { files: ["C.xcconfig"], products: [], unreadable: [], truncated: false })
+        for s in level.settings { assert !s.key.is_empty() }
+        let _ = parsers.build.resolve([level], "A", "T")
+    }
+}
+
+/// Reads `text` as code and data of every kind.
+priv fn scan_all(text: [u8]) -> bool {
+    let names = parsers.refs.Names.new()
+    let _ = names.text("hero")
+    let _ = names.symbol("hero")
+    let _ = names.word("Hero")
+    for syntax in [parsers.refs.Syntax.Swift, parsers.refs.Syntax.C, parsers.refs.Syntax.Xml, parsers.refs.Syntax.Quoted, parsers.refs.Syntax.Other, parsers.refs.Syntax.Words, parsers.refs.Syntax.Page, parsers.refs.Syntax.Archive] {
+        let found = parsers.refs.scan(text, syntax, names)
+        for n in found.names { assert n < names.len() }
+        for p in found.patterns { let _ = parsers.refs.can_be(p, "hero_dark") }
+        for p in found.made { let _ = names.may_be(p) && parsers.refs.can_be(p, "hero_dark") }
+        for s in found.settings { assert !s.is_empty() }
+    }
+    // What is asked about a file once more: as a page of the app, as machine code, for the values of constants, and for closed libraries.
+    let page = parsers.refs.Found {}
+    parsers.refs.ask_in_page(text, mut page)
+    for p in parsers.refs.built_in(text, names) { let _ = parsers.refs.can_be(p, "hero_dark") }
+    let wanted: Set<str> = Set.new()
+    for n in ["hero", ".hero", "case"] { let _ = wanted.insert(n.clone()) }
+    for language in [parsers.lexer.Language.Swift, parsers.lexer.Language.C] { for (name, _) in parsers.refs.values_of(text, language, wanted) { assert wanted.contains(name) } }
+    let _ = parsers.refs.setting_in(text).is_some() || parsers.refs.is_made_of_holes(text)
+    let _ = parsers.swiftpm.from_server(std.text.from_utf8_lossy(text)).hides_names
+    true
+}
+
+test "fuzz: code in any state never traps the scanner" (seed: u64, mut t: std.Tape) {
+    let pieces = [
+        "UIImage(named: ", "Image(", "\"hero", "\"", "\"\"\"", "\\(", ")", "]", "[", ",", ":", "+", "#\"", "\"#", "case ", ".hero", "import ", "@import ", "#import <", ">", "//", "/*", "*/", "\n",
+        "String(format: ", "%@", "%0", "é", "e\u{301}", "hero.png", "<img src=", "contentsOfDirectory", "resourcePath", "??", "'", "@\"", "imageNamed:", "ACImageName", "\\", "{", "}", "append(",
+    ]
+    assert scan_all(scramble(mut t, pieces, 80)) && scan_all(t.bytes(200))
+}
+
+test "fuzz: a page or a script in any state never traps the scanner" (seed: u64, mut t: std.Tape) {
+    let pieces = [
+        "src", ".src", "'src'", "[src]", ":src=", "srcset", "href", "poster", " = ", "=", "==", "fetch(", "Audio(", "url(", ".open(", "'GET'", "setAttribute(", "uri", "{", "}", "{{", "}}", "$${", "$(", "$$", "`", "'", "\"", "\\", "(", ")", "[", "]", "<", ">", ",", ":", "?", "|", "&", "&amp;", "%20", "%s", "%@", "#{", "@{", "+", "..", ".",
+        ".concat(", ".plus(", ".toLowerCase()", "=>", "return ", "](", "](<", "hero", "Hero.png", "*", "@2x", "_", "-", "/", "://", "\n", "\0", " ", "imageNamed(", "<key>UIImageName</key><string>", "</string>", "LOGO[config=Debug] = ", "//", "Uri?", "é", "nil", "case ", "let hero = ", "rawValue", "NSLocalizedString(",
+    ]
+    assert scan_all(scramble(mut t, pieces, 60))
+}
+
+test "fuzz: a damaged LinkMap never traps" (seed: u64, mut t: std.Tape) {
+    let map = harness.LinkMap {
+        objects: ["/b/A.build/Objects-normal/arm64/a.o", "libB.a(b.o)"],
+        symbols: [("__text", 1, 10, "_a"), ("__text", 2, 20, "__GLOBAL__sub_I_b"), ("__bss", 2, 30, "_z"), ("__objc_nlclslist", 1, 8, "anon")],
+        dead: [(1, 5, "_dead")],
+    }
+    let whole = map.bytes()
+    let from = t.pick(whole.len())
+    let text = whole.view_of()[0..from].to_vec()
+    // Half of the time the header stays whole, so the damage reaches the symbols.
+    text.push_bytes(damage(mut t, whole.view_of()[from..].to_vec()))
+    provide { std.tasks.Tasks.Deterministic } {
+        let read = match try parsers.linkmap.parse(text) {
+            .Ok(m) => {
+                for o in m.objects { let _ = parsers.linkmap.module_of(o) }
+                m.totals(text).len() == m.objects.len()
+            },
+            .Err(e) => explains(e.message()),
+        }
+        assert read
+        // The beginning alone says the same as the whole file, or that it is not enough.
+        let cut = t.pick(text.len() + 1)
+        if (try parsers.linkmap.start_of(text[0..cut])) is .Ok(s) && s.whole && (try parsers.linkmap.parse(text)) is .Ok(m) { assert s.path == m.path && s.arch == m.arch && s.sections == m.sections }
+    }
+}
+
+test "fuzz: damaged lock files, owners and tool output never trap" (seed: u64, mut t: std.Tape) {
+    let lock: Vec<u8> = b"{\"pins\":[{\"identity\":\"a\",\"location\":\"https://x.test/a.git\",\"state\":{\"version\":\"1.0.0\"}}],\"version\":2}"
+    match try parsers.swiftpm.pins(damage(mut t, lock)) {
+        .Ok(pins) => assert pins.len() <= 1,
+        .Err(e) => assert explains(e.message()),
+    }
+    match try parsers.assetutil.renditions(damage(mut t, harness.car_info([harness.CarImage { name: "a" }, harness.sheet(9_000), harness.packed("b", 8), harness.packed("c", 9)])), "Assets.car") {
+        .Ok(found) => assert found.len() <= 4 && found.view_of().all({ r => r.sheet_bytes <= r.bytes }),
+        .Err(e) => assert explains(e.message()),
+    }
+    let pieces = ["*", "**", "/", "a", ".b", "[", "]", "!", "?", "\\", " ", "@x", "#", "\n", "[a-", "{\"rules\":[", "{\"path\":\"a\",\"owner\":\"@b\"}", "]}"]
+    for name in ["CODEOWNERS", "o.json"] {
+        match try parsers.owners.read(name, scramble(mut t, pieces, 40)) {
+            .Ok(o) => for path in ["a", "a/b.b", "x/a/b"] { let _ = o.of(.Path, path) },
+            .Err(e) => assert explains(e.message()),
+        }
+    }
+}
+
+/// Reads the declarations, the words and the lookups of `text`, and checks that all places are where they can be.
+priv fn read_declarations(text: [u8], language: parsers.lexer.Language) -> bool {
+    let o = parsers.outline.read(text, language)
+    let last: u64 = 0
+    for i in 0..o.parts.len() {
+        let p = o.parts[i]
+        assert p.from <= p.to && p.to <= text.len() && p.body <= text.len() && p.from >= last
+        assert p.outer == parsers.outline.TOP || p.outer < i
+        last = p.from
+        let _ = p.is_neat(text)
+    }
+    for x in o.imports { assert x.from <= x.to && x.to <= text.len() }
+    for f in o.forwards { assert f.from <= f.to && f.to <= text.len() }
+    let words = parsers.mentions.Words.new()
+    for w in ["Banner", "show", "a", "LGBanner"] { let _ = words.add(w) }
+    for m in parsers.mentions.in_code(text, language, o, words) { assert m.at.to_u64() < text.len() && (m.part == parsers.mentions.NO_PART || m.part.to_u64() < o.parts.len()) }
+    let _ = parsers.mentions.in_text(text, words)
+    let _ = parsers.mentions.in_binary(text, words.needles(), words)
+    let known = parsers.lookups.know(text, language)
+    let seen = parsers.lookups.Around.new()
+    for l in parsers.lookups.read(text, language).lookups {
+        assert l.at < text.len()
+        let _ = parsers.lookups.handed(text, known, mut seen, l.at, language)
+    }
+    let handing = [parsers.lookups.Handing { name: "show" }, parsers.lookups.Handing { name: "a", label: "Banner", place: 1 }, parsers.lookups.Handing { name: "Banner", of_itself: true }]
+    for at in parsers.lookups.calls_of(text, language, handing, false).open { assert at < text.len() }
+    true
+}
+
+test "fuzz: declarations of Swift in any state never trap" (seed: u64, mut t: std.Tape) {
+    let pieces = [
+        "class ", "struct ", "enum ", "extension ", "func ", "var ", "let ", "case ", "init", "typealias ", "import ", "actor ", "protocol ", "@objc", "@objc(LGBanner)", "@A.B", "private ", "static ", "override ", "Banner", "show", "a", "Kit::Banner", " ", "\n", "{", "}", "(", ")", "<", ">", "[", "]", ":", ",", ".", "=", "->",
+        "&", "`", "\"", "\\(", "\"\"\"", "#\"", "\"#", "#if ", "#else\n", "#endif\n", "#Preview", "/", "/*", "*/", "//", "#/", "/#", "\\", "?", "é", "1", "$$", "where ", "some ", "async throws", "Selector(", "value(forKey: ", "NSLocalizedString(",
+    ]
+    assert read_declarations(scramble(mut t, pieces, 80), .Swift)
+}
+
+test "fuzz: declarations of Objective-C in any state never trap" (seed: u64, mut t: std.Tape) {
+    let pieces = [
+        "@interface ", "@implementation ", "@protocol ", "@end", "@property ", "@class ", "@import ", "@selector(", "#import ", "#if A\n", "#else\n", "#endif\n", "#define ", "#pragma mark\n", "\\\n", "- (void)", "+ (id)", "LGBanner", "show", "a", ":", ";", "{", "}", "(", ")", "<", ">", "[", "]", "*", "^", "=", ",", "@\"", "\"", "'", "/", "/*", "*/",
+        "//", " ", "\n", "\r\n", "static ", "typedef ", "NS_ENUM(NSInteger, ", "enum ", "struct ", "extern \"C\" ", "__attribute__((", "NS_SWIFT_NAME(", "API_AVAILABLE(ios(8.0))", "getter=", "R\"x(", ")x\"", "é", "0'0", "self", "valueForKey:", "NSClassFromString(", "UIKIT_EXTERN ",
+    ]
+    assert read_declarations(scramble(mut t, pieces, 80), .C)
+}
+
+test "fuzz: macros of C in any state never trap, and come to an end" (seed: u64, mut t: std.Tape) {
+    let pieces = [
+        "#define ", "#define RUN(x) ", "#define PASTE(a, b) a##b\n", "#undef ", "#include \"a.h\"\n", "RUN", "PASTE", "BRAND", "x", "name", "(", ")", "(x)", "(x, y)", "(...)", "(args...)", "__VA_ARGS__", "args", "##", " ## ", "#", "#x", ",", " ", "\n", "\\\n", "\r\n", "\"", "@\"", "'", "1", "é", "{", "}", "[", "]", "//",
+        "/*", "*/", "@selector(", "BRAND=Acme", "-D", "__LINE__", "RUN(RUN)", "PASTE(LG, Shop)",
+    ]
+    let code = scramble(mut t, pieces, 120)
+    let all = parsers.macros.definitions(code)
+    all.append_move(parsers.macros.in_settings(std.text.from_utf8_lossy(scramble(mut t, pieces, 30))))
+    let _ = parsers.macros.included(code)
+    let m = parsers.macros.collect(all)
+    let other = scramble(mut t, pieces, 80)
+    for made in [m.made_in(code), m.made_in(other), m.made_in_text(other)] {
+        for w in made.words { assert !w.is_empty() && !w.contains("*") }
+        for s in made.shapes { assert s.contains("*") }
+    }
+}

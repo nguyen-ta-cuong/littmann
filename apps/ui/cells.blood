@@ -1,0 +1,200 @@
+/// Red blood cells. What the app could do without looks like them wherever it is shown, and nothing else does.
+/// They are discs with a hollow in the middle, all of one size in one place, and as many of them as fit where
+/// something can go.
+namespace viewer
+
+/// A cell is painted in layers, the largest first: how wide each is of the whole, for one that is tiny, one as on the map,
+/// and a large one. The larger it is, the more layers it takes until nobody sees them anymore.
+priv const WIDTHS: [f32; 21] = [1.0, 0.9, 0.5, 1.0, 0.94, 0.83, 0.68, 0.53, 0.36, 1.0, 0.96, 0.91, 0.85, 0.78, 0.71, 0.64, 0.56, 0.48, 0.40, 0.31, 0.20]
+
+/// The layers of a cell of `d` points: where they begin in that list, and where they end.
+priv fn layers(d: f32) -> (u64, u64) { if d < 10.0 { (0, 3) } else if d < 20.0 { (3, 9) } else { (9, 21) } }
+
+/// The color of the layer at `i`, of which the last one is before `end`.
+priv fn layer_ink(k: Look, i: u64, end: u64) -> ui.Color { k.shade((WIDTHS[i] + (if i + 1 < end { WIDTHS[i + 1] } else { 0.0 })) / 2.0) }
+
+/// How far a layer is moved toward the lamp. The rim is brighter on that side then, and the hollow darker.
+priv fn tilt(k: Look, wide: f32) -> f32 { k.lamp * 0.042 * (1.0 - wide * wide * wide) }
+
+/// Paints a cell that is `d` points wide with its middle at `x` and `y`.
+priv fn paint_cell(mut v: ui.View<Msg>, k: Look, x: f32, y: f32, d: f32) { paint_layers(mut v, k, x, y, d, layers(d), 1.0) }
+
+priv fn paint_layers(mut v: ui.View<Msg>, k: Look, x: f32, y: f32, d: f32, of: (u64, u64), alpha: f32) {
+    for i in of.0..of.1 {
+        let (w, by) = (d * WIDTHS[i], d * tilt(k, WIDTHS[i]))
+        let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: x - w / 2.0 - by, y: y - w / 2.0 - by, w, h: w }, fill: layer_ink(k, i, of.1).with_alpha(alpha), radius: w / 2.0 })
+    }
+}
+
+/// The least width of a cell on the map, and about how many of them one map has at most. Each is made of several layers,
+/// and all of them are drawn again in every frame while something moves.
+priv const CELL: f32 = 15.0
+priv const MOST_CELLS: f32 = 2_400.0
+
+/// How the cells of one map are drawn: how wide they are, how much room they need, where the map lies, and whether they
+/// are only passing by.
+@derive(Copy)
+priv struct Swarm {
+    d: f32 = CELL,
+    least: f32 = 4.0,
+    placed: Placed = Placed {},
+    quick: bool = false,
+}
+
+/// The cells for all of these fields of a map together. The more red there is, the larger each of them is. Where there
+/// are thousands of fields, the smallest ones are red without any.
+priv fn swarm_in(fields: [ui.Rect], placed: Placed, quick: bool) -> Swarm {
+    let red: f32 = 0.0
+    for f in fields { red += f.w * f.h }
+    let d = std.num.max(CELL, std.f32.sqrt(red / MOST_CELLS))
+    for least in [4.0f32, 7.0, 11.0] {
+        let count: f32 = 0.0
+        for f in fields {
+            let x = std.num.min(d, std.num.min(f.w, f.h) - 3.0)
+            if x >= least { count += f.w * f.h / (x * x) }
+        }
+        if count <= MOST_CELLS * 1.5 { return Swarm { d, least, placed, quick } }
+    }
+    // Only where a whole one fits.
+    Swarm { d, least: d, placed, quick }
+}
+
+/// A number from -1 to 1 that is always the same for `n`, and looks like any other.
+priv fn stray(n: u64) -> f32 { (std.hash.mix64(n) % 2_001).to_f32() / 1_000.0 - 1.0 }
+
+/// How many rows of cells of `d` points `room` has, and how many cells a row. They touch, lie over each other a little, or
+/// leave a small gap, as it comes out. Where there is no room for half of another one, there is none.
+priv fn rows_of(room: ui.Rect, d: f32) -> (u64, u64) { (((room.h - d) / (d * 0.88) + 0.5).to_u64() + 1, ((room.w - d) / (d * 1.02) + 0.5).to_u64() + 1) }
+
+/// Fills `at` with cells, as they lie side by side in a drop of blood, but for its first `free` points, where a name
+/// stands. On a map that grows or shrinks they keep their places. `seed` makes one field look unlike the next.
+priv fn paint_field(mut v: ui.View<Msg>, k: Look, swarm: Swarm, at: ui.Rect, free: f32, radius: f32, seed: u64) {
+    let p = swarm.placed
+    let ground = placed(p, at)
+    let room = ui.Rect { x: at.x + 1.5, y: at.y + 1.5 + free, w: at.w - 3.0, h: at.h - 3.0 - free }
+    // A field that is too small for cells is red itself.
+    let d = std.num.min(swarm.d, std.num.min(room.w, room.h))
+    let bare: bool = free == 0.0 && d < swarm.least
+    let _ = v.paint_rect(ui.PaintRect { at: ground, fill: (if bare { k.blood } else { k.clot }).with_alpha(p.alpha), radius: std.num.min(radius, ground.h / 2.0) })
+    let zoom = std.num.min(p.wide, p.high)
+    if d < swarm.least || d * zoom < 2.0 { return }
+    let (down, across) = rows_of(room, d)
+    let (step_x, step_y) = ((room.w - d) / std.num.max(across - 1, 1).to_f32(), (room.h - d) / std.num.max(down - 1, 1).to_f32())
+    // A single one is in the middle.
+    let (left, top) = (if across == 1 { step_x / 2.0 } else { 0.0 }, if down == 1 { step_y / 2.0 } else { 0.0 })
+    let of = layers(if swarm.quick { 0.0 } else { d * zoom })
+    for row in 0..down {
+        // Every other row lies in the gaps of the one before.
+        let shifted = row % 2 == 1 && across > 1
+        for i in 0..across - (if shifted { 1 } else { 0 }) {
+            let n = seed * 1_000_003 + row * 4_099 + i
+            let size = d * (0.93 + 0.07 * stray(n))
+            let x = room.x + d / 2.0 + left + step_x * (i.to_f32() + (if shifted { 0.5 } else { 0.0 }))
+            let y = room.y + d / 2.0 + top + step_y * row.to_f32()
+            // Nothing leaves the field.
+            let slack = (d - size) / 2.0
+            paint_layers(mut v, k, p.x + (x + slack * stray(n + 7)) * p.wide, p.y + (y + slack * stray(n + 11)) * p.high, size * zoom, of, p.alpha)
+        }
+    }
+}
+
+/// How wide the cell of a finding is that frees `bytes`, where the largest one frees `most`. Its area says how much.
+priv fn cell_width(bytes: u64, most: u64) -> f32 { 7.0 + 18.0 * std.f32.sqrt(std.num.min(bytes, most).to_f32() / std.num.max(most, 1).to_f32()) }
+
+/// A finding as what it is: a cell too many, the larger the more it takes. Of one that is not there, or that has no number,
+/// only the outline is left, in the color `gone`.
+priv fn finding_cell(mut v: ui.View<Msg>, k: Look, bytes: u64, most: u64, there: bool, gone: ui.Color) {
+    let d = cell_width(bytes, most)
+    v.stack("cell", ui.Box { w: .Fixed { pt: 26.0 }, h: .Fixed { pt: 26.0 } }) { mut v =>
+        v.decorative()
+        if there && bytes > 0 { paint_cell(mut v, k, 13.0, 13.0, d) } else { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 13.0 - d / 2.0, y: 13.0 - d / 2.0, w: d, h: d }, fill: ui.Color.clear(), radius: d / 2.0, border_w: 1.5, border_color: gone }) }
+    }
+}
+
+/// The cell of the map that a row of a list is about, in small: `share` of it can go.
+priv fn chip(mut v: ui.View<Msg>, key: str, k: Look, color: ui.Color, share: f32) {
+    v.stack(key, ui.Box { w: .Fixed { pt: 10.0 }, h: .Fixed { pt: 10.0 }, style: v.style(ui.Style { clip_children: true, radius: 2.5, bg: .Some(color) }) }) { mut v =>
+        v.decorative()
+        if share > 0.0 { let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: 0.0, y: 10.0 - std.num.max(10.0 * share, 1.5), w: 10.0, h: std.num.max(10.0 * share, 1.5) }, fill: k.blood }) }
+    }
+}
+
+/// Blood in a tube once its cells have settled: how much of the app can go, `share` of it, and how much is healthy.
+priv fn tube(mut v: ui.View<Msg>, key: str, k: Look, w: f32, share: f32) {
+    let h: f32 = 14.0
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, radius: h / 2.0, bg: .Some(ui.Color.mix_srgb(k.panel, k.plasma, 0.4)) }) }) { mut v =>
+        v.decorative()
+        // The last bit has room for one cell, or nobody would see that there is something.
+        paint_field(mut v, k, Swarm {}, ui.Rect { x: -2.0, y: 0.0, w: std.num.clamp(share, 0.0, 1.0) * (w - h) + h, h }, 0.0, h / 2.0, 3)
+    }
+}
+
+/// How long blood takes for one gap between two cells, in nanoseconds. A heart at rest beats about once in that time.
+priv const BEAT_NS: u64 = 900_000_000
+
+/// A piece of a vessel, `w` by `h` points, with cells of `d` points that flow through it to the right. Each moves on by one
+/// gap and begins again where the one behind it began, so there is no end to them. They stand still for those who want
+/// less motion.
+priv fn flow(mut v: ui.View<Msg>, key: str, k: Look, w: f32, h: f32, d: f32, calm: bool) {
+    let gap = d * 1.25
+    v.stack(key, ui.Box { w: .Fixed { pt: w }, h: .Fixed { pt: h }, style: v.style(ui.Style { clip_children: true, radius: h / 2.0, bg: .Some(k.clot) }) }) { mut v =>
+        v.decorative()
+        v.canvas("cells", ui.Size { w, h }) { mut c, _ =>
+            let (from, end) = layers(d)
+            for i in from..end {
+                let by = d * tilt(k, WIDTHS[i])
+                let style = ui.canvas.StrokeStyle { width: d * WIDTHS[i], ink: layer_ink(k, i, end), caps: ui.CAP_ROUND, s0: 0.0, s1: 0.001, drift: if calm { .Still } else { .Slide { period_ns: BEAT_NS } } }
+                for n in 0..(w / gap).to_u64() + 3 {
+                    let (x, y) = (gap * (n.to_f32() - 1.0) - by, h / 2.0 - by)
+                    c.line(ui.canvas.Pt.new(x, y), ui.canvas.Pt.new(x + gap, y), style)
+                }
+            }
+        }
+    }
+}
+
+/// How many cells are in sight in a vessel that is cut across. Half of them are far away.
+priv const SWARM: u64 = 40
+
+/// Looks into a vessel that is `d` points wide: its wall, and near that the cells that go around in it, the far ones small
+/// and dim. The middle is free for `body`. `turn` moves them on by hand, and with `spin` they go around by themselves while
+/// the wall beats.
+@inline
+priv fn lumen(mut v: ui.View<Msg>, key: str, k: Look, d: f32, lit: bool, turn: f32, spin: bool, body: (mut ui.View<Msg>) -> ()) {
+    let r = d / 2.0
+    let depth = ui.Color.mix_srgb(k.panel, k.clot, 0.22)
+    v.stack(key, ui.Box { w: .Fixed { pt: d }, h: .Fixed { pt: d } }) { mut v =>
+        // The wall from the outside to the inside, and then the blood.
+        for (inset, fill) in [(0.0f32, ui.Color.mix_srgb(k.page, k.clot, 0.55)), (r * 0.035, k.clot), (r * 0.075, depth)] {
+            let _ = v.paint_rect(ui.PaintRect { at: ui.Rect { x: inset, y: inset, w: d - 2.0 * inset, h: d - 2.0 * inset }, fill, radius: r - inset })
+        }
+        // One canvas has room for 256 strokes.
+        for near in [false, true] {
+            v.canvas(if near { "near" } else { "far" }, ui.Size { w: d, h: d }) { mut c, _ =>
+                if !near { c.arc(ui.canvas.Pt.new(r, r), r * 0.925, 0.0, ui.motion.TAU, ui.canvas.StrokeStyle { width: if lit { 3.0 } else { 1.5 }, ink: k.blood.with_alpha(if lit || spin { 1.0 } else { 0.7 }), drift: if spin { .Breathe { period_ns: BEAT_NS, low: 0.35 } } else { .Still } }) }
+                for i in 0..SWARM / 2 { paint_swimmer(mut c, k, r, if near { SWARM / 2 + i } else { i }, depth, turn, spin) }
+            }
+        }
+        v.col("in-it", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v => body(mut v) }
+    }
+}
+
+/// Paints the cell `n` of those in a vessel with a radius of `r` points. The later ones are nearer.
+priv fn paint_swimmer(mut c: ui.canvas.Ctx, k: Look, r: f32, n: u64, depth: ui.Color, turn: f32, spin: bool) {
+    let near = (n.to_f32() + 0.5) / SWARM.to_f32()
+    let size = r * (0.07 + 0.11 * near + 0.015 * stray(n + 900))
+    // Between the wall and what stands in the middle. The flow is slower at the wall.
+    let (from, to) = (r * 0.70 + size / 2.0, r * 0.90 - size / 2.0)
+    let at = from + (to - from) * (stray(n + 300) * 0.5 + 0.5)
+    let speed = 0.55 - 0.25 * at / r + 0.1 * near
+    let angle = ui.motion.TAU * (n.to_f32() * 0.618_034 + 0.04 * stray(n + 600)) + turn * (0.6 + near)
+    // Some are seen from the side, and lie along the flow.
+    let flat: f32 = [1.0f32, 0.78, 1.0, 0.5, 1.0][n % 5]
+    let (first, end) = layers(if near > 0.5 { size } else { 10.0 })
+    for i in first..end {
+        let by = size * tilt(k, WIDTHS[i])
+        let long = size * WIDTHS[i] * (1.0 - flat) / 2.0 / at + 0.001
+        let style = ui.canvas.StrokeStyle { width: size * WIDTHS[i] * flat, ink: ui.Color.mix_srgb(depth, layer_ink(k, i, end), 0.25 + 0.75 * near), caps: ui.CAP_ROUND, drift: if spin { .Spin { rad_per_s: speed } } else { .Still } }
+        c.arc(ui.canvas.Pt.new(r - by, r - by), at, angle - long, angle + long, style)
+    }
+}

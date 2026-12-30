@@ -1,0 +1,168 @@
+/// Path patterns the way `.gitignore` and `CODEOWNERS` write them. Case
+/// matters, whatever git is set to on this machine: ignoring it would let the line `vendor/`,
+/// meant for Ruby gems, hide the Swift files of a folder named `Vendor`.
+namespace parsers.glob
+
+/// The longest pattern worth keeping. Real ones are a hundredth of this, and the time a match
+/// takes grows with it.
+priv const MAX_PATTERN: u64 = 4_096
+
+/// One pattern line.
+@derive(Eq, Show)
+pub struct Pattern {
+    /// The pattern without its `!` and without a leading or trailing `/`.
+    pub text: str,
+    /// It takes back what an earlier line matched.
+    pub negated: bool,
+    /// It matches folders and never files.
+    pub folders_only: bool,
+    /// It is matched against the whole path, and otherwise against the last name in it.
+    pub anchored: bool,
+}
+
+/// The pattern on `line`, or `.None` for a comment or a blank line.
+pub fn parse(line: str) -> Option<Pattern> {
+    let end = line.len()
+    if end > 0 && line.byte(end - 1) == '\r' { end -= 1 }
+    // Spaces at the end do not count unless the last one is escaped.
+    while end > 0 && line.byte(end - 1) == ' ' && !(end > 1 && line.byte(end - 2) == '\\') { end -= 1 }
+    let from: u64 = 0
+    if end == 0 || end > MAX_PATTERN || line.byte(0) == '#' { return .None }
+    let negated = line.byte(0) == '!'
+    if negated { from += 1 }
+    let folders_only = end > from && line.byte(end - 1) == '/'
+    if folders_only { end -= 1 }
+    let anchored: bool = false
+    if from < end && line.byte(from) == '/' {
+        anchored = true
+        from += 1
+    }
+    if from >= end { return .None }
+    let text: view str = line[from..end]
+    .Some(Pattern { text: text.to_owned(), negated, folders_only, anchored: anchored || text.contains("/") })
+}
+
+/// Whether `p` matches `path`, which is relative to the folder the pattern was written for.
+/// `folder` says whether a folder is there.
+pub fn Pattern.matches(p: Pattern, path: str, folder: bool) -> bool {
+    if p.folders_only && !folder { return false }
+    let all: [u8] = path
+    let from: u64 = 0
+    if !p.anchored {
+        if all.rfind_byte('/') is .Some(at) { from = at + 1 }
+    }
+    wildcard(p.text, all[from..])
+}
+
+/// Whether `p` covers the file at `path` the way `CODEOWNERS` means it: it matches the file, or a
+/// folder the file is somewhere below. `docs/*` stops at the files directly in `docs`.
+pub fn Pattern.covers(p: Pattern, path: str) -> bool {
+    if p.matches(path, false) { return true }
+    if p.anchored && p.text.ends_with("/*") { return false }
+    let at: u64 = 0
+    while at < path.len() {
+        at = std.text.find_byte_in(path, at, path.len(), '/')
+        if at == path.len() { return false }
+        let folder: view str = path[0..at]
+        if p.matches(folder, true) { return true }
+        at += 1
+    }
+    false
+}
+
+/// No place to go back to.
+priv const NOWHERE: u64 = std.u64.MAX
+
+/// The end of the `**` at `at` when it stands for whole names, alone between two `/`, or `at`.
+priv fn deep_end(p: [u8], at: u64) -> u64 {
+    let end = at
+    while end < p.len() && p[end] == '*' { end += 1 }
+    if end - at < 2 || (at > 0 && p[at - 1] != '/') || (end < p.len() && p[end] != '/') { at } else { end }
+}
+
+/// Matches `text` against a pattern of `*`, `?`, `[...]` and `**`, where only `**` crosses a `/`.
+/// A mismatch goes back to the last star alone: whatever an earlier one could still give up, the
+/// later one can take. So the work is bounded by the product of the lengths, not a power of them.
+priv fn wildcard(p: [u8], text: [u8]) -> bool {
+    let pi: u64 = 0
+    let ti: u64 = 0
+    let star_pi = NOWHERE
+    let star_ti: u64 = 0
+    let deep_pi = NOWHERE
+    let deep_ti: u64 = 0
+    loop {
+        if pi == p.len() && ti == text.len() { return true }
+        let deep = deep_end(p, pi)
+        if deep > pi {
+            // `x/**` is everything below x, and never x itself.
+            if deep == p.len() { return ti < text.len() }
+            deep_pi = deep + 1
+            deep_ti = ti
+            star_pi = NOWHERE
+            pi = deep_pi
+            continue
+        }
+        if pi < p.len() && p[pi] == '*' {
+            while pi < p.len() && p[pi] == '*' { pi += 1 }
+            star_pi = pi
+            star_ti = ti
+            continue
+        }
+        if pi < p.len() && ti < text.len() {
+            let next = step(p, pi, text[ti])
+            if next > pi {
+                // Both sides crossed a `/`, so the star before it is settled.
+                if text[ti] == '/' { star_pi = NOWHERE }
+                pi = next
+                ti += 1
+                continue
+            }
+        }
+        if star_pi != NOWHERE && star_ti < text.len() && text[star_ti] != '/' {
+            star_ti += 1
+            ti = star_ti
+            pi = star_pi
+        } else if deep_pi != NOWHERE {
+            deep_ti = text.find_byte(deep_ti, text.len(), '/')
+            if deep_ti == text.len() { return false }
+            deep_ti += 1
+            ti = deep_ti
+            pi = deep_pi
+            star_pi = NOWHERE
+        } else {
+            return false
+        }
+    }
+}
+
+/// The position after the pattern element at `at` when it matches the byte `c`, or `at`.
+priv fn step(p: [u8], at: u64, c: u8) -> u64 {
+    match p[at] {
+        '?' => if c == '/' { at } else { at + 1 },
+        '\\' => if at + 1 < p.len() && p[at + 1] == c { at + 2 } else { at },
+        '[' => class(p, at, c),
+        other => if other == c { at + 1 } else { at },
+    }
+}
+
+/// The same for a `[...]`, which never matches a `/`. One without its `]` matches nothing.
+priv fn class(p: [u8], at: u64, c: u8) -> u64 {
+    let i = at + 1
+    let negated = i < p.len() && (p[i] == '!' || p[i] == '^')
+    if negated { i += 1 }
+    let first = i
+    let hit: bool = false
+    while i < p.len() && (p[i] != ']' || i == first) {
+        if p[i] == '\\' && i + 1 < p.len() { i += 1 }
+        let from = p[i]
+        let to = from
+        if i + 2 < p.len() && p[i + 1] == '-' && p[i + 2] != ']' {
+            i += 2
+            if p[i] == '\\' && i + 1 < p.len() { i += 1 }
+            to = p[i]
+        }
+        if from <= c && c <= to { hit = true }
+        i += 1
+    }
+    if i >= p.len() || c == '/' || hit == negated { at } else { i + 1 }
+}

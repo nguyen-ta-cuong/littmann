@@ -1,0 +1,127 @@
+/// What of a project is part of the app that somebody opened, and what is only part of others. Code
+/// of another app never runs in this one, so that what it names says nothing here. It counts all the same for a
+/// file that both have, because deleting that takes it away from the other app.
+namespace engine
+
+/// What the opened app says about itself, to find it among the apps of a project.
+priv fn identity_of(o: Opened) -> parsers.apps.App {
+    let bundles: Set<str> = Set.new()
+    for m in o.bundle.members {
+        for part in m.path.split("/") {
+            for kind in [".appex", ".framework", ".bundle", ".app"] { if part.ends_with(kind) { let _ = bundles.insert(part.clone()) } }
+        }
+    }
+    parsers.apps.App { id: o.names().0 ?? "", file: "${o.bundle.app_name}.app", bundles: bundles.items_view().to_vec() }
+}
+
+/// The targets that have each asset catalog, by its path.
+priv fn holders_of_catalogs(b: parsers.build.Build) -> Map<str, Vec<u64>> {
+    let out: Map<str, Vec<u64>> = Map.new()
+    for c in b.catalogs { out.push_entry(c.catalog.clone(), c.target) }
+    out
+}
+
+/// The targets that have each of `files`, as far as the project says.
+priv fn holders_of_files(b: parsers.build.Build, files: [str]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = [[] for _ in files]
+    for m in b.compiled { out[m.file].push(m.target) }
+    for m in b.copied { out[m.file].push(m.target) }
+    let catalogs = holders_of_catalogs(b)
+    // These are at the end of `files`, and not in the tree.
+    let unlisted: Map<str, Vec<u64>> = Map.new()
+    for f in b.unlisted { unlisted.push_entry(f.path.clone(), f.target) }
+    for i in 0..files.len() {
+        if parsers.build.catalog_of(files[i]) is .Some(catalog) { out[i].append_move(catalogs.lookup_str(catalog.to_owned()) ?? []) }
+        out[i].append_move(unlisted.lookup_str(files[i]) ?? [])
+    }
+    out
+}
+
+/// Whose something is that the targets `holders` have. It is only that of others when all of these are, but for
+/// tests, which can have what they test in them too.
+priv fn whose_is(b: parsers.build.Build, holders: [u64]) -> parsers.build.Whose {
+    let sides = [b.targets[t].whose for t in holders if b.targets[t].product != .Test]
+    if sides.contains(.Opened) { .Opened } else if sides.is_empty() || sides.contains(.Nobody) { .Nobody } else { .Others }
+}
+
+/// Finds out whose each file is, from the targets that have it. A module that the opened app imports is part of it,
+/// also when the project does not say that it is linked.
+priv fn divide(mut p: Project, holders: [Vec<u64>]) {
+    p.whose = [whose_is(p.build, h) for h in holders]
+    while p.whose.contains(.Others) {
+        let known: Set<str> = Set.new()
+        let theirs: Map<str, Vec<u64>> = Map.new()
+        for i in 0..p.build.targets.len() {
+            let t = p.build.targets[i]
+            if t.whose == .Opened { let _ = known.insert(t.module.clone()) }
+            if t.whose == .Others { theirs.push_entry(t.module.clone(), i) }
+        }
+        let more: Vec<u64> = []
+        for m in p.imports {
+            if p.whose[m.file] == .Opened && !known.contains(m.module) { more.append_move(theirs.lookup_str(m.module) ?? []) }
+        }
+        if more.is_empty() { return }
+        let with = parsers.build.reach(p.build, move more)
+        for i in 0..with.len() { if with[i] && p.build.targets[i].whose == .Others { p.build.targets[i].whose = .Opened } }
+        p.whose = [whose_is(p.build, h) for h in holders]
+    }
+}
+
+/// For what the opened app shares with others and does not use itself, asks the code of the others: one of them may
+/// need it, or build names that it matches. `all` is what every file mentions, and `by_file` the targets that have it.
+priv fn ask_others(mut p: Project, all: Mentions, found: [Option<Result<parsers.refs.Found, ir.SourceError>>], files: [str], by_file: [Vec<u64>]) {
+    let apps = [parsers.build.reach(p.build, [a]) for a in p.build.others]
+    let catalogs = holders_of_catalogs(p.build)
+    // Files of other apps by the numbers of the names in them.
+    let naming: Map<u64, Vec<u64>> = Map.new()
+    for f in 0..found.len() {
+        if p.whose[f] != .Others { continue }
+        if found[f] is .Some(.Ok(said)) { for n in said.names { naming.push_entry(n, f) } }
+    }
+    for i in 0..p.resources.len() {
+        let holders: Vec<u64> = if p.resources[i].set is .Some(s) { catalogs.lookup_str(p.sets[s].catalog) ?? [] } else { [] }
+        for f in p.resources[i].files { holders.append_copy(by_file[f]) }
+        let shared = holders.view_of().any({ t => p.theirs[t] })
+        p.resources[i].shared = shared
+        if !shared || p.resources[i].state is .Used { continue }
+        let wide = state_of(p.resources[i], all, files)
+        if !(wide is .Used) {
+            if p.resources[i].state is .Unused { p.resources[i].state = wide }
+            continue
+        }
+        // An app that does not have it means something else by its name.
+        let having = [a for a in 0..apps.len() if holders.view_of().any({ t => apps[a][t] })]
+        let users: Vec<u64> = []
+        let named: bool = false
+        for n in p.resources[i].numbers {
+            for f in naming.lookup(n) ?? [] {
+                named = true
+                for a in having { if !users.contains(a) && by_file[f].view_of().any({ t => apps[a][t] }) { users.push(a) } }
+            }
+        }
+        // Without its name, some of them ask for all files of its kind.
+        p.resources[i].needed_by = tidy([p.build.targets[p.build.others[a]].app_name() for a in if named { users } else { having }])
+    }
+}
+
+/// The other apps that the project folder has, by the names of their targets, without those that only tests run in.
+priv fn other_apps(b: parsers.build.Build) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in b.others {
+        let name = b.targets[i].app_name()
+        if !parsers.tree.is_outside(b.targets[i].defined_in) && !parsers.apps.is_test_host(name) && !out.contains(name) { out.push(name) }
+    }
+    out
+}
+
+/// Longer names than these together leave no room in a sentence.
+priv const MAX_NAMES: u64 = 48
+
+/// What people call `apps`, as far as a sentence has room for them.
+priv fn names_of(apps: [str]) -> str {
+    let all = std.text.join(apps.to_vec(), " and ")
+    if apps.len() == 1 || (apps.len() == 2 && all.len() <= MAX_NAMES) { all } else { "${apps[0]} and ${count_of(apps.len() - 1, "more app")}" }
+}
+
+/// `Ferry needs`, or `Ferry and Tram need`.
+priv fn with_verb(apps: [str], verb: str) -> str { "${names_of(apps)} $verb${if apps.len() == 1 { "s" } else { "" }}" }

@@ -1,0 +1,453 @@
+/// Dead code goes with its lines, and everything around it stays as it is, to the byte.
+namespace dead
+
+/// What is left of `src` without the parts called `names`, or why nothing can go.
+priv fn without(src: str, path: str, names: [str]) -> str {
+    let language: parsers.lexer.Language = if path.ends_with(".swift") { .Swift } else { .C }
+    let o = parsers.outline.read(src, language)
+    let gone: Set<u64> = Set.new()
+    let ranges: Vec<(u64, u64)> = []
+    for i in 0..o.parts.len() {
+        if !names.any({ n => n == o.parts[i].name }) { continue }
+        let _ = gone.insert(i)
+        ranges.push(lines_of(src, o.parts[i]) ?? (return "stuck"))
+    }
+    let e = Edit { path: path.clone(), before: std.bytes.of_str(src), changes: [Change { from: r.0, to: r.1 } for r in joined(src, language, ranges, [], names_beside(o, gone))] }
+    let after = e.after()
+    if !is_rest(e.before, after, e.changes, language) { return "other words" }
+    if !declares_rest(src, after, language, o, gone) { return "other declarations" }
+    std.text.from_utf8_lossy(after)
+}
+
+test "a declaration goes with its attributes and with what is said about it" {
+    let src = "struct A {\n    let a = 1\n\n    /// Old.\n    /// Very old.\n    @available(iOS 13, *)\n    func old() {\n        go()\n    }\n\n    func new() {}\n}\n"
+    assert without(src, "a.swift", ["old"]) == "struct A {\n    let a = 1\n\n    func new() {}\n}\n"
+    assert without(src, "a.swift", ["new"]) == "struct A {\n    let a = 1\n\n    /// Old.\n    /// Very old.\n    @available(iOS 13, *)\n    func old() {\n        go()\n    }\n}\n"
+    assert without(src, "a.swift", ["old", "new"]) == "struct A {\n    let a = 1\n}\n"
+    assert without("func a() {}\n/*\n Old.\n */\nfunc b() {} // why\nfunc c() {}\n", "a.swift", ["b"]) == "func a() {}\nfunc c() {}\n"
+}
+
+test "comments that are about more than one declaration stay" {
+    assert without("// Copyright\n// All rights\nfunc a() {}\nfunc b() {}\n", "a.swift", ["a"]) == "// Copyright\n// All rights\nfunc b() {}\n"
+    assert without("let x = 1\n\n// MARK: - Old\nfunc a() {}\n\nfunc b() {}\n", "a.swift", ["a"]) == "let x = 1\n\n// MARK: - Old\n\nfunc b() {}\n"
+    assert without("let x = 1\n// swiftlint:disable all\nfunc a() {}\n// swiftlint:enable all\n", "a.swift", ["a"]) == "let x = 1\n"
+    // What is for other code as well stays, and so does what is turned on again for other rules.
+    assert without("let x = 1\n// swiftlint:disable all\nfunc a() {}\nfunc b() {}\n// swiftlint:enable all\n", "a.swift", ["a"]) == "let x = 1\n// swiftlint:disable all\nfunc b() {}\n// swiftlint:enable all\n"
+    assert without("let x = 1\n// swiftlint:disable line_length\nfunc a() {}\n// swiftlint:enable all\n", "a.swift", ["a"]) == "let x = 1\n// swiftlint:disable line_length\n// swiftlint:enable all\n"
+    assert without("let x = 1\n// swiftlint:disable:next all\nfunc a() {}\nfunc b() {}\n", "a.swift", ["a"]) == "let x = 1\nfunc b() {}\n"
+    // This one is about the line that it stands behind.
+    assert without("let x = 1 /* one */\nfunc a() {}\n", "a.swift", ["a"]) == "let x = 1 /* one */\n"
+}
+
+test "documentation goes with what it is about, also with an empty line between the two" {
+    let src = "struct A {\n    /// The first.\n\n    func a() {}\n\n    /** The second. */\n\n\n    func b() {}\n    // Not about c.\n\n    func c() {}\n}\n"
+    assert without(src, "a.swift", ["a"]) == "struct A {\n    /** The second. */\n\n\n    func b() {}\n    // Not about c.\n\n    func c() {}\n}\n"
+    assert without(src, "a.swift", ["b", "c"]) == "struct A {\n    /// The first.\n\n    func a() {}\n\n    // Not about c.\n}\n"
+    // What a file begins with is about all of it, but for documentation, which the compiler gives to the first declaration.
+    assert without("// Everything about shops.\n\nfunc a() {}\n\nfunc b() {}\n", "a.swift", ["a"]) == "// Everything about shops.\n\nfunc b() {}\n"
+    for (top, left) in [
+        ("/// The old one.\n", ""), ("/** The old one. */\n\n", ""), ("// Shop.swift\n/// Is created by New.swift\n", "// Shop.swift\n"), ("// The old shop.\n", "// The old shop.\n"),
+        ("/// This file is made by a script.\n", "/// This file is made by a script.\n"), ("/// Shop.swift\n/// Nimbus\n\n", "/// Shop.swift\n/// Nimbus\n\n"),
+        ("/// The shop.\n/// Created by Jane\n", "/// The shop.\n/// Created by Jane\n"),
+    ] { assert "$top>${without("${top}struct A {}\nstruct B {}\n", "a.swift", ["A"])}" == "$top>${left}struct B {}\n" }
+    assert without("/// The old one.\n#if DEBUG\nstruct A {}\n#endif\nstruct B {}\n", "a.swift", ["A"]) == "struct B {}\n"
+    // A line that begins with `region` can go on with a sentence.
+    for (said, left) in [("/// Whether the\n/// region is known.\n", ""), ("// Whether the\n// region is known.\n", ""), ("// region Old\n", "// region Old\n")] {
+        assert "$said>${without("func a() {}\n\n${said}func b() {}\n\nfunc c() {}\n", "a.swift", ["b"])}" == "$said>func a() {}\n\n${left}${if left.is_empty() { "" } else { "\n" }}func c() {}\n"
+    }
+}
+
+test "whatever shares a line stays" {
+    for src in ["struct A { func a() {}; func b() {} }\n", "let x = 1; func a() {}\n", "func a() {} ; let x = 1\n", "func a() {\n    b() }\n", "enum E { case x\n func a() {} }\n"] { assert without(src, "a.swift", ["a"]) == "stuck" }
+}
+
+test "several that are next to each other, and what stands between them" {
+    let src = "func a() {}\n\nfunc b() {}\n\nfunc c() {}\n\n\nfunc d() {}\n"
+    assert without(src, "a.swift", ["b"]) == "func a() {}\n\nfunc c() {}\n\n\nfunc d() {}\n" && without(src, "a.swift", ["b", "c"]) == "func a() {}\n\nfunc d() {}\n"
+    assert without(src, "a.swift", ["a"]) == "func b() {}\n\nfunc c() {}\n\n\nfunc d() {}\n" && without(src, "a.swift", ["d"]) == "func a() {}\n\nfunc b() {}\n\nfunc c() {}\n"
+}
+
+test "methods and classes of Objective-C" {
+    let src = "#import \"A.h\"\n\n@implementation LGA\n\n#pragma mark - Old\n\n/** Shows it. */\n- (void)show:(int)a\n{\n    [self go];\n}\n\n- (void)go { }\n\n@end\n\n@implementation LGB\n- (void)go { }\n@end\n"
+    assert without(src, "a.m", ["show:"]) == "#import \"A.h\"\n\n@implementation LGA\n\n#pragma mark - Old\n\n- (void)go { }\n\n@end\n\n@implementation LGB\n- (void)go { }\n@end\n"
+    assert without(src, "a.m", ["LGB"]) == "#import \"A.h\"\n\n@implementation LGA\n\n#pragma mark - Old\n\n/** Shows it. */\n- (void)show:(int)a\n{\n    [self go];\n}\n\n- (void)go { }\n\n@end\n"
+}
+
+test "two that go with their headings are one cut" {
+    let src = "struct A {\n    func a() {}\n\n    // MARK: - Old\n\n    func b() {}\n\n    // MARK: - Older\n\n    func c() {}\n}\n"
+    assert without(src, "a.swift", ["b", "c"]) == "struct A {\n    func a() {}\n}\n"
+    let more = "struct A {\n    // MARK: - All\n\n    // MARK: - Old\n\n    func b() {}\n\n    // MARK: - Older\n\n    func c() {}\n\n    // MARK: - New\n\n    func d() {}\n}\n"
+    assert without(more, "a.swift", ["b", "c"]) == "struct A {\n    // MARK: - New\n\n    func d() {}\n}\n"
+}
+
+test "an empty line in front of the end stays where people leave one" {
+    let src = "@implementation LGA\n\n- (void)go { }\n\n- (void)old { }\n\n@end\n"
+    assert without(src, "a.m", ["old"]) == "@implementation LGA\n\n- (void)go { }\n\n@end\n" && without(src, "a.m", ["go", "old"]) == "@implementation LGA\n\n@end\n"
+    assert without("@implementation LGA\n- (void)go { }\n\n- (void)old { }\n@end\n", "a.m", ["old"]) == "@implementation LGA\n- (void)go { }\n@end\n"
+    assert without("struct A {\n\n    func go() {}\n\n    func old() {}\n\n}\n", "a.swift", ["old"]) == "struct A {\n\n    func go() {}\n\n}\n"
+    // Nothing is left that needs any room, and at the end of a file nobody wants some.
+    assert without("struct A {\n\n    func old() {}\n\n}\n", "a.swift", ["old"]) == "struct A {\n}\n" && without("func go() {}\n\nfunc old() {}\n\n", "a.swift", ["old"]) == "func go() {}\n"
+}
+
+test "line ends of Windows, tabs, and a last line without an end" {
+    assert without("func a() {}\r\n\r\nfunc b() {\r\n\tc()\r\n}\r\n\r\nfunc d() {}\r\n", "a.swift", ["b"]) == "func a() {}\r\n\r\nfunc d() {}\r\n"
+    assert without("func a() {}\nfunc b() {}", "a.swift", ["b"]) == "func a() {}\n" && without("func a() {}\nfunc b() {}", "a.swift", ["a"]) == "func b() {}"
+}
+
+test "text that only looks like code does not lead astray" {
+    let src = "func a() {\n    print(\"\"\"\n}\nfunc b() {\n\"\"\")\n}\nfunc c() {} // }\nfunc d() {}\n"
+    assert without(src, "a.swift", ["a"]) == "func c() {} // }\nfunc d() {}\n" && without(src, "a.swift", ["c"]) == "func a() {\n    print(\"\"\"\n}\nfunc b() {\n\"\"\")\n}\nfunc d() {}\n"
+}
+
+/// The patch for one file that goes from `before` to what is left without `changes`.
+priv fn patch_of(before: str, move changes: Vec<Change>) -> str { std.text.from_utf8_lossy(patch([Edit { path: "App/a.swift", before: std.bytes.of_str(before), changes }], "")) }
+
+test "a patch as git writes it" {
+    let src = "1\n2\n3\n4\n5\n6\n7\n8\n9\n"
+    assert patch_of(src, [Change { from: 8, to: 10 }]) == "diff --git a/App/a.swift b/App/a.swift\n--- a/App/a.swift\n+++ b/App/a.swift\n@@ -2,7 +2,6 @@\n 2\n 3\n 4\n-5\n 6\n 7\n 8\n"
+    assert patch_of(src, [Change { from: 0, to: 2, text: std.bytes.of_str("a\nb\n") }]) == "diff --git a/App/a.swift b/App/a.swift\n--- a/App/a.swift\n+++ b/App/a.swift\n@@ -1,4 +1,5 @@\n-1\n+a\n+b\n 2\n 3\n 4\n"
+    assert patch_of("1\n2", [Change { from: 0, to: 2 }]) == "diff --git a/App/a.swift b/App/a.swift\n--- a/App/a.swift\n+++ b/App/a.swift\n@@ -1,2 +1 @@\n-1\n 2\n\\ No newline at end of file\n"
+    let whole = [Edit { path: "a b.swift", before: std.bytes.of_str("x\n"), goes: true }, Edit { path: "ảnh.m", before: [], goes: true }]
+    assert std.text.from_utf8_lossy(patch(whole, "ios")) == "diff --git a/ios/a b.swift b/ios/a b.swift\ndeleted file mode 100644\n--- a/ios/a b.swift\t\n+++ /dev/null\n@@ -1 +0,0 @@\n-x\ndiff --git \"a/ios/\\341\\272\\243nh.m\" \"b/ios/\\341\\272\\243nh.m\"\ndeleted file mode 100644\n"
+}
+
+test "a comment for several stays with the others, and an empty condition goes" {
+    assert without("let x = 1\n\n// Sizes\nlet a = 1\nlet b = 2\n", "a.swift", ["a"]) == "let x = 1\n\n// Sizes\nlet b = 2\n"
+    assert without("let x = 1\n\n// Sizes\nlet a = 1\n\nlet b = 2\n", "a.swift", ["a"]) == "let x = 1\n\nlet b = 2\n"
+    assert without("let x = 1\n\n/* Sizes */\nlet a = 1\nlet b = 2\n", "a.swift", ["a"]) == "let x = 1\n\n/* Sizes */\nlet b = 2\n" && without("let x = 1\n\n/** Size. */\nlet a = 1\nlet b = 2\n", "a.swift", ["a"]) == "let x = 1\n\nlet b = 2\n"
+    assert without("let x = 1\n\n/// The first.\nlet a = 1\nlet b = 2\n", "a.swift", ["a"]) == "let x = 1\n\nlet b = 2\n"
+    // So does one that names them, also with room between the two. Above a type, it is about what that has.
+    for said in ["// These methods are for subclasses.", "/* The following two functions\n ask the server. */", "/// These 3 helpers\n/// ask the server."] {
+        let src = "func x() {}\n\n$said\nfunc a() {}\n\nfunc b() {}\n\n// MARK: Last\nfunc c() {}\n"
+        assert "$said ${without(src, "a.swift", ["a"])}" == "$said func x() {}\n\n$said\n\nfunc b() {}\n\n// MARK: Last\nfunc c() {}\n"
+        assert "$said ${without(src, "a.swift", ["a", "b"])}" == "$said func x() {}\n\n// MARK: Last\nfunc c() {}\n" && without(src, "a.swift", ["b"]) == "func x() {}\n\n$said\nfunc a() {}\n\n// MARK: Last\nfunc c() {}\n"
+        assert "$said ${without("func x() {}\n\n$said\nfunc a() {}\n", "a.swift", ["a"])}" == "$said func x() {}\n"
+        assert "$said ${without("func x() {}\n\n$said\nextension A {\n    func a() {}\n}\n\nfunc b() {}\n", "a.swift", ["A"])}" == "$said func x() {}\n\nfunc b() {}\n"
+    }
+    // `Both members` and `these values` are about one.
+    for said in ["/// Both members answer.", "// These values are for the calls below."] { assert "$said ${without("func x() {}\n\n$said\nfunc a() {}\n\nfunc b() {}\n", "a.swift", ["a"])}" == "$said func x() {}\n\nfunc b() {}\n" }
+    assert without("func x() {}\n\n#if DEBUG\nfunc a() {}\n#endif\n\nfunc b() {}\n", "a.swift", ["a"]) == "func x() {}\n\nfunc b() {}\n"
+    assert without("func x() {}\n#if DEBUG\nfunc a() {}\n#else\nfunc b() {}\n#endif\n", "a.swift", ["a"]) == "func x() {}\n#if DEBUG\n#else\nfunc b() {}\n#endif\n"
+}
+
+test "a comment that speaks of several stays with the others, in all its forms" {
+    let src = "enum A {\n    // SAID\n    static func old() {}\n\n    static var used: Int { 1 }\n}\n"
+    for said in [
+        "Both functions below read the same file. Keep them together.", "Both need a token.", "The functions below must be called on the main thread.", "The next two functions share one lock.", "All methods in this class must be called on the main queue.", "All of these are for the old server.",
+        "Everything below this line goes with version 5.", "Below are the calls for the old server.", "Keep these in the order of the menu.", "Functions for the old server.", "Private helpers", "Getters", "This class is not safe for several threads.", "This group of actions asks first.",
+        // What stands behind a colon begins as well.
+        "Note: these methods must be called in pairs.", "Order matters: these run one after the other.", "TODO: Move these methods below to their own file.", "TASK 24 (Family 1): the six members below are all one line long.", "Subclasses can override the methods below to say more.",
+        "These are local wrappers around the calls of Keychain.", "These should match the values on the server.", "These version-specific methods call the one without a version.",
+    ] { assert "$said ${without(src.replace("SAID", said), "a.swift", ["old"])}" == "$said ${src.replace("SAID", said).replace("    static func old() {}\n", "")}" }
+    for said in [
+        "Both limits are inclusive, as the page has them.", "Both arguments can be nil.", "All events come on the main queue.", "All the user's rows, newest first.", "All six kinds of white space.", "These cells are no bubbles, so they have another color.", "These two modes are used to select.", "Below iOS 26, the drops are drawn by hand.",
+        "The next page, or nothing at the end.", "The following must be called first.", "Following the rules of the database, there is one of these.", "Keep the paragraph in sight.", "Keep all modifiers above the switch.", "It works like so: this class sees what is written.", "Returns the first of these that is not nil.", "Calls the methods of the row, one after the other.", "This block checks what came of it.", "Exposed for tests", "Loads newer messages",
+    ] { assert "$said ${without(src.replace("SAID", said), "a.swift", ["old"])}" == "$said enum A {\n    static var used: Int { 1 }\n}\n" }
+    // It goes with the last of them, and with a type, whose methods it means. Documentation is about the one below it.
+    let both = src.replace("SAID", "Both functions below read the same file.")
+    assert without(both, "a.swift", ["old", "used"]) == "enum A {\n}\n" && without(both.replace("    static var used: Int { 1 }\n", ""), "a.swift", ["old"]) == "enum A {\n}\n"
+    assert without("let a = 1\n\n// All methods must be called on the main queue.\nstruct Old {}\n\nstruct Used {}\n", "a.swift", ["Old"]) == "let a = 1\n\nstruct Used {}\n"
+    assert without(src.replace("// SAID", "/// All functions of the row, by their names."), "a.swift", ["old"]) == "enum A {\n    static var used: Int { 1 }\n}\n"
+}
+
+test "a declaration that seems to have the next one in it stays" {
+    // However it came to that: the lines say that something else begins there.
+    let text = "struct A {\n  static let a = b\n    .c\n  @available(iOS 13, *)\n  override var d: Int { 1 }\n}\n"
+    let p = parsers.outline.read(text, .Swift).parts[1].clone()
+    assert p.is_neat(text)
+    p.to = std.bytes.find(text, 0, text.len(), "{ 1 }")
+    assert !p.is_neat(text)
+}
+
+test "a comment for a group of methods stays with those that stay, and a heading goes with the last thing below it" {
+    let header = "@interface LGA : NSObject\n\n/**\n * Where it is connected to.\n */\n- (id)host;\n- (int)port;\n\n/** Closes it. */\n- (void)close;\n\n- (void)open;\n@end\n"
+    assert without(header, "a.h", ["host"]) == "@interface LGA : NSObject\n\n/**\n * Where it is connected to.\n */\n- (int)port;\n\n/** Closes it. */\n- (void)close;\n\n- (void)open;\n@end\n"
+    assert without(header, "a.h", ["close"]) == "@interface LGA : NSObject\n\n/**\n * Where it is connected to.\n */\n- (id)host;\n- (int)port;\n\n- (void)open;\n@end\n"
+    // The first of several with one comment, each on more than one line.
+    let texts = "enum Texts {\n    // For the empty view\n    static let title = text(\n        \"a\")\n    static let body = text(\n        \"b\")\n}\n"
+    assert without(texts, "a.swift", ["title"]) == "enum Texts {\n    // For the empty view\n    static let body = text(\n        \"b\")\n}\n"
+    let marks = "struct A {\n    let a = 1\n\n    // MARK: - Old\n\n    func b() {}\n\n    // MARK: - New\n\n    func c() {}\n}\n"
+    assert without(marks, "a.swift", ["b"]) == "struct A {\n    let a = 1\n\n    // MARK: - New\n\n    func c() {}\n}\n" && without(marks, "a.swift", ["c"]) == "struct A {\n    let a = 1\n\n    // MARK: - Old\n\n    func b() {}\n}\n"
+    assert without("@implementation LGA\n- (void)a { }\n\n#pragma mark - Old\n\n- (void)b { }\n\n@end\n", "a.m", ["b"]) == "@implementation LGA\n- (void)a { }\n\n@end\n"
+}
+
+test "a comment for several goes with the last of them" {
+    let src = "enum Home {\n    static let kept = 0\n\n    // Sizes of the old banner.\n    // In points.\n    static let width = 1\n    static let height = 2\n\n    static let last = 3\n}\n"
+    assert without(src, "a.swift", ["width", "height"]) == "enum Home {\n    static let kept = 0\n\n    static let last = 3\n}\n"
+    // It is still about the other one, whichever stays.
+    assert without(src, "a.swift", ["width"]) == src.replace("    static let width = 1\n", "") && without(src, "a.swift", ["height"]) == src.replace("    static let height = 2\n", "")
+    // A law and a heading are about something else.
+    assert without("// Copyright\nlet a = 1\nlet b = 2\n\nlet c = 3\n", "a.swift", ["a", "b"]) == "// Copyright\n\nlet c = 3\n"
+}
+
+test "a doubt shows its line, and of a long one what is around the place" {
+    let near = "let a = 1\n    let b = object.value(forKey: name)\nlet c = 2"
+    for at in [14u64, 20, 47] { assert shown_at(near, at, 100) == "let b = object.value(forKey: name)" }
+    assert shown_at(near, near.len(), 100) == "let c = 2" && shown_at("", 0, 100) == ""
+    // The first words stay as long as the place is not far behind them.
+    let at = std.bytes.find(near, 0, near.len(), "forKey")
+    assert shown_at(near, at, 30) == "...ect.value(forKey: name)" || shown_at(near, at, 30) == "let b = object.value(forKey: n..."
+    assert shown_at(near, std.bytes.find(near, 0, near.len(), "object"), 20) == "let b = object.value..."
+    // One that a tool has written, with letters of two bytes in it.
+    let long = "${std.text.join(["é$i;" for i in 0..400u64], "")}value(forKey: name)${std.text.join(["ü$i;" for i in 0..400u64], "")}"
+    for most in [500u64, 114, 113, 112] {
+        let shown = shown_at(long, std.bytes.find(long, 0, long.len(), "value("), most)
+        assert shown.starts_with("...") && shown.ends_with("...") && shown.contains(";value(forKey: name)ü0;") && shown.len() <= most + 6 && !shown.contains("\u{FFFD}")
+        assert shown_at(long, 0, most).starts_with("é0;é1;") && shown_at(long, long.len(), most).ends_with("ü399;")
+    }
+}
+
+test "a comment in a comment stays, and one for a tool goes with what it is about" {
+    let src = "func a() {}\n/*\n Older.\n /* Much older. */\n */\nfunc b() {}\n"
+    assert without(src, "a.swift", ["b"]) == "func a() {}\n/*\n Older.\n /* Much older. */\n */\n"
+    assert without("struct A {\n    // sourcery: skipEquality\n    static var old: Int { 1 }\n    var new = 1\n}\n", "a.swift", ["old"]) == "struct A {\n    var new = 1\n}\n"
+    assert without("struct A {\n    // sourcery:inline:auto:A.x\n    static var old: Int { 1 }\n    // sourcery:end\n}\n", "a.swift", ["old"]).contains("sourcery:inline")
+    assert without("struct A {\n    // swiftformat:disable:next all\n    func old() {}\n    // swiftformat:disable all\n    func new() {}\n}\n", "a.swift", ["old"]) == "struct A {\n    // swiftformat:disable all\n    func new() {}\n}\n"
+}
+
+test "everything on one line stays, and is told quickly" {
+    let src = ""
+    for i in 0..3_000 { src.push("func alpha$i() {}; ") }
+    let o = parsers.outline.read(src, .Swift)
+    assert o.parts.len() == 3_000 && o.parts.view_of().all({ p => lines_of(src, p).is_none() })
+}
+
+test "a header with an order in it, and the name of its guard" {
+    for (src, holds) in [("#pragma once\n#pragma mark - A\n@interface A\n@end\n", false), ("#pragma pack(1)\n", true), ("#undef A\n", true), ("@compatibility_alias A B;\n", true), ("#import \"A.h\"\n#pragma clang assume_nonnull begin\n", false), ("#pragma clang diagnostic ignored \"-Wa\"\n", true)] { assert "$src ${holds_orders(src)}" == "$src $holds" }
+    assert guard_of("// a\n#ifndef LGOld_h\n#define LGOld_h\n") == "LGOld_h" && guard_of("#ifndef A\n#define B\n").is_empty() && guard_of("#import \"A.h\"\n").is_empty()
+}
+
+test "what is said about something that goes does not stay behind it" {
+    // With a line free between the two, the name in it says what it is about, also in words.
+    assert without("protocol P {\n  /* Returns all features there are */\n\n  func allFeatures() -> [Int]\n\n  func next()\n}\n", "a.swift", ["allFeatures"]) == "protocol P {\n  func next()\n}\n"
+    assert without("struct A {\n  // The list knows oldTitle.\n\n  var oldTitle: Int { 1 }\n\n  // Used by newTitle and oldBody.\n\n  var oldBody: Int { 1 }\n\n  var newTitle: Int { 1 }\n}\n", "a.swift", ["oldTitle", "oldBody"]) == "struct A {\n  // Used by newTitle and oldBody.\n\n  var newTitle: Int { 1 }\n}\n"
+    // A few words by themselves are a heading.
+    let steps = "struct A {\n  // Survey\n\n  func one() {}\n\n  // Donate slide\n\n  func two() {}\n}\n"
+    assert without(steps, "a.swift", ["one"]) == "struct A {\n  // Donate slide\n\n  func two() {}\n}\n" && without(steps, "a.swift", ["two"]) == "struct A {\n  // Survey\n\n  func one() {}\n}\n"
+    // Code that somebody has put away for later is none, and neither is something to be done.
+    for kept in ["// func one() {}", "// TODO: more of these", "// See https://a.b"] { assert without("struct A {\n  func a() {}\n\n  $kept\n\n  func one() {}\n}\n", "a.swift", ["one"]) == "struct A {\n  func a() {}\n\n  $kept\n}\n" }
+    // Below a heading, and between two that go, all goes when nothing comes behind it.
+    let save = "struct A {\n  // MARK: - save\n\n  enum Failed: Error {}\n\n  // Saving is up to the core.\n  // So nobody has to call this.\n\n  func save() {}\n\n  // MARK: - load\n\n  func load() {}\n}\n"
+    assert without(save, "a.swift", ["Failed", "save"]) == "struct A {\n  // MARK: - load\n\n  func load() {}\n}\n" && without(save, "a.swift", ["save"]) == "struct A {\n  // MARK: - save\n\n  enum Failed: Error {}\n\n  // Saving is up to the core.\n  // So nobody has to call this.\n\n  // MARK: - load\n\n  func load() {}\n}\n"
+}
+
+test "an order for a tool stays wherever it stands among comments" {
+    let src = "class A {\n    // Checked by its own tests.\n    // swiftlint:disable force_cast\n    func old() {}\n\n    func new() {}\n    // swiftlint:enable force_cast\n}\n"
+    assert without(src, "a.swift", ["old"]) == src.replace("    func old() {}\n", "")
+    let below = "class A {\n    func new() {}\n\n    // MARK: - Old\n    // swiftlint:disable force_cast\n\n    func old() {}\n\n    // MARK: - More\n\n    func more() {}\n}\n"
+    assert without(below, "a.swift", ["old"]) == below.replace("    func old() {}\n\n", "")
+    // What is said below it is about the one that goes.
+    assert without("class A {\n    // swiftlint:disable force_cast\n    // Shows the old one.\n    func old() {}\n\n    func new() {}\n}\n", "a.swift", ["old"]) == "class A {\n    // swiftlint:disable force_cast\n\n    func new() {}\n}\n"
+}
+
+test "code that somebody has put away, a law, and words that are about others stay" {
+    for said in [
+        "// func oldTotal() -> Int {\n//     return deadTotal() + 1\n// }", "// let shown = deadTotal() // later", "/*\n func before() -> Int {\n     deadTotal() * 2\n }\n */", "// todo: bring deadTotal back", "// Call `deadTotal` first, then finish.",
+        // Words that make a name are there for another reason in more than one sentence.
+        "// The server rounds down, so we round up for the dead total of a bill.\n// Ask Jane before you change any of these.",
+    ] {
+        let src = "func kept() {}\n\n$said\n\nfunc deadTotal() {}\n\nfunc last() {}\n"
+        assert without(src, "a.swift", ["deadTotal"]) == "func kept() {}\n\n$said\n\nfunc last() {}\n"
+    }
+    // Right above it as well, unless it is an older form of what goes, or an example of how to call that.
+    for (said, stays) in [
+        ("// func oldTotal() -> Int {\n//     return 1\n// }", true), ("// let shown = total() // later", true), ("/*\n func before() -> Int {\n     total() * 2\n }\n */", true), ("//self.reload()", true), ("// [self reload];", true), ("// - (void)reload { }", true), ("// Until the shop opens.\n// func shop() {}", true),
+        ("// func deadTotal() -> Int { 1 }", false), ("// Usage:\n//   let a = deadTotal()", false), ("// Adds up the bill; see below.", false), ("// If the user taps, this returns 1.", false), ("// let it be", false), ("// Don't use this one directly;\n// it is slow, and gone with version 5.", false), ("/* The old one;\n nobody asks for it. */", false), ("// 计算总价(旧接口)", false), ("// 刷新\n// [self reload];", true), ("/// let a = total()", false), ("// The total.\n// All of it.\n// a = b;", false),
+    ] { assert "$said ${without("func kept() {}\n\n$said\nfunc deadTotal() {}\n\nfunc last() {}\n", "a.swift", ["deadTotal"])}" == "$said func kept() {}\n\n${if stays { "$said\n\n" } else { "" }}func last() {}\n" }
+    // What is said about the first function below it goes. The third point of a list is nobody's right, and neither is an argument.
+    for front in ["", "import A\n\n"] {
+        let claim = "$front// Copyright (c) 2016 Jane Doe. Licensed under the MIT license.\n"
+        assert without("$claim/// - Parameter hex: six digits\nfunc a(hex: Int) {}\nfunc b() {}\n", "a.swift", ["a"]) == "${claim}func b() {}\n"
+    }
+    for doc in ["/// Goes through the steps (a), (b) and (c), 3 at most.", "/// The same as draw(c) with 2 columns.", "/// Draws the copyright notice in 2 sizes.", "/// Copyright line at the bottom of the screen."] { assert "$doc ${without("func c() {}\n$doc\nfunc a() {}\nfunc b() {}\n", "a.swift", ["a"])}" == "$doc func c() {}\nfunc b() {}\n" }
+    for law in ["/*\n From https://a.b, Copyright (c) 2015 Jane Doe.\n Permission is hereby granted.\n */", "// By Jane Doe, under the MIT license", "// Copyright 2015\n// Jane Doe"] {
+        for room in ["", "\n"] { assert without("import A\n\n$law\n${room}func one() {}\n\nfunc two() {}\n", "a.swift", ["one"]) == "import A\n\n$law\n\nfunc two() {}\n" }
+    }
+    // In a header, `both` can be about two methods, or about something else.
+    let two = "@interface A : NSObject\nSAID- (void)one;\n- (void)two;\n@end\n"
+    for (said, stays) in [("/// Stops both timers and forgets the last row.\n", false), ("/// Both methods stop the timer.\n", true), ("/// These two stop the timer.\n", true), ("/// Belongs to the following block.\n", false), ("/// Both arguments can be nil.\n", false), ("/// These two arguments can be nil.\n", false), ("/// Following the link opens the shop.\n", false), ("/// The following methods ask the server.\n", true)] { assert "$said ${without(two.replace("SAID", said), "a.h", ["one"]) == two.replace("SAID", if stays { said } else { "" }).replace("- (void)one;\n", "")}" == "$said true" }
+    // What draws one is about a screen, and goes with that.
+    for about in ["/// Draws the copyright notice below the map.\n///\n/// - Parameter year: The year.", "// The text with the copyright of the pictures."] { assert without("import A\n\n$about\nfunc one() {}\n\nfunc two() {}\n", "a.swift", ["one"]) == "import A\n\nfunc two() {}\n" }
+}
+
+test "a comment for a group goes with all of that, whatever goes behind it" {
+    let src = "enum Texts {\n    // Only for the old shop.\n    static let oldTitle = 1\n    static let oldHint = 2\n\n    static let oldPrice = 3\n    static let price = 4\n}\n"
+    assert without(src, "a.swift", ["oldTitle", "oldHint", "oldPrice"]) == "enum Texts {\n    static let price = 4\n}\n"
+    assert without(src, "a.swift", ["oldTitle", "oldPrice"]) == "enum Texts {\n    // Only for the old shop.\n    static let oldHint = 2\n\n    static let price = 4\n}\n"
+    let header = "@interface A : NSObject\n- (void)go;\n\n/** Asks the server. */\n- (id)oldNames;\n- (id)oldPrices;\n\n- (int)oldCount;\n- (int)total;\n@end\n"
+    assert without(header, "a.h", ["oldNames", "oldPrices", "oldCount"]) == "@interface A : NSObject\n- (void)go;\n\n- (int)total;\n@end\n"
+    // Three slashes are about the one below them, unless they say something else.
+    for (said, stays) in [("/// Shows it.", false), ("/// What the cart does. All of these ask the server.", true), ("/// Both ask the server.", true)] {
+        for room in ["", "\n"] { assert "$said ${without("@interface A : NSObject\n\n$said\n$room- (void)one;\n- (void)two;\n@end\n", "a.h", ["one"]).contains(said)}" == "$said $stays" }
+    }
+}
+
+/// What is left of a class whose last method goes, with `heading` above that.
+priv fn under(heading: str) -> str { without("@implementation A\n- (void)a { }\n\n$heading\n\n- (void)b { }\n\n@end\n", "a.m", ["b"]) }
+
+test "headings in all their forms, and how they hang together" {
+    for heading in ["// MARK: - Old", "// MARK - Old", "/// MARK: Old", "//MARK:-Old", "#pragma mark Old", "# pragma mark - Old", "#pragma mark -\n#pragma mark Old", "///--------------\n/// @name Old\n///--------------"] { assert "$heading ${under(heading)}" == "$heading @implementation A\n- (void)a { }\n\n@end\n" }
+    // These only begin like one.
+    for words in ["// MARKETING = 3", "// regions(of: map)"] { assert "$words ${under(words).contains(words)}" == "$words true" }
+    assert without("@implementation A\n// regions of the map\n- (void)b { }\n\n- (void)c { }\n@end\n", "a.m", ["b"]) == "@implementation A\n- (void)c { }\n@end\n"
+    // One without a line can be a part of the one above it.
+    let parts = "@implementation A\n\n#pragma mark - Accessors\n\n- (void)a { }\n\n#pragma mark Private\n\n- (void)b { }\n\n#pragma mark - Life\n\n- (void)c { }\n\n@end\n"
+    assert without(parts, "a.m", ["a"]) == parts.replace("- (void)a { }\n\n", "") && without(parts, "a.m", ["a", "b"]) == "@implementation A\n\n#pragma mark - Life\n\n- (void)c { }\n\n@end\n"
+    assert without(parts, "a.m", ["b"]) == parts.replace("#pragma mark Private\n\n- (void)b { }\n\n", "")
+    // What is said below a heading goes with it.
+    assert without("func a() {}\n\n// MARK: - Finder\n// A bar that finds.\n// Needs iOS 26.\n\nfunc b() {}\n", "a.swift", ["b"]) == "func a() {}\n"
+}
+
+test "a heading that somebody has drawn is about all that stands below it" {
+    for heading in [
+        "////////////////////////\n// Calls to the server\n////////////////////////", "//------------------\n// Calls to the server\n//------------------", "/**********************\n * Calls to the server\n **********************/", "// ---- Calls to the server ----", "////// Calls //////", "/*==== Calls (new) ====*/",
+        "// ── Calls to the server ──────────", "// ──────────────\n// Calls\n// ──────────────", "// Calls to the server\n// -------------------", "/***********************/\n/* Calls to the server */\n/***********************/",
+    ] {
+        // With or without room behind the first function, and below the heading.
+        for (room, behind) in [("", ""), ("", "\n"), ("\n", "\n")] {
+            let src = "func a() {}\n\n$heading\n${room}func oldPing() {}\n${behind}func base() {}\n"
+            assert "$heading $room ${without(src, "a.swift", ["oldPing"]) == src.replace("func oldPing() {}\n${if room.is_empty() { "" } else { "\n" }}", "")}" == "$heading $room true"
+            // It goes with the last thing below it, up to the next one like it or the end of the file.
+            assert "$heading $room ${without(src, "a.swift", ["oldPing", "base"])}" == "$heading $room func a() {}\n"
+            assert "$heading $room ${without("$src\n$heading\nfunc last() {}\n", "a.swift", ["oldPing", "base"])}" == "$heading $room func a() {}\n\n$heading\nfunc last() {}\n"
+        }
+    }
+    // What names the function, or speaks of an argument, is about that alone, and so is a text of several lines, as it is without the signs.
+    for said in ["/////////////\n// oldPing\n/////////////", "//-----------\n// - parameter x: How often.\n//-----------", "/**************\n * Asks the server for a sign.\n * Never call it twice.\n **************/", "// ------------\n// Never call it twice.", "// =====\n// NOTE:\n// =====\n// Never call it twice.", "/// Asks the server.\n/// ---\n/// Never call it twice."] {
+        assert "$said ${without("func a() {}\n\n$said\nfunc oldPing() {}\n\nfunc base() {}\n", "a.swift", ["oldPing"])}" == "$said func a() {}\n\nfunc base() {}\n"
+    }
+    // What is said below one is about the function, and a `MARK` can be a part of what is drawn above it.
+    let parts = "// ---- Calls ----\n/// Asks the server.\nfunc oldPing() {}\n\nfunc base() {}\n"
+    assert without("func a() {}\n\n$parts", "a.swift", ["oldPing"]) == "func a() {}\n\n// ---- Calls ----\n\nfunc base() {}\n"
+    let marks = "func a() {}\n\n// ---- Calls ----\n\n// MARK: Old\nfunc oldPing() {}\n\n// MARK: New\nfunc base() {}\n"
+    assert without(marks, "a.swift", ["oldPing"]) == "func a() {}\n\n// ---- Calls ----\n\n// MARK: New\nfunc base() {}\n"
+    // So can one that is drawn in another way. The next one in the same way ends it.
+    let two = "/////////\n// Net\n/////////\n\n// -- Old ---\nfunc oldPing() {}\n\n"
+    assert without("func a() {}\n\n$two// -- New ---\nfunc base() {}\n", "a.swift", ["oldPing"]) == "func a() {}\n\n/////////\n// Net\n/////////\n\n// -- New ---\nfunc base() {}\n" && without("func a() {}\n\n$two/////////\n// X\n/////////\nfunc base() {}\n", "a.swift", ["oldPing"]) == "func a() {}\n\n/////////\n// X\n/////////\nfunc base() {}\n"
+    assert without("func a() {}\n\n//N\n//-------\n// ---- Old ----\nfunc oldPing() {}\n// ---- New ----\nfunc base() {}\n", "a.swift", ["oldPing"]) == "func a() {}\n\n//N\n//-------\n// ---- New ----\nfunc base() {}\n"
+}
+
+test "documentation goes with what it is about, and a heading above it stays" {
+    // Also with a remark between the two, unless it is about several.
+    for (docs, goes) in [("/** Encodes it. */", true), ("/** The following helpers encode it. */", false)] { assert "$docs ${without("@interface A : NSObject\n- (void)a;\n\n$docs\n\n// FORMAT_OFF\n- (void)b;\n\n- (void)c;\n@end\n", "a.h", ["b"])}" == "$docs @interface A : NSObject\n- (void)a;\n\n${if goes { "" } else { "$docs\n\n" }}- (void)c;\n@end\n" }
+    let texts = "enum L10n {\n    /// These items are only in English.\n\n    /* Subject of a mail. */\n    static let old = 1\n\n    static let new = 2\n}\n"
+    assert without(texts, "a.swift", ["old"]) == "enum L10n {\n    /// These items are only in English.\n\n    static let new = 2\n}\n"
+    for docs in ["/*! Checks it. */", "//! Checks it."] { assert "$docs ${without("@implementation A\n- (void)a {}\n$docs\n\n- (void)b {}\n- (void)c {}\n@end\n", "a.m", ["b"])}" == "$docs @implementation A\n- (void)a {}\n- (void)c {}\n@end\n" }
+    let keys = "enum Keys {\n    static let search = 1\n\n    // Folders\n    /// Whenever one is changed.\n    static let changed = 2\n    static let deleted = 3\n}\n"
+    assert without(keys, "a.swift", ["changed"]) == keys.replace("    /// Whenever one is changed.\n    static let changed = 2\n", "") && without(keys, "a.swift", ["changed", "deleted"]) == "enum Keys {\n    static let search = 1\n}\n"
+}
+
+test "a comment goes on in the next line, below its own slashes" {
+    let row = "enum Row {\n    static let height = 44 // in points, and the same on every phone,\n                           // but 56 when the text is larger\n    static func oldInset() -> Int { 3 }\n\n    static let oldGap = 8 // between two rows,\n                          // never less than 4\n    static let width = 320\n}\n"
+    assert without(row, "a.swift", ["oldInset"]) == row.replace("    static func oldInset() -> Int { 3 }\n", "")
+    assert without(row, "a.swift", ["oldGap"]) == row.replace("    static let oldGap = 8 // between two rows,\n                          // never less than 4\n", "")
+    // What is said about the next one stands somewhere else. An address is no comment.
+    let own = "let a = 1 // one\n// The second one.\nlet b = \"https://c.d\"\n         // The third one.\nlet c = 3\n"
+    assert without(own, "a.swift", ["b"]) == "let a = 1 // one\n         // The third one.\nlet c = 3\n" && without(own, "a.swift", ["c"]) == "let a = 1 // one\n// The second one.\nlet b = \"https://c.d\"\n"
+    // Tabs, letters of two bytes, and what is said about something that stands above.
+    assert without("- (int)a;\t\t// one\n\t\t\t\t// and only that\n- (int)b;\n", "a.h", ["b"]) == "- (int)a;\t\t// one\n\t\t\t\t// and only that\n- (int)b;\n"
+    let header = "@interface A : NSObject\n- (int)one;\t///< the first,\n\t\t\t///< which nobody counts\n- (int)two;\n@end\n"
+    assert without(header, "a.h", ["two"]) == header.replace("- (int)two;\n", "") && without(header, "a.h", ["one"]) == "@interface A : NSObject\n- (int)two;\n@end\n"
+    assert without("let é = 1 // one,\n          // or two\nlet b = 2\n", "a.swift", ["b"]) == "let é = 1 // one,\n          // or two\n"
+    // It belongs to the line of a condition too.
+    assert without("func a() {}\n\n#if DEBUG // only for us,\n          // and for tests\nfunc b() {}\n#endif // DEBUG\nfunc c() {}\n", "a.swift", ["b"]) == "func a() {}\n\nfunc c() {}\n"
+}
+
+test "what is code in a comment, and what are words" {
+    for line in [
+        "tableView.reloadData()", "view.addSubview(label)", "try await loader.load()", "NSLog(@\"%@\", label)", "[self reload]", "[label setText:@\"a\"]", "tableView.delegate = self", "x += 1", "if a && b", "default:", "case .legacy:", "case LGLegacy:", "return nil", "import UIKit", "}", "})", "@objc static let old = 1", "@IBOutlet weak var label: UILabel!",
+        "@available(iOS 13, *)", "#if DEBUG", "#pragma clang diagnostic pop", "- (void)reload", "+(id)shared", "func show(_ x: Int, on view: UIView)", "let row = cell as Row", "for x in rows.sorted()", "self.title = \"Old one\"", ".padding(8)", "NSString *name = nil;", "while (i < 3) {",
+        // Two words side by side are the beginning of a declaration in C, and a closure names what it is given.
+        "CGRect frame = self.view.frame;", "LGMode mode;", "IBOutlet UILabel *label;", "__weak typeof(self) weakSelf = self;", "__block BOOL done = NO;", "typedef NS_ENUM(NSInteger, LGKind) {", "for (LGRow *row in rows) {", "} else if let row = cell as? Row {", "} catch let error as LGError {", "guard let row = rows.first else {", "rows.map { row in row.title }", "func load() async throws -> [Row] {",
+        "extension Row: Loud where Item: Row {", "FOUNDATION_EXPORT BOOL LGIsOpen(void);", "let name = info[key as String] as? String", "isOpen == true,", "{ \"title\": \"The old one\" }", "message Shop {", "if (c == 'x') {", "view.title = \"旧接口\"", "[self reload]; // 刷新",
+    ] { assert "$line: ${is_code(line)}" == "$line: true" }
+    for line in [
+        "Calls reload() when it is done", "Shows the banner.", "If the user taps, this returns 1.", "if this fails (and you have not changed it), the check", "return list of titles (e.g. \"ABC\")", "override by passing a builder to `make(url:)`.", "let it be", "class of the old rows: a list", "0 = off, 1 = on", "banner(s)", "See: reload()", "TODO: reload()", "e.g. x", "1. reload()", "buffer => UIPasteboard",
+        "window.close() handling", "bugs.example.org/c/17782", "UIControl.Event - Application: 0x0F", "[RFC 791](https://a.b/c)", "[The one that the link is in]", "[key: [day: value]]", "@param x How often", "@MainActor ensures every continuation", "- (optional) the name", "don't = never", "iPhone 5, 6", "Shop.swift", "Old", "a, b",
+        // A sentence can go on in the next line behind these.
+        "Don't use this one directly;", "it is slow, and gone with version 5;", "The prices of the old shop;", "and so on;", "not used anymore;", "Old. Remove;", "the pages that the server has {a, b and c}", "Don't use;",
+        // Chinese, Japanese and Thai have no room between their words, whatever brackets stand there.
+        "计算总价(旧接口)", "宽度=屏幕宽度-20", "显示提示框(已废弃)", "加载更多(旧);", "一覧を更新する(旧)", "リロード()", "โหลดใหม่(เก่า)", "调用 reload() 方法", "O(n)", "O(n log n)", "isOpen == true", "count >= 3",
+    ] { assert "$line: ${is_code(line)}" == "$line: false" }
+}
+
+test "code that somebody has put away stays, in all forms" {
+    for said in ["// tableView.reloadData()\n// view.addSubview(label)\n// try await loader.load()", "// NSLog(\"%@\", label)", "/* tableView.delegate = self */", "// default:\n//     break\n// case .legacy:\n//     showLegacy()", "// Until the server is there.\n// loader.load()", "//    /// Shows it.\n//    func show() {}", "//// reload()"] {
+        for (path, one, last) in [("a.swift", "func oldRefresh() {}", "func last() {}"), ("a.m", "- (void)oldRefresh { }", "- (void)last { }")] {
+            let (front, end) = if path == "a.m" { ("@implementation A\n- (void)a { }\n", "@end\n") } else { ("func a() {}\n", "") }
+            assert "$said $path ${without("$front\n$said\n$one\n\n$last\n$end", path, ["oldRefresh"])}" == "$said $path $front\n$said\n\n$last\n$end"
+        }
+    }
+    let title = "//    self.title = NSLocalizedString(@\"Old\", nil);\n"
+    assert without("@implementation A\n- (void)a { }\n\n$title- (void)old { }\n\n- (void)b { }\n@end\n", "a.m", ["old"]) == "@implementation A\n- (void)a { }\n\n$title\n- (void)b { }\n@end\n"
+    // An example of it goes along, also one with an object of that class.
+    assert without("func a() {}\n\n// Reads a list.\n//\n//     do {\n//         let name = try oldParser.required(\"name\")\n//     }\nclass OldParser {}\n", "a.swift", ["OldParser"]) == "func a() {}\n"
+}
+
+test "a line for the compiler with a letter of an old Mac in it" {
+    // One that is no UTF-8 is longer in a text than in the file.
+    let gone = [b for b in b"\n#"]
+    gone.append_move([0xe9, '\n'])
+    assert takes_more(gone, b"int a;\n", false).is_none() && !holds_orders(gone)
+    let pragma = [b for b in b"#pragma "]
+    pragma.append_move([0xe9, '\n'])
+    assert takes_more(pragma, b"", false) == .Some("a #pragma") && holds_orders(pragma)
+}
+
+test "a comment above several methods is about one of them when it says so" {
+    let two = "@interface A : NSObject\nTEXT\n- (void)showBanner:(BOOL)animated;\n- (void)hideBanner;\n@end\n"
+    for (said, goes) in [
+        ("/** This method shows it. */", true), ("// Don't use this one directly;\n// it is slow.", true), ("/**\n * Shows it.\n * @param animated Whether it moves.\n */", true), ("/// \\return Nothing.", true), ("// showBanner: is old.", true), ("// showBanner and hideBanner are old.", false), ("/** Where it is. */", false),
+    ] { assert "$said ${without(two.replace("TEXT", said), "a.h", ["showBanner:"])}" == "$said ${two.replace("TEXT\n", if goes { "" } else { "$said\n" }).replace("- (void)showBanner:(BOOL)animated;\n", "")}" }
+}
+
+test "a condition goes with all that is in it, whatever it asks for" {
+    for (from, to) in [("#if DEBUG", "#endif"), ("#ifndef NDEBUG", "#endif"), ("#if(DEBUG)", "#endif//DEBUG"), ("# if DEBUG", "# endif"), ("#if defined(A) && \\\n    B", "#endif  // !A"), ("#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wall\"", "#pragma clang diagnostic pop"), ("// clang-format off", "// clang-format on")] {
+        assert "$from ${without("@implementation A\n- (void)a { }\n\n$from\n- (void)b { }\n$to\n\n@end\n", "a.m", ["b"])}" == "$from @implementation A\n- (void)a { }\n\n@end\n"
+    }
+    let both = "func x() {}\n\n#if DEBUG\nfunc a() {}\n#elseif os(iOS)\n// Nothing.\n#else\nfunc b() {}\n#endif\n"
+    assert without(both, "a.swift", ["a", "b"]) == "func x() {}\n\n#if DEBUG\n#elseif os(iOS)\n// Nothing.\n#else\n#endif\n" && without(both.replace("#elseif os(iOS)\n// Nothing.\n", ""), "a.swift", ["a", "b"]) == "func x() {}\n"
+    // One in another one, and one that had nothing in it before.
+    assert without("#if A\n#if B\nfunc a() {}\n#endif\n#endif\n#if C\n#endif\nfunc b() {}\n", "a.swift", ["a"]) == "#if C\n#endif\nfunc b() {}\n"
+    // A text can look like one.
+    assert without("let t = \"\"\"\n#if A\n\"\"\"\nfunc a() {}\nlet u = \"\"\"\n#endif\n\"\"\"\n", "a.swift", ["a"]) == "let t = \"\"\"\n#if A\n\"\"\"\nlet u = \"\"\"\n#endif\n\"\"\"\n"
+}
+
+test "what is said right above a condition goes with that" {
+    let tax = "func a() {}\n\nSAID\nROOM#if DEBUG\nfunc oldTax() -> Int { 1 }\n#endif\npublic func total() -> Int { 2 }\n"
+    for (said, room, goes) in [
+        // Documentation would be that of the next one, which had none.
+        ("/// Adds the tax. Never call this twice.", "", true), ("/** Adds the tax. */", "", true), ("/// Adds the tax.", "\n", true), ("// Only for us.", "", true), ("// Only for us.\n/// Adds the tax.", "", true),
+        ("// total.reload()", "", false), ("// oldTax()", "", true), ("// swiftlint:disable all", "", false), ("// Only for us, whenever somebody asks for the total.", "\n", false),
+    ] { assert "$said $room${without(tax.replace("SAID", said).replace("ROOM", room), "a.swift", ["oldTax"])}" == "$said ${room}func a() {}\n\n${if goes { "" } else { "$said\n$room" }}public func total() -> Int { 2 }\n" }
+    // It can be about several, of which one is behind a condition.
+    assert without("// Sizes\n// in points\nlet a = 1\n\n// Rows\n#if DEBUG\nlet b = 1\n#endif\nlet c = 2\n", "a.swift", ["b"]) == "// Sizes\n// in points\nlet a = 1\n\n// Rows\nlet c = 2\n"
+    // Above a heading, words are about what stands above them, and documentation about more than the first thing below.
+    for said in ["// End of the names.", "/// Everything about shops.\n"] { assert "$said ${without("import A\nfunc a() {}\n$said\n// MARK: Old\nfunc b() {}\n// MARK: New\nfunc c() {}\n", "a.swift", ["b"]).contains("func a() {}\n$said\n")}" == "$said true" }
+    // So does documentation above an order for a tool that goes with its other half.
+    for room in ["", "\n"] { assert without("func a() {}\n\n/// Shows it.\n$room// swiftlint:disable force_cast\nfunc b() {}\n// swiftlint:enable force_cast\nfunc c() {}\n", "a.swift", ["b"]) == "func a() {}\n\nfunc c() {}\n" }
+    let old = "@implementation A\n- (void)a { }\n\n/** Shows the old one. */\n#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wall\"\n- (void)b { }\n#pragma clang diagnostic pop\n- (void)c { }\n@end\n"
+    assert without(old, "a.m", ["b"]) == "@implementation A\n- (void)a { }\n\n- (void)c { }\n@end\n"
+}
+
+test "whether somebody can miss the comments that are left" {
+    for (text, language, is_file, why) in [
+        ("import A\n\n// func shop() {\n// }\n", parsers.lexer.Language.Swift, true, "Code stands"), ("import A\n/*\n\nfinal class Shop {\n}\n*/\n", .Swift, true, "Code stands"), ("//import A\n//let b = 1\n\nimport C\n", .Swift, true, "Code stands"), ("import C\n//import A\n// @testable import B\n", .Swift, true, ""), ("#import \"A.h\"\n//#import \"B.h\"\n", .C, true, ""), ("#import \"A.h\"\n//@implementation B\n//- (void)pay { }\n//@end\n", .C, true, "Code stands"),
+        ("//\n//  Shop.swift\n//  App\n//\n//  TODO: tidy this up.\n//\n\nimport A\n\n// The old shop.\n", .Swift, true, ""), ("import A\n\n// TODO: the new shop\n", .Swift, true, "A note there"), ("import A // Shop.open()\n#if os(iOS)\n#endif // os(iOS)\n", .Swift, true, ""),
+        ("#if TARGET_OS_IOS\n#endif /* defined(TARGET_OS_IOS) */\n", .C, true, ""), ("#if os(iOS)\n#endif // os(iOS)\n// Shop.open()\n", .Swift, true, "Code stands"), ("\n    // FIXME: the server is too slow\n", .Swift, false, "A note there"), ("\n    // Helpers of the old shop.\n", .Swift, false, ""), ("let a = \"// b()\"\n", .Swift, true, ""), ("", .C, true, ""),
+        // Every build shows one of these. Behind a condition, it is for whoever builds the file in another way.
+        ("import A\n\n#warning(\"the new shop comes here\")\n", .Swift, true, "A #warning there"), ("import A\n\n// The prices of the old shop;\n// nobody asks for them anymore.\n", .Swift, true, ""), ("#import \"A.h\"\n# warning the new shop\n", .C, true, "A #warning there"), ("#if !__has_feature(objc_arc)\n#warning Use ARC.\n#endif\n", .C, true, ""), ("#error \"no\"\n", .C, true, ""),
+    ] {
+        let said = note_left(text, language, is_file)
+        assert "$text ${if why.is_empty() { said.is_empty() } else { said.starts_with(why) }}" == "$text true"
+    }
+}
+
+test "a patch says how many lines it takes out, as git counts them" {
+    let src = "#import \"A.h\"\nint a;\nint b;\n"
+    assert Edit { path: "a.m", before: std.bytes.of_str(src), changes: [Change { from: 0, to: 14, text: std.bytes.of_str("#import <B/B.h>\n") }, Change { from: 14, to: 21 }] }.lines_removed() == 2
+    assert Edit { path: "a.m", before: std.bytes.of_str(src), goes: true }.lines_removed() == 3
+    // The last line has no end, and is one all the same.
+    let open = "int a;\nint b;\nint c;"
+    assert Edit { path: "a.m", before: std.bytes.of_str(open), changes: [Change { from: 7, to: 20 }] }.lines_removed() == 2
+}

@@ -1,0 +1,214 @@
+/// One invocation, from argv to what it prints and exits with. Handlers check everything the
+/// derive cannot express, then hand off to the engine.
+namespace littmann
+
+/// What one invocation writes and exits with. Only `main` touches the process.
+pub struct Reply {
+    pub code: u8,
+    pub out: str,
+    pub err: str,
+}
+
+/// Which mode `a` asks for, or `E_INVALID_ARGS` when it names nothing to analyze.
+pub fn SummaryArgs.mode(a: SummaryArgs) -> ir.Mode fails { Failure } {
+    match (a.artifact.is_some(), a.project.is_some()) {
+        (true, true) => .Combined,
+        (true, false) => .Artifact,
+        (false, true) => .Project,
+        (false, false) => fail invalid("summary needs an ARTIFACT, --project PATH, or both"),
+    }
+}
+
+priv fn invalid(move message: str) -> Failure {
+    Failure { code: ErrorCode.InvalidArgs, message }
+}
+
+/// Fails `E_FILE_NOT_FOUND` unless `path` exists. `what` names the input in the message.
+priv fn must_exist(what: str, path: str) -> () needs { std.sys.Fs } fails { Failure } {
+    let found = std.sys.Fs.exists(path) ?? false
+    if !found {
+        fail Failure { code: ErrorCode.FileNotFound, message: "$what not found: $path" }
+    }
+}
+
+priv fn must_be_positive(flag: str, n: u64) -> () fails { Failure } {
+    if n == 0 {
+        fail invalid("$flag must be at least 1")
+    }
+}
+
+/// What the command line calls an input. `project` is what the subcommand calls that.
+priv fn flag_of(input: host.macos.Input, project: str) -> str {
+    match input {
+        .Artifact => "artifact",
+        .Project => project.clone(),
+        .Workspace => "--workspace",
+        .LinkMap => "--linkmap",
+        .Resolved => "--resolved",
+        .Owners => "--owners",
+        .Packages => "--packages",
+        .Decisions => "--decisions",
+    }
+}
+
+/// `e` as the catalog's code and one sentence that names the input it is about.
+priv fn job_failure(e: host.macos.JobError, project: str) -> Failure {
+    match e {
+        .Missing { input, path } => Failure { code: ErrorCode.FileNotFound, message: "${flag_of(input, project)} not found: $path" },
+        .Unreadable { input, path, reason } => Failure { code: ErrorCode.FileNotFound, message: "cannot read $path, given as ${flag_of(input, project)}: $reason" },
+        .NotAFolder { path } => invalid("'$path' is a file, and $project needs a folder"),
+        .Unfit { reason } => invalid(reason.clone()),
+        .Stopped { name, kind, error } => Failure { code: code_of(kind, error), message: error.about(name) },
+    }
+}
+
+priv fn code_of(kind: ir.ArtifactKind, e: engine.Error) -> ErrorCode {
+    match e {
+        .Archive { .. } => .ZipCorrupt,
+        .Source { .. } | .Companion { .. } => .FileNotFound,
+        .Assets { .. } => .AssetutilStrictFail,
+        .Bundle { error } => if kind == .Ipa {
+            .ZipCorrupt
+        } else if error is .NoApp {
+            .FileNotFound
+        } else {
+            .InvalidArgs
+        },
+    }
+}
+
+/// What the command line asks to analyze.
+priv fn job_of(a: SummaryArgs) -> host.macos.Job needs { std.sys.Env } fails { Failure } {
+    let _ = a.mode()?
+    if a.include_pods && a.project.is_none() { fail invalid("--include-pods needs --project PATH") }
+    if a.workspace.is_some() && a.project.is_none() { fail invalid("--workspace needs --project PATH") }
+    if a.packages.len() > 0 && a.project.is_none() { fail invalid("--packages needs --project PATH") }
+    host.macos.Job { artifact: a.artifact.clone(), project: a.project.clone(), workspace: a.workspace.clone(), linkmaps: a.linkmap.clone(), resolved: a.resolved.clone(), owners: a.owners.clone(), packages: a.packages.clone(), xcode: std.sys.Env.var("DEVELOPER_DIR") }
+}
+
+/// What a job came to, with the request it answered.
+priv struct Analyzed {
+    request: engine.Request,
+    run: engine.Run,
+}
+
+priv fn analyze(job: host.macos.Job, options: engine.Options) -> Analyzed needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    let scratch = std.sys.temp_dir_for(std.path.host_flavor())
+    try {
+        let request = job.request()?
+        let run = job.run(request, options, scratch)?
+        Analyzed { request, run }
+    } catch { e => fail job_failure(e, "--project") }
+}
+
+priv fn counted(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
+
+/// What was read and how long it took, for the reader of standard error.
+priv fn progress_line(what: str, a: ir.Analysis, started: u64) -> str {
+    let parts: Vec<str> = []
+    if a.artifact.is_some() { parts.push(counted(a.files.len(), "file")) }
+    if a.project is .Some(p) { parts.push(counted(p.scanned_source_files, "source file")) }
+    "littmann: $what${std.text.join(parts, " and ")} in ${(std.perf.now_ns() - started) / 1_000_000} ms"
+}
+
+priv fn summary(a: SummaryArgs) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    let started = std.perf.now_ns()
+    must_be_positive("--top-n", a.top_n)?
+    if a.save_snapshot is .Some(path) { check_target(path)? }
+    let done = analyze(job_of(a)?, engine.Options {
+        min_dup_bytes: a.min_dup_bytes,
+        estimate_deflate: a.estimate_deflate,
+        strict_assets: a.strict_assets,
+        include_pods: a.include_pods,
+        keep_symbols: a.save_snapshot.is_some(),
+    })?
+    let found = if a.save_snapshot is .Some(path) { save(path, done.request, move done.run)? } else { done.run.analysis }
+    let beside: Vec<str> = []
+    if a.workspace is .Some(path) { beside.push("--workspace ${engine.shell_word(path)}") }
+    for path in a.packages { beside.push("--packages ${engine.shell_word(path)}") }
+    let out = match a.out.format {
+        .Json => summary_json(found, a.top_n, a.save_snapshot, beside),
+        .Markdown => summary_markdown(found, a.top_n, a.save_snapshot),
+    }
+    Reply { code: EXIT_OK, out, err: if a.out.quiet { "" } else { progress_line("", found, started) } }
+}
+
+priv fn dispatch(c: Cli) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    match c {
+        .Summary(a) => summary(a)?,
+        .Query(a) => query(a)?,
+        .Diff(a) => diff(a)?,
+        .DeadCode(a) => dead_code(a)?,
+        .AgentGuide(a) => Reply { code: EXIT_OK, out: agent_guide(a.command), err: "" },
+    }
+}
+
+/// The encoding `c` asked for. `agent-guide` is always plain text.
+priv fn format_of(c: Cli) -> NotesFormat {
+    let plain = match c {
+        .Summary(a) => a.out.format,
+        .Query(a) => a.out.format,
+        .Diff(a) => a.out.format,
+        .DeadCode(a) => return a.out.format,
+        .AgentGuide(_) => Format.Markdown,
+    }
+    match plain { .Json => .Json, .Markdown => .Markdown }
+}
+
+/// A failure of `command` as a reply: on stdout the JSON envelope, or a note for GitHub, unless Markdown was asked for, and always
+/// one line on stderr. The Markdown of `dead-code` goes into the summary of a job, where an empty page would say that all is well.
+priv fn failure_reply(f: Failure, format: NotesFormat, command: str) -> Reply {
+    let out = match format {
+        .Json => f.json(),
+        .Markdown => if command == "dead-code" { "**Nothing was compared or listed, ${f.code.name()}:** ${prose(ir.as_sentence(f.message))}\n" } else { "" },
+        .Github => note_line(Note { level: .Error, title: f.code.name(), text: f.message.clone() }),
+    }
+    Reply { code: f.code.exit(), out, err: f.line() }
+}
+
+/// What the derive stopped with: help, the version or completions (exit 0, text on stdout), or
+/// a refused command line, which is `E_INVALID_ARGS` with the rendered usage on stderr.
+priv fn usage_reply(move u: cli.Usage, format: NotesFormat, command: str) -> Reply {
+    if u.code == 0 {
+        return Reply { code: EXIT_OK, out: u.message, err: "" }
+    }
+    let lines = u.message.lines()
+    let first = lines.get_cloned(0) ?? ""
+    let reason = std.text.strip_prefix(first, "error: ") ?? first
+    // `the following required arguments were not provided:`, and below that which ones.
+    if reason.ends_with(":") {
+        let named: Vec<str> = []
+        for i in 1..lines.len() {
+            if lines[i].trim().is_empty() { break }
+            named.push(lines[i].trim())
+        }
+        reason = "$reason ${std.text.join(named, ", ")}"
+    }
+    Reply { err: std.text.trim_end(u.message), ..failure_reply(invalid(reason), format, command) }
+}
+
+/// The encoding that `args` ask for, when nobody could read the rest of them. JSON unless they name another one.
+priv fn format_in(args: [str]) -> NotesFormat {
+    for i in 0..args.len() {
+        let said = if i > 0 && args[i - 1] == "--format" { args[i].clone() } else { std.text.strip_prefix(args[i], "--format=") ?? "" }
+        if said == "github" { return .Github }
+        if said == "markdown" { return .Markdown }
+    }
+    .Json
+}
+
+/// Runs one command line (without the program's name) to the reply `main` prints.
+pub fn respond(args: Vec<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let (command, fallback) = (args.get_cloned(0) ?? "", format_in(args))
+    let parsed = try {
+        cli.parse_versioned<Cli>("littmann", TOOL_VERSION, args)?
+    } catch {
+        u => return usage_reply(u, fallback, command),
+    }
+    let format = format_of(parsed)
+    try {
+        dispatch(parsed)?
+    } catch {
+        Failure { code, message } => failure_reply(Failure { code, message }, format, command),
+    }
+}

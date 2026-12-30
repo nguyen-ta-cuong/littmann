@@ -1,0 +1,593 @@
+/// Traps for whoever looks for dead code: each is something in use that looks as if it was not. Without
+/// it, the app no longer builds, or it builds and then crashes, or it loses something without a word.
+namespace engine
+
+/// What is dead in a project that is all of `files`, beside the SDK.
+priv fn found_in(move files: Vec<(str, Vec<u8>)>) -> str needs { std.tasks.Tasks } fails { Error } {
+    files.append_move(small_sdk())
+    provide { ir.ProjectSource.Memory(move files) } { listed_as(find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions {})?) }
+}
+
+test "dead code: an extension of another name for a type is one of that type" {
+    provide { std.tasks.PoolTasks } {
+        // Some people use a private name for the type as a heading.
+        assert dead_swift("func live() { Banner().show() }\nclass Banner { func old() {} }\nprivate typealias Actions = Banner\nextension Actions {\n func show() {}\n func hide() {}\n}\n")? == "clear Banner.hide(); clear Banner.old()"
+        // `UIControl.State` is not the type that only shares its last name.
+        assert dead_swift("func live(b: UIButton) { b.set(.loading); Player() }\nextension UIControl.State { static let loading = 1 }\nclass Player { enum State { case idle } }\n")? == "clear Player.State"
+        assert dead_swift("func live() { [\"a\": 1].text() }\ntypealias Dict = [String: Any]\nextension Dict { func text() {}\n func gone() {} }\n")? == "clear Dictionary.gone()"
+    }
+}
+
+test "dead code: what the language looks for by itself" {
+    provide { std.tasks.PoolTasks } {
+        assert dead_swift("func live() { Command.load(a: 1); Store() }\nenum Command: Codable {\n case load(a: Int)\n private enum LoadCodingKeys: String, CodingKey { case a }\n private enum Flags { case x }\n}\nactor Store { nonisolated var unownedExecutor: X { x }\n func gone() {} }\n")? == "clear Command.Flags; clear Store.gone()"
+        assert dead_swift("@Paint func live() {}\n@globalActor actor Paint { static let shared = Paint() }\nclass Other { static let shared = Other() }\n")? == "clear Other"
+        // A script runs from top to bottom, and a value at its top is made there.
+        let f = dead_in([("App/main.swift", text("private let guardian = Guard.install()\nNimbus.main()\n")), ("App/Code.swift", text("struct Nimbus: App {}\nclass Guard { static func install() {}\n static func gone() {} }\nlet lazyOne = Guard.install()\n"))])?
+        assert listed_as(f) == "clear Guard.gone(); clear lazyOne"
+    }
+}
+
+test "dead code: a type of the project that is called like one of iOS" {
+    provide { std.tasks.PoolTasks } {
+        // `struct Card: View` is a view of SwiftUI, whatever else has that name.
+        assert dead_swift("func live() { Card(); Page.View() }\nstruct Card: View { var body: some View { Text(\"\") }\n var gone: Int { 1 } }\nenum Page { struct View {} }\n")? == "clear Card.gone"
+    }
+}
+
+test "dead code: a member in a superclass or in the extension of a protocol can be what a type below needs" {
+    provide { std.tasks.PoolTasks } {
+        assert dead_swift("func live() { List() }\nclass Base { func numberOfSections(in t: UITableView) -> Int { 1 }\n func gone() {} }\nclass List: Base, UITableViewDataSource {}\n")? == "clear Base.gone()"
+        assert dead_swift("func live() { List() }\nprotocol Sectioned {}\nextension Sectioned { func numberOfSections(in t: UITableView) -> Int { 1 } }\nclass List: Sectioned, UITableViewDataSource {}\n")? == ""
+    }
+}
+
+test "dead code: whatever takes the place of something can be called by all of its names" {
+    provide { std.tasks.PoolTasks } {
+        let f = dead_in([("App/main.m", text("int main(int argc, char *argv[]) { [[LGFast new] tickNow]; }")), ("App/Code.swift", text("class Clock: NSObject { @objc(tickNow) func advance() {}\n @objc func gone() {} }\n@objc(LGFast) class Fast: Clock { override func advance() {} }\n"))])?
+        assert listed_as(f) == "clear Clock.gone()"
+    }
+}
+
+test "dead code: functions and constants between the methods of a class are not a part of it" {
+    provide { std.tasks.PoolTasks } {
+        let code = "#import \"LGCode.h\"\n@implementation LGOld\nstatic NSString *const kShared = @\"x\";\nstatic void Help(void) { }\n- (void)go { Help(); }\n@end\n@implementation LGApp\n- (void)viewDidLoad { NSLog(kShared); }\n@end\n"
+        let f = dead_in([("App/main.m", text("int main(int argc, char *argv[]) { return UIApplicationMain(argc, argv, nil, NSStringFromClass([LGApp class])); }\n")), ("App/LGCode.h", text("@interface LGApp : UIViewController\n@end\n@interface LGOld : NSObject\n- (void)go;\n@end\n")), ("App/LGCode.m", text(code))])?
+        // Nothing uses the class, but its lines cannot go: a constant that others use is on one of them.
+        assert listed_as(f) == "clear LGOld" && !f.scan.all[0].removable
+        assert dead_objc("@interface LGApp : UIViewController\n@end\n", "@implementation LGApp\n- (void)viewDidLoad { }\n__attribute__((constructor)) static void Start(void) { }\nstatic void Gone(void) { }\n@end\n")? == "clear Gone()"
+    }
+}
+
+test "dead code: a name that something in use says, and only dead code declares" {
+    provide { std.tasks.PoolTasks } {
+        // Swift can call `created` on any object, because this class says that there is such a method.
+        assert dead_swift("func live(x: AnyObject) { x.created?() }\nclass Lender: NSObject { @objc func created() {} }\nclass Alone: NSObject { @objc func lonely() {} }\n")? == "clear Alone; medium Lender"
+    }
+}
+
+test "dead code: names that are put together" {
+    provide { std.tasks.PoolTasks } {
+        let f = dead_in([("App/main.m", text("#define CLS(name) NSClassFromString(@\"Legacy\" #name)\n#define FULL(name) Old ## name\nint main() { NSClassFromString(@\"Nimbus\" @\"Banner\"); CLS(x); FULL(y); }")), ("App/A.h", text("@interface NimbusBanner : NSObject\n@end\n@interface LegacyRow : NSObject\n@end\n@interface OldPage : NSObject\n@end\n@interface Unmade : NSObject\n@end\n")), ("App/A.m", text("@implementation NimbusBanner\n@end\n@implementation LegacyRow\n@end\n@implementation OldPage\n@end\n@implementation Unmade\n@end\n"))])?
+        // What the preprocessor puts together is worked out: `FULL(y)` is `Oldy`, and nothing here is called so.
+        assert listed_as(f) == "clear OldPage; clear Unmade; low LegacyRow"
+        // A variable of the build settings is as good as what it stands for.
+        let target = harness.XcodeTarget { name: "A", sources: ["App/App.swift", "App/Code.swift"], settings: [("BRAND", "Nimbus")] }
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("@main struct Main: App {}")), ("App/Code.swift", text("class NimbusScene {}\nclass OtherScene {}\nclass OtherDelegate {}\n")), ("App/Info.plist", text("<plist><string>$$(PRODUCT_MODULE_NAME).$$(BRAND)Scene</string><string>$$(UNKNOWN)Delegate</string></plist>")), ("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes())]
+        files.append_move(small_sdk())
+        let g = provide { ir.ProjectSource.Memory(move files) } { find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions {})? }
+        assert listed_as(g) == "clear OtherScene; low OtherDelegate"
+    }
+}
+
+test "dead code: the code of others can ask for what it has a name for" {
+    provide { std.tasks.PoolTasks } {
+        let mine: Vec<(str, Vec<u8>)> = [("App/App.swift", text("import Mapper\n@main struct Nimbus: App { let a = Order() }")), ("App/Code.swift", text("@objcMembers class Order: NSObject {\n func customMapper() {}\n func neverAsked() {}\n private func inside() {}\n}\nclass Banner {}\nstruct Row {}\n"))]
+        // Without the library, nobody knows what it asks for.
+        let without = dead_in(mine.clone())?
+        assert listed_as(without) == "clear Banner; clear Order.inside(); clear Row; medium Order.customMapper(); medium Order.neverAsked()"
+        assert without.scan.doubts.len() == 1 && without.scan.doubts[0].kind == ir.DoubtKind.MissingLibrary && without.scan.doubts[0].path == "Mapper" && without.scan.doubts[0].touches == 2
+        // With it, only that counts, and a class of theirs with the same name says nothing about ours.
+        let with: Vec<(str, Vec<u8>)> = mine.clone()
+        with.push(("Pods/Mapper/Mapper.m", text("@implementation Mapper\n- (void)map:(id)x { if ([x respondsToSelector:@selector(customMapper)]) { [x customMapper]; } }\n@end\n@implementation Banner\n@end\nstruct Row { int a; };\n")))
+        assert listed_as(dead_in(with)?) == "clear Banner; clear Order.inside(); clear Order.neverAsked(); clear Row"
+        // The same for one without its code.
+        let bare: Vec<(str, Vec<u8>)> = mine.clone()
+        bare.push(("Vendor/Mapper.framework/Mapper", b"\xcf\xfa\xed\xfe\x00customMapper\x00Banner\x00"))
+        assert listed_as(dead_in(bare)?) == "clear Order.inside(); clear Order.neverAsked(); clear Row"
+        let pointer: Vec<(str, Vec<u8>)> = mine
+        pointer.push(("Vendor/Mapper.framework/Mapper", text("version https://git-lfs.github.com/spec/v1\noid sha256:0\nsize 1\n")))
+        assert dead_in(pointer)?.scan.doubts[0].text == "Git LFS has not fetched it"
+    }
+}
+
+test "dead code: code that a build writes is not there to be read" {
+    provide { std.tasks.PoolTasks } {
+        let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Kit\", targets: [.target(name: \"Kit\", plugins: [.plugin(name: \"Generator\", package: \"gen\"), .plugin(name: \"SwiftLintPlugin\", package: \"lint\")])])\n"
+        let files: Vec<(str, Vec<u8>)> = [("Package.swift", text(manifest)), ("Sources/Kit/K.swift", text("struct Inside {}\nprivate struct Mine {}\n"))]
+        files.append_move(small_sdk())
+        let f = provide { ir.ProjectSource.Memory(move files) } { find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions {})? }
+        assert listed_as(f) == "clear Mine; medium Inside" && [d.path.clone() for d in f.scan.doubts] == ["plugin:Generator"]
+    }
+}
+
+test "dead code: without a project that says what the app is made of, nothing is certain" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [("App/Code.swift", text("struct Gone {}\n")), ("App/BUILD", text("ios_application()"))]
+        files.append_move(small_sdk())
+        let f = provide { ir.ProjectSource.Memory(move files) } { find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions {})? }
+        assert listed_as(f) == "medium Gone"
+        // Xcode 27 has a form for projects that nobody here reads yet.
+        let new: Vec<(str, Vec<u8>)> = [("App/Code.swift", text("struct Gone {}\n")), ("A.xcodeproj/project.xcproj", text("{}"))]
+        new.append_move(small_sdk())
+        let g = provide { ir.ProjectSource.Memory(move new) } { find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions {})? }
+        assert listed_as(g) == "medium Gone" && g.scan.all[0].check == "A.xcodeproj/project.xcproj could not be read. Look for Gone in the rest of the app"
+    }
+}
+
+test "dead code: a file that no target compiles, where others say what is compiled" {
+    provide { std.tasks.PoolTasks } {
+        let target = harness.XcodeTarget { name: "A", sources: ["App/App.swift"] }
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("@main struct Main: App {}")), ("App/Old.swift", text("class A {}")), ("Kit/Sources/B.swift", text("class B {}")), ("Kit/Kit.podspec", text("Pod::Spec.new")), ("Tool/C.swift", text("class C {}")), ("Tool/BUILD", text("")), ("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes())]
+        assert found_in(files.clone())? == "clear App/Old.swift"
+        // What a tool makes the project from may take the file in again.
+        files.push(("project.yml", text("targets:\n")))
+        assert found_in(files)? == "medium App/Old.swift"
+    }
+}
+
+test "dead code: what somebody has marked stays, and lists of other tools say nothing" {
+    provide { std.tasks.PoolTasks } {
+        assert dead_swift("func live() {}\n// periphery:ignore - called from the debugger\nenum Report { static func printCaches() {} }\n// swiftlint:disable:next unused_declaration\nfunc forget() {}\nfunc gone() {}\n// swiftlint:disable unused_declaration\nfunc a() {}\nfunc b() {}\n// swiftlint:enable unused_declaration\nfunc c() {}\n")? == "clear c(); clear gone()"
+        assert listed_as(dead_in([("App/App.swift", text("@main struct Main: App {}")), ("App/Code.swift", text("struct Gone {}\n")), ("periphery_baseline.json", text("{\"v1\": {\"usrs\": [\"Gone\"]}}")), ("swiftlint-baseline.json", text("[{\"text\": \"Gone\"}]"))])?) == "clear Gone"
+    }
+}
+
+test "dead code: what stays keeps what it is in" {
+    provide { std.tasks.PoolTasks } {
+        // A comment is about what it stands above or behind. Of several things on one line, that is the one that ends last.
+        for (src, expected) in [
+            ("struct Tools {\n    // littmann:keep from the debugger\n    static func dump() { helper() }\n    static func other() {}\n}\nfunc helper() {}\nstruct Gone {}\n", "clear Gone; clear Tools.other()"),
+            ("struct Key { let id = 1 } // littmann:keep\nclass Row { func open() {} } /* littmann:keep */\nprotocol Asked { func ask() } // periphery:ignore\nstruct Gone { func a() {} }\n", "clear Gone"),
+            ("struct Key { let id = 1\n    let name = 2 } // littmann:keep\nstruct Two { func a() {}; func b() {} // littmann:keep\n}\nstruct Gone {}\n", "clear Gone; medium Two.a()"),
+            // What an object stores is no entry, a case is none, and an initializer is none. The type that has it is one.
+            ("struct Stored {\n    // littmann:keep a file has it\n    let id: Int\n    func gone() {}\n}\nenum Mode { case on, off // littmann:keep\n}\nstruct Made {\n    init(a: Int) {} // littmann:keep\n}\nstruct Gone { let id = 1 }\n", "clear Gone; clear Stored.gone()"),
+            // Two levels, of which the inner one stays by itself.
+            ("enum Outer { enum Inner {\n    // littmann:keep\n    static func a() {}\n } }\nenum Gone { enum Inner { static func a() {} } }\n", "clear Gone"),
+            // A type stays with all that is in it, wherever that stands. An extension is a part of one.
+            ("import Foundation\n// littmann:keep\nstruct Whole {}\nextension Whole { func far() {} }\nstruct Half {}\n// littmann:keep\nextension Half { func kept() {} }\nextension Half { func gone() {} }\n", "clear Half.gone()"),
+            // Above what a file imports, it is about the file, and for Periphery about the import.
+            ("// littmann:keep the next version needs it\nimport Foundation\nstruct A {}\nstruct B { func c() {} }\n", ""), ("// periphery:ignore\nimport Foundation\nstruct A {}\n", "medium A"),
+        ] { assert "$src: ${dead_swift("$src\nfunc live() {}\n")?}" == "$src: $expected" }
+        // The same above what a source of Objective-C takes in, however much that is, and whatever stands around it.
+        for front in ["// littmann:keep\n#import <UIKit/UIKit.h>\n", "/* littmann:keep */\n#import \"LGApp.h\"\n\n#import <UIKit/UIKit.h>\n", "// Copyright 2015\n// littmann:keep\n\n#  include \"LGApp.h\"\n", "// littmann:keep\n#if DEBUG\n#import <UIKit/UIKit.h>\n#endif\n", "// littmann:keep\n@import UIKit;\n"] {
+            assert "$front ${dead_objc("@interface LGApp : NSObject\n@end\n", "$front@implementation LGApp\n@end\n@interface LGOne : NSObject\n@end\n@implementation LGOne\n@end\n@interface LGTwo : NSObject\n@end\n@implementation LGTwo\n@end\nstatic void lg_help(void) {}\n")?}" == "$front "
+        }
+        assert dead_objc("@interface LGApp : NSObject\n@end\n", "@implementation LGApp\n@end\n// littmann:keep\n#pragma mark - One\n@interface LGOne : NSObject\n@end\n@implementation LGOne\n@end\n@interface LGTwo : NSObject\n@end\n@implementation LGTwo\n@end\n")? == "clear LGTwo"
+        let header = "@interface LGApp : NSObject\n@end\n@interface LGOld : NSObject\n- (void)kept;\n- (void)gone;\n@end\n@interface LGAll : NSObject // littmann:keep\n@end\n@interface LGStored : NSObject\n@property int size; // littmann:keep\n- (void)gone;\n@end\n"
+        assert dead_objc(header, "@implementation LGApp\n@end\n@implementation LGOld\n// littmann:keep\n- (void)kept { }\n- (void)gone { }\n@end\n@implementation LGAll\n- (void)inside { }\n@end\n@implementation LGStored\n- (void)gone { }\n@end\n")? == "clear -[LGOld gone]; clear -[LGStored gone]"
+    }
+}
+
+test "dead code: a source that no target compiles stays as soon as somebody wants anything of it" {
+    provide { std.tasks.PoolTasks } {
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("import SwiftUI\n@main struct Main: App {}")), ("App/Code.swift", text("struct Needed {}\nstruct Gone {}\n")), ("App/LGOld.h", text("@interface LGOld : NSObject\n@end\n")), ("A.xcodeproj/project.pbxproj", one_app(synced()).bytes())]
+        files.append_move(small_sdk())
+        let later = "import Foundation\n\nABOVEstruct Later { let a = Needed() }\n\nBESIDEstruct Other {}\n"
+        for (above, beside, keep, expected) in [
+            ("", "", "", "clear Attic/Later.swift; clear Gone; clear Needed; medium LGOld"),
+            ("// littmann:keep\n", "", "", "clear Gone; medium LGOld"), ("", "/* periphery:ignore */ ", "", "clear Gone; medium LGOld"),
+            // At its end, about nothing in it.
+            ("", "struct Last {}\n// littmann:keep\n", "", "clear Gone; medium LGOld"),
+            ("", "", "Later", "clear Gone; medium LGOld"), ("", "", "Later.a", "clear Gone; medium LGOld"), ("", "", "Attic/Later.swift", "clear Gone; medium LGOld"), ("", "", "Nobody.Later", "clear Attic/Later.swift; clear Gone; clear Needed; medium LGOld"),
+        ] {
+            let mine = files.clone()
+            mine.push(("Attic/Later.swift", text(later.replace("ABOVE", above).replace("BESIDE", beside))))
+            let r = provide { ir.ProjectSource.Memory(mine) } { find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions { keep: if keep.is_empty() { [] } else { [ir.Kept { name: keep.clone() }] } })? }
+            assert "$above$beside$keep: ${listed_as(r)}" == "$above$beside$keep: $expected" && (r.strangers.is_empty() || keep == "Nobody.Later")
+        }
+        // The code of a class can be in such a file, and what somebody wrote about it in its header.
+        for (mark, expected) in [("", "clear Attic/LGOld.m; clear Gone; clear LGOld; clear Needed"), ("// littmann:keep\n", "clear Gone; clear Needed")] {
+            let mine = files.clone()
+            mine[2] = ("App/LGOld.h", text("$mark@interface LGOld : NSObject\n@end\n"))
+            mine.push(("Attic/LGOld.m", text("#import \"LGOld.h\"\n@implementation LGOld\n@end\n")))
+            assert "$mark${found_in(mine)?}" == "$mark$expected"
+        }
+    }
+}
+
+/// `n` functions that each hand a key to the one before it, and a call of the last one with `key`.
+priv fn handing_on(n: u64, key: str) -> str { "func live() { t${n - 1}($key) }\n${std.text.join(["func t$i(_ key: String) -> String { ${if i == 0 { "AppText" } else { "t${i - 1}" }}(key) }" for i in 0..n], "\n")}\n" }
+
+/// The same as `dead_swift`, for a project whose texts a tool has collected.
+priv fn dead_swift_collected(code: str) -> str needs { std.tasks.Tasks } fails { Error } {
+    listed_as(dead_in([("App/App.swift", text("import SwiftUI\n@main struct Nimbus: App {\n    var body: some Scene { live() }\n}\n")), ("App/Code.swift", text(code)), ("App/en.lproj/Localizable.strings", text("/* No comment provided by engineer. */\n\"OTHER\" = \"Other\";\n"))])?)
+}
+
+test "dead code: texts that are listed for the tools that collect them" {
+    provide { std.tasks.PoolTasks } {
+        let keys = "enum Keys { static let all = [NSLocalizedString(\"DECLINED\", comment: \"\")] }\n"
+        let asking = "func live(server: Any) { Bundle.main.localizedString(forKey: server.code, value: nil, table: nil) }\n$keys"
+        assert dead_swift_collected(asking)? == "medium Keys"
+        // Without such a tool, what the code says about a text changes nothing in the files with the translations.
+        assert dead_swift(asking)? == "clear Keys"
+        // Whoever has it does not have to say so in a script of the build.
+        let app = "import SwiftUI\n@main struct Nimbus: App {\n    var body: some Scene { live() }\n}\n"
+        let written: Vec<u8> = [0xff, 0xfe]
+        for b in std.bytes.of_str("/* No comment provided by engineer. */") {
+            written.push(b)
+            written.push(0)
+        }
+        for (path, what) in [("fastlane/Fastfile", text("sh \"xcodebuild -exportLocalizations -localizationPath l10n\"\n")), ("scripts/texts.sh", text("find App -name '*.swift' | xargs genstrings -o App/en.lproj\n")), ("App/en.lproj/Localizable.strings", written), ("l10n/de.xliff", text("<xliff/>")), ("App/Localizable.xcstrings", text("{}"))] {
+            assert "$path ${listed_as(dead_in([("App/App.swift", text(app)), ("App/Code.swift", text(asking)), (path.clone(), what.clone())])?)}" == "$path medium Keys"
+        }
+        // A function can hand its own key on. Then its callers say what that is.
+        let own = "func AppText(_ key: String) -> String { Bundle.main.localizedString(forKey: key, value: nil, table: nil) }\n"
+        assert dead_swift_collected("func live() { AppText(\"OTHER\") }\n$own$keys")? == "clear Keys" && dead_swift_collected("func live() { AppText(server.code) }\n$own$keys")? == "medium Keys"
+        // Ten of them, one behind the other: nobody follows a key that far, so nobody knows it.
+        assert dead_swift_collected("${handing_on(3, "\"OTHER\"")}$own$keys")? == "clear Keys" && dead_swift_collected("${handing_on(3, "server.code")}$own$keys")? == "medium Keys" && dead_swift_collected("${handing_on(10, "server.code")}$own$keys")? == "medium Keys"
+        // When every key stands in the code, nobody can ask for one of these.
+        assert dead_swift_collected("func live() { NSLocalizedString(\"OTHER\", comment: \"\") }\n$keys")? == "clear Keys"
+        // A function that nobody calls, for `genstrings` to read.
+        assert dead_objc("@interface LGApp : NSObject\n@end\n", "@implementation LGApp\n- (NSString *)gone { return NSLocalizedString(@\"GONE\", nil); }\n@end\nvoid _notAMethod(void)\n{\n    NSLocalizedString(@\"STORE\", nil);\n    NSLocalizedString(@\"STORE_TV\", nil);\n}\n")? == "clear -[LGApp gone]; medium _notAMethod()"
+        assert dead_swift("func live() {}\nfunc texts() {\n    _ = NSLocalizedString(\"a\", comment: \"\")\n}\nvar title: String {\n    NSLocalizedString(\"b\", comment: \"\")\n}\n")? == "clear title; medium texts()"
+    }
+}
+
+test "dead code: a private method of iOS, and a class that a nib needs a framework for" {
+    provide { std.tasks.PoolTasks } {
+        let header = "@interface LGApp : UIKeyCommand\n@end\n"
+        assert dead_objc(header, "@implementation LGApp\n- (void)upAction { }\n- (void)refreshTheNimbus { }\n- (void)_show { }\n@end\n")? == "clear -[LGApp refreshTheNimbus]; medium -[LGApp _show]; medium -[LGApp upAction]"
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("@main struct Main: App { let a = \"Map\" }")), ("App/Pins.swift", text("import MapKit\nclass Pins {}\n")), ("App/Rows.swift", text("class Rows {}\n")), ("App/Map.xib", text("<document><mapView contentMode=\"x\"/></document>"))]
+        assert listed_as(dead_in(files)?) == "clear Rows; medium Pins"
+    }
+}
+
+test "dead code: other worktrees of the repository are no part of the project, and a submodule is not cut" {
+    provide { std.tasks.PoolTasks } {
+        // A copy has files of the same size in the same places.
+        let code = "struct Gone {}\nimport UIKit\n"
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("@main struct Main: App {}")), ("App/Code.swift", text(code)), ("copy/.git", text("gitdir: /x/.git/worktrees/copy\n")), ("copy/App/Code.swift", text("let a = Gone()\nimport UIKit\n")), ("Sub/.git", text("gitdir: ../.git/modules/Sub\n")), ("Sub/B.swift", text("struct Theirs { let a = InSub() }\nstruct InSub {}\n"))]
+        assert listed_as(dead_in(files)?) == "clear Gone"
+    }
+}
+
+/// An app whose text is made loud by a category in a static library, linked with `flags`.
+priv fn with_library(flags: str) -> Vec<(str, Vec<u8>)> {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", sources: ["App/main.m"], embeds: ["Kit"], settings: [("OTHER_LDFLAGS", flags.clone())] }, harness.XcodeTarget { name: "Kit", kind: "library.static", sources: ["Kit/Text.m"] }] }.bytes()
+    let all: Vec<(str, Vec<u8>)> = [("App/main.m", text("int main() { [@\"a\" shout]; }\n@interface Screen : NSObject\n@end\n@implementation Screen\n- (void)openIt { [Helper prepare]; }\n@end\n")), ("Kit/Text.h", text("@interface Helper : NSObject\n+ (void)prepare;\n@end\n@interface NSString (Loud)\n- (void)shout;\n@end\n")), ("Kit/Text.m", text("#import \"Text.h\"\n@implementation Helper\n+ (void)prepare { }\n@end\n@implementation NSString (Loud)\n- (void)shout { }\n@end\n")), ("A.xcodeproj/project.pbxproj", project)]
+    all
+}
+
+test "dead code: a class that brings a category into the app" {
+    provide { std.tasks.PoolTasks } {
+        assert found_in(with_library(""))? == "medium Helper; medium Screen" && found_in(with_library("-ObjC"))? == "clear Helper; clear Screen"
+    }
+}
+
+test "dead code: a library calls its delegates, whatever their name ends in" {
+    provide { std.tasks.PoolTasks } {
+        let mine: Vec<(str, Vec<u8>)> = [("App/App.swift", text("import SwiftUI\nimport Net\n@main struct Nimbus: App { let a = Session(); let b = Table() }")), ("App/Code.swift", text("import UIKit\nimport Net\nclass Session: NetDelegate {\n func downloadComplete() { finish() }\n func neverAsked() {}\n func finish() {}\n}\nextension NetDelegate { func uploadComplete() {}\n func shout() {} }\nclass Table: UITableViewDataSource { func gone() {} }\n"))]
+        // Nobody can tell without the library, and what only a callback uses goes with it.
+        assert listed_as(dead_in(mine.clone())?) == "clear Table.gone(); medium NetDelegate.shout(); medium NetDelegate.uploadComplete(); medium Session.downloadComplete(); medium Session.finish(); medium Session.neverAsked()"
+        // With its code, all that it asks for is known, as far as what is above its protocol is here too.
+        let with: Vec<(str, Vec<u8>)> = mine.clone()
+        with.push(("Pods/Net/Net.swift", text("public protocol NetDelegate: AnyObject {\n func downloadComplete()\n func uploadComplete()\n}\n")))
+        assert listed_as(dead_in(with)?) == "clear NetDelegate.shout(); clear Session.neverAsked(); clear Table.gone()"
+        let deeper: Vec<(str, Vec<u8>)> = mine
+        deeper.push(("Pods/Net/Net.swift", text("import Base\npublic protocol NetDelegate: BaseDelegate {\n func downloadComplete()\n func uploadComplete()\n}\n")))
+        assert listed_as(dead_in(deeper)?) == "clear Table.gone(); medium NetDelegate.shout(); medium Session.neverAsked()"
+    }
+}
+
+test "dead code: a library can have a protocol that is called like one of iOS" {
+    provide { std.tasks.PoolTasks } {
+        let code = "func live() { Table(); Card() }\nclass Table: UITableViewDataSource { func gone() {} }\nstruct Card: Layout { func arrange() {} }\n"
+        // What a file imports says which one it can mean.
+        assert dead_swift("import UIKit\nimport SwiftUI\n$code")? == "clear Card.arrange(); clear Table.gone()"
+        assert dead_swift("import UIKit\nimport Net\n$code")? == "clear Table.gone(); medium Card.arrange()"
+        // Nobody else begins a name with `UI`.
+        assert dead_swift("import Net\n$code")? == "clear Table.gone(); medium Card.arrange()"
+        // Objective-C has only one of each name, whatever a file imports.
+        assert dead_objc("@import Net;\n@interface LGApp : UIViewController <UITableViewDataSource>\n@end\n", "@import Net;\n#import \"LGCode.h\"\n@implementation LGApp\n- (void)gone { }\n@end\n")? == "medium -[LGApp gone]"
+    }
+}
+
+test "dead code: what a missing source could use of a package" {
+    provide { std.tasks.PoolTasks } {
+        // `App/Made.swift` is not there. It can use all that a package offers which the target has, also through `public extension`.
+        let target = harness.XcodeTarget { name: "A", sources: ["App/App.swift", "App/Made.swift"] }
+        let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Kit\", products: names.map { .library(name: \"X\", targets: [$$0]) }, targets: [.target(name: \"Kit\"), .target(name: \"Other\")])\n"
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("import SwiftUI\nimport Kit\n@main struct Main: App {}")), ("Package.swift", text(manifest)), ("Sources/Kit/K.swift", text("public extension Array { func shown() {}\n internal func inside() {} }\nextension Array { public func said() {}\n func plain() {} }\n")), ("Sources/Other/O.swift", text("extension Array { public func elsewhere() {}\n func ownOnly() {} }\n")), ("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes())]
+        assert found_in(files)? == "clear Array.inside(); clear Array.ownOnly(); clear Array.plain(); medium Array.elsewhere(); medium Array.said(); medium Array.shown()"
+    }
+}
+
+test "dead code: the reason says who refers to a thing itself" {
+    provide { std.tasks.PoolTasks } {
+        let f = dead_in([("App/App.swift", text("@main struct Main: App {}")), ("App/Code.swift", text("enum Mode { case a\n var tracking: Int { 1 } }\nfunc track(x: Any) { x.tracking }\nfunc start() { Later() }\nstruct Later {}\n"))])?
+        let said = ["${d.name}: ${d.reason}" for d in f.scan.all]
+        said.sort()
+        assert std.text.join(said, "; ") == "Later: Only start(), which nothing uses, refers to it; Mode: Nothing refers to it. track(x:), which nothing uses, may mean something in it; start(): Nothing refers to it; track(x:): Nothing refers to it"
+    }
+}
+
+test "dead code: what is static in C belongs to its file, and goes with the last one that uses it" {
+    provide { std.tasks.PoolTasks } {
+        let main: (str, Vec<u8>) = ("App/main.m", text("#import \"Hash.h\"\nint main() { return Hash(1); }\nstatic int mix(int a) { return a; }\nint Hash(int a) { return mix(a); }\n"))
+        // Another file has functions with the same names, which are in use there and not here.
+        let old = "#import \"Old.h\"\nstatic NSString *const kOld = @\"x\";\nstatic int count = 0, more;\nstatic int mix(int a) { return a + 1; }\nstatic int Twice(int a) { return mix(a) * 2; }\nint OldHash(int a) { NSLog(kOld); return Twice(a); }\n"
+        let f = dead_in([main.clone(), ("App/Hash.h", text("int Hash(int a);\n")), ("App/Old.h", text("int OldHash(int a);\n")), ("App/Old.m", text(old))])?
+        assert listed_as(f) == "clear OldHash(); clear Twice(); clear kOld; clear mix()"
+        // A macro in a header can say it where it is used, and another file can take this one in as a whole.
+        let g = dead_in([main.clone(), ("App/Hash.h", text("int Hash(int a);\n#define TWICE(x) Twice(x)\n")), ("App/Old.h", text("int OldHash(int a);\n")), ("App/Old.m", text(old))])?
+        assert listed_as(g) == "clear OldHash(); clear kOld"
+        let h = dead_in([main, ("App/Hash.h", text("int Hash(int a);\n")), ("App/All.m", text("#include \"Old.m\"\nint all() { return 1; }\n")), ("App/Old.h", text("int OldHash(int a);\n")), ("App/Old.m", text(old))])?
+        assert listed_as(h) == "clear OldHash(); clear Twice(); medium all()"
+    }
+}
+
+test "dead code: a macro of a library can read something static" {
+    provide { std.tasks.PoolTasks } {
+        let mine: Vec<(str, Vec<u8>)> = [("App/main.m", text("#import <Lumber/Lumber.h>\nstatic const int lumberLevel = 3;\nstatic int unread = 1;\nint main() { LumberInfo(@\"x\"); return 0; }\n"))]
+        assert listed_as(dead_in(mine.clone())?) == "medium lumberLevel; medium unread"
+        let with: Vec<(str, Vec<u8>)> = mine
+        with.push(("Pods/Lumber/Lumber.h", text("#define LumberInfo(x) if (lumberLevel > 2) { NSLog(x); }\n")))
+        assert listed_as(dead_in(with)?) == "clear unread"
+    }
+}
+
+test "dead code: the last one that uses something static which has to stay" {
+    provide { std.tasks.PoolTasks } {
+        // Functions of C++ are not taken out, and the compiler says so when nobody uses one.
+        let code = "#import \"LGCode.h\"\nstatic int twice(int a) { return a * 2; }\nstatic int once(int a) { return a; }\n@implementation LGApp\n- (void)viewDidLoad { once(1); }\n- (void)old { twice(1); }\n- (void)older { once(1); }\n@end\n"
+        let f = dead_in([("App/main.m", text("int main(int argc, char *argv[]) { return UIApplicationMain(argc, argv, nil, NSStringFromClass([LGApp class])); }\n")), ("App/LGCode.h", text("@interface LGApp : UIViewController\n@end\n")), ("App/LGCode.mm", text(code))])?
+        assert listed_as(f) == "clear -[LGApp older]; medium -[LGApp old]"
+        // The same where something says that it is here on purpose.
+        let g = dead_objc("@interface LGApp : UIViewController\n@end\n", "@implementation LGApp\n- (void)viewDidLoad { }\n- (void)old { twice(1); }\n@end\n// Do not remove.\nstatic int twice(int a) { return a * 2; }\n")?
+        assert g == "medium -[LGApp old]; medium twice()"
+    }
+}
+
+/// The manifest of a package with one target, whose products a tool that reads it cannot tell.
+priv fn manifest(name: str) -> Vec<u8> { text("// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"$name\", products: names.map { .library(name: \"X\", targets: [$$0]) }, targets: [.target(name: \"$name\")])\n") }
+
+/// Three functions whose names end in `x`: one that a package offers, one that only this uses, and one that nothing does.
+priv fn package_code(x: str) -> Vec<u8> { text("public func offered$x() { helper$x() }\nfunc helper$x() {}\nfunc inside$x() {}\n") }
+
+test "dead code: a package that no app of the project is made of is there for others" {
+    provide { std.tasks.PoolTasks } {
+        let f = dead_in([("App/App.swift", text("import Mine\n@main struct Main: App {}")), ("Mine/Package.swift", manifest("Mine")), ("Mine/Sources/Mine/M.swift", package_code("1")), ("Theirs/Package.swift", manifest("Theirs")), ("Theirs/Sources/Theirs/T.swift", package_code("2"))])?
+        assert listed_as(f) == "clear helper1(); clear inside1(); clear inside2(); clear offered1(); medium helper2(); medium offered2()"
+    }
+}
+
+test "dead code: what Bazel builds, what git has not fetched, and what a number stands for" {
+    provide { std.tasks.PoolTasks } {
+        let mine: Vec<(str, Vec<u8>)> = [("App/App.swift", text("import SwiftUI\n@main struct Main: App { let c = [a, b] }")), ("App/Code.swift", text("struct Gone {}\nclass Shown: NSObject { @objc func gone() {} }\nlet a = Shown()\nenum Tags { static let one = 1; static let two = 2\n static let three = Tag(rawValue: 1 << 2)\n static let height = 44 }\nlet b = Tags.one\n"))]
+        assert listed_as(dead_in(mine.clone())?) == "clear Gone; clear Shown.gone(); clear Tags.height; medium Tags.three; medium Tags.two"
+        // Nobody here knows what is in the folder.
+        let with: Vec<(str, Vec<u8>)> = mine.clone()
+        with.push((".gitmodules", text("[submodule \"Kit\"]\n\tpath = Vendor/Kit\n\turl = x\n")))
+        let f = dead_in(with)?
+        assert listed_as(f).contains("medium Shown.gone()") && f.scan.doubts[0].path == "Vendor/Kit" && !f.complete
+        // An app that something else builds, besides the one that Xcode does.
+        let bazel: Vec<(str, Vec<u8>)> = mine
+        bazel.push(("Other/BUILD", text("load(\"x\")\nios_application(\n    name = \"Other\")\n")))
+        let g = dead_in(bazel)?
+        assert !listed_as(g).contains("clear") && g.scan.all[0].check.starts_with("Other/BUILD says what an app is made of, and files of Bazel and Buck are not read")
+    }
+}
+
+test "dead code: thousands of numbers with names, and the largest one there is" {
+    provide { std.tasks.PoolTasks } {
+        // Nothing comes behind the largest one, and nothing in front of the least. One of these numbers has another one beside it.
+        let src = "func live() { Codes.used }\nenum Codes { static let used = 40\n static let most = 18446744073709551615\n static let least = 0\n static let late = 101\n"
+        for i in 0..5_000u64 { src.push(" static let code$i = ${100 + i * 2}\n") }
+        let all = dead_in([("App/App.swift", text("import SwiftUI\n@main struct Main: App { init() { live() } }\n")), ("App/Code.swift", text("$src}\n"))])?.scan.all.clone()
+        assert all.len() == 5_003 && [d.name.clone() for d in all if d.confidence != .High] == ["Codes.code0", "Codes.code1", "Codes.late"]
+    }
+}
+
+test "dead code: files that say in any way that a tool wrote them" {
+    provide { std.tasks.PoolTasks } {
+        for said in ["This file was automatically generated and should not be edited.", "THIS IS A GENERATED FILE", "Generated from schema.graphql", "swift-format-ignore-file\n// DO NOT MODIFY"] {
+            assert dead_swift("// $said\nfunc live() {}\nstruct Gone {}\n")? == ""
+        }
+    }
+}
+
+test "dead code: what runs by itself says so above it" {
+    provide { std.tasks.PoolTasks } {
+        let code = "#import \"LGCode.h\"\n@implementation LGApp\n@end\n__attribute__((constructor))\nstatic void Install(void) { Guard(); }\nstatic void Guard(void) { }\nLG_RUN_AT_LOAD\nstatic void Mark(void) { }\nstatic void Gone(void) { }\nLG_REGISTER(LGModule)\n@implementation LGModule\n@end\nAPI_AVAILABLE(ios(10.0))\n@implementation LGOld\n@end\n"
+        assert dead_objc("@interface LGApp : NSObject\n@end\n@interface LGModule : NSObject\n@end\n@interface LGOld : NSObject\n@end\n", code)? == "clear Gone(); clear LGOld"
+    }
+}
+
+test "dead code: a type that nobody declares is in a source that is not there" {
+    provide { std.tasks.PoolTasks } {
+        // Xcode takes everything in the folder, so nothing but the name says that something is missing.
+        let mine: Vec<(str, Vec<u8>)> = [("App/App.swift", text("import SwiftUI\n@main struct Main: App { let a = PanelList.all }")), ("App/Code.swift", text("struct TidePanel {}\nprivate struct Mine {}\n"))]
+        let without = dead_in(mine.clone())?
+        assert listed_as(without) == "clear Mine; medium TidePanel" && !without.complete
+        assert without.scan.doubts[0].path == "PanelList" && without.scan.doubts[0].text == "App/App.swift:2 uses PanelList, and nothing here declares that"
+        // Git ignores the file, and Xcode takes it all the same.
+        let with: Vec<(str, Vec<u8>)> = mine.clone()
+        with.append_move([(".gitignore", text("App/Generated/\n")), ("App/Generated/List.swift", text("enum PanelList { static let all = [TidePanel()] }"))])
+        assert listed_as(dead_in(with)?) == "clear Mine"
+        // A library that is not there can declare it as well, and a file that takes one in says so already.
+        let kit: Vec<(str, Vec<u8>)> = [("App/App.swift", text("import SwiftUI\nimport Kit\n@main struct Main: App { let a = PanelList.all }")), ("App/Code.swift", text("struct TidePanel {}\n"))]
+        assert listed_as(dead_in(kit)?) == "clear TidePanel"
+    }
+}
+
+test "dead code: paths in the way in which somebody wrote them" {
+    provide { std.tasks.PoolTasks } {
+        let target = harness.XcodeTarget { name: "A", sources: ["app/app.swift", "App/Old.m"] }
+        let project = harness.XcodeProject { targets: [target] }.bytes()
+        // The folder has another name on the disk, and one source takes in another one.
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("@main struct Main: App {}")), ("App/Old.m", text("#import \"Old+Parts.m\"\n")), ("App/Old+Parts.m", text("int parts(void) { return 1; }\n")), ("App/Gone.swift", text("struct Gone {}")), ("A.xcodeproj/project.pbxproj", project)]
+        assert found_in(files)? == "clear App/Gone.swift"
+    }
+}
+
+test "dead code: what compiles files besides Xcode" {
+    provide { std.tasks.PoolTasks } {
+        let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", sources: ["App/App.swift"] }] }.bytes()
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("@main struct Main: App {}")), ("Native/Guard.m", text("int a;")), ("Shared/Watch.m", text("int b;")), ("Attic/Old.m", text("int c;")), ("Makefile", text("all:\n\t$$(CC) $$(SRCROOT)/Native/*.m Shared/Watch.m -o x\n")), ("lint.sh", text("swiftlint Attic\n")), ("A.xcodeproj/project.pbxproj", project)]
+        // The one that has its own name there is in use, and the others may be.
+        assert found_in(files)? == "clear Attic/Old.m; medium Native/Guard.m"
+    }
+}
+
+test "dead code: names that a macro puts together are worked out" {
+    provide { std.tasks.PoolTasks } {
+        let code = "#define PASTE_(a, b) a##b\n#define PASTE(a, b) PASTE_(a, b)\n#define RUN(name) { #name, run_##name }\nstatic int run_open(void) { return 1; }\nstatic int run_shut(void) { return 2; }\nstruct { char *name; int (*run)(void); } all[] = { RUN(open) };\nint main() { [PASTE(BRAND, Theme) new]; }\n"
+        let themes: Vec<(str, Vec<u8>)> = [("App/T.h", text("@interface AcmeTheme : NSObject\n@end\n@interface OldInk : NSObject\n@end\n")), ("App/T.m", text("#import \"T.h\"\n@implementation AcmeTheme\n@end\n@implementation OldInk\n@end\n"))]
+        let target = harness.XcodeTarget { name: "A", sources: ["App/main.m", "App/T.m"], settings: [("GCC_PREPROCESSOR_DEFINITIONS", "BRAND=Acme")] }
+        let files: Vec<(str, Vec<u8>)> = [("App/main.m", text(code)), ("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes())]
+        files.append_cloned(themes)
+        assert found_in(files)? == "clear OldInk; clear run_shut()"
+        // Nobody says what the brand is.
+        let bare: Vec<(str, Vec<u8>)> = [("App/main.m", text(code))]
+        bare.append_cloned(themes)
+        assert listed_as(dead_in(bare)?) == "clear OldInk; clear run_shut(); low AcmeTheme"
+    }
+}
+
+test "dead code: what a key leads to" {
+    provide { std.tasks.PoolTasks } {
+        let header = "@interface LGApp : UIViewController\n@end\n@interface LGAlbum : NSObject\n- (void)addTags:(id)t;\n- (void)addNotes:(id)t;\n- (void)insertPhotos:(id)p atIndexes:(id)i;\n- (void)setCity:(id)c;\n- (void)setInk:(id)c;\n@end\n"
+        let body = "@implementation LGAlbum\n- (void)addTags:(id)t { }\n- (void)addNotes:(id)t { }\n- (void)insertPhotos:(id)p atIndexes:(id)i { }\n- (void)setCity:(id)c { }\n- (void)setInk:(id)c { }\n@end\n"
+        // Who changes a list by its key calls the methods for that, and a key that is put together those that it can mean.
+        assert dead_objc(header, "$body@implementation LGApp\n- (void)viewDidLoad { id a = [LGAlbum new]; [[a mutableSetValueForKey:@\"tags\"] addObject:a]; [[a mutableArrayValueForKey:@\"photos\"] addObject:a]; [a setValue:a forKey:[@\"cit\" stringByAppendingString:x]]; }\n@end\n")? == "clear -[LGAlbum addNotes:]; clear -[LGAlbum setInk:]; low -[LGAlbum setCity:]"
+        assert dead_swift("func live() { Album() }\nclass Album: NSObject {\n @objc class func keyPathsForValuesAffectingTitle() -> Set<String> { [] }\n @objc func countOfPhotos() -> Int { 1 }\n @objc func validateAge(_ a: AnyObject) throws {}\n @objc func gone() {}\n}\n")? == "clear Album.gone()"
+    }
+}
+
+test "dead code: a name that is lent has to be in sight, and one in a type is found there" {
+    provide { std.tasks.PoolTasks } {
+        // Another module has a method of this name too, and whoever asks cannot see that one.
+        let manifest = "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"Kit\", targets: [.target(name: \"Kit\"), .target(name: \"Far\")])\n"
+        let f = dead_in([("App/App.swift", text("import SwiftUI\nimport Kit\nimport Far\n@main struct Main: App { let a = ask(1); let b = Real() }")), ("Package.swift", text(manifest)), ("Sources/Kit/K.swift", text("public func ask(_ x: AnyObject) { x.perform?() }\nprivate class Lender: NSObject { @objc func perform() {} }\n")), ("Sources/Far/F.swift", text("public class Real: NSObject { @objc public func perform() {} }\n"))])?
+        assert listed_as(f) == "medium Lender"
+        // `Shown` is what the `#if` says, and one of its two sides is for the Mac.
+        assert dead_swift("func live() { Frame.Box() }\nenum Frame {\n #if os(macOS)\n typealias Shown = NSViewShown\n #else\n typealias Shown = View\n #endif\n struct Box: Shown { var body: Int { 1 }\n func makeNSView() {} }\n}\n")? == "medium Frame.Box.makeNSView()"
+    }
+}
+
+test "dead code: names for Objective-C count as much as those of Swift" {
+    provide { std.tasks.PoolTasks } {
+        let code = "func live(n: String) { Home(); NSClassFromString(\"LG\\(n)Station\"); Selector(\"\\(n)Tapped:\") }\n@objc(LGHomeStation) class Screen: NSObject {}\nclass Home: NSObject {\n @objc func shareTapped(_ s: Any) {}\n @objc func shareTold(_ s: Any) {}\n}\n"
+        assert dead_swift(code)? == "clear Home.shareTold(_:); low Home.shareTapped(_:); low Screen"
+        // An `enum` around a class is needed by whoever finds that by its own name.
+        assert dead_swift("func live() { NSClassFromString(\"LGRow\") }\nenum Promo { @objc(LGRow) class Row: NSObject {}\n struct Old {} }\n")? == "clear Promo.Old"
+        // An override is seen by Objective-C when what it overrides is.
+        assert dead_swift("func live(n: String) { Shop(); Selector(n) }\nclass Base: NSObject { @objc func help() {} }\nclass Shop: Base { override func help() {}\n func gone() {} }\n")? == "clear Shop.gone(); medium Base.help(); medium Shop.help()"
+    }
+}
+
+test "dead code: all classes, and texts without quotes" {
+    provide { std.tasks.PoolTasks } {
+        // Who walks through the classes of the app finds private ones as well.
+        assert dead_swift("func live() { objc_copyClassList(nil) }\nprivate class Module: NSObject {}\nprivate struct Plain {}\n")? == "clear Plain; medium Module"
+        // The value of a case is its name, and somebody can ask for that.
+        assert dead_swift("func live() { Track(); Column.title }\nenum Column: String { case title, time }\nclass Track: NSObject { @objc func title() -> Int { 1 }\n @objc func time() -> Int { 1 }\n @objc func gone() -> Int { 1 }\n}\n")? == "clear Track.gone()"
+        assert dead_swift("func live() { Row() }\nstruct Row: Codable { enum CodingKeys: String, CodingKey { case title }\n func title() {} }\n")? == "clear Row.title()"
+    }
+}
+
+test "dead code: what Swift asks an error for, and what somebody wants to keep" {
+    provide { std.tasks.PoolTasks } {
+        assert dead_swift("func live() { Broken() }\nstruct Broken: Error { var _domain: String { \"x\" }\n var _code: Int { 1 }\n var gone: Int { 1 } }\n")? == "clear Broken.gone"
+        // A type stays with all that is in it, and with what only that uses.
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("import SwiftUI\n@main struct Main: App {}")), ("App/Code.swift", text("class Bridge { func open() { Store() } }\nclass Store {}\nenum Outer { struct Codec {}\n struct Other {} }\n")), ("A.xcodeproj/project.pbxproj", one_app(synced()).bytes())]
+        files.append_move(small_sdk())
+        let f = provide { ir.ProjectSource.Memory(move files) } { find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions { keep: [ir.Kept { name: "Bridge", because: "x" }, ir.Kept { name: "Codec", because: "y" }] })? }
+        assert listed_as(f) == "clear Outer.Other"
+    }
+}
+
+test "dead code: a library in machine code, with its header beside it" {
+    provide { std.tasks.PoolTasks } {
+        let mine: Vec<(str, Vec<u8>)> = [("App/main.m", text("#import \"Kit.h\"\nint main() { [LGUser new]; }")), ("App/A.h", text("#import \"Kit.h\"\n@interface LGAd : NSObject <KitEvent>\n@end\n@interface LGUser : KitModel\n+ (id)birthdayTransformer;\n@end\n@interface LGOld : NSObject\n@end\n")), ("App/A.m", text("#import \"A.h\"\n@implementation LGAd\n@end\n@implementation LGUser\n+ (id)birthdayTransformer { return nil; }\n@end\n@implementation LGOld\n@end\n")), ("Vendor/Kit/Kit.h", text("@protocol KitEvent <NSObject>\n@end\n@interface KitModel : NSObject\n@end\n"))]
+        let with: Vec<(str, Vec<u8>)> = mine.clone()
+        with.push(("Vendor/Kit/libKit.a", b"!<arch>\n\x00"))
+        // It can ask for a class with its protocol by a name from its server, and a subclass for a method with a name that it makes.
+        assert listed_as(dead_in(with)?) == "clear LGOld; medium +[LGUser birthdayTransformer]; medium LGAd"
+    }
+}
+
+test "dead code: a framework that others get, and a class that only a build names" {
+    provide { std.tasks.PoolTasks } {
+        let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", sources: ["App/App.swift"], embeds: ["Kit"] }, harness.XcodeTarget { name: "Kit", kind: "framework", sources: ["Kit/K.swift"], settings: [("BUILD_LIBRARY_FOR_DISTRIBUTION", "YES")] }] }.bytes()
+        assert found_in([("App/App.swift", text("import SwiftUI\nimport Kit\n@main struct Main: App {}")), ("Kit/K.swift", text("public struct Badge {}\nstruct Inside {}\n")), ("A.xcodeproj/project.pbxproj", project)])? == "clear Inside; medium Badge"
+        let plist = "<dict><key>NSExtensionPrincipalClass</key><string>$$(PRODUCT_MODULE_NAME).$$(SHARE_SCREEN)</string></dict>"
+        assert listed_as(dead_in([("App/App.swift", text("import SwiftUI\n@main struct Main: App {}")), ("App/Code.swift", text("class ShareScreen: NSObject {}\nprivate struct Mine {}\n")), ("App/Info.plist", text(plist))])?) == "clear Mine; medium ShareScreen"
+    }
+}
+
+test "dead code: a comment further above, and one about all that follows" {
+    provide { std.tasks.PoolTasks } {
+        assert dead_swift("// Licensed as required by law.\n\nfunc live() {}\n\n// Do not remove, the demo has it.\n\nfunc a() {}\nfunc b() {}\n")? == "clear b(); medium a()"
+        assert dead_swift("func live() { Texts() }\nstruct Texts {\n // Do not delete the texts below.\n static let a = \"a\"\n static let b = \"b\"\n}\nstruct Other { static let c = \"c\" }\nfunc d() -> Other { Other() }\n")? == "clear Other; clear d(); medium Texts.a; medium Texts.b"
+        // A comment can be about what stands above it as well, but only in its own type.
+        assert dead_swift("func live() { Texts() }\nstruct Texts {\n static let a = \"a\"\n\n static let b = \"b\"\n // The texts above are used by the old server.\n}\nstruct Other { static let c = \"c\" }\nfunc d() -> Other { Other() }\n")? == "clear Other; clear d(); medium Texts.a; medium Texts.b"
+    }
+}
+
+test "dead code: whoever asks itself in a category of all classes, and a source that a tool reads" {
+    provide { std.tasks.PoolTasks } {
+        assert dead_objc("@interface LGApp : NSObject\n@end\n@interface NSObject (Fill)\n- (void)fill:(NSString *)key;\n@end\n", "@implementation LGApp\n- (id)amountText { return nil; }\n- (void)load { [self fill:x]; }\n@end\n@implementation NSObject (Fill)\n- (void)fill:(NSString *)key { [self valueForKey:key]; }\n@end\n")? == "medium -[LGApp amountText]"
+        let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "A", sources: ["App/App.swift"] }] }.bytes()
+        let files: Vec<(str, Vec<u8>)> = [("App/App.swift", text("@main struct Main: App {}")), ("Source/Copy.swift", text("protocol Copy {}")), ("Attic/Old.swift", text("protocol Old {}")), ("Support/config.yml", text("sources:\n  - ../Source\noutput: x\n")), ("A.xcodeproj/project.pbxproj", project)]
+        assert found_in(files)? == "clear Attic/Old.swift; medium Source/Copy.swift"
+    }
+}
+
+test "dead code: a name in a variable that is called like a constant, and a constant of somebody else" {
+    provide { std.tasks.PoolTasks } {
+        let shop = "class HomeStation: NSObject {}\nclass ShopStation: NSObject {}\n"
+        // The constant in this file is a text, and the variable in the function is not that constant.
+        assert dead_swift("func live(all: [String]) { for (i, name) in all.enumerated() { NSClassFromString(name) }; Root() }\nstruct Root { static let name = \"HomeStation\" }\n$shop")? == "medium ShopStation"
+        assert dead_swift("func live() { Root().go() }\nstruct Root { static let station = \"HomeStation\"\n func go() { NSClassFromString(Self.station); NSClassFromString(Names.other) } }\nenum Names { static let other = \"HomeStation\" }\n$shop")? == "clear ShopStation"
+        // Another file has what a constant stands for, or nobody has.
+        let header = "@interface LGApp : NSObject\n@end\n@interface LGShop : NSObject\n@end\n"
+        let body = "@implementation LGShop\n@end\n@implementation LGApp\n- (void)load { NSClassFromString(kLGStation); }\n@end\n"
+        assert dead_objc(header, "NSString *const kLGStation = @\"LGHome\";\n$body")? == "clear LGShop" && dead_objc(header, "NSString *kLGStation = @\"LGHome\";\n$body")? == "medium LGShop" && dead_objc(header, body)? == "medium LGShop"
+        assert dead_objc(header, "#define kLGStation @\"LGHome\"\n$body")? == "clear LGShop" && dead_objc(header, "#define kLGStation [LGApp station]\n$body")? == "medium LGShop"
+        // The build can say something else.
+        assert dead_objc(header, "#ifndef kLGStation\n#define kLGStation @\"LGHome\"\n#endif\n$body")? == "medium LGShop"
+    }
+}
+
+test "dead code: keys in predicates, and what changes a list behind a key" {
+    provide { std.tasks.PoolTasks } {
+        let album = "class Album: NSObject {\n @objc var title: Int { 1 }\n @objc func addTags(_ t: AnyObject) {}\n @objc func gone(a: Int) {}\n}\n"
+        assert dead_swift("func live(f: String) { Album(); NSPredicate(format: \"\\(f) == 1\") }\n$album")? == "clear Album.addTags(_:); clear Album.gone(a:); medium Album.title"
+        assert dead_swift("func live(f: String) { Album(); NSPredicate(format: \"name == '\\(f)'\") }\n$album")? == "clear Album.addTags(_:); clear Album.gone(a:); clear Album.title"
+        assert dead_swift("func live(f: String) { Album().mutableSetValue(forKey: f) }\n$album")? == "clear Album.gone(a:); medium Album.addTags(_:); medium Album.title"
+        // The runtime asks for these by their names, whether they are functions or not.
+        assert dead_swift("func live() { Song() }\nclass Song: NSObject {\n @objc class var keyPathsForValuesAffectingTitle: Set<String> { [] }\n @objc var countOfItems: Int { 1 }\n @objc var gone: Int { 1 }\n}\n")? == "clear Song.gone"
+    }
+}
+
+test "dead code: what a plug-in, a script and a class made at run time need" {
+    provide { std.tasks.PoolTasks } {
+        let header = "@interface LGApp : NSObject\n- (void)enablePlugin;\n@end\n"
+        assert dead_objc(header, "@implementation LGApp\n- (void)load { [[bundle principalClass] new]; }\n- (void)enablePlugin { }\n- (void)gone { }\n@end\n")? == "clear -[LGApp gone]; medium -[LGApp enablePlugin]"
+        let sdef = "<dictionary><class name=\"machine\"><cocoa class=\"Machine\"/><element type=\"guest process\"><cocoa key=\"processes\"/></element></class></dictionary>"
+        let code = "import SwiftUI\n@main struct Main: App {}\nclass Machine: NSObject {\n @objc(valueInProcessesWithUniqueID:) func one(_ i: Any) -> Any { i }\n @objc func scriptingTextDescriptor() -> Any { 1 }\n @objc func gone() {}\n}\n"
+        assert listed_as(dead_in([("App/App.swift", text(code)), ("App/App.sdef", text(sdef))])?) == "clear Machine.gone(); medium Machine.scriptingTextDescriptor()"
+        assert dead_swift("func live() { class_addProtocol(Watch.self, p) }\nclass Watch: NSObject { @objc func testDidFinish() {} }\n")? == "medium Watch.testDidFinish()"
+        // What stands above an extension is about all of it.
+        assert dead_swift("func live() { A() }\nstruct A {}\n// The banner may come back. Do not delete this.\nextension A { func show() {}\n func more() {} }\nextension A { func gone() {} }\n")? == "clear A.gone(); medium A.more(); medium A.show()"
+    }
+}
+
+test "dead code: a type in a variable leads to all that it has" {
+    provide { std.tasks.PoolTasks } {
+        // Whoever follows only the written path of a type finds nobody who says `star`.
+        assert dead_swift("func live(isSmall: Bool) { let icons = Icons.Small.self; _ = icons.star; _ = Icons.Large.sun }\nenum Icons { enum Small { static var star: Int { 1 }\n static var moon: Int { 2 } }\n enum Large { static var sun: Int { 1 }\n static var rain: Int { 1 } } }\n")? == "clear Icons.Large.rain; clear Icons.Small.moon"
+    }
+}
