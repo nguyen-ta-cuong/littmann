@@ -85,6 +85,10 @@ Reachability goes by name. Two methods called `refresh` are in use together as s
 6. `mark_all` marks again.
 7. `judge` collects what speaks for each entry, and `spread_doubt` adds the doubts of what has to go with it.
 
+Between the steps, `go_on` ends a scan that nobody wants anymore. When you add a long step, let it ask as well.
+
+Many files are read a second time, and a file can be shorter by then, or nobody can read it anymore. So compare a place that is from the first time with the length of the text before you use it. [stopped_tests.blood](../core/engine/stopped_tests.blood) lets every read of a small project fail in turn, and cuts its files in half.
+
 ## Why something is not certain
 
 ```mermaid

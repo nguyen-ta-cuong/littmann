@@ -2,8 +2,8 @@
 /// and stays off the screen, on which files are dropped the way AppKit does it.
 namespace viewer.mac
 
-/// This Mac.
-priv bundle Real = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks }
+/// This Mac, with what the app does its work with.
+priv bundle Real = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Hands }
 
 /// Nothing that a test does ends up in the Trash of whoever runs it.
 priv layer NoTrash: Trash { fn take(_path: str) -> Option<str> { .None } }
@@ -31,11 +31,50 @@ priv layer NoUpdates: Updates {
 /// The app with nobody in front of it: a desktop that only notes what it is asked for, no Trash and no network.
 priv bundle Quiet = { ui.WindowHost, ui.desktop.Host.Memory, Dates, Extras, NoTrash, NoUpdates }
 
-/// An `.app` folder with a catalog of `bytes`, whose copy for `assetutil` takes a moment.
-priv fn write_big_app(folder: str, bytes: u64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+/// From how many bytes on a catalog is a big one.
+priv const BIG: u64 = 1_000_000
+
+/// The tools of this Mac, but with a big catalog, `assetutil` waits until there is a file at `go`. So a test finds a job in the middle of its work
+/// however slow the Mac is. The tool itself is done with such a catalog after 20 ms, and one turn of the window can take a second. What waits is a
+/// real program, which has to be ended with its job. When the test itself is gone, it ends after a minute. [[starts]] counts how often it was started, and [[ends]] how often its job
+/// ended it.
+priv layer Waiting(go: str): std.sys.Process needs { std.sys.Fs, std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let is_big = cmd.args.len() == 3 && std.sys.Fs.stat(cmd.args[2])?.len >= BIG
+        if !is_big { return std.sys.Process.run_status(cmd)? }
+        let waiting = std.sys.command("/bin/sh")
+        for a in ["-c", "printf . >> \"$$0.starts\"; i=0; until [ -e \"$$0\" ] || [ $$i -gt 3000 ]; do i=$$((i+1)); sleep 0.02; done; exec \"$$@\"", go.clone(), cmd.program.clone()] { std.sys.arg(mut waiting, a) }
+        for a in cmd.args { std.sys.arg(mut waiting, a) }
+        std.sys.timeout(mut waiting, cmd.timeout_ns)
+        try { std.sys.Process.run_status(waiting)? } catch {
+            e => {
+                // One that came to its limit was not told to stop.
+                if e.kind != .TimedOut { std.sys.Fs.write("$go.ends", harness.filler(ends(go) + 1, 1)) ?? () }
+                fail e
+            },
+        }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { std.sys.Process.self_path()? }
+    fn pid() -> u32 { std.sys.Process.pid() }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } { std.sys.Process.kill(pid, sig)? }
+    fn ignore_sigpipe() { std.sys.Process.ignore_sigpipe() }
+    fn exit(code: u8) { std.sys.Process.exit(code) }
+}
+
+/// How often the tool of [[Waiting]] has been started for a big catalog. From then on it is at work on a copy of that.
+priv fn starts(go: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read("$go.starts") ?? []).len() }
+
+/// How often that tool has been ended with its job. When nobody ends it, it gives up by itself after 15 seconds, and a test that only waits for the end of the job would not see the difference.
+priv fn ends(go: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read("$go.ends") ?? []).len() }
+
+/// Until when a job has to be over that was stopped. The limit of the tool is 15 seconds, so this is a job that did not wait for it.
+priv const AT_ONCE_NS: u64 = 10_000_000_000
+
+/// An `.app` folder with a big catalog.
+priv fn write_big_app(folder: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(folder)?
     std.sys.Fs.write("$folder/Info.plist", harness.bplist([("CFBundleExecutable", "Big")]))?
-    std.sys.Fs.write("$folder/Assets.car", harness.filler(bytes, 5))?
+    std.sys.Fs.write("$folder/Assets.car", harness.filler(BIG, 5))?
 }
 
 priv fn files_in(folder: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.list(folder)?.len() }
@@ -77,37 +116,41 @@ test "a worker analyzes a job, and says why when it cannot" {
     }
 }
 
-/// Starts to analyze the big app at `path`, stops that once a copy of its catalog is there, and
-/// answers whether there was one.
-priv fn stop_in_the_middle(path: str, scratch: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+/// Starts to analyze the big app at `path`, stops that once the tool is at work on its catalog, and answers whether it was over at once.
+priv fn stop_in_the_middle(path: str, scratch: str, go: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let stop = std.sync.Channel.new<()>(1)
     defer stop.release()
-    let caught = false
+    let took: u64 = 0
+    let before = starts(go)
     scope {
         let job = fork { attend(host.macos.Job { artifact: .Some(path.clone()) }, Reach { home: scratch.clone() }, stop, scratch) }
-        for _ in 0..5_000 {
-            caught = copies_in(scratch) > 0
-            if caught { break }
-            let _ = try std.tasks.sleep(std.time.millis(1))
-        }
+        let from = std.perf.now_ns()
+        while starts(go) == before && std.perf.now_ns() - from < PATIENCE_NS { let _ = try std.tasks.sleep(std.time.millis(1)) }
+        from = std.perf.now_ns()
         stop.close()
+        // It was not done yet.
         assert job.join_ok() is .Stopped
+        took = std.perf.now_ns() - from
     }
-    caught
+    took < AT_ONCE_NS
 }
 
-test "a job that is stopped in the middle leaves no file open and no copy behind" {
+test "a job that is stopped in the middle is over at once, and leaves no file open and no copy behind" {
     provide { Real } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
         let (app, scratch) = ("${dir.path()}/Big.app", "${dir.path()}/scratch")
         std.sys.Fs.make_dir_all(scratch)?
-        write_big_app(app, 96_000_000)?
+        write_big_app(app)?
         let open = files_in("/dev/fd")?
-        for _ in 0..4 {
-            assert stop_in_the_middle(app, scratch)
-            assert copies_in(scratch) == 0
+        let go = "${dir.path()}/go"
+        provide { Waiting(go) } {
+            for _ in 0..4 {
+                assert stop_in_the_middle(app, scratch, go)
+                assert copies_in(scratch) == 0
+            }
         }
+        assert starts(go) == 4 && ends(go) == 4
         assert files_in("/dev/fd")? == open
     }
 }
@@ -118,12 +161,11 @@ priv fn drop(path: str) -> bool needs { Extras } { Extras.test_drop(std.bytes.of
 /// How long a test waits for a worker. A moment is enough on a Mac that has nothing else to do, and a busy one can take much longer.
 priv const PATIENCE_NS: u64 = 60_000_000_000
 
-/// Gives the window turns until its job is over and every question is answered, or until nobody can wait any longer.
+/// Gives the window turns until its job is over and every question is answered. A window that never gets there ends the test.
 priv fn finish(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) needs { Dates, Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
-    let from = std.perf.now_ns()
-    while turn(mut d, mut r, todo, news) && std.perf.now_ns() - from < PATIENCE_NS {
-        if !d.state.jobs.is_busy() && d.running.is_empty() && d.quiet.is_empty() && d.asked == 0 && d.state.orders.is_empty() { return }
-    }
+    // It takes a turn to notice what a test has just dropped.
+    let _ = turn(mut d, mut r, todo, news)
+    assert until(mut d, mut r, todo, news) { d => !d.state.jobs.is_busy() && d.running.is_empty() && d.quiet.is_empty() && d.asked == 0 && d.state.orders.is_empty() }
 }
 
 /// Gives the window turns until `done`, and answers whether it came to that.
@@ -175,37 +217,33 @@ test "files dropped on the window become a report, and a new drop takes the plac
         let at = dir.path()
         std.sys.Fs.write("$at/Sample.ipa", harness.sample_ipa())?
         std.sys.Fs.write("$at/notes.txt", b"nothing to analyze")?
-        write_big_app("$at/Big.app", 96_000_000)?
-        with_app(at) { mut d, mut r, todo, news =>
-            assert d.takes_files && d.state.report().is_none()
-            assert drop("$at/notes.txt")
-            let _ = turn(mut d, mut r, todo, news)
-            assert d.state.note.contains("notes.txt") && !d.state.jobs.is_busy()
-
-            assert drop("$at/Sample.ipa")
-            finish(mut d, mut r, todo, news)
-            assert d.state.report() is .Some(report) && report.analysis.files.len() == 20
-
-            // The big one is on its way when the small one comes: there is a copy of its catalog.
-            let before = copies_in(at)
-            let caught = false
-            for _ in 0..10 {
-                assert drop("$at/Big.app")
+        write_big_app("$at/Big.app")?
+        provide { Waiting("$at/go") } {
+            with_app(at) { mut d, mut r, todo, news =>
+                assert d.takes_files && d.state.report().is_none()
+                assert drop("$at/notes.txt")
                 let _ = turn(mut d, mut r, todo, news)
-                while d.state.jobs.is_busy() && !caught {
-                    caught = copies_in(at) > before
-                    if !caught { let _ = turn(mut d, mut r, todo, news) }
-                }
-                if caught { break }
+                assert d.state.note.contains("notes.txt") && !d.state.jobs.is_busy()
+
+                assert drop("$at/Sample.ipa")
+                finish(mut d, mut r, todo, news)
+                assert d.state.report() is .Some(report) && report.analysis.files.len() == 20
+
+                // The big one is on its way when the small one comes: the tool is at work on a copy of its catalog.
+                assert drop("$at/Big.app")
+                assert until(mut d, mut r, todo, news) { _ => starts("$at/go") == 1 } && copies_in(at) == 1 && d.running.len() == 1
+                assert drop("$at/Sample.ipa")
+                finish(mut d, mut r, todo, news)
+                assert d.state.report() is .Some(report) && report.analysis.files.len() == 20
+                assert d.running.is_empty() && !d.state.jobs.is_busy()
+                // It was stopped, and no copy of the big catalog is left.
+                assert ends("$at/go") == 1 && copies_in(at) == 0
+                assert drop("$at/Big.app")
+                assert until(mut d, mut r, todo, news) { _ => starts("$at/go") == 2 }
             }
-            assert caught && d.running.len() == 1
-            assert drop("$at/Sample.ipa")
-            finish(mut d, mut r, todo, news)
-            assert d.state.report() is .Some(report) && report.analysis.files.len() == 20
-            assert d.running.is_empty() && !d.state.jobs.is_busy()
-            // No copy of the big catalog is left.
-            assert copies_in(at) == before
         }
+        // Closing the window stops the job of the user as well.
+        assert ends("$at/go") == 2 && copies_in(at) == 0
     }
 }
 
@@ -636,28 +674,66 @@ test "the job on the other build stops when nobody wants it, and leaves nothing 
         defer dir.close_quiet()
         let at = dir.path()
         std.sys.Fs.write("$at/Sample.ipa", harness.sample_ipa())?
-        write_big_app("$at/Big.app", 96_000_000)?
-        with_app(at) { mut d, mut r, todo, news =>
-            assert drop("$at/Sample.ipa")
-            finish(mut d, mut r, todo, news)
-            let before = copies_in(at)
-            let caught = false
-            for _ in 0..10 {
+        write_big_app("$at/Big.app")?
+        provide { Waiting("$at/go") } {
+            with_app(at) { mut d, mut r, todo, news =>
+                assert drop("$at/Sample.ipa")
+                finish(mut d, mut r, todo, news)
                 tell(mut d, mut r, .Compare { base: "$at/Big.app", linkmaps: [] })
-                while !caught {
-                    let _ = turn(mut d, mut r, todo, news)
-                    caught = copies_in(at) > before
-                    if !d.state.jobs.base.is_busy() { break }
-                }
-                if caught { break }
+                assert until(mut d, mut r, todo, news) { _ => starts("$at/go") == 1 }
+                // The app stays on screen while its other build is on the way, and after that is stopped.
+                assert d.state.report().is_some() && d.running.len() == 1 && copies_in(at) == 1
+                tell(mut d, mut r, .Take { kind: .Base, name: "$at/Big.app" })
+                finish(mut d, mut r, todo, news)
+                assert d.running.is_empty() && ends("$at/go") == 1 && copies_in(at) == 0
+                assert d.state.report().is_some() && d.state.jobs.base.phase is .Idle
             }
-            // The app stays on screen while its other build is on the way, and after that is stopped.
-            assert caught && d.state.report().is_some() && d.running.len() == 1
-            tell(mut d, mut r, .Take { kind: .Base, name: "$at/Big.app" })
-            finish(mut d, mut r, todo, news)
-            assert d.running.is_empty() && copies_in(at) == before
-            assert d.state.report().is_some() && d.state.jobs.base.phase is .Idle
         }
+    }
+}
+
+test "a build that nobody wants to compare with stops alone" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        for name in ["Big.app", "Older.app"] { write_big_app("$at/$name")? }
+        provide { Waiting("$at/go") } {
+            with_app(at) { mut d, mut r, todo, news =>
+                // Both are at work, and each is the first job of its kind.
+                assert drop("$at/Big.app")
+                assert until(mut d, mut r, todo, news) { _ => starts("$at/go") == 1 }
+                tell(mut d, mut r, .Compare { base: "$at/Older.app", linkmaps: [] })
+                assert until(mut d, mut r, todo, news) { _ => starts("$at/go") == 2 }
+                tell(mut d, mut r, .Take { kind: .Base, name: "$at/Older.app" })
+                assert until(mut d, mut r, todo, news) { d => d.running.len() < 2 }
+                std.sys.write_text("$at/go", "") ?? ()
+                finish(mut d, mut r, todo, news)
+                assert ends("$at/go") == 1 && d.state.report().is_some()
+            }
+        }
+    }
+}
+
+test "nothing of the app is left once its window is closed" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let from = std.perf.now_ns()
+        with_workers(dir.path(), dir.path(), WATCH_NS) { todo, _news => send(todo, .LookAround { turn: 1, known: [] }) }
+        assert std.perf.now_ns() - from < AT_ONCE_NS
+    }
+}
+
+test "nobody waits for the size of an archive once the window is closed" {
+    provide { Real } {
+        let (todo, news) = (std.sync.Channel.unbounded<Errand>(), std.sync.Channel.unbounded<News>())
+        let archives = [Weight { path: "/none/$n.xcarchive", made: n } for n in 1..4]
+        assert weigh_all(archives, todo, news).len() == 3
+        todo.close()
+        assert weigh_all(archives, todo, news).is_empty()
+        todo.close_drain() { move errand => discard(move errand) }
+        end_news(move news)
     }
 }
 
@@ -1315,14 +1391,14 @@ test "two archives of one second are told in the order they were made" {
     }
 }
 
-/// Whether a worker has a copy of a catalog. These tests have `home` as the folder for temporary files as well.
-priv fn has_copy(home: str) -> bool needs { std.sys.Fs } { copies_in(home) > 0 }
-
 /// Says that the archive at `path` was made this many seconds ago.
 priv fn made_ago(path: str, seconds: u64) -> () needs { Dates, std.sys.Fs } fails { std.sys.IoError } { set_time("$path/Products/Applications/Sample.app", Dates.now() - seconds)? }
 
-/// The sample app with a catalog that takes a while to copy.
-priv fn slow_app() -> Vec<(str, Vec<u8>)> { [if f.0 == "Assets.car" { ("Assets.car", harness.filler(96_000_000, 5)) } else { f.clone() } for f in numbered("5.0", "2000")] }
+/// The sample app with a big catalog.
+priv fn big_app() -> Vec<(str, Vec<u8>)> { [if f.0 == "Assets.car" { ("Assets.car", harness.filler(BIG, 5)) } else { f.clone() } for f in numbered("5.0", "2000")] }
+
+/// Whether there is a snapshot of [[big_app]].
+priv fn has_big_app(home: str) -> bool needs { std.sys.Fs } { kept_builds(home).any({ k => k.label.version == .Some("5.0") }) }
 
 test "the user goes first: an archive waits until their own analysis is there" {
     provide { Real, Quiet } {
@@ -1330,16 +1406,23 @@ test "the user goes first: an archive waits until their own analysis is there" {
         defer dir.close_quiet()
         let home = dir.path()
         std.sys.Fs.write("$home/Mine.ipa", harness.sample_ipa())?
-        with_app(home) { mut d, mut r, todo, news =>
-            let path = make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", slow_app()) ?? ""
-            assert until(mut d, mut r, todo, news) { d => d.quiet.len() == 1 && has_copy(home) }
-            assert drop("$home/Mine.ipa")
-            assert until(mut d, mut r, todo, news) { d => d.state.report().is_some() }
-            // Either it was stopped and starts again, or it was done just then. It is never lost.
-            assert until(mut d, mut r, todo, news) { d => d.state.backlog == viewer.Backlog {} }
-            finish(mut d, mut r, todo, news)
-            assert kept_builds(home).len() == 2 && kept_builds(home).any({ k => k.label.version == .Some("5.0") })
-            assert d.state.inputs.artifact == .Some("$home/Mine.ipa") && d.state.newest() is .Some(a) && a.path == path
+        provide { Waiting("$home/go") } {
+            with_app(home) { mut d, mut r, todo, news =>
+                let path = make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", big_app()) ?? ""
+                assert until(mut d, mut r, todo, news) { d => d.quiet.len() == 1 && starts("$home/go") == 1 }
+                assert drop("$home/Mine.ipa")
+                assert until(mut d, mut r, todo, news) { d => d.state.report().is_some() }
+                // The archive has not started again meanwhile, so there is no snapshot of that yet.
+                assert starts("$home/go") == 1 && !has_big_app(home)
+                // It was stopped for this. Nobody waits until its tool is gone, so that can come a moment later.
+                assert until(mut d, mut r, todo, news) { _ => ends("$home/go") == 1 }
+                std.sys.write_text("$home/go", "") ?? ()
+                assert until(mut d, mut r, todo, news) { d => d.state.backlog == viewer.Backlog {} }
+                finish(mut d, mut r, todo, news)
+                // It has started again, and was not lost.
+                assert starts("$home/go") == 2 && kept_builds(home).len() == 2 && has_big_app(home)
+                assert d.state.inputs.artifact == .Some("$home/Mine.ipa") && d.state.newest() is .Some(a) && a.path == path
+            }
         }
     }
 }
@@ -1426,25 +1509,20 @@ test "what the app was at when it was closed has its turn at the next start" {
     provide { Real, Quiet } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
-        let home = ""
-        let midway: bool = false
-        // On a busy Mac the job can be over before this looks. Then it tries again, in another folder.
-        for n in 0..8 {
-            if midway { break }
-            home = "${dir.path()}/$n"
-            std.sys.Fs.make_dir_all(home)?
-            // A Mac without any archive, and the app was open yesterday.
-            assert write_memory(home, Memory { caught_up: Dates.now() - 86_400 })
+        let home = dir.path()
+        // A Mac without any archive, and the app was open yesterday.
+        assert write_memory(home, Memory { caught_up: Dates.now() - 86_400 })
+        provide { Waiting("$home/go") } {
             with_app(home) { mut d, mut r, todo, news =>
                 assert until(mut d, mut r, todo, news) { d => d.settled }
-                let _ = make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", slow_app()) ?? ""
-                assert until(mut d, mut r, todo, news) { d => (d.quiet.len() == 1 && has_copy(home)) || kept_builds(home).len() == 1 }
-                midway = kept_builds(home).is_empty()
+                // That was an hour ago, and the archive has been waiting for half of it.
+                assert write_memory(home, Memory { caught_up: Dates.now() - 3_600, ..read_memory(home) })
+                made_ago(make_archive(home, "2026-12-26/Sample 26-12-2026, 10.00", big_app()) ?? "", 1_800) ?? ()
+                assert until(mut d, mut r, todo, news) { d => d.quiet.len() == 1 && starts("$home/go") == 1 }
             }
         }
-        assert midway
         // Closed in the middle of it: nothing is left behind, and nothing is written down as done.
-        assert !has_copy(home) && kept_builds(home).is_empty()
+        assert copies_in(home) == 0 && kept_builds(home).is_empty()
         with_app(home) { mut d, mut r, todo, news =>
             assert until(mut d, mut r, todo, news) { d => d.settled }
             assert d.state.arrived.len() == 1 && d.state.note == "Analyzed Sample 5.0 (2000)" && kept_builds(home).len() == 1
@@ -1498,13 +1576,19 @@ test "new archives wait when the user turns this off, and closing the window sto
             assert d.state.arrived.is_empty()
         }
         let open = files_in("/dev/fd")?
-        with_app(home) { mut d, mut r, todo, news =>
-            assert until(mut d, mut r, todo, news) { d => d.settled }
-            assert d.state.arrived.is_empty()
-            let _ = make_archive(home, "2026-12-26/Sample 26-12-2026, 12.00", slow_app()) ?? ""
-            assert until(mut d, mut r, todo, news) { d => d.quiet.len() == 1 && has_copy(home) }
+        let closed: u64 = 0
+        provide { Waiting("$home/go") } {
+            with_app(home) { mut d, mut r, todo, news =>
+                assert until(mut d, mut r, todo, news) { d => d.settled }
+                assert d.state.arrived.is_empty()
+                let _ = make_archive(home, "2026-12-26/Sample 26-12-2026, 12.00", big_app()) ?? ""
+                assert until(mut d, mut r, todo, news) { d => d.quiet.len() == 1 && starts("$home/go") == 1 }
+                closed = std.perf.now_ns()
+            }
         }
-        assert files_in("/dev/fd")? == open && !has_copy(home) && kept_builds(home).is_empty()
+        // The app is gone at once, whatever the tool is at.
+        assert std.perf.now_ns() - closed < AT_ONCE_NS
+        assert files_in("/dev/fd")? == open && copies_in(home) == 0 && kept_builds(home).is_empty()
     }
 }
 

@@ -1,0 +1,88 @@
+/// Real programs, run by the layer that ends them with their task.
+namespace host.macos
+
+/// The shell with `script`, whose `$0` is `at`, and a limit of `seconds` seconds.
+priv fn shell(script: str, at: str, seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command("/bin/sh")
+    for a in ["-c", script.clone(), at.clone()] { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    cmd
+}
+
+/// What came of `cmd`, without the time that it took.
+priv fn outcome(cmd: std.sys.Command) -> Result<std.sys.Output, std.sys.IoError> needs { std.sys.Process } {
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => .Ok(std.sys.Output { elapsed_ms: 0, ..out }),
+        .Err(e) => .Err(e),
+    }
+}
+
+test "a program says the same as without the layer, whatever it says and however it ends" {
+    provide { std.sys.SystemProcess } {
+        let missing = std.sys.command("/usr/bin/no-such-program")
+        let cases = [
+            shell("printf out; printf err >&2; exit 3", "", 60),
+            shell("true", "", 0),
+            // More than a pipe holds, on both streams, so that nobody waits for the other.
+            shell("i=0; while [ $$i -lt 4000 ]; do echo \"line $$i of the first stream, long enough to fill it\"; echo \"line $$i of the second one\" >&2; i=$$((i+1)); done", "", 60),
+            shell("kill -9 $$$$", "", 60),
+            // It has no input to wait for.
+            shell("cat; echo done", "", 60),
+            shell("exec sleep 60", "", 1),
+            // One that takes longer than [[LOOK_NS]], as `assetutil` does with a big catalog.
+            shell("echo early; sleep 1.5; echo late", "", 60),
+            missing,
+        ]
+        for n in 0..cases.len() {
+            let plain = outcome(cases[n])
+            let stoppable = provide { Stoppable } { outcome(cases[n]) }
+            assert (n, stoppable) == (n, plain)
+        }
+        assert outcome(cases[0]) is .Ok(out) && out.status == .Code { code: 3 } && out.stdout == "out" && out.stderr == "err"
+        assert outcome(cases[5]) is .Err(e) && e.kind == .TimedOut
+    }
+}
+
+/// Runs `cmd`, and answers whether it came to its end.
+priv fn runs_to_its_end(cmd: std.sys.Command) -> bool needs { std.sys.Process } { provide { Stoppable } { (try std.sys.Process.run_status(cmd)).is_ok() } }
+
+/// Waits until there is something in the file at `path`, for a minute at most.
+priv fn is_written(path: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    for _ in 0..60_000 {
+        if !(std.sys.Fs.read_text(path) ?? "").is_empty() { break }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    false
+}
+
+/// Whether the process `id` is gone. What was ended can take a moment for that.
+priv fn is_gone(id: u64) -> bool needs { std.sys.Process, std.tasks.Tasks } {
+    for _ in 0..10_000 {
+        if (try std.sys.Process.kill(id, 0)).is_err() { return true }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    false
+}
+
+test "a program ends as soon as nobody waits for it anymore, and so does what it has started" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = "${dir.path()}/ids"
+        let from = std.perf.now_ns()
+        // The first to come back stops the other, and `race` waits for both.
+        let ended = race {
+            runs_to_its_end(shell("sleep 60 & echo $$$$ $$! > \"$$0.new\"; mv \"$$0.new\" \"$$0\"; wait", at, 60)),
+            is_written(at),
+        }
+        assert !ended && std.perf.now_ns() - from < 30_000_000_000
+        let ids = [std.text.parse_u64(w) ?? 0 for w in std.sys.Fs.read_text(at)?.trim().split(" ")]
+        assert ids.len() == 2 && ids[0] > 1 && ids[1] > 1 && is_gone(ids[0]) && is_gone(ids[1])
+    }
+}
+
+test "what stands in for the system in a test does so here as well" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks, ir.ArtifactSource.Memory(app()), FakeXcrun(prints("[$$SIZE]")) } {
+        provide { Stoppable } { assert asked(15)? == (.Ok("[5000]"), 0) }
+    }
+}

@@ -72,7 +72,7 @@ blood test apps/ui/job_tests.blood apps/ui/backlog_tests.blood
 
 The tests also prove that cancelling comes to an end as long as workers answer. They assert the number of states (1,096 for one machine, 117,352 for both, 4,231 for archives), so a change that makes a model see less fails. Each model also runs with one mistake planted at a time, and the test names the invariant that catches it.
 
-When you change a machine, change its model too, and leave the invariants as they are. Real workers are tested in [mac_tests.blood](../apps/mac/mac_tests.blood), which stops them while they copy a catalog and counts files and descriptors.
+When you change a machine, change its model too, and leave the invariants as they are. Real workers are tested in [mac_tests.blood](../apps/mac/mac_tests.blood), which stops them while `assetutil` is at work on a catalog, and counts files and descriptors. The real tool is done before a test can look, so `Waiting` puts one in its place that waits.
 
 ## What happens without a click
 

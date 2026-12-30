@@ -10,6 +10,11 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 - The sources are public, under the [Apache License 2.0](LICENSE). The app, the website and the skill have that license in them.
 
+### Fixed
+
+- **The app no longer disappears when you quit, cancel or open something else while it looks through a project for dead code.** The program `littmann` could end the same way, without an answer, when a source got shorter while it was read.
+- The app quits within a second, also in the middle of an analysis. Before, it waited without a window until Apple's `assetutil` was done with a catalog, for up to 15 seconds, or until all of a very large project was looked through.
+
 ## [0.2.1] - 2026-12-30
 
 ### Security

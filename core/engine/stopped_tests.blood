@@ -1,0 +1,66 @@
+/// A scan that somebody stops, and one whose files change while it reads them. It reads many of them twice, and what it knows from the first time may be gone the second time.
+namespace engine
+
+/// The files behind it, as they are for the first `most` reads. After that nobody can read any, as in a job that was stopped, or with `half`, each has lost its second half.
+priv layer Fading(most: u64, half: bool, count: std.sync.Atomic<u64>): ir.ProjectSource needs { ir.ProjectSource } {
+    fn list(dir: str) -> Vec<ir.ProjectItem> fails { ir.SourceError } { ir.ProjectSource.list(dir)? }
+    fn size(path: str) -> u64 fails { ir.SourceError } { ir.ProjectSource.size(path)? }
+    fn read(path: str, max: u64, mut into: std.bytes.Bytes) -> () fails { ir.SourceError } {
+        let is_late: bool = count.fetch_add(1, .SeqCst) >= most
+        if is_late && !half { fail ir.SourceError { path: path.clone(), reason: "the analysis was cancelled" } }
+        let from = into.len()
+        ir.ProjectSource.read(path, max, mut into)?
+        if is_late { into.truncate(from + (into.len() - from) / 2) }
+    }
+}
+
+/// How often a scan has read a file by its end, for an app with `code` in it that is there for a phone and a TV.
+priv fn reads_of(code: str, most: u64, half: bool, count: std.sync.Atomic<u64>) -> u64 needs { std.tasks.Tasks } {
+    let files = with_imports([
+        ("App/App.swift", text("@main struct Nimbus: App { var body: some Scene { Live() } }\n")), ("App/Code.swift", text(code)),
+        ("App/Extra.swift", text("#if os(iOS)\nstruct Extra { func go() {} }\n#endif\n")), ("App/More.swift", text("#if os(iOS)\nlet other = Extra()\n#endif\n")),
+    ])
+    files.push(("A.xcodeproj/project.pbxproj", one_app(harness.XcodeTarget { settings: settings_for("both"), debug: settings_for("both"), ..synced() }).bytes()))
+    files.append_move(small_sdk())
+    provide { ir.ProjectSource.Memory(move files) } {
+        provide { Fading(most, half, count) } { let _ = try find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions {}) }
+    }
+    count.load(.SeqCst)
+}
+
+test "dead code: a scan comes to an end wherever somebody stops it, and when files get shorter meanwhile" {
+    provide { std.tasks.PoolTasks } {
+        // One that asks by a constant, and one that takes a type which only some builds have.
+        for code in ["enum Names { static let column = \"title\" }\nclass Live: NSObject { init() { value(forKey: Names.column) } }\n", "#if DEBUG\nlet isDebug = true\n#else\nlet isDebug = false\n#endif\nstruct Live { init() { Extra().go() ; print(isDebug) } }\n"] {
+            let whole = std.sync.Atomic.new(0u64)
+            for most in 0..reads_of(code, std.u64.MAX, false, whole) {
+                for half in [false, true] {
+                    let count = std.sync.Atomic.new(0u64)
+                    assert reads_of(code, most, half, count) > 0
+                }
+            }
+        }
+    }
+}
+
+test "dead code: a scan that nobody wants anymore ends with that, and not with an answer" {
+    provide { std.tasks.PoolTasks } {
+        let files = with_imports([("App/App.swift", text("@main struct Nimbus: App { var body: some Scene { Live() } }\nstruct Old {}\n"))])
+        files.push(("A.xcodeproj/project.pbxproj", one_app(synced()).bytes()))
+        files.append_move(small_sdk())
+        provide { ir.ProjectSource.Memory(move files) } {
+            let request = Request { project: .Some("./A"), platforms: "/P" }
+            assert find_dead(request, Options {}, ir.Decisions {})?.scan.all.len() == 1
+            // These files can be read all the same, so it is the scan itself that notices.
+            scope {
+                std.tasks.scope_token().cancel()
+                let .Err(.Source { error }) = try find_dead(request, Options {}, ir.Decisions {}) else { assert false }
+                assert error.reason == "the analysis was cancelled"
+                provide { ir.ArtifactSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } {
+                    let .Err(.Source { error: other }) = try run(request, Options { dead_code: true }) else { assert false }
+                    assert other.reason == "the analysis was cancelled"
+                }
+            }
+        }
+    }
+}
