@@ -245,7 +245,7 @@ def handed(place):
     tools = os.path.join(place, 'tools')
     os.makedirs(tools)
     for name in ('git', 'gh', 'grep', 'tr', 'sort', 'comm', 'head'):
-        os.symlink(shutil.which(name, path=runner.bin + ':' + os.environ['PATH']), os.path.join(tools, name))
+        os.symlink(shutil.which(name, path=runner.bin + ':/usr/bin:/bin'), os.path.join(tools, name))
     # A command for a shell, an option for a program: these have to come out as they went in. A title is one line.
     title, text = '--head `touch more.sh` $(touch more.sh) "LGOld"', 'It says $(touch more.sh)\n\n--title\n'
     os.makedirs(change)

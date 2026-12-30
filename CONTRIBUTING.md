@@ -70,7 +70,7 @@ blood test
 
 - One change for each pull request, with a title that says what is different for the people who use it.
 - Say how you know that it works: the tests, and for a rule also the public projects that you tried it on, with what was found before and after.
-- CI has to be green. A maintainer runs the long referees before a release.
+- CI has to be green. Until your first pull request is merged, it waits after each push for a maintainer to start it. A maintainer runs the long referees before a release.
 - Coding agents are welcome, and [AGENTS.md](AGENTS.md) is written for them. You answer for what you send, so read it before you do.
 
 ## License of your contribution

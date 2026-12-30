@@ -55,7 +55,10 @@ def run(*args, **more):
 
 
 def git(folder, *args):
-    r = run('git', '-C', folder, '-c', 'user.name=Somebody', '-c', 'user.email=somebody@example.org', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', *args)
+    # GitHub does not know either what somebody here has told git about hooks, line ends and colors. And a hook that starts this has the names of its own repository in the environment, which
+    # count more than `folder`.
+    env = dict({k: v for k, v in os.environ.items() if not k.startswith('GIT_')}, GIT_CONFIG_GLOBAL='/dev/null')
+    r = run('git', '-C', folder, '-c', 'user.name=Somebody', '-c', 'user.email=somebody@example.org', '-c', 'commit.gpgsign=false', '-c', 'init.defaultBranch=main', *args, env=env)
     if r.returncode:
         sys.exit('git %s: %s' % (' '.join(args), r.stdout.decode('utf-8', 'replace').strip()))
     return r.stdout.decode('utf-8', 'replace').strip()
@@ -63,7 +66,8 @@ def git(folder, *args):
 
 def workflow_in(text):
     """A workflow as its file has it. macOS has a reader of YAML in Ruby, and none in Python."""
-    r = subprocess.run(['/usr/bin/ruby', '-ryaml', '-rjson', '-e', 'puts JSON.dump(YAML.load(STDIN.read))'], input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Options for a newer Ruby, in RUBYOPT, would end this one.
+    r = subprocess.run(['/usr/bin/ruby', '--disable=rubyopt', '-ryaml', '-rjson', '-e', 'puts JSON.dump(YAML.load(STDIN.read))'], input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if r.returncode:
         sys.exit('this is no workflow: %s' % r.stderr.decode('utf-8', 'replace').strip().splitlines()[0])
     return json.loads(r.stdout)

@@ -93,6 +93,7 @@ Everything that Littmann reads can come from a stranger. An overflow or an index
 ```sh
 blood test core/parsers -k fuzz              # 8 cases for each target, as in every normal run
 blood test core/parsers -k fuzz --fuzz 30s   # searches for 30 seconds in each target
+blood test core/parsers -k fuzz --seeds 5000:1000   # tries 1,000 other cases, since --fuzz begins with the same ones every time
 blood test core/parsers -k fuzz --list       # the targets
 ```
 
@@ -296,7 +297,7 @@ Measure with all cores, on a Mac that has nothing else to do. With three threads
 
 [CI](../.github/workflows/ci.yml) runs `blood check`, `blood lint`, all tests, `tests/wasm/run.sh`, `tests/ci/jobs.py` and `node site/build.mjs` for each pull request. `tests/ci/part.sh core/engine 1 4` prints the files of the first of four parts of a package, which also helps to split it into stores.
 
-Once a week, [another workflow](../.github/workflows/weekly.yml) lets every fuzz target search for three minutes, and runs the referees for a short time with new seeds. When it finds something, its log has the command that shows it again.
+Once a week, [another workflow](../.github/workflows/weekly.yml) lets every fuzz target search for two minutes and try a thousand new cases, and runs the referees for a short time with new seeds. When it finds something, its log has the command that shows it again.
 
 `node site/build.mjs` builds the website and follows every link in the user docs. `node site/check.mjs` uses the result like a visitor, in Chrome and WebKit. [The page about the website](../site/README.md) says what both need.
 
