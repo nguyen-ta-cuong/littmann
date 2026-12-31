@@ -16,6 +16,8 @@ lead: An app is enough. Each file that you add answers one more question.
 | An owners file | Who owns what, and how much of it could go |
 | An earlier build | What changed |
 
+An app that is out comes from the [App Store](/docs/app/#store), your own as well as others, and so does an earlier version of it.
+
 ## Found by itself {#found}
 
 Littmann looks where Xcode leaves things: for archives, for the project that an app was built from, and for the linker maps of that very build. What it finds is an offer, and waits for a click. The next build of the same app gets its project, owners and `Package.resolved` again, and after one **Use** on a linker map, every later build gets its own by itself.

@@ -65,7 +65,9 @@ Nothing goes that you have not ticked, but for two things that go along with it:
 
 How large are other apps, and how large was yours a year ago? **App Store** on the start screen and in the menu **File** has the answer. Type a name, or paste a link from the App Store. Each app is listed with the size that the App Store shows, and that takes no account.
 
-To look inside, click **Get and analyze**. Littmann downloads the app, and opens it like any other build. Meanwhile you see how many percent are here, also at the top of the window when you go on with something else. The first time, two things are missing, and it asks for both when you need them:
+To look inside, click **Get and analyze**. Littmann downloads the app, and opens it like any other build. Meanwhile you see how many percent are here, also at the top of the window when you go on with something else. Then the app does not open by itself, and a message offers it when it is here.
+
+The first time, two things are missing, and buttons in the same place get them:
 
 1. **[ipatool](https://github.com/majd/ipatool)**, a free, open source program that talks to the App Store. One click has [Homebrew](https://brew.sh/) install it.
 2. **Your Apple Account.** The password goes to ipatool, which signs in at Apple and keeps it in your keychain. Littmann never stores it. [Who gets to see what](/docs/privacy/#network)
@@ -73,12 +75,16 @@ To look inside, click **Get and analyze**. Littmann downloads the app, and opens
 What else is there:
 
 - **Get and compare** puts the version that people have now beside the build that you have open, on the tab [Changes](#changes). It is there when both are the same app. **App Store** on that tab looks yours up.
-- **List versions** shows what was in the App Store before. Get a few of them, and the tab [History](#history) shows how the app has grown.
+- **List versions** shows what was in the App Store before, of any app that your account has. Get a few of them, and the tab [History](#history) shows how the app has grown.
 - **Purchased** lists the apps that your account has.
+
+Get as many as you like. They come one after the other. **Cancel** stops one, and so does quitting, and what was there of it is gone. When you are in another app, macOS tells you that a download is done.
 
 An app that your account does not have is added to it only when you say yes, as with the button in the App Store, and only a free one. What costs something has to be bought there first.
 
-**Country** is the one whose App Store is searched. Downloads come from that of your account, so an app of another country may not come. Everything that you download is kept on your Mac, also after you quit. **Show in Finder** at the bottom leads to the files, and you can delete them there.
+**Country** is the one whose App Store is searched. Downloads come from that of your account, so an app of another country may not come. What is downloaded stays on your Mac until you delete it. **Show in Finder** at the bottom leads to the files.
+
+**Sign out** is at the top right, while nothing is being downloaded.
 
 Apple encrypts the code of these apps. [What that means for their sizes](/docs/trouble/#store)
 
@@ -108,9 +114,9 @@ Some copies cannot replace themselves, and say why: one that still runs from the
 | <kbd>⌘O</kbd> | Open an app |
 | <kbd>⇧⌘O</kbd> | Look in the App Store |
 | <kbd>⌘R</kbd> | Analyze the same files again |
-| <kbd>⌘F</kbd> | Find a file, a module or an image; on the tabs Symbols and Code, a symbol or a piece of code |
-| <kbd>esc</kbd> | Out of a folder, a search or a finding; while an app is analyzed, stop that |
-| <kbd>↑</kbd> <kbd>↓</kbd> | The next finding, change, build or piece of code |
+| <kbd>⌘F</kbd> | Find a file, a module or an image; on the tabs Symbols and Code, a symbol or a piece of code; in the App Store, an app |
+| <kbd>esc</kbd> | Out of a folder, a search, a finding or the App Store; while an app is analyzed, stop that |
+| <kbd>↑</kbd> <kbd>↓</kbd> | The next finding, change, build, piece of code or app in the App Store |
 | <kbd>←</kbd> <kbd>→</kbd> | In the History, the build before or after |
 | <kbd>space</kbd> | On the tab Code, tick what is on the right |
 | <kbd>⌘⌫</kbd> | On the map, move what the finding is about to the Trash |

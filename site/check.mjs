@@ -162,6 +162,8 @@ async function visit(browser) {
       is('keys do not go through the builds', /first/.test(await page.$eval('#builds', e => e.getAttribute('aria-valuetext'))))
       await to(page, '#changes video')
       is('a loop does not play', await soon(() => page.$eval('#changes video', v => !v.paused && v.currentTime > 0)))
+      await to(page, '#store')
+      is('there is no picture of the App Store', await soon(() => page.$eval('#store img', e => e.complete && e.naturalWidth > 0)))
       await to(page, '.terminal')
       await page.click('#t-measure')
       is('the terminal does not change', await page.$eval('#p-measure', e => !e.hidden && /1,639,025/.test(e.textContent)))

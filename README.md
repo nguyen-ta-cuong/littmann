@@ -100,7 +100,7 @@ In 45 public projects, Littmann calls 2,682 declarations certain. Taken out of c
 
 ## Privacy
 
-Littmann has no accounts and no analytics, and what is in your app or your project never goes online. Two things do, each only when you ask for it or have said yes: the app looks for a new version of itself, and it and `littmann store` ask the App Store. That hears what you search for, or the bundle id of the app that you look up. The password of your Apple Account goes to ipatool and to nobody else. [Privacy](https://littmann.dev/docs/privacy/) shows how to check that.
+Littmann has no accounts and no analytics, and what is in your app or your project never goes online. Two things do, each only when you ask for it or have said yes: the app looks for a new version of itself, and it and `littmann store` ask the App Store, also for your agent. That hears what you search for, and the bundle id of the app in the window when you open that screen. The password of your Apple Account goes to ipatool and to nobody else. [Privacy](https://littmann.dev/docs/privacy/) shows how to check that.
 
 ## Build it yourself
 

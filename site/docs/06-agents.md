@@ -43,7 +43,7 @@ Other clients take this in the file with their servers:
 
 When the client does not find the program, write where it is: `/Applications/Littmann.app/Contents/Helpers/littmann`. **Copy agent setup** at the bottom of the screen [App Store](/docs/app/#store) copies the line for Claude Code with that in it.
 
-The server is started by your agent and ends with it. It runs on your Mac, and what it reads goes only to that agent. It writes no file but those that a tool is asked for: a snapshot, a patch, a download. The skill is worth having beside it, because it says in which order things are done and how to prove a change.
+The server is started by your agent and ends with it. It runs on your Mac, and what it reads goes to that agent, and so to whoever runs it. It writes no file but those that a tool is asked for: a snapshot, a patch, a download. The skill is worth having beside it, because it says in which order things are done and how to prove a change.
 
 ## What to ask {#ask}
 
@@ -80,11 +80,14 @@ Each entry says in one word what it waits for: a look at a place in the code, a 
 
 ## The App Store {#store}
 
-An agent can look up how large apps are in the App Store, and download one to measure it. There are three things that only you can do, and it is told to ask you:
+An agent can look up how large apps are in the App Store, and download one to measure it. Two things only you can do:
 
-- **Sign in.** It never sees your password, nor whose account it is. When nobody is signed in, it says so, and you [sign in in the app](/docs/app/#store).
-- **Get an app for your account.** That needs a yes, because the app stays among your purchases.
-- **Buy one.**
+- **Sign in.** When nobody is signed in, it says so, and you [sign in in the app](/docs/app/#store). It gets no password, and no tool tells it whose account it is.
+- **Buy an app.**
+
+A free app that your account does not have yet it can get for you, with `purchase` in the tool or `--purchase` in the command. It is told to ask you first, because the app stays among your purchases. Nothing keeps it from forgetting that, so let your agent ask before it calls `store_download`, as Claude Code does unless you have allowed it.
+
+The address of your Apple Account is in every app that comes this way. An agent that looks into the file can read it.
 
 What you have bought before is no tool. The command `littmann store purchases` lists it, for when you want the agent to know.
 

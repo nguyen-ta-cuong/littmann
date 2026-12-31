@@ -6,7 +6,7 @@ lead: What is in your app is nobody else’s business. It never leaves your Mac.
 ---
 ## What goes online {#network}
 
-Your app, your project and what Littmann finds out about them stay on your Mac. Littmann has no accounts and no analytics. All that Apple can hear of your app is its bundle id, when you look it up in the App Store.
+Your app, your project and what Littmann finds out about them stay on your Mac. Littmann has no accounts and no analytics. All that Apple can hear of your app is its bundle id, when you open the screen [App Store](/docs/app/#store) while the app is in the window.
 
 When you give the command to a coding agent, or to a job in CI, what it prints goes to whoever runs that: names, paths, sizes and single lines of your code.
 
@@ -19,15 +19,15 @@ Two things go online, and each only when you want it.
 - **What we learn:** that somebody asked. Nothing in it says who you are, which Mac or which version you have, and there is no cookie. As any website does, Cloudflare sees the address that it comes from.
 - **What gets in:** only what is signed by the maker of your copy and notarized by Apple. Everything else is deleted before it runs, whatever the website says.
 
-**The App Store.** What you ask it, on the screen [App Store](/docs/app/#store) or with [`littmann store`](/docs/cli/#store):
+**The App Store.** What you ask it, on the screen [App Store](/docs/app/#store) or with [`littmann store`](/docs/cli/#store), and what your agent asks it for you:
 
-- **When:** once you open that screen, and then when you search, download or list something. Until then, nothing is asked. When you open it with an app in the window, that app is looked up by its bundle id.
-- **Where:** Apple, and nobody else. The search needs no account, and Apple gets your words, the country, the name of the program and the address that you come from. Everything else is asked by [ipatool](https://github.com/majd/ipatool), a program that you install yourself, with your Apple Account.
-- **Your password** goes from the field into ipatool, which signs in at Apple and keeps it in your keychain. It is on no command line, and in no file and no log of Littmann, which only shows whose account it is while the app is open. **Sign out** has ipatool forget it. Agents get neither.
+- **When:** once you open that screen, and then when you search, download or list something. Until then, nothing is asked. When you open it with an app in the window, that app is looked up by its bundle id. An agent asks with the command, or with one of the [tools](/docs/agents/#mcp) that begin with `store_`.
+- **Where:** Apple, and nobody else. The search needs no account, and Apple gets your words, the country, the name of the program and the address that you come from. Everything else is asked by [ipatool](https://github.com/majd/ipatool), a program that you install yourself, with your Apple Account. It also tells Apple the hardware address of your Mac. And when you click **Install ipatool**, Homebrew fetches it from where it keeps its programs.
+- **Your password** goes from the field into ipatool, which signs in at Apple and keeps it in your keychain. It is on no command line, and in no file and no log of Littmann, which only shows whose account it is while the app is open. **Sign out** has ipatool forget it. No tool tells an agent your password, or whose account it is.
 - **What we learn:** nothing. No part of this passes our website.
-- **What comes back** is an `.ipa` with the address of your Apple Account in it, as Apple makes it for you. Keep that in mind before you give the file to somebody.
+- **What comes back** is an `.ipa` with the address of your Apple Account in it, as Apple makes it for you. Keep that in mind before you give the file to somebody, or let an agent look into it.
 
-No other command than `store` goes online, and nothing in Littmann opens a connection to the App Store itself: macOS has `curl`, and that and ipatool do. That is not a promise you have to believe. This looks for functions that open a connection among those that the command wants from macOS, and finds none:
+No other command than `store` goes online, and `mcp` only when your agent uses that through it. Nothing in Littmann opens a connection to the App Store itself: macOS has `curl`, and that and ipatool do. That is not a promise you have to believe. This looks for functions that open a connection among those that the command wants from macOS, and finds none:
 
 ```bash
 nm -u /Applications/Littmann.app/Contents/Helpers/littmann \
@@ -83,7 +83,7 @@ The command keeps nothing else, unless you say `--save-snapshot`, `--patch` or `
 
 ## Notifications {#notifications}
 
-They come from the app on your Mac, and say that an archive grew or that a download is done while you were in another app. No server is involved. Turn them off in the System Settings, or turn off new archives in the app.
+They come from the app on your Mac, and say that an archive grew or that a download is done while you were in another app. No server is involved. Turn them off in the System Settings. Those about archives also end when you turn off new archives in the app.
 
 ## This website {#website}
 

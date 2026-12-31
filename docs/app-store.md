@@ -54,7 +54,7 @@ python3 tests/ci/stop.py    # 8 tried, 0 failed
 
 - The password and the code are on no command line, in no file and in no log. Only this one file ever sees them. The rest of the app learns whose account it is, or what `ipatool` said when it did not work.
 - No other program gets that terminal, not even one that the app starts while somebody types.
-- `ipatool` keeps the password in the keychain, as it does for whoever uses it in a terminal. Littmann keeps nothing about the account, and its files never name it.
+- `ipatool` keeps the password in the keychain, as it does for whoever uses it in a terminal. Littmann keeps nothing about the account, and no file of its own names it. The apps that it downloads do: Apple writes the address of the account into each.
 - A text with a control character in it is refused, because the terminal would take it for a key.
 
 The app opens the sheet after a click on "Sign in" or on something that needs an account, and never twice for one click. When the window is hidden at that moment, the sheet comes with it.
@@ -74,11 +74,11 @@ The app opens the sheet after a click on "Sign in" or on something that needs an
 
 The app keeps downloads in `store` in [its own folder](mac-app.md#what-it-keeps-on-disk), where macOS asks nobody for permission. A file has the time at which its version came out, so the history of the app shows it in its place. The command puts it where `--output` says.
 
-An account that does not have an app gets it only after a yes: "Get it free" in the window, `--purchase` on the command line, `purchase` in the tool. `ipatool` refuses to buy what costs something, and so do we.
+An account that does not have an app gets it only after a yes: "Get it free" in the window, `--purchase` on the command line, `purchase` in the tool. An agent could give that yes by itself. The guide, the tool and the skill tell it to ask first, and the user docs say that nothing else keeps it from it. `ipatool` refuses to buy what costs something, and so do we.
 
 ### How far a download is
 
-The window, a terminal and an agent all show the percent that `ipatool` counts. Only that knows how large the file is. The App Store shows another size, that of the app on one device, so Littmann never works with it here.
+The window, a terminal and an agent all show the percent that `ipatool` counts. Only that knows how large the file is. The App Store shows another size, that of the app on one device, so Littmann never works with it here. That one is written as the App Store writes it, by 1,000 and to the nearest (`size_as_there`), or nobody would find the same number there.
 
 `ipatool` draws them as a line, `downloading  25% |█████       | (22/89 MB, 88 MB/s)`, and draws that again a few times each second. It does so only without `--non-interactive`, so a download is the one question that is asked without it. What it says goes to the file `.said` beside the arriving app, and whoever wants to know reads the end of that (`Arrival` in [store.blood](../host/macos/store.blood), `percent_in` in the reader):
 

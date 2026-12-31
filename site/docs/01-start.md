@@ -35,6 +35,8 @@ Click an archive on the start screen, or drop one of these on the window:
 
 Archives and `.ipa` files also open from the Finder, and all three with `open -a Littmann MyApp.xcarchive`.
 
+No build at hand? **App Store** on the start screen finds what is in the App Store of your country, your own app as well, and says how large it is. With your Apple Account, it [downloads](/docs/app/#store) what is free or what you have bought, and opens it here.
+
 ## Read the map {#map}
 
 Every rectangle is a file, a module or an image, and it is as large as what it takes on a device. Blue is code and everything in a framework, yellow is the images in the asset catalogs of the app, green is an app inside the app, such as a widget or a watch app. Everything else is gray.

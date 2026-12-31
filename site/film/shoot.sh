@@ -6,7 +6,7 @@
 #   icons          puts the icon of the app into site/page/assets
 #   data           has `littmann` measure both builds, for the app in the page: site/page/demo/data
 #   take [TAKE …]  films takes, or all of them. A take is a script in shoot/takes
-#   stills         photographs the six tabs, dark and light, for whoever gets pictures instead of the app
+#   stills         photographs the six tabs, dark and light, for whoever gets pictures instead of the app, and draws the App Store
 #   frames         makes pictures of the takes, 60 for each second, which the film is cut from (2 GB)
 #   film           renders the film and the loops into site/page/media (two minutes, with eight browsers: FILM_WORKERS=4 on
 #                  a Mac that has other work)
@@ -148,6 +148,9 @@ stills)
     cwebp -quiet -q 86 -m 6 -sharp_yuv $work/stills/$name-Dark.png -o site/page/media/$name.webp &
     cwebp -quiet -q 86 -m 6 -sharp_yuv $work/stills/$name-Light.png -o site/page/media/$name-light.webp &
   done
+  # Its apps are made up, and no window opens for them.
+  $tools/uibench shots $work/stills dark store 88-store-versions-site
+  cwebp -quiet -q 86 -m 6 -sharp_yuv $work/stills/dark-88-store-versions-site.png -o site/page/media/store.webp
   wait ;;
 frames)
   # While a window is filmed, macOS puts a sign over its buttons. This is how they look without it.

@@ -14,7 +14,7 @@ sudo ln -sf /Applications/Littmann.app/Contents/Helpers/littmann /usr/local/bin/
 littmann --version
 ```
 
-With the link, a [new version](/docs/app/#updates) of the app is a new version of the command too. Only [`store`](#store) goes online, to the App Store. No other command ever does.
+With the link, a [new version](/docs/app/#updates) of the app is a new version of the command too. Only [`store`](#store) goes online, to the App Store, and [`mcp`](/docs/agents/#mcp) when your agent uses that through it. No other command ever does.
 
 ## Five commands {#commands}
 
@@ -138,11 +138,11 @@ Asks the App Store, and downloads an app that the other commands can measure.
 
 | | |
 | :--- | :--- |
-| `store search WORDS` | Apps with the size that the App Store shows, their version and their price. Words, a bundle id, a number or a link. It needs no account. `--country us` says whose App Store, and `--limit` how many, up to 200 |
-| `store versions APP` | What was in the App Store before, the latest first, each with its `version_id` |
+| `store search WORDS` | Apps with the size that the App Store shows, their version and their price. Words, a bundle id, a number or a link. It needs no account. `--country us` says whose App Store, which is that of your Mac’s region otherwise, and `--limit` how many, up to 200 |
+| `store versions APP` | What was in the App Store before, the latest first, each with its `version_id`. The account has to have the app. They come five at a time: `--limit` takes up to 25, and `--cursor` goes on where the last answer ended |
 | `store download APP --output PATH` | Downloads the app to a folder, or to an `.ipa` that is not there yet. `--version-id` takes an earlier version, and `--purchase` gets a free app for the account that does not have it. A terminal shows how many percent are here |
 | `store purchases` | The apps that the account has |
-| `store status` | Whether apps can be downloaded, and what is missing for that |
+| `store status` | Whether ipatool is there and somebody is signed in, and what is missing. It does not ask Apple, who can still want a new sign-in |
 
 `APP` is a bundle id, the number of the app, or a link to it. All but `search` and `status` need [ipatool](https://github.com/majd/ipatool) (`brew install ipatool`) and an Apple Account that is signed in. Sign in [in the app](/docs/app/#store), or with `ipatool auth login` in a terminal. Littmann never asks for the password on the command line.
 

@@ -21,7 +21,7 @@ The App Store shows different numbers, and they are right as well:
 - It makes a variant for each device. An iPhone gets only its own images.
 - It encrypts the code, which then hardly compresses. So the download is larger than your `.ipa` suggests.
 
-Those numbers are in App Store Connect after an upload. For any app that is out, [App Store in Littmann](/docs/app/#store) shows the one that people see there. It is good for comparing apps with each other, and not for comparing one with your build. To see whether a change made the app smaller, compare two builds that were made the same way. The difference is what counts, and it goes in the same direction.
+Those numbers are in App Store Connect after an upload. For any app that is out, [App Store in Littmann](/docs/app/#store) shows the one that people see there, and writes it in the same way. It is good for comparing apps with each other, and not for comparing one with your build. To see whether a change made the app smaller, compare two builds that were made the same way. The difference is what counts, and it goes in the same direction.
 
 ## Small images {#small}
 
@@ -29,7 +29,7 @@ Xcode packs the small images of a catalog into shared sheets, and nothing says h
 
 ## Megabytes {#mb}
 
-In Littmann, 1 MB is 1,048,576 bytes, and sizes are rounded down. The Finder counts 1,000,000 bytes, so it shows a larger number for the same app. JSON has exact bytes.
+In Littmann, 1 MB is 1,048,576 bytes, and sizes are rounded down. The Finder counts 1,000,000 bytes, so it shows a larger number for the same app. So does the App Store, and only its own sizes are written like that in Littmann too. JSON has exact bytes.
 
 ## What could go {#reclaimable}
 

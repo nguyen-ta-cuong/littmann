@@ -63,7 +63,7 @@ blood test
 - **`core` stays pure.** It reads only through the services that it declares, so the same engine runs in the app, in tests and as WebAssembly.
 - **All input is hostile.** Check every length and offset before you use it, and give every loop over input an end. Add numbers from a snapshot with `saturating_add`.
 - **The same input gives the same bytes**, with any number of threads, and on any Mac with the same Xcode. For dead code, the SDK in there is a part of the input.
-- **`littmann` never writes to a project, and only `littmann store` goes online.** The app changes a project only after a click, with a way back for every step. It goes online for its own new version and for the App Store, and for each only when somebody wants that. [The App Store](docs/app-store.md) says who asks what there.
+- **`littmann` never writes to a project, and only `littmann store` goes online,** also as a tool of `littmann mcp`. The app changes a project only after a click, with a way back for every step. It goes online for its own new version and for the App Store, and for each only when somebody wants that. [The App Store](docs/app-store.md) says who asks what there.
 - **No new dependencies** without a good reason. There are none today but Blood itself.
 
 ## Pull requests

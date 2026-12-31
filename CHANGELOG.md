@@ -10,12 +10,12 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 - **Apps from the App Store.** The new screen **App Store** (⇧⌘O) finds apps by name or link, and shows how large each is in the App Store, without an account. **Get and analyze** downloads one, says how many percent are here, and opens it. **Get and compare** puts the version that people have now beside the build that you have open. **List versions** gets earlier ones, for the tab **History**. Downloads go through [ipatool](https://github.com/majd/ipatool), which one click has Homebrew install, and with your Apple Account. The password goes to ipatool alone. An app is added to your account only after a yes.
 - **`littmann store`** does the same in the terminal: `search`, `versions`, `download`, `purchases` and `status`. It has the new exit code 4 and five codes that begin with `E_STORE_`.
-- **`littmann mcp`** gives agents everything as tools, over the Model Context Protocol: measuring, asking, comparing, dead code and the App Store. `claude mcp add --scope user littmann -- littmann mcp` sets it up, and **Copy agent setup** in the app copies that line. No tool can sign in, or see whose account it is.
+- **`littmann mcp`** gives agents everything as tools, over the Model Context Protocol: measuring, asking, comparing, dead code and the App Store. `claude mcp add --scope user littmann -- littmann mcp` sets it up, and **Copy agent setup** in the app copies that line. No tool can sign in, or tells whose account it is.
 - The app has a menu **File**, with **Open App…** and **App Store**.
 
 ### Changed
 
-- **`littmann store` goes online,** to Apple alone. Until now, no command did. All others still never do, and [Privacy](https://littmann.dev/docs/privacy/#network) says how to check that.
+- **`littmann store` goes online,** to Apple alone, and so does `littmann mcp` when an agent uses that through it. Until now, no command did. All others still never do, and [Privacy](https://littmann.dev/docs/privacy/#network) says how to check that.
 - **esc** clears the search on the tabs **Symbols** and **Code** too.
 
 ### Fixed

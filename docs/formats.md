@@ -32,7 +32,7 @@ littmann summary Nimbus.ipa --project project --linkmap Nimbus-LinkMap-normal-ar
 - stdout has one line of JSON in UTF-8 and nothing else. Progress goes to stderr.
 - Every document begins with `schema_version` and `tool_version`, which the tables leave out.
 - Every member is always there. `null` says that the run could not know the value, and an empty list that there is nothing, unless the table says otherwise.
-- Numbers are integers. Sizes are bytes, lines count from 1, and `share_pct` is a whole percentage of the app's `install_bytes`. Sentences round sizes down, with 1,024 bytes to a KB.
+- Numbers are integers. Sizes are bytes, lines count from 1, and `share_pct` is a whole percentage of the app's `install_bytes`. Sentences round sizes down, with 1,024 bytes to a KB. Only the sizes in the App Store are written as they are there, to the nearest and with 1,000.
 - `install_bytes` is the unpacked size. `download_bytes` is the compressed size in the `.ipa`, or for a folder an estimate with `--estimate-deflate` ([sizes](https://littmann.dev/docs/sizes/)).
 - Paths in the app begin below its `.app` folder. Paths in the project begin in the project folder, with `../` or `/` where they lead out of it. Those in a patch, in the list beside it, in `emptied` and in `verification` begin at the root of the git repository, if there is one.
 - `owner` is `null` without an owners file, and `@unowned` when no rule names anybody.
@@ -486,7 +486,7 @@ The patch is for `git apply`. It has no `index` lines, and by that the program t
   "rows": [
     {
       "app_id": 6400000001, "bundle_id": "com.example.nimbus", "name": "Nimbus: Weather & Radar", "developer": "Example Weather", "version": "7.3.2", "released": "2026-12-18T16:40:00Z",
-      "store_bytes": 89249310, "min_os_version": "17.0", "price": "Free", "is_free": true, "url": "https://apps.apple.com/us/app/nimbus/id6400000001?uo=4"
+      "store_bytes": 89249310, "min_os_version": "17.0", "price": "Free", "is_free": true, "url": "https://apps.apple.com/us/app/nimbus/id6400000001"
     }
   ]
 }
@@ -500,7 +500,7 @@ The patch is for `git apply`. It has no `index` lines, and by that the program t
 | `versions` | `app_id?` or `bundle_id?`, the one that was asked for, `rows_total`, `next_cursor?`, and `rows[]` of `version_id`, `version?` and `released?`, the latest first. About some versions Apple says nothing anymore, and those only have their number |
 | `purchases` | `page`, `rows_total`, `next_page?` and `rows[]` as in `search`. The account knows only `app_id`, `bundle_id?`, `name`, `version?` and `is_free?` |
 | `download` | `path`, `file_bytes`, `install_bytes`, and what the app in the file says about itself: `name`, `bundle_id?`, `version?`, `build?`. `version_id?` as it was asked for, `license_added` (whether the account got the app only now), and `summary_cmd`, ready for a shell |
-| `status` | `ready`, `ipatool{}?` (`path`, `version?`), `signed_in`, and `next_step?`, a sentence for a person. It never says whose account it is |
+| `status` | Apple is not asked for this, so a session that has expired only shows with the next question. `ready`, `ipatool{}?` (`path`, `version?`), `signed_in`, and `next_step?`, a sentence for a person. It never says whose account it is |
 
 | Member of a row | Meaning |
 | :--- | :--- |
