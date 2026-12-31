@@ -2369,7 +2369,7 @@ priv fn forbids(low: str, plain: [str]) -> bool {
         if at == 0 { continue }
         // `Never remove it` and `Must not remove` say what nobody may do. `Does not remove this` is about what the code does.
         let (ban, front) = (said[at - 1].clone(), if at > 1 { said[at - 2].clone() } else { "" })
-        let is_order: bool = ban is "never" | "not" && front is "do" | "must" | "should" | "may" | "shall" || ban == "never" && (!is_done || front is "" | "." | ",")
+        let is_order: bool = ban is "never" | "not" && front is "do" | "must" | "should" | "may" | "shall" || ban == "never" && front != "will" && begins_clause(said, at - 1)
         if is_done { if is_order { return true } else { continue } }
         // `We can't remove this yet`, where the sign makes two words. `Users can't delete these rows` is about them.
         let can: u64 = if ban == "cannot" { at - 1 } else if at > 1 && front == "can" && ban is "not" | "t" { at - 2 } else { NOWHERE_ELSE }
@@ -2652,41 +2652,49 @@ priv fn is_legal(low: str) -> bool { OF_LAW[..].any({ w => low.contains(w) }) &&
 /// Where the text of a file begins: some programs put a sign of three bytes in front of it.
 priv fn text_start(src: [u8]) -> u64 { if src.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 } }
 
+/// The lines of each condition in `src`, those of one together and in order.
+priv fn conditions_in(src: [u8], language: parsers.lexer.Language) -> Vec<Vec<(u64, u64)>> { if may_have_conditions(src) { pairs_in(src, language).filter({ x => is_condition(src[x[0].0..x[0].1]) }) } else { [] } }
+
 /// Whether the condition that begins on the line at `at` has one branch, and is around everything else in the file.
-priv fn is_around_all(src: [u8], at: u64, language: parsers.lexer.Language) -> bool {
-    let .Some(lines) = pairs_in(src, language).filter({ x => x[0].0 <= at && at < x[0].1 }).get_cloned(0) else { return false }
+priv fn is_around_all(src: [u8], at: u64, conditions: [Vec<(u64, u64)>], language: parsers.lexer.Language) -> bool {
+    let .Some(lines) = [x.clone() for x in conditions if x[0].0 <= at && at < x[0].1].get_cloned(0) else { return false }
     let rest = parsers.lexer.lexer(src, lines[lines.len() - 1].1, language)
     lines.len() == 2 && rest.next().kind == .End
 }
 
+/// Whether the line `line` of code is declared or done there, and takes nothing in: no `import`, and no `#include`.
+priv fn is_code_line(line: [u8]) -> bool { !line.is_empty() && !(line[0] is '/' | '#') && !has_word(line, "import") }
+
 /// Whether the comment `text` is documentation of what is declared next, from `below` on, and not about the file.
 priv fn is_about_next(src: [u8], text: [u8], below: u64) -> bool {
-    if !is_documentation(text) { return false }
+    if !is_documentation(text) || is_law(text) { return false }
     let from = next_below(src, below).0
-    let line = std.bytes.trim_ascii(src[from..line_end(src, from)])
-    !line.is_empty() && !(line[0] is '/' | '#') && !has_word(line, "import")
+    is_code_line(std.bytes.trim_ascii(src[from..line_end(src, from)]))
 }
 
-/// What the file `src` says above everything else about why it is there, but not under which law, and where that ends. An `#if` around all of it can come first.
-priv fn head_of(src: [u8], language: parsers.lexer.Language) -> (str, u64) {
+/// What the file `src` says above everything else about why it is there, but not under which law, and where that ends. An `#if` around all of it can come first. When it is `alone`, no target compiles it, and what
+/// its first declaration says is about all of it as well.
+priv fn head_of(src: [u8], conditions: [Vec<(u64, u64)>], language: parsers.lexer.Language, alone: bool) -> (str, u64) {
     let (said, is_over): (str, bool) = ("", false)
-    // Where the conditions begin that have not ended.
-    let open: Vec<u64> = []
+    // Where the conditions begin that have not ended, and whether a line has been there that is no comment, or one in brackets without a sign in front of it. Behind such a line, documentation,
+    // headings and what stands right above some code are about what comes next.
+    let (open, is_strict): (Vec<u64>, bool) = ([], false)
     let at = text_start(src)
     while at < src.len() {
         let next = line_end(src, at)
         let line = std.bytes.trim_ascii(src[at..next])
         let is_block: bool = line.starts_with(b"/*")
         if !(is_block || line.is_empty() || line.starts_with(b"//") || is_condition(line) || heading_level(line) > 0) { break }
-        if opens_condition(line) { open.push(at) } else if is_condition(line) && has_word(line, "endif") { let _ = (try open.pop()).ok() }
+        is_strict = is_strict || line.starts_with(b"#")
+        if opens_condition(line) { open.push(at) } else if is_condition(line) && begins_with_word(std.bytes.trim_ascii(line[1..]), "endif") { let _ = (try open.pop()).ok() }
         let from = src.find_byte(at, next, '/')
         let end = if is_block { std.bytes.find(src, from + 2, src.len(), "*/") } else { next }
         // Nobody ends it, so it is none.
         if is_block && end == src.len() { break }
         let below = if is_block { line_end(src, end) } else { next }
-        if is_block && is_about_next(src, src[from..end], below) { break }
-        // In a condition, documentation and headings are about what comes next there.
-        let is_part: bool = open.len() > 0 && (is_documentation(src[from..end]) || heading_level(line) > 0)
+        let rest = if is_block { std.bytes.trim_ascii(src[end + 2..below]) } else { [] }
+        if is_block && (is_about_next(src, src[from..end], below) || !rest.is_empty() && rest[0] != '/') { break }
+        let is_part: bool = is_strict && !alone && (is_documentation(src[from..end]) || heading_level(line) > 0 || is_code_line(std.bytes.trim_ascii(src[below..line_end(src, below)])))
         if said.is_empty() && !is_over && !is_part && (is_block || line.starts_with(b"//")) {
             let is_license: bool = is_block && is_law(src[from..end])
             for l in std.text.from_utf8_lossy(src[from..end]).split("\n") {
@@ -2701,20 +2709,22 @@ priv fn head_of(src: [u8], language: parsers.lexer.Language) -> (str, u64) {
                 if !said.is_empty() { break }
             }
             // `/* Old */ // Do not remove`
-            if said.is_empty() && is_block && end + 2 < below { said = plea_in(src, end + 2, below, .File) }
+            if said.is_empty() && !rest.is_empty() { said = plea_in(src, end + 2, below, .File) }
             // Within a condition that ends before the file does, it is about what comes next there.
-            if !said.is_empty() && open.len() > 0 && !is_around_all(src, open[open.len() - 1], language) {
+            if !said.is_empty() && open.len() > 0 && !is_around_all(src, open[open.len() - 1], conditions, language) {
                 said = ""
                 is_over = true
             }
         }
+        is_strict = is_strict || is_block && std.text.from_utf8_lossy(src[from..end]).split("\n").view_of().any({ l => !l.trim().is_empty() && !(l.trim().byte(0) is '/' | '*') })
         at = below
     }
     (said, at)
 }
 
 priv fn page_of(src: [u8], o: parsers.outline.Outline, wanted: [u64], language: parsers.lexer.Language) -> Page {
-    let (head, head_end) = head_of(src, language)
+    let conditions = conditions_in(src, language)
+    let (head, head_end) = head_of(src, conditions, language, false)
     let page = Page { head, head_end, begins: text_start(src) }
     for k in wanted { if o.parts[k].kind == .Property && o.parts[k].traits.shared && o.parts[k].outer != parsers.outline.TOP && !page.numbers.contains(o.parts[k].outer) { page.numbers.insert(o.parts[k].outer, numbers_in(src, o, o.parts[k].outer)) } }
     while page.begins < src.len() && src[page.begins] is ' ' | '\t' | '\r' | '\n' { page.begins += 1 }
@@ -2724,7 +2734,6 @@ priv fn page_of(src: [u8], o: parsers.outline.Outline, wanted: [u64], language: 
     let (run, has_heading): (Option<u64>, bool) = (.None, false)
     let title: Option<Title> = .None
     let headings = Headings {}
-    let conditions: Vec<Vec<(u64, u64)>> = if may_have_conditions(src) { pairs_in(src, language).filter({ x => is_condition(src[x[0].0..x[0].1]) }) } else { [] }
     let branches = branches_of(conditions)
     let at: u64 = 0
     while at < src.len() {
@@ -2791,12 +2800,15 @@ priv fn page_of(src: [u8], o: parsers.outline.Outline, wanted: [u64], language: 
 }
 
 /// Whether a comment is about more than one thing. `low` has no capitals.
-priv fn is_wide(low: str) -> bool { ["below", "following"][..].any({ w => low.contains(w) }) || low.contains("these") && has_word(std.bytes.of_str(low), "these") }
+priv fn is_wide(low: str) -> bool { ["below", "following"][..].any({ w => low.contains(w) }) || has_word(std.bytes.of_str(low), "these") }
 
-/// Whether `above` in the line `low` means what stands above the comment. In `on iOS 17 and above`, `see the note above` and `has to stay above the footer`, it does not.
+/// Other words for code than [[DECLARATIONS]] has.
+priv const CODE_WORDS: [str; 24] = ["texts", "strings", "lines", "cases", "types", "structs", "classes", "enums", "extensions", "values", "keys", "ones", "code", "everything", "all", "these", "those", "both", "function", "method", "property", "line", "remove", "delete"]
+
+/// Whether `above` in the line `low` means what stands above the comment: `the texts above`. In `on iOS 17 and above`, `see the note above` and `has to stay above the footer`, it does not.
 priv fn points_up(low: str) -> bool {
     let said = clauses(low)
-    [i for i in 0..said.len() if said[i] == "above" && !(i > 0 && (said[i - 1] is "and" | "or" | "see" | "as" | "be" | "stay" | "stays" | "described" | "mentioned" | "note" | "notes" | "comment" | "comments" | "explanation" | "description" || std.text.is_ascii_digit(said[i - 1].byte(0)))) && !(said_at(said, i + 1) is "the" | "a" | "an" | "its" | "all" | "any" | "every" | "each")].len() > 0
+    [i for i in 1..said.len() if said[i] == "above" && (is_declarations(said[i - 1]) || CODE_WORDS[..].any({ w => w == said[i - 1] }))].len() > 0
 }
 
 /// Fills in which declarations follow each other with no line free between them, and no comment: `static let a`, and `static let b` on the next line.
@@ -3083,8 +3095,8 @@ priv fn note_on(src: [u8], mut page: Page, o: parsers.outline.Outline, k: u64, s
 
 /// The same for all of the file `src`, which no target compiles. One that forbids something can stand anywhere in there.
 priv fn note_on_file(src: [u8], language: parsers.lexer.Language) -> str {
-    let (said, _) = head_of(src, language)
-    if said.is_empty() { plea_in(src, 0, src.len(), .Outer) } else { said }
+    let (said, end) = head_of(src, conditions_in(src, language), language, true)
+    if said.is_empty() { plea_in(src, end, src.len(), .Outer) } else { said }
 }
 
 /// What stays the same of a declaration when it, or what it is in, gets another name, when it moves, or is written on other lines: 8 hex
