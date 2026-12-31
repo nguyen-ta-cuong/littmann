@@ -3,7 +3,8 @@
 
 Asks whether a picture or a file is called unused with certainty although code can ask for it. Chance writes COUNT projects in each language: `swift`, `objc`, `js` as in React Native, and `kotlin` as
 in an app for iPhone and Android. The code in each asks for one picture, atlas, data set or file by a name that it puts together in up to three steps: it adds, formats, chooses, changes and hands on
-texts, constants, and what only the running app knows. In every third project, some letters in quotes are escapes, such as `\\u{e9}`.
+texts, constants, and what only the running app knows. In every third project, some letters in quotes are escapes, such as `\\u{e9}`, and in a page they are what a page, an address or a script has for
+them, such as `&#233;` and `%C3%A9`.
 
 What chance writes can be nonsense. So swiftc and Clang have to take each source as it is in the project, and a program of the same code has to come to that name: swiftc, Clang and JavaScriptCore run
 it, with the answers that the running app would get. When one does not, this script is wrong, and ends. Nothing in Xcode runs Kotlin, so nobody but a reader has checked its forms.
@@ -36,12 +37,12 @@ THINGS = {
     'picture': ['sun', 'flag_de', 'icon-home', 'cardBack', 'Flags/de', 'Cards/c3', 'level_12', 'ic_a', 'Weather/01d', 'big photo', 'icon.close', 'tab_bar_on', 'TAB_3', '7', 'café', 'Flags/été_2', 'sun 🌞', 'sale_50%'], 'data': ['words', 'prices_de', 'Levels/7', 'mots_élevés'],
     # An atlas, by its own name. What is in it is called like none of them.
     'atlas': ['Ships', 'level_12', 'été_2', 'big sea'], 'photo': ['IMG_1.JPG', 'photo.png', 'back-2.jpg', 'badge@2x.png'], 'file': ['intro_de.json', 'level-3.json', 'Inter-Bold.ttf', 'film7.mp4', 'map_a.svg', 'bill.pdf'],
-    'page': ['IMG_1.JPG', 'photo.png', 'back-2.jpg', 'badge@2x.png', 'level-3.json', 'map_a.svg', 'film7.mp4'], 'film': ['film7.mp4', 'intro_de.mov'],
-    'script': ['photo.png', 'back-2.jpg', 'level-3.json', 'map_a.svg', 'film7.mp4'], 'wave': ['wave_1.json', 'intro_de.json', 'sun.lottie'],
+    'page': ['IMG_1.JPG', 'photo.png', 'back-2.jpg', 'badge@2x.png', 'level-3.json', 'map_a.svg', 'film7.mp4', 'été_2.png', 'plan_élevé.svg'], 'film': ['film7.mp4', 'intro_de.mov'],
+    'script': ['photo.png', 'back-2.jpg', 'level-3.json', 'map_a.svg', 'film7.mp4', 'été_2.png', 'plan_élevé.svg'], 'wave': ['wave_1.json', 'intro_de.json', 'sun.lottie'],
 }
 
 # How each language writes it, with three spaces between two forms. `<x>` is code for all of a text, `<a>` and `<b>` for its halves, and so on (`Case.parts`), and a capital, `<A>`, is that part as it
-# is, within quotes. `<a.>` gets brackets when it needs some, since the code goes on behind it. `<0>` is a number that nothing else has, and the running app answers `known(<0>)` with the text itself.
+# is, within quotes. No tag of a page can have a single letter, then. `<a.>` gets brackets when it needs some, since the code goes on behind it. `<0>` is a number that nothing else has, and the running app answers `known(<0>)` with the text itself.
 # What stands before a `==>` comes first, on lines of its own. `on` is true, `off` is false, and nobody has chosen anything (`chosen`).
 LANGUAGES = {
     'swift': {
@@ -67,7 +68,7 @@ LANGUAGES = {
         # What a web view gets. The name has its extension there, or three of its letters stand there (`script`), since nothing is known of a name that comes in as a whole.
         'page': r'''"<img src=\"<C>\(<d>).<Y>\">"   "show('<C>\(<d>).<Y>')"   "p { background: url(<C>\(<d>).<Y>) }"   String(format: "<img src='<C>%@.<Y>' width=24>", <d>)   "<img src='<C>" + <d.> + ".<Y>'>"   "fetch('<C>" + <d.> + ".<Y>')"   "img.src = '<C>' + '\(<d>)' + '.<Y>'"
             "show(\"\(on)'s map\", '<C>\(<d>).<Y>')"   "show('" + String(on) + "', '<C>\(<d>).<Y>')"   "say('Let\\'s go!'); show('<C>\(<d>).<Y>')"   "function f(){return'<C>\(<d>).<Y>'}"   "fetch('<C>\(<d>).<Y>?v=1.2')"   "show('<C>\(<d>).<Y>' + '?v=' + Date.now())"   "<svg><use href='<C>\(<d>).<Y>#pin'/></svg>"   "<a onclick=\"show(&quot;<C>\(<d>).<Y>&quot;)\">"
-            "<img src=<C>\(<d>).<Y> width=24>"   "<video poster=" + <c.> + "<D>.<Y> controls>"   "<img srcset='sky.png 1x, " + <c.> + "<D>.<Y> 2x'>"   "![A map](" + <c.> + "<D>.<Y> \"A map\")"   "<p>Hi</p><img src='" + <c.> + """\n<D>.<Y>'>\n<p>Bye</p>\n"""''',
+            "<img src=<C>\(<d>).<Y> width=24>"   "<video poster=" + <c.> + "<D>.<Y> controls>"   "<img srcset='sky.png 1x, " + <c.> + "<D>.<Y> 2x'>"   "![A map](" + <c.> + "<D>.<Y> \"A map\")"   "<h1>Hi</h1><img src='" + <c.> + """\n<D>.<Y>'>\n<h2>Bye</h2>\n"""''',
         'script': r'''"map.src = '<C>\(<r>)'"   "<img src = <C>\(<r>)>"   "<video poster='<C>\(<r>)'>"   "{\"icon\": \"<C>\(<r>)\"}"   "show('<C>\(<d>).\(<y>)')"   "show('<C>" + <r.> + "')"   "<img srcset='<C>\(<r>) 1x, other.png 2x'>"   """\n<img src="<C>\(<r>)">\n"""''',
     },
     'objc': {
@@ -177,7 +178,21 @@ class Case:
         # The code for each name in the call, and the text that it has to come to.
         self.asked = [(self.say(parts[what], steps, dot), parts[what]) for what, dot in PLACE.findall(call) if what.islower()]
         codes = iter([code for code, _ in self.asked])
-        self.call = PLACE.sub(lambda place: next(codes) if place.group(1).islower() else parts[place.group(1).lower()], call)
+        self.call = PLACE.sub(lambda place: next(codes) if place.group(1).islower() else self.shown(parts[place.group(1).lower()], PLACE.sub('', place.string[:place.start()]), kind), call)
+
+    def shown(self, text, front, kind):
+        """`text` as it stands in a page or a script of `kind` behind `front`, where some of its letters can be what that has for them."""
+        if kind not in ('page', 'script') or not self.is_escaped:
+            return text
+        # A format has two `%` for one, and code two backslashes. Only an address has bytes, and only a page has references.
+        sign, ways = '%%' if 'ormat:' in front else '%', []
+        if re.search(r'(src|srcset|href|poster) ?=[^>]*$|url\($|\]\($|fetch\([^)]*$', front) and "src = '" not in front:
+            ways.append(lambda c: ''.join(f'{sign}{b:02X}' for b in c.encode()))
+        if '<' in front or '](' in front:
+            ways += [lambda c: f'&#{ord(c)};', lambda c: f'&#x{ord(c):x};']
+        if re.search(r"(show|fetch|say)\(|src = '|return'|icon", front):
+            ways.append(lambda c: f'\\\\u{ord(c):04x}')
+        return ''.join(self.chance.choice(ways)(c) if ways and self.chance.random() < 0.3 else c for c in text)
 
     def pick(self, kind, parts=None):
         """One of the forms, of those whose places are all in `parts`."""
