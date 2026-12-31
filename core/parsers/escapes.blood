@@ -1,0 +1,354 @@
+/// What stands in a text for something else: `\u{e9}` in code, `&#233;` in a page and `%C3%A9` in an address all mean `é`. Whoever looks for the name of a picture has to find it in each
+/// of them. The languages agree about most of this. Where they do not, a text is read in the way of each of them, since a file does not say what is in its texts. So this is for comparing,
+/// and nobody should read what comes out.
+namespace parsers.escapes
+
+/// What takes the place of a character that nobody here can tell. Whoever looks for names that are put together takes it for a part that is known only later.
+pub const UNKNOWN: str = "%@"
+
+/// Who undoes the escapes of a text, as far as that makes a difference.
+@derive(Eq, Copy)
+pub enum Reader {
+    /// Nearly every language. A number behind a backslash counts in eights. Several of them are the bytes of a letter, as in `caf\xc3\xa9` of Ruby, or letters themselves, as in `caf\xe9` of Python.
+    Code,
+    /// A compiler of C that joins two texts. It only knows bytes, and a letter can have some in each of them, `"caf\xc3" "\xa9"`. What is left of one is [[UNKNOWN]].
+    C,
+    /// YAML, where the blanks in front of the next line are no part of a text that goes on there.
+    Yaml,
+    /// A style sheet: up to six digits are the number of a letter, `\65e5`, and a blank behind them belongs to that.
+    Sheet,
+    /// A property list in its old form, where a number is a letter of NeXTSTEP: `caf\335`.
+    List,
+    /// Lua, where a number counts in tens: `caf\195\169`.
+    Lua,
+}
+
+/// What `text` comes to when whatever stands for something else in it is undone: first the escapes of a language, then the `%%` of a format, the references of a page, and the signs of an address.
+/// One can be within the other, so each begins where the last one ended: `"<img src=\"q&amp;a%20b.png\">"`. Nearly every text has none of these, and then a look for them is all that this costs.
+pub fn others(text: [u8]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = []
+    if text.find_byte3(0, text.len(), '\\', '&', '%') == text.len() { return out }
+    for reader in readers_of(text) {
+        let from = out.len()
+        let read = undone(text, 0, reader)
+        // Most of them agree.
+        if reader != .Code && !(read is .Some(x) && !out.view_of().any({ y => std.bytes.eq(x, y) })) { continue }
+        if move read is .Some(x) { out.push(move x) }
+        for step in 0..3 {
+            let last: [u8] = if out.len() == from { text } else { out[out.len() - 1].view_of() }
+            let next = if step == 0 { without_doubles(last) } else if step == 1 { without_references(last) } else { without_percents(last) }
+            if move next is .Some(x) { out.push(move x) }
+        }
+    }
+    out
+}
+
+/// Whoever can make something of its own of the escapes in `text`, and [[Reader.Code]], which comes first. A single digit is a sign that nobody sees in each of them.
+priv fn readers_of(text: [u8]) -> Vec<Reader> {
+    let (has_number, has_digits, goes_on): (bool, bool, bool) = (false, false, false)
+    let at = text.find_byte(0, text.len(), '\\')
+    while at + 2 < text.len() {
+        let (c, next) = (text[at + 1], text[at + 2])
+        has_number = has_number || std.text.is_ascii_digit(c) && std.text.is_ascii_digit(next)
+        has_digits = has_digits || std.text.is_ascii_hexdigit(c) && std.text.is_ascii_hexdigit(next)
+        goes_on = goes_on || std.bytes.is_space(c)
+        at = text.find_byte(at + 2, text.len(), '\\')
+    }
+    let out: Vec<Reader> = [.Code]
+    if goes_on { out.push(.Yaml) }
+    if has_digits { out.push(.Sheet) }
+    if has_number { out.append_move([.List, .Lua]) }
+    out
+}
+
+/// `text` as `reader` takes it, without the escapes that begin with a backslash, or `.None` when none in there says anything. In a string of Swift with `#` in front of it, so many `pounds` stand
+/// behind each backslash as well. One that is damaged stays as it is, such as `\u{` or half of a pair.
+pub fn undone(text: [u8], pounds: u64, reader: Reader) -> Option<std.bytes.Bytes> {
+    let at = text.find_byte(0, text.len(), '\\')
+    if at == text.len() { return .None }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    // Everything in front of `from` is in there.
+    let (from, is_undone): (u64, bool) = (0, false)
+    while at < text.len() && pounds < text.len() - at - 1 {
+        let letter = at + 1 + pounds
+        let next = at + 1
+        if text[at + 1..letter].all({ c => c == '#' }) {
+            next = letter
+            out.push_bytes(text[from..at])
+            from = at
+            if push_escape(mut out, text, letter, reader) is .Some(end) {
+                is_undone = true
+                from = end
+                next = end
+            }
+        }
+        at = text.find_byte(next, text.len(), '\\')
+    }
+    if !is_undone { return .None }
+    out.push_bytes(text[from..])
+    .Some(out)
+}
+
+/// No character has a longer name: `\N{LATIN SMALL LETTER E WITH ACUTE}`.
+priv const LONGEST_NAME: u64 = 100
+
+/// Appends what the escape stands for whose letter is at `at`, and answers the position behind it, or `.None` when it is damaged.
+priv fn push_escape(mut out: std.bytes.Bytes, text: [u8], at: u64, reader: Reader) -> Option<u64> {
+    let c = text[at]
+    let next: u8 = if at + 1 < text.len() { text[at + 1] } else { 0 }
+    if reader == .Sheet && std.text.is_ascii_hexdigit(c) {
+        let (code, end) = digits_at(text, at, 6, 16)
+        if code == 0 || !is_character(code) { return .None }
+        let _ = out.push_scalar(code)
+        return .Some(if end < text.len() && std.bytes.is_space(text[end]) { end + 1 } else { end })
+    }
+    if c is 'u' | 'U' { return push_code(mut out, text, at) }
+    if c == 'x' || c == 'o' && next == '{' || std.text.is_ascii_digit(c) { return push_numbers(mut out, text, at, reader) }
+    if c == 'N' && next == '{' {
+        let last = std.num.min(text.len(), at + LONGEST_NAME)
+        let end = text.find_byte(at, last, '}')
+        if end < last {
+            out.push_str(UNKNOWN)
+            return .Some(end + 1)
+        }
+    }
+    if std.bytes.is_space(c) {
+        let end = at
+        while end < text.len() && text[end] is ' ' | '\t' { end += 1 }
+        if end < text.len() && text[end] is '\n' | '\r' {
+            // The text goes on in the next line.
+            end += if text[end..].starts_with(b"\r\n") { 2 } else { 1 }
+            while reader == .Yaml && end < text.len() && std.bytes.is_space(text[end]) { end += 1 }
+            return .Some(end)
+        }
+    }
+    // No name has a sign in it that nobody sees, and each of them ends one. All else stands for itself: `\"`, `\/`.
+    out.push_byte(if c is 'b' | 'f' | 'n' | 'r' | 't' | 'v' { '\n' } else { c })
+    .Some(at + 1)
+}
+
+/// Whether there is a character with the number `code`. Halves of a pair are none.
+priv fn is_character(code: u32) -> bool { code < 0xd800 || code >= 0xe000 && code <= 0x10_ffff }
+
+/// The number that the digits from `at` on make in the base `radix`, `most` of them at most, and the position behind the last one. One that is too large for a character stays too large.
+priv fn digits_at(text: [u8], at: u64, most: u64, radix: u8) -> (u32, u64) {
+    let (value, i): (u32, u64) = (0, at)
+    while i < text.len() && i - at < most && std.text.is_ascii_hexdigit(text[i]) && digit_of(text[i]) < radix {
+        if value <= 0x10_ffff { value = value * radix.to_u32() + digit_of(text[i]).to_u32() }
+        i += 1
+    }
+    (value, i)
+}
+
+/// What the hexadecimal digit `c` stands for.
+priv fn digit_of(c: u8) -> u8 { if std.text.is_ascii_digit(c) { c - '0' } else { std.text.ascii_lower(c) - 'a' + 10 } }
+
+/// Appends the characters of an escape with `u`, whose letter is at `at`, and answers the position behind it. One that is too large for four digits has two of them: `\ud83c\udf1e`.
+priv fn push_code(mut out: std.bytes.Bytes, text: [u8], at: u64) -> Option<u64> {
+    let (codes, end) = codes_at(text, at) ?? (return .None)
+    let first = codes[0]
+    if first >= 0xd800 && first < 0xdc00 && end + 1 < text.len() && text[end] == '\\' && text[end + 1] is 'u' | 'U' && codes_at(text, end + 1) is .Some((more, last)) && more[0] >= 0xdc00 && more[0] < 0xe000 {
+        let _ = out.push_scalar(0x1_0000 + (first - 0xd800) * 0x400 + (more[0] - 0xdc00))
+        return .Some(last)
+    }
+    if !codes.view_of().all({ c => is_character(c) }) { return .None }
+    for c in codes { let _ = out.push_scalar(c) }
+    .Some(end)
+}
+
+/// The number of the escape whose `u` is at `at`, and the position behind it: `\u{e9}`, `\u00e9`, `\U000000e9`, and `\Ue9` of a property list, which has four digits there at most. Ruby has
+/// several of them in one pair of braces: `\u{63 61 66 e9}`.
+priv fn codes_at(text: [u8], at: u64) -> Option<(Vec<u32>, u64)> {
+    let i = at + 1
+    // Java takes any number of them.
+    while i < text.len() && text[i] == 'u' { i += 1 }
+    if i < text.len() && text[i] == '{' {
+        let out: Vec<u32> = []
+        i += 1
+        loop {
+            while i < text.len() && text[i] == ' ' { i += 1 }
+            let (code, end) = digits_at(text, i, std.u64.MAX, 16)
+            if end == i { break }
+            out.push(code)
+            i = end
+        }
+        return if out.len() > 0 && i < text.len() && text[i] == '}' { .Some((out, i + 1)) } else { .None }
+    }
+    if text[at] == 'U' {
+        let (code, end) = digits_at(text, i, 8, 16)
+        if end == i + 8 && code <= 0x10_ffff { return .Some(([code], end)) }
+    }
+    let (code, end) = digits_at(text, i, 4, 16)
+    if end == i + 4 || text[at] == 'U' && end > i { .Some(([code], end)) } else { .None }
+}
+
+/// The letters of NeXTSTEP from 128 to 253, as `plutil` knows them. Up to 127 they are those of ASCII.
+priv const NEXTSTEP: str = "\u{a0}ÀÁÂÃÄÅÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖÙÚÛÜÝÞµ×÷©¡¢£⁄¥ƒ§¤’“«‹›ﬁﬂ®–†‡·¦¶•‚„”»…‰¬¿¹ˋ´ˆ˜¯˘˙¨²˚¸³˝˛ˇ—±¼½¾àáâãäåçèéêëìÆíªîïðñŁØŒºòóôõöæùúûıüýłøœßþÿ"
+
+/// Appends what the escapes with a number stand for that follow each other from `at` on, where the letter or the first digit of the first is.
+priv fn push_numbers(mut out: std.bytes.Bytes, text: [u8], at: u64, reader: Reader) -> Option<u64> {
+    let codes: Vec<u32> = []
+    let (i, end) = (at, at)
+    while number_at(text, i, reader) is .Some((code, next)) {
+        codes.push(code)
+        end = next
+        if next + 1 >= text.len() || text[next] != '\\' { break }
+        i = next + 1
+    }
+    if codes.is_empty() || !codes.view_of().all({ c => is_character(c) }) { return .None }
+    let bytes: Vec<u8> = [c.to_u8() for c in codes if c <= 0xff]
+    let is_text: bool = bytes.len() == codes.len() && std.bytes.is_valid_utf8(bytes)
+    if reader == .List {
+        let letters: Vec<u32> = []
+        if codes.view_of().any({ c => c >= 0x80 }) {
+            for c in NEXTSTEP.chars() {
+                let letter: u32 = c
+                letters.push(letter)
+            }
+        }
+        for c in codes { let _ = out.push_scalar(if c < 0x80 { c } else { letters.get_cloned((c - 0x80).to_u64()) ?? c }) }
+    } else if is_text {
+        out.push_bytes(bytes)
+    } else if reader == .C {
+        i = 0
+        while i < bytes.len() {
+            let step = std.bytes.utf8_step(bytes, i) ?? 0
+            if step > 0 { out.push_bytes(bytes[i..i + step]) } else if !out.view_of().ends_with(std.bytes.of_str(UNKNOWN)) { out.push_str(UNKNOWN) }
+            i += std.num.max(step, 1)
+        }
+    } else {
+        for c in codes { let _ = out.push_scalar(c) }
+    }
+    .Some(end)
+}
+
+/// The number of the escape whose letter or first digit is at `at`, and the position behind it: `\xc3`, `\x{c3}`, `\303`, `\o{303}`, `\x00e9` of C#, `\0303` of a script, and `\195` of Lua.
+priv fn number_at(text: [u8], at: u64, reader: Reader) -> Option<(u32, u64)> {
+    let radix: u8 = if text[at] == 'x' { 16 } else if reader == .Lua && text[at] != 'o' { 10 } else { 8 }
+    let has_letter: bool = text[at] is 'x' | 'o'
+    if has_letter && at + 1 < text.len() && text[at + 1] == '{' {
+        let (code, end) = digits_at(text, at + 2, std.u64.MAX, radix)
+        return if end > at + 2 && end < text.len() && text[end] == '}' { .Some((code, end + 1)) } else { .None }
+    }
+    if text[at] == 'o' { return .None }
+    let from = if has_letter { at + 1 } else { at }
+    // A backslash can stand in front of `377` at most, and in Lua in front of `255`.
+    let most: u64 = if has_letter || digits_at(text, from, 3, radix).0 > 0xff { 2 } else { 3 }
+    let (code, end) = digits_at(text, from, most, radix)
+    if end == from { return .None }
+    // No name has a sign in it that nobody sees, so when there are more digits, they belong to it.
+    if code < 0x20 && radix != 10 {
+        let (more, last) = digits_at(text, from, 4, radix)
+        if last > end { return .Some((more, last)) }
+    }
+    .Some((code, end))
+}
+
+/// `text` with one `%` wherever it has two, as a format says it: `sale_%d%%`. `.None` when there are no two.
+priv fn without_doubles(text: [u8]) -> Option<std.bytes.Bytes> {
+    let at = std.bytes.find(text, 0, text.len(), "%%")
+    if at == text.len() { return .None }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let from: u64 = 0
+    while at < text.len() {
+        out.push_bytes(text[from..at + 1])
+        from = at + 2
+        at = std.bytes.find(text, from, text.len(), "%%")
+    }
+    out.push_bytes(text[from..])
+    .Some(out)
+}
+
+/// `text` as it was before somebody put it into a page or into XML: `Q&amp;A` is `Q&A`, and `caf&#233;` is `café`. `.None` when it has no reference.
+pub fn without_references(text: [u8]) -> Option<std.bytes.Bytes> {
+    let at = text.find_byte(0, text.len(), '&')
+    if at == text.len() { return .None }
+    let out = std.bytes.Bytes.new()
+    let from: u64 = 0
+    while at < text.len() {
+        let next = at + 1
+        if reference_at(text, at) is .Some((said, end)) {
+            out.push_bytes(text[from..at])
+            out.push_str(said)
+            from = end
+            next = end
+        }
+        at = text.find_byte(next, text.len(), '&')
+    }
+    if from == 0 { return .None }
+    out.push_bytes(text[from..])
+    .Some(out)
+}
+
+/// What the reference stands for that begins with the `&` at `at`, and the position behind it.
+pub fn reference_at(text: [u8], at: u64) -> Option<(str, u64)> {
+    let i = at + 1
+    if i < text.len() && text[i] == '#' {
+        let from = if i + 1 < text.len() && text[i + 1] is 'x' | 'X' { i + 2 } else { i + 1 }
+        let (code, end) = digits_at(text, from, std.u64.MAX, if from == i + 2 { 16 } else { 10 })
+        if end == from || code == 0 || !is_character(code) { return .None }
+        // A page takes the numbers from 128 to 159 for signs of Windows, and nothing else is there.
+        return .Some((std.text.from_scalar(if code >= 0x80 && code < 0xa0 { std.text.windows_1252_char(code.to_u8()) } else { code }), if end < text.len() && text[end] == ';' { end + 1 } else { end }))
+    }
+    // The longest name has less than 32 letters.
+    let end = i
+    while end < text.len() && end - i < 32 && std.text.is_ascii_alnum(text[end]) { end += 1 }
+    if end == i { return .None }
+    let is_ended: bool = end < text.len() && text[end] == ';'
+    // In `?a=1&copy=2`, there is no `©`.
+    if !is_ended && end < text.len() && text[end] == '=' { return .None }
+    let known = named(std.text.from_utf8_lossy(text[i..end]))
+    // A page can give names to characters itself, and leaves out the semicolon behind the oldest names only.
+    if !is_ended { return if known is .Some((code, true)) { .Some((std.text.from_scalar(code), end)) } else { .None } }
+    .Some((if known is .Some((code, _)) { std.text.from_scalar(code) } else { UNKNOWN.clone() }, end + 1))
+}
+
+/// The character that HTML calls `name`, `é` for `eacute`, and whether that needs no semicolon behind it.
+priv fn named(name: str) -> Option<(u32, bool)> {
+    let (from, to): (u64, u64) = (0, NAMES.len())
+    // The last row that begins with this name, or with one that comes before it.
+    while to - from > 1 {
+        let middle = (from + to) / 2
+        if NAMES[middle].0.cmp(name) is .Greater { to = middle } else { from = middle }
+    }
+    let row = std.bytes.of_str(NAMES[from].1)
+    for sign in [":", "="] {
+        let at = std.bytes.find(row, 0, row.len(), " $name$sign")
+        if at < row.len() { return .Some((digits_at(row, at + name.len() + 2, 6, 16).0, sign == ":")) }
+    }
+    .None
+}
+
+/// Where the next sign of an address is, from `at` on: a `%` with two digits behind it. Texts for people have many without: `%1$@`.
+priv fn percent_at(text: [u8], at: u64) -> u64 {
+    let i = text.find_byte(at, text.len(), '%')
+    while i < text.len() && !(i + 2 < text.len() && std.text.is_ascii_hexdigit(text[i + 1]) && std.text.is_ascii_hexdigit(text[i + 2])) { i = text.find_byte(i + 1, text.len(), '%') }
+    i
+}
+
+/// Whether the `%` at `at` begins one of the bytes of a letter that has several of them in an address: `%C3%A9`, `%d0%b4`. Some of these look like the parts of a format.
+pub fn is_byte_of_letter(text: [u8], at: u64) -> bool {
+    let (code, end) = digits_at(text, at + 1, 2, 16)
+    if end != at + 3 || code < 0x80 { return false }
+    // Those behind the first one are smaller than any that begins a letter.
+    if code >= 0xc0 { return end < text.len() && text[end] == '%' && digits_at(text, end + 1, 2, 16).0 >= 0x80 && digits_at(text, end + 1, 2, 16).0 < 0xc0 }
+    if at < 3 || text[at - 3] != '%' { return false }
+    let (front, next) = digits_at(text, at - 2, 2, 16)
+    next == at && front >= 0x80
+}
+
+/// `text` with the characters that `%20` and the like stand for in an address, or `.None` when it has none of these. They are bytes of UTF-8, so `%A9` by itself is none.
+pub fn without_percents(text: [u8]) -> Option<std.bytes.Bytes> {
+    let at = percent_at(text, 0)
+    if at == text.len() { return .None }
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let from: u64 = 0
+    while at < text.len() {
+        out.push_bytes(text[from..at])
+        out.push_byte(digit_of(text[at + 1]) << 4 | digit_of(text[at + 2]))
+        from = at + 3
+        at = percent_at(text, from)
+    }
+    out.push_bytes(text[from..])
+    if std.bytes.is_valid_utf8(out) || !std.bytes.is_valid_utf8(text) { .Some(out) } else { .None }
+}

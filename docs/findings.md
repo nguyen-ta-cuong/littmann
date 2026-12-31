@@ -86,7 +86,7 @@ flowchart TD
     built -- yes --> low["low"]
     built -- no --> unseen{"Is there a lookup by variable, a missing part, a library without its code, a shared package, or is it a sound?"}
     unseen -- yes --> medium["medium"]
-    unseen -- no --> closer{"Does any other file have the name in it?"}
+    unseen -- no --> closer{"Does a sentence quote the name, or does any other file have it?"}
     closer -- yes --> medium
     closer -- no --> high["high"]
 ```
@@ -95,32 +95,40 @@ flowchart TD
 
 [`project.blood`](../core/engine/project.blood) does it in four steps.
 
-1. **Collect.** The candidates are the image sets, data sets and copied files of targets that ship, with all names that code can have for them: with and without folders and extension, and the symbols of Xcode, SwiftGen and R.swift. App icons, colors, previews, files that are copied with a folder, and names that iOS or an SDK looks for (`IMPLICIT`) are left out.
+1. **Collect.** The candidates are the image sets, data sets and copied files of targets that ship, with all names that code can have for them: with and without folders and extension, the symbols of Xcode, SwiftGen and R.swift, and for a sprite the name of its atlas. App icons, colors, previews, files that are copied with a folder, and names that iOS or an SDK looks for (`IMPLICIT`) are left out.
 2. **Read.** `scan` in [`refs.blood`](../core/parsers/refs.blood) goes once through each file that can name something.
 3. **Judge.** `state_of` takes a candidate for used when any of these files has one of its names.
-4. **Look closer.** `look_closer` searches for what would be `high` now in everything else up to 64 MB: files of other kinds, such as a `Makefile` or a scene of a game engine, pods and packages, the machine code of frameworks, the rest of the repository, and the folders that the walk left out, where only code counts. In the source code of others, the name has to stand in quotes. A file with the name in it makes the finding `medium`, and one that builds such a name makes it `low`. The finding says which file that is. Kinds that only list or describe files, such as Markdown and `project.pbxproj`, are left out (`SILENT`).
+4. **Look closer.** `look_closer` searches for what would be `high` now in everything else up to 64 MB: files of other kinds, such as a `Makefile` or a scene of a game engine, pods and packages, the machine code of frameworks, the rest of the repository, and the folders that the walk left out, where only code counts. In the source code of others, the name has to stand in quotes. Each file is read by `scan` as well, one of a kind that nobody knows as a script, so that a name in another form counts there too. `built_in` does the same for machine code, in which Objective-C keeps a text with letters outside of ASCII in two bytes for each. A file with the name in it makes the finding `medium`, and one that builds such a name makes it `low`. The finding says which file that is. Kinds that only list or describe files, such as Markdown and `project.pbxproj`, are left out (`SILENT`).
 
 | Files of step 2 (`syntax_of`) | What counts as a name |
 | :--- | :--- |
 | Swift, C, C++, Objective-C, Metal | Text in quotes, a member behind a dot (`.heroBg`), cases of an enum, pictures of Markdown in a text |
-| Storyboards, property lists, definitions of intents, other XML | Values of attributes, and text between tags |
+| Storyboards, property lists, definitions of intents, other XML | Values of attributes, and text between tags. In a property list of the old form, `{ icon = hero; }`, and around the tags of one that Xcode hands to the preprocessor, text in quotes and single words |
 | JSON | Text in quotes |
 | JavaScript, Kotlin, Java, Dart, C#, `.strings` | The same, and text in backticks |
-| Web pages, scripts, YAML, settings, also those in an Xcode project | Text in quotes, and single words |
+| Web pages, scripts, YAML, settings, also those in an Xcode project | Text in quotes, single words, and names of several words such as `cp my photo.png` |
 | Texts that the app ships (`.md`, `.txt`) | Pictures of Markdown, text in quotes, and names with an extension |
 | Scenes of SpriteKit and SceneKit | Every text in the archive |
 
 Comments in code, the lists in a catalog, SF Symbols, and reports of Littmann do not count. Comments in scripts, YAML and XML do, and so do names in tests. A source that SwiftGen or R.swift wrote names every image, so it only counts for files that are copied by themselves, since code may find a font by that list. The search errs on the safe side: a property `hero` keeps the image `hero` in use, because `.hero` could be its symbol.
 
-`é` can be one character, or an `e` and a mark. Code often has the first form, and the name of a file the second. [`forms.blood`](../core/parsers/forms.blood) takes both apart, so names are compared in one form of Unicode. A symbol has fewer characters than the name: Xcode leaves out `😀` and `-`, and for Objective-C every letter outside of ASCII. `symbol_key` does the same.
+`é` can be one character, or an `e` and a mark. Code often has the first form, and the name of a file the second. [`forms.blood`](../core/parsers/forms.blood) takes both apart, so names are compared in one form of Unicode. A symbol has fewer characters than the name: Xcode leaves out `😀` and `-`, and for Objective-C every letter outside of ASCII. `symbol_key` does the same. In Objective-C the symbol begins with the folders that provide a namespace, `ACImageNameIconsClose` for `Icons/close`, so an image in one has two keys. A catalog can provide one itself, `App.xcassets/Icons/close`, and then the name counts with it and without.
+
+A letter can also be written as something else: `"caf\u{e9}"` in Swift, `@"caf\xc3\xa9"` in Objective-C, `"Flags\/de"` by the `JSONEncoder` of Foundation, `caf&#233;` in a property list, `my%20photo.png` in a page, `my\ photo.png` in a script, `sale_%d%%` in a format. [`escapes.blood`](../core/parsers/escapes.blood) says what a text stands for then. `use_text` looks up both, what stands in the file and what it stands for, and the patterns below come from both. In Swift and C, a pattern begins with what the compiler makes of the text.
+
+- **Each language has a `Reader` of its own,** where they disagree: `\65e5` is `日` in a style sheet, `\335` is `é` in an old property list, and a line that goes on in the next one loses its blanks in YAML alone. Every text is read by all of them, because one can be in the other, such as a style sheet in Swift. In a text of Swift and C, the compiler comes first, with the `#` of a raw string.
+- **What a text quotes is a text of its own:** `"{\"icon\": \"hero\"}"` and `"show('hero')"`, up to four of them in each other. A sentence is the exception. The word in `Open "Settings" to allow it.` can be the title of a button as well as an image, so nobody knows, and the finding is `medium` (`is_sentence`). So it is when several words stand without quotes and without the ending of a file, as `Get started` in a page.
+- **A damaged escape stays as it stands,** such as `\u{` or half of a pair.
+- **When nobody can tell the character, it counts as a part that only the running app knows,** and the name is a pattern: `\N{LATIN SMALL LETTER E WITH ACUTE}`, `&logo;` of a page that gives its own names, and in C a letter that has some of its bytes in the next text, `"caf\xc3" "\xa9"`.
 
 ### Names that only the running app knows
 
 | In the project | What follows |
 | :--- | :--- |
-| `"icon_\(id)"`, `"icon_%d"`, `"icon_" + id`, `kBrand @"_icon"`, or a text with three letters or digits at least that begins or ends with `-`, `_` or `/` | Candidates that fit are `low` |
+| `"icon_\(id)"`, `"icon_%d"`, `"icon_%0\(digits)d"`, `"icon_" + id`, `kBrand @"_icon"`, or a text with three letters or digits at least that begins or ends with `-`, `_` or `/` | Candidates that fit are `low` |
 | `icon_$(BRAND)` in a property list or a setting, `icon_$BRAND.png` in a script, `` `icon_${id}` `` in JavaScript, `"icon_$id"` in Kotlin, `icon_{{id}}` in a page | The same, also with a text in the braces: `"icon_${ids["de"]}_big"` |
 | `"Flags/\(code)"` | All images in the folder `Flags` of a catalog are `low`, when that provides a namespace |
+| `SKTextureAtlas(named: "Level_\(n)")` | All sprites in an atlas that fits are `low` |
 | `"onboarding"`, for a candidate `onboarding_backup` | `low`, because code may add the rest. The beginning needs eight characters, except for images in a numbered series |
 | `UIImage(named: name)`, `<Image source={{uri: name}}>` of React Native, `UIImage.imageNamed(name)` of Kotlin, or a call that lists the folder of the app | All candidates of that kind are `medium` at most |
 | `$(LOGO)` behind `UIImageName` in a property list, when that setting is made of others alone, or when nothing in the project sets it | All images are `medium` at most |
@@ -141,9 +149,10 @@ Other languages say less for certain: `'set' + field` stands in every script tha
 
 These gaps are known. In each of them, something in use can be `high`.
 
-- **A name that nothing puts together in one place.** Swift, C and the languages in the table above are read. `["icon", id].joined(separator: "_")` does not show where the rest of the name goes, so it gives no pattern. When a lookup by variable asks for the result, everything of that kind is still `medium`. The use stays unseen only when `lookup_of` does not know that lookup either.
+- **A name that nothing puts together in one place.** Swift, C and the languages in the table above are read. `["icon", id].joined(separator: "_")` does not show where the rest of the name goes, so it gives no pattern, and neither does a list in one text, `"hero,close"`. When a lookup by variable asks for the result, everything of that kind is still `medium`. The use stays unseen only when `lookup_of` does not know that lookup either.
+- **A name in a rare form:** two texts side by side in Python or Dart (`'my' ' photo'`), a width that comes into `format` of Python (`'icon_{:0{}d}'`), a value without quotes in `.strings`, data more than four texts deep, and a file that is neither UTF-8 nor UTF-16.
 - **A closed framework that puts a name together from short pieces.** Whole names in machine code are found, and so are names like `settings-%@` (`built_in`). Swift hides texts of up to 15 bytes in its instructions. So with a framework in Swift that asks for something by a name, everything with a name that short is `medium` (`hides_names`), and so is everything with one that is too large to be read. A longer name in pieces of 15 bytes and less stays unseen.
-- **A text where nobody expects a name.** SceneKit takes one for a picture (`material.diffuse.contents = name`), a web view shows pictures of a page that Swift puts together or in which it fills in a word (`__NAME__`), and a script of a page can ask through a library of its own (`$.ajax`, `axios`). None of these is a lookup here.
+- **A text where nobody expects a name.** SceneKit takes one for a picture (`material.diffuse.contents = name`), a web view shows pictures of a page that Swift puts together from several texts or in which it fills in a word (`__NAME__`), and a script of a page can ask through a library of its own (`$.ajax`, `axios`). None of these is a lookup here.
 - **An `Image` that is made far from where it goes.** With `let icon: Image` in one file and `Row(icon: .init(name))` in another, the label says what is made there (`place_in_call`). `icons.append(.init(name))`, and what a closure gives back for a view in another file, say nothing.
 - **What the walk leaves out.** Files of more than 64 MB that are no library (`MAX_CLOSER_BYTES`), `node_modules`, and most other folders that git ignores.
 - **What a server sends** counts through the lookup that asks for it, as above. A push message can name a sound, so `.wav` and `.mp3` are never `high`.
@@ -259,7 +268,8 @@ A change to the code that decides needs a new case, and a try on real projects (
 | Change to | What the new case has to show |
 | :--- | :--- |
 | The search for names: `refs.blood`, `project.blood`, the walk in [`tree.blood`](../core/parsers/tree.blood) | What it finds, and what stays in use, in `project_tests.blood` |
-| `symbol_key`, `lookup_of` | Nothing that [`pictures.py`](../tests/judge/pictures.py) lists. It has `actool` make symbols for hundreds of odd names, and calls each function of the SDK that takes the name of a picture or a file. Nor what [`lookups.py`](../tests/judge/lookups.py) finds, which writes code that asks for something by a name in parts |
+| `escapes.blood` | What the compiler of that language, or whoever else reads it, makes of the text, in [`escapes_tests.blood`](../core/parsers/escapes_tests.blood) |
+| `symbol_key`, `lookup_of` | Nothing that [`pictures.py`](../tests/judge/pictures.py) lists. It has `actool` make symbols for hundreds of odd names, in folders and outside of them, and calls each function of the SDK that takes the name of a picture or a file. Nor what [`lookups.py`](../tests/judge/lookups.py) finds, which writes code that asks for something by a name in parts, some with escapes |
 | What the walk leaves out | It has to be in `ignored`, `aside`, `passed` or `links` of `Tree`. `rest_in` looks for the sources of a target only there, so nobody finds anything else again |
 | `gaps.blood`, `whole.blood` | A whole project that stays quiet, in [`gaps_tests.blood`](../core/parsers/gaps_tests.blood) or [`whole_tests.blood`](../core/engine/whole_tests.blood) |
 | `annex.blood` | Something beside the package that has the name and stays unread, in [`annex_tests.blood`](../core/engine/annex_tests.blood) |
