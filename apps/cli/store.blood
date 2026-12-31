@@ -40,11 +40,11 @@ priv fn app_named(text: str) -> host.macos.StoreRef fails { Failure } {
 
 priv fn in_range(flag: str, n: u64, most: u64) -> () fails { Failure } { if n == 0 || n > most { fail invalid("$flag must be between 1 and $most, got $n") } }
 
-priv fn store(c: StoreCommand) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+priv fn store(c: StoreCommand, arrivals: std.sync.Channel<u64>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
     match c {
         .Search(a) => store_search(a)?,
         .Versions(a) => store_versions(a)?,
-        .Download(a) => store_download(a)?,
+        .Download(a) => store_download(a, arrivals)?,
         .Purchases(a) => store_purchases(a)?,
         .Status(a) => store_status(a)?,
     }
@@ -122,7 +122,21 @@ priv fn free_place(folder: str, name: str) -> str needs { std.sys.Fs } {
     at
 }
 
-priv fn store_download(a: StoreDownloadArgs) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+/// Says on `arrivals` how many percent of the download in `room` are here, for as long as that takes.
+priv fn watch(room: str, arrivals: std.sync.Channel<u64>) -> Option<host.macos.Fetched> needs { std.sys.Fs, std.tasks.Tasks } {
+    let seen = host.macos.Arrival {}
+    while (try std.tasks.sleep(std.time.millis(200))).is_ok() {
+        let before = seen.percent
+        seen = host.macos.Arrival.next(seen, room)
+        if seen.percent is .Some(n) && seen.percent != before { let _ = arrivals.send(n) }
+    }
+    .None
+}
+
+/// How far a download is, for people.
+priv fn arrival_text(percent: u64) -> str { if percent == 100 { "finishing the download" } else { "$percent% downloaded" } }
+
+priv fn store_download(a: StoreDownloadArgs, arrivals: std.sync.Channel<u64>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
     let started = std.perf.now_ns()
     let app = app_named(a.app)?
     if a.version_id is .Some(id) && !parsers.store.is_version_id(id) { fail invalid("--version-id needs a number that littmann store versions prints, got '$id'") }
@@ -131,7 +145,14 @@ priv fn store_download(a: StoreDownloadArgs) -> Reply needs { std.sys.Env, std.s
     // It arrives beside its place, and gets there in one step, so nobody ever finds half of an app.
     let room = try { host.macos.arrival_room(target.folder, 1)? } catch { e => fail Failure { code: ErrorCode.Internal, message: "cannot write to ${target.folder}: ${e.kind.message()}" } }
     defer remove_quietly(room)
-    let f = try { host.macos.fetch_app(tool, app, a.version_id, a.purchase, room)? } catch { e => fail store_failure(e) }
+    // The first one ends the other, which never comes back by itself.
+    let done: Option<host.macos.Fetched> = try {
+        race {
+            .Some(host.macos.fetch_app(tool, app, a.version_id, a.purchase, room)?),
+            watch(room, arrivals),
+        }
+    } catch { e => fail store_failure(e) }
+    let .Some(f) = done else { fail store_failure(.Failed { why: "the download was called off" }) }
     let path = free_place(target.folder, target.file ?? f.file_name())
     try { std.sys.Fs.rename(f.path, path)? } catch { e => fail Failure { code: ErrorCode.Internal, message: "cannot write $path: ${e.kind.message()}" } }
     let report = ir.StoreDownloadReport {

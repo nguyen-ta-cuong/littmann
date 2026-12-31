@@ -140,7 +140,7 @@ Asks the App Store, and downloads an app that the other commands can measure.
 | :--- | :--- |
 | `store search WORDS` | Apps with the size that the App Store shows, their version and their price. Words, a bundle id, a number or a link. It needs no account. `--country us` says whose App Store, and `--limit` how many, up to 200 |
 | `store versions APP` | What was in the App Store before, the latest first, each with its `version_id` |
-| `store download APP --output PATH` | Downloads the app to a folder, or to an `.ipa` that is not there yet. `--version-id` takes an earlier version, and `--purchase` gets a free app for the account that does not have it |
+| `store download APP --output PATH` | Downloads the app to a folder, or to an `.ipa` that is not there yet. `--version-id` takes an earlier version, and `--purchase` gets a free app for the account that does not have it. A terminal shows how many percent are here |
 | `store purchases` | The apps that the account has |
 | `store status` | Whether apps can be downloaded, and what is missing for that |
 

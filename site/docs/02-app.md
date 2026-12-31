@@ -65,7 +65,7 @@ Nothing goes that you have not ticked, but for two things that go along with it:
 
 How large are other apps, and how large was yours a year ago? **App Store** on the start screen and in the menu **File** has the answer. Type a name, or paste a link from the App Store. Each app is listed with the size that the App Store shows, and that takes no account.
 
-To look inside, click **Get and analyze**. Littmann downloads the app, and opens it like any other build. The first time, two things are missing, and it asks for both when you need them:
+To look inside, click **Get and analyze**. Littmann downloads the app, and opens it like any other build. Meanwhile you see how many percent are here, also at the top of the window when you go on with something else. The first time, two things are missing, and it asks for both when you need them:
 
 1. **[ipatool](https://github.com/majd/ipatool)**, a free, open source program that talks to the App Store. One click has [Homebrew](https://brew.sh/) install it.
 2. **Your Apple Account.** The password goes to ipatool, which signs in at Apple and keeps it in your keychain. Littmann never stores it. [Who gets to see what](/docs/privacy/#network)

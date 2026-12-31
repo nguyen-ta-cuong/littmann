@@ -28,6 +28,8 @@ priv struct Waiting {
 /// How often an agent hears that a call is still at work, and how long calls go on after the agent has written its last line. A script that
 /// pipes some questions into this gets its answers, and nobody has to end the server by force.
 priv const PULSE_SECONDS: u64 = 5
+/// How often at most, while there is news of a download.
+priv const NEWS_SECONDS: u64 = 1
 priv const GRACE_NS: u64 = 3_000_000_000
 /// How long the loop sleeps at most while nothing is to be done.
 priv const IDLE_NS: u64 = 1_000_000_000
@@ -56,13 +58,14 @@ priv fn listen(heard: std.sync.Channel<Heard>) needs { std.sys.Stdio } {
 
 /// Does what comes, one after the other: `ipatool` changes what it remembers of the account with every question, and two of them at once would
 /// get into each other's way.
-priv fn work(tasks: std.sync.Channel<Task>, heard: std.sync.Channel<Heard>, env: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+/// `arrivals` says how many percent of a download are here.
+priv fn work(tasks: std.sync.Channel<Task>, heard: std.sync.Channel<Heard>, arrivals: std.sync.Channel<u64>, env: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     loop {
         let task = try { tasks.recv()? } catch { std.sync.ChannelClosed => return }
         let Task { line, stop } = move task
         // The first to come back ends the other.
         let reply = race {
-            answer(line, env),
+            answer(line, env, arrivals),
             called_off(stop),
         }
         stop.release()
@@ -70,10 +73,10 @@ priv fn work(tasks: std.sync.Channel<Task>, heard: std.sync.Channel<Heard>, env:
     }
 }
 
-priv fn answer(line: Vec<str>, env: Vec<(str, str)>) -> Reply needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+priv fn answer(line: Vec<str>, env: Vec<(str, str)>, arrivals: std.sync.Channel<u64>) -> Reply needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
     let map = std.sys.EnvMap.from(env) ?? std.sys.EnvMap.empty()
     // A program that a command has started ends with it.
-    provide { std.sys.Env.Fixed(move map), host.macos.Stoppable } { respond(line) }
+    provide { std.sys.Env.Fixed(move map), host.macos.Stoppable } { respond_aloud(line, arrivals) }
 }
 
 priv fn called_off(stop: std.sync.Channel<()>) -> Reply {
@@ -92,13 +95,19 @@ priv fn speak(mut session: mcp.Session) -> bool needs { std.sys.Stdio } {
     true
 }
 
-/// The call at work: which it is, what stops it, since when, and how many seconds that were when the agent heard of it the last time.
+/// The call at work: which it is, what stops it, since when, and how many percent of a download are here. And what the agent has heard of it the last
+/// time: that, and for how many seconds it was at work by then.
 priv struct AtWork {
     call: mcp.CallId,
     stop: std.sync.Sink<()>,
     since: u64,
+    percent: u64 = NOBODY_KNOWS,
+    told_percent: u64 = NOBODY_KNOWS,
     told: u64 = 0,
 }
+
+/// Stands for the percent of a call that downloads nothing, or has not begun with it.
+priv const NOBODY_KNOWS: u64 = 101
 
 /// Hands the next call to the task that does them.
 priv fn hand_on(mut waiting: Vec<Waiting>, mut now: Vec<AtWork>, tasks: std.sync.Channel<Task>) {
@@ -141,7 +150,7 @@ priv enum Ending { Over, Deaf, Signal(std.sys.Signal) }
 
 /// Talks with the agent until it is gone, or until `w` has a signal: many agents send one to a server that does not end at once by itself.
 /// Whatever is still at work then has been told to stop.
-priv fn talk(mut session: mcp.Session, heard: std.sync.Channel<Heard>, tasks: std.sync.Channel<Task>, w: std.sys.SignalWatcher) -> Ending needs { std.sys.Signals, std.sys.Stdio } {
+priv fn talk(mut session: mcp.Session, heard: std.sync.Channel<Heard>, tasks: std.sync.Channel<Task>, arrivals: std.sync.Channel<u64>, w: std.sys.SignalWatcher) -> Ending needs { std.sys.Signals, std.sys.Stdio } {
     let framer = mcp.LineFramer.new(session.max_message_bytes()) ?? (return .Over)
     let ending = Ending.Over
     let line = std.bytes.Bytes.new()
@@ -150,6 +159,7 @@ priv fn talk(mut session: mcp.Session, heard: std.sync.Channel<Heard>, tasks: st
     // When the agent has written its last line.
     let over: Option<u64> = .None
     loop {
+        while arrivals.try_recv() is .Ok(percent) { if now.len() > 0 { now[0].percent = percent } }
         if now.is_empty() && waiting.len() > 0 { hand_on(mut waiting, mut now, tasks) }
         if over is .Some(at) && (now.is_empty() || std.perf.now_ns() - at >= GRACE_NS) { break }
         let came = heard.recv_timeout(if now.is_empty() { IDLE_NS } else { LOOK_NS })
@@ -182,10 +192,13 @@ priv fn talk(mut session: mcp.Session, heard: std.sync.Channel<Heard>, tasks: st
             },
             .Err(.Timeout) => for i in 0..now.len() {
                 let seconds = (std.perf.now_ns() - now[i].since) / 1_000_000_000
-                if seconds < now[i].told + PULSE_SECONDS { continue }
+                let percent = now[i].percent
+                if seconds < now[i].told + (if percent != now[i].told_percent { NEWS_SECONDS } else { PULSE_SECONDS }) { continue }
                 now[i].told = seconds
-                // One who has not asked to hear of it gets nothing.
-                let _ = session.notify_progress(now[i].call, mcp.Progress { progress: seconds.to_f64(), total: .None, message: .Some("at work for $seconds s") })
+                now[i].told_percent = percent
+                // One who has not asked to hear of it gets nothing. What counts up are the seconds: a download can have to begin again, and the protocol
+                // wants a number that only grows.
+                let _ = session.notify_progress(now[i].call, mcp.Progress { progress: seconds.to_f64(), total: .None, message: .Some(if percent <= 100 { arrival_text(percent) } else { "at work for $seconds s" }) })
             },
             .Err(.Closed) => break,
         }
@@ -219,10 +232,11 @@ priv fn serve(signals: Vec<std.sys.Signal>) -> u8 needs { std.sys.Env, std.sys.F
     if std.sys.Stdio.is_tty(0) { std.sys.Stdio.eprintln("littmann: this waits for an agent, which starts it by itself. Set it up with: claude mcp add littmann -- littmann mcp") }
     let heard = std.sync.Channel.unbounded<Heard>()
     let tasks = std.sync.Channel.unbounded<Task>()
+    let arrivals = std.sync.Channel.unbounded<u64>()
     scope {
         let ear = fork { listen(heard) }
-        let hand = fork { work(tasks, heard, env) }
-        let ending = talk(mut session, heard, tasks, w)
+        let hand = fork { work(tasks, heard, arrivals, env) }
+        let ending = talk(mut session, heard, tasks, arrivals, w)
         tasks.close()
         hand.join_ok()
         std.sys.Signals.close(move w) ?? ()
@@ -239,5 +253,6 @@ priv fn serve(signals: Vec<std.sys.Signal>) -> u8 needs { std.sys.Env, std.sys.F
         stop.release()
     }
     heard.release()
+    arrivals.release()
     EXIT_OK
 }

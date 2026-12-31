@@ -7,20 +7,25 @@ priv const LOOK_NS: u64 = 1_000_000_000
 /// Runs programs as `std.sys.SystemProcess` does, and ends one, with all that it has started, as soon as its task is cancelled. That layer
 /// waits until the program is done. So a job that nobody wants anymore would have to wait for `assetutil`, and with the job the app that somebody
 /// quits, for up to [[ASSETUTIL_SECONDS]] seconds.
-pub layer Stoppable: std.sys.Process needs { std.sys.Process } {
+///
+/// What a program writes to a file goes there through a pipe, as it comes. `ipatool` tells the disk after each word to keep it for good, which holds up a
+/// download, and it cannot say that to a pipe.
+pub layer Stoppable: std.sys.Process needs { std.sys.Fs, std.sys.Process } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         // What stands in for the system in a test has no program that could be ended.
         if !std.sys.allows_native_spawn() { return std.sys.Process.run_status(cmd)? }
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: cmd.stdout.clone(), stderr: cmd.stderr.clone(), own_group: true, reset_sigpipe: false })?
+        let file: Option<str> = if cmd.stdout is .File { path, append: false } { .Some(path.clone()) } else { .None }
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: if file.is_some() { .Capture } else { cmd.stdout.clone() }, stderr: cmd.stderr.clone(), own_group: true, reset_sigpipe: false })?
+        let why: Option<std.sys.IoError> = if file is .Some(path) { write_down(mut child, path, cmd.timeout_ns) } else { .None }
         loop {
-            let why: Option<std.sys.IoError> = match try std.sys.IoChild.wait_within(mut child, LOOK_NS) {
-                .Ok(.Some(_)) => return std.sys.IoChild.close(move child)?,
-                .Ok(.None) => if std.tasks.scope_cancelled() { .Some(std.sys.io_of(std.os.EINTR, cmd.program)) } else { .None },
-                .Err(e) => .Some(e.clone()),
-            }
             if why is .Some(e) {
                 std.sys.IoChild.abort(move child)
                 fail e
+            }
+            why = match try std.sys.IoChild.wait_within(mut child, LOOK_NS) {
+                .Ok(.Some(_)) => return std.sys.IoChild.close(move child)?,
+                .Ok(.None) => if std.tasks.scope_cancelled() { .Some(std.sys.io_of(std.os.EINTR, cmd.program)) } else { .None },
+                .Err(e) => .Some(e.clone()),
             }
         }
     }
@@ -29,4 +34,24 @@ pub layer Stoppable: std.sys.Process needs { std.sys.Process } {
     fn kill(pid: u64, sig: i32) fails { std.os.Errno } { std.sys.Process.kill(pid, sig)? }
     fn ignore_sigpipe() { std.sys.Process.ignore_sigpipe() }
     fn exit(code: u8) { std.sys.Process.exit(code) }
+}
+
+/// Writes what `child` says to the file at `path`, until it has nothing more to say. Answers why that came to an early end: nobody waits for it
+/// anymore, or it takes longer than `most_ns`, which is no limit when it is 0.
+priv fn write_down(mut child: std.sys.IoChild, path: str, most_ns: u64) -> Option<std.sys.IoError> needs { std.sys.Fs } {
+    let from = std.perf.now_ns()
+    try {
+        let file = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+        defer std.sys.close_quiet(move file)
+        loop {
+            let more = std.bytes.Bytes.new()
+            match try std.sys.IoChild.read_stdout_within(mut child, mut more, LOOK_NS) {
+                .Ok(0) => break,
+                .Ok(_) => std.sys.Fs.write_all(file, more.view_of())?,
+                // It was only quiet for a while, unless that was the last of its time.
+                .Err(e) => if e.kind != .TimedOut || std.tasks.scope_cancelled() || (most_ns > 0 && std.perf.now_ns() - from >= most_ns) { fail e.clone() },
+            }
+        }
+        .None
+    } catch { e => .Some(e) }
 }

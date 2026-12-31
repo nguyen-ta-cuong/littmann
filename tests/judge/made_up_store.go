@@ -125,13 +125,38 @@ func (s *madeUpStore) Download(input appstore.DownloadInput) (appstore.DownloadO
 		return appstore.DownloadOutput{}, errors.New("received error: This item is no longer available")
 	}
 	defer from.Close()
-	to, err := os.Create(input.OutputPath)
+	to, err := os.Create(input.OutputPath + ".tmp")
 	if err != nil {
 		return appstore.DownloadOutput{}, err
 	}
 	defer to.Close()
-	_, err = io.Copy(to, from)
-	return appstore.DownloadOutput{DestinationPath: input.OutputPath, SinfsApplied: true}, err
+	size, err := from.Seek(0, io.SeekEnd)
+	if err != nil {
+		return appstore.DownloadOutput{}, err
+	}
+	if _, err := from.Seek(0, io.SeekStart); err != nil {
+		return appstore.DownloadOutput{}, err
+	}
+	// The bar hears the same as from downloadFileAttempt of ipatool.
+	var writer io.Writer = to
+	if input.Progress != nil {
+		input.Progress.ChangeMax64(size)
+		if err := input.Progress.Set64(0); err != nil {
+			return appstore.DownloadOutput{}, err
+		}
+		writer = io.MultiWriter(to, input.Progress)
+	}
+	// In four pieces, with a pause between them that is longer than the one of the bar between two drawings.
+	for i := int64(0); i < 4; i++ {
+		time.Sleep(100 * time.Millisecond)
+		if i == 2 && s.has("cut") {
+			return appstore.DownloadOutput{}, errors.New("failed to download file: download is incomplete: unexpected EOF")
+		}
+		if _, err := io.CopyN(writer, from, size*(i+1)/4-size*i/4); err != nil {
+			return appstore.DownloadOutput{}, err
+		}
+	}
+	return appstore.DownloadOutput{DestinationPath: input.OutputPath, SinfsApplied: true}, os.Rename(input.OutputPath+".tmp", input.OutputPath)
 }
 
 func (s *madeUpStore) ReplicateSinf(appstore.ReplicateSinfInput) error { return nil }

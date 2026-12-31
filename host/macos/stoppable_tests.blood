@@ -18,7 +18,7 @@ priv fn outcome(cmd: std.sys.Command) -> Result<std.sys.Output, std.sys.IoError>
 }
 
 test "a program says the same as without the layer, whatever it says and however it ends" {
-    provide { std.sys.SystemProcess } {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
         let missing = std.sys.command("/usr/bin/no-such-program")
         let cases = [
             shell("printf out; printf err >&2; exit 3", "", 60),
@@ -43,8 +43,63 @@ test "a program says the same as without the layer, whatever it says and however
     }
 }
 
+/// `cmd`, with what it says in the file at `path`.
+priv fn into_file(cmd: std.sys.Command, path: str) -> std.sys.Command {
+    let out = cmd.clone()
+    out.stdout = .File { path: path.clone() }
+    out
+}
+
+test "what a program writes to a file is there at once, and the same as without the layer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        for cmd in [
+            shell("printf out; printf err >&2; exit 3", "", 60),
+            shell("true", "", 0),
+            shell("kill -9 $$$$", "", 60),
+            // More than a pipe holds, on both streams, so that nobody waits for the other.
+            shell("i=0; while [ $$i -lt 4000 ]; do echo \"line $$i of the first stream, long enough to fill it\"; echo \"line $$i of the second one\" >&2; i=$$((i+1)); done", "", 60),
+            // It is not over when it has nothing more to say.
+            shell("printf early; exec >&-; sleep 1.2; exit 4", "", 60),
+            shell("echo early; sleep 1.5; echo late", "", 60),
+            std.sys.command("/usr/bin/no-such-program"),
+        ] {
+            std.sys.write_text("$at/a", "from before")?
+            std.sys.write_text("$at/b", "from before, and longer")?
+            let plain = outcome(into_file(cmd, "$at/a"))
+            let stoppable = provide { Stoppable } { outcome(into_file(cmd, "$at/b")) }
+            assert stoppable == plain
+            // Without a program, there is nothing that would have emptied the file.
+            if plain.is_ok() { assert std.sys.Fs.read("$at/a")? == std.sys.Fs.read("$at/b")? }
+        }
+        provide { Stoppable } {
+            // It writes to a pipe, and somebody can read along.
+            let long = into_file(shell("[ -p /dev/stdout ] && echo pipe; until [ -e \"$$0\" ]; do sleep 0.02; done; echo end", "$at/go", 60), "$at/c")
+            scope {
+                let job = fork { (try std.sys.Process.run_status(long)).is_ok() }
+                let is_there = is_said("$at/c", "pipe\n")
+                std.sys.write_text("$at/go", "") ?? ()
+                assert job.join_ok() && is_there && (std.sys.Fs.read_text("$at/c") ?? "") == "pipe\nend\n"
+            }
+            for script in ["echo a; sleep 60", "exec >&-; sleep 60"] { assert outcome(into_file(shell(script, "", 1), "$at/d")) is .Err(e) && e.kind == .TimedOut }
+            assert outcome(into_file(shell("echo a", "", 60), "$at/none/d")) is .Err(_)
+        }
+    }
+}
+
+/// Waits until the file at `path` says `text`, for a minute at most.
+priv fn is_said(path: str, text: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    for _ in 0..60_000 {
+        if (std.sys.Fs.read_text(path) ?? "") == text { return true }
+        let _ = try std.tasks.sleep(std.time.millis(1))
+    }
+    false
+}
+
 /// Runs `cmd`, and answers whether it came to its end.
-priv fn runs_to_its_end(cmd: std.sys.Command) -> bool needs { std.sys.Process } { provide { Stoppable } { (try std.sys.Process.run_status(cmd)).is_ok() } }
+priv fn runs_to_its_end(cmd: std.sys.Command) -> bool needs { std.sys.Fs, std.sys.Process } { provide { Stoppable } { (try std.sys.Process.run_status(cmd)).is_ok() } }
 
 /// Waits until there is something in the file at `path`, for a minute at most.
 priv fn is_written(path: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
@@ -68,16 +123,20 @@ test "a program ends as soon as nobody waits for it anymore, and so does what it
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
         let dir = std.test.TempDir.new()?
         defer dir.close_quiet()
-        let at = "${dir.path()}/ids"
-        let from = std.perf.now_ns()
-        // The first to come back stops the other, and `race` waits for both.
-        let ended = race {
-            runs_to_its_end(shell("sleep 60 & echo $$$$ $$! > \"$$0.new\"; mv \"$$0.new\" \"$$0\"; wait", at, 60)),
-            is_written(at),
+        // Also when it writes to a file, while it still has something to say and after that.
+        for (n, says) in [(1u64, ""), (2, ""), (3, "exec >&-;")] {
+            let at = "${dir.path()}/ids-$n"
+            let cmd = shell("$says sleep 60 & echo $$$$ $$! > \"$$0.new\"; mv \"$$0.new\" \"$$0\"; wait", at, 60)
+            let from = std.perf.now_ns()
+            // The first to come back stops the other, and `race` waits for both.
+            let ended = race {
+                runs_to_its_end(if n == 1 { cmd.clone() } else { into_file(cmd, "$at.said") }),
+                is_written(at),
+            }
+            assert !ended && std.perf.now_ns() - from < 30_000_000_000
+            let ids = [std.text.parse_u64(w) ?? 0 for w in std.sys.Fs.read_text(at)?.trim().split(" ")]
+            assert ids.len() == 2 && ids[0] > 1 && ids[1] > 1 && is_gone(ids[0]) && is_gone(ids[1])
         }
-        assert !ended && std.perf.now_ns() - from < 30_000_000_000
-        let ids = [std.text.parse_u64(w) ?? 0 for w in std.sys.Fs.read_text(at)?.trim().split(" ")]
-        assert ids.len() == 2 && ids[0] > 1 && ids[1] > 1 && is_gone(ids[0]) && is_gone(ids[1])
     }
 }
 

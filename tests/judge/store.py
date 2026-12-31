@@ -36,7 +36,7 @@ QUESTIONS = [
     ({**OWNER, 'expired': 'Your Apple Account or password was incorrect.'}, f'download --app-id {NIMBUS} --output OUT'),
     (OWNER, f'get-version-metadata --app-id {NIMBUS} --external-version-id 870022000'), (OWNER, f'get-version-metadata --app-id {NIMBUS} --external-version-id 870000000'),
     (OWNER, 'list-purchases --page 1 --max-results 50'), ({}, 'list-purchases --page 1 --max-results 50'),
-    (OWNER, f'download --app-id {NIMBUS} --output OUT'), (OWNER, f'download --app-id {NIMBUS} --output OUT --external-version-id 870001000'), ({**SIGNED_IN, 'app.ipa': 'an app'}, f'download --app-id {NIMBUS} --output OUT'),
+    (OWNER, f'download --app-id {NIMBUS} --output OUT'), ({**OWNER, 'cut': ''}, f'download --app-id {NIMBUS} --output OUT'), ({**OWNER, 'app.ipa': 'an app that is as large as two pieces are' * 400}, f'download --app-id {NIMBUS} --output OUT'), (OWNER, f'download --app-id {NIMBUS} --output OUT --external-version-id 870001000'), ({**SIGNED_IN, 'app.ipa': 'an app'}, f'download --app-id {NIMBUS} --output OUT'),
     ({**SIGNED_IN, 'app.ipa': 'an app'}, f'download --app-id {NIMBUS} --output OUT --purchase'), ({**SIGNED_IN, 'app.ipa': 'an app'}, 'download --bundle-identifier com.example.ferry --output OUT --purchase'),
     ({**SIGNED_IN, 'app.ipa': 'an app'}, f'download --app-id {FERRY} --output OUT --purchase'),
     ({**SIGNED_IN, f'owned-{NIMBUS}': ''}, f'download --app-id {NIMBUS} --output OUT'), ({}, f'download --app-id {NIMBUS} --output OUT'),
@@ -68,8 +68,9 @@ def built(version, source):
 
 
 def same(text, room):
-    """`text` without what differs from run to run: the time, and where the files are."""
-    return re.sub(r'"time":"[^"]*"', '"time":""', text.replace(str(room), 'ROOM'))
+    """`text` without what differs from run to run: the time, where the files are, how fast they came, and how much room that leaves for the bar."""
+    text = re.sub(r'"time":"[^"]*"', '"time":""', text.replace(str(room), 'ROOM'))
+    return re.sub(r'\|[█ ]*\| (\([^,)]*)(, *[0-9.]+ [kMGT]?B/s)?\)', r'|| \1)', text)
 
 
 def asked(program, state, line):
@@ -79,7 +80,11 @@ def asked(program, state, line):
             (room / name).write_text(text)
         # A home of its own, where the real one may keep what it likes.
         env = dict(os.environ, MADE_UP_STORE=str(room), HOME=str(room))
-        run = subprocess.run([str(program), *line.replace('OUT', str(room / 'got.ipa')).split(), '--format', 'json', '--non-interactive'], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+        # A download says how far it is only when it may ask something as well.
+        rest = ['--format', 'json'] + ([] if line.startswith('download') else ['--non-interactive'])
+        run = subprocess.run([str(program), *line.replace('OUT', str(room / 'got.ipa')).split(), *rest], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
+        # As bytes, because the returns in them would become new lines.
+        run.stdout, run.stderr = run.stdout.decode(), run.stderr.decode()
         return {'out': same(run.stdout, room), 'err': same(run.stderr, room), 'code': run.returncode, 'got': (room / 'got.ipa').exists(), 'account': (room / 'account').exists(), 'owned': (room / f'owned-{NIMBUS}').exists()}
 
 

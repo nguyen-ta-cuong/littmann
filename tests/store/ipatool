@@ -6,8 +6,9 @@
 #
 # What it remembers lies in the folder $MADE_UP_STORE, or beside this file where that is a link to it: `account` when somebody is signed in,
 # `owned-ID` for each app that they have, and every call in `calls.log`. A file there can change what it does: `app.ipa` is what a download
-# brings, `version` what it says that it is, and `offline`, `locked` and `expired` make it fail. With `slow` a download waits in its middle until
-# there is a file `go`, and with `slow-list` so does a list of versions. When a session has expired, ipatool signs in again with the password that
+# brings, `version` what it says that it is, and `offline`, `locked` and `expired` make it fail, as `cut` does with a download in its middle. With
+# `slow` that waits there until there is a file `go`, and with `slow-list` so does a list of versions. With `slow-end` a download waits once more when
+# all of it is here, until there is a file `done`. When a session has expired, ipatool signs in again with the password that
 # it keeps, and `expired` holds what Apple says to that: nothing stands for the wish for a code. `nameless` has the numbers of versions about which
 # Apple says nothing anymore. Everybody's password is `right`, and the code is 123456.
 store=${MADE_UP_STORE:-$(dirname "$0")}
@@ -26,6 +27,21 @@ esac
 now() { date +%Y-%m-%dT%H:%M:%S%z | sed 's/\(..\)$/:\1/'; }
 say() { printf '{"level":"info",%s,"time":"%s"}\n' "$1" "$(now)"; }
 refuse() { printf '{"level":"error","error":"%s","success":false,"time":"%s"}\n' "$1" "$(now)"; exit 1; }
+
+# The line that says how far a download is. The real one draws it when it may ask something as well, and wipes it before each new one.
+human() {
+  awk -v n="$1" 'BEGIN { split("B kB MB GB TB", u, " "); if (n < 10) { printf "%2.0f %s", n, u[1]; exit }
+    e = int(log(n) / log(1000) + 1e-9); v = int(n / 1000 ^ e * 10 + 0.5) / 10; printf (v < 10 ? "%.1f" : "%.0f") " %s", v, u[e + 1] }'
+}
+bar() {
+  [ "$command" = download ] && [ -z "$alone" ] || return
+  if [ $# = 0 ]; then printf '\rdownloading   0%% |%49s| ( 0/ 1 B) ' ''; return; fi
+  printf '\r%79s\r' ''; [ "$1" -lt "$2" ] || return
+  local percent=$(($1 * 100 / $2)) here of counts wide full
+  here=$(human "$1"); of=$(human "$2"); [ "${here##* }" = "${of##* }" ] && here=${here% *}
+  counts="($here/$of, 88 MB/s)"; wide=$((58 - ${#counts})); full=$((percent * wide / 100))
+  printf '\rdownloading %3d%% |%s%s| %s ' $percent "$(printf '%*s' $full '' | sed 's/ /█/g')" "$(printf '%*s' $((wide - full)) '')" "$counts"
+}
 
 if [ "$1" = --version ]; then echo "ipatool version $(cat "$store/version" 2>/dev/null || echo 2.8.3)"; exit 0; fi
 
@@ -77,6 +93,7 @@ case $command in
   list-purchases) say "\"count\":1,\"totalCount\":1,\"page\":$page,\"apps\":[{$nimbus,\"purchaseDate\":\"2026-03-01T09:30:00Z\",\"platforms\":[\"iphone\",\"ipad\"]}]"; exit 0 ;;
 esac
 
+case $bundle in '' | com.example.nimbus | com.example.ferry | com.example.tides) bar ;; esac
 [ -e "$store/offline" ] && refuse 'request failed: Post \"https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct?guid=A1B2C3D4E5F6\": dial tcp: lookup buy.itunes.apple.com: no such host'
 [ -e "$store/expired" ] && { why=$(cat "$store/expired"); refuse "${why:-auth code is required}"; }
 case $bundle in
@@ -91,7 +108,7 @@ if [ ! -e "$store/owned-$id" ]; then
   # By its number alone, it does not know that an app costs something, and Apple refuses it.
   [ "$bundle" = com.example.ferry ] && refuse 'purchasing paid apps is not supported'
   [ "$id" = 6400000002 ] && refuse "failed to purchase item with param 'STDQ': something went wrong"
-  : > "$store/owned-$id"; added=true
+  : > "$store/owned-$id"; added=true; bar
 fi
 
 case $command in
@@ -105,10 +122,17 @@ case $command in
     say "\"externalVersionID\":\"$version\",\"displayVersion\":\"$((5 + i / 8)).$((i % 8)).$((i % 3))\",\"releaseDate\":\"$((2025 + i / 12))-$(printf %02d $((i % 12 + 1)))-$(printf %02d $((i + 1)))T08:00:00Z\",\"success\":true" ;;
   download)
     [ -e "$store/app.ipa" ] || refuse 'received error: This item is no longer available'
-    # The first half, and the rest when somebody lets it go on.
-    half=$(($(wc -c < "$store/app.ipa") / 2)); head -c $half "$store/app.ipa" > "$output.tmp"
-    [ -e "$store/slow" ] && until [ -e "$store/go" ]; do sleep 0.05; done
-    cp "$store/app.ipa" "$output.tmp" && mv "$output.tmp" "$output"
+    # In four pieces. It draws the line when the first bytes of each are here, and waits after the second one for somebody to let it go on.
+    all=$(($(wc -c < "$store/app.ipa"))); : > "$output.tmp"
+    for i in 0 1 2 3; do
+      [ $i = 2 ] && [ -e "$store/cut" ] && refuse 'failed to download file: download is incomplete: unexpected EOF'
+      from=$((all * i / 4)); to=$((all * (i + 1) / 4)); first=$((to - from)); [ $first -gt 32768 ] && first=32768
+      head -c $to "$store/app.ipa" | tail -c +$((from + 1)) >> "$output.tmp"; bar $((from + first)) $all
+      [ $i = 1 ] && [ -e "$store/slow" ] && { bar $to $all; until [ -e "$store/go" ]; do sleep 0.05; done; }
+    done
+    [ $first = 32768 ] && bar $all $all
+    [ -e "$store/slow-end" ] && until [ -e "$store/done" ]; do sleep 0.05; done
+    mv "$output.tmp" "$output"
     say "\"output\":\"$output\",\"purchased\":${added:-false},\"success\":true" ;;
   *) refuse "unknown command \\\"$command\\\" for \\\"ipatool\\\"" ;;
 esac

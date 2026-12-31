@@ -116,10 +116,11 @@ priv const INSTALL_SECONDS: u64 = 1_800
 /// An app that ends waits for that.
 priv const FAREWELL_SECONDS: u64 = 20
 
-/// Runs `program`, and answers what it said and how it ended.
-priv fn run_program(program: str, args: [str], seconds: u64) -> std.sys.Output needs { std.sys.Process } fails { StoreError } {
+/// Runs `program`, and answers what it said and how it ended. What it says goes to the file at `into` instead, when there is one.
+priv fn run_program(program: str, args: [str], seconds: u64, into: Option<str> = Option<str>.None) -> std.sys.Output needs { std.sys.Process } fails { StoreError } {
     let cmd = std.sys.command(program)
     for a in args { std.sys.arg(mut cmd, a) }
+    if into is .Some(path) { cmd.stdout = .File { path: path.clone() } }
     std.sys.timeout(mut cmd, seconds * 1_000_000_000)
     let out = try { std.sys.Process.run_status(cmd)? } catch {
         e => fail match e.kind { .TimedOut => StoreError.TimedOut { seconds }, _ => StoreError.Failed { why: "${std.path.file_name(program) ?? program} did not run: ${e.kind.message()}" } },
@@ -180,15 +181,15 @@ pub fn StorePrograms.tool(p: StorePrograms) -> Ipatool needs { std.sys.Fs, std.s
 priv const LOOKS_A_SECOND: u64 = 10
 
 /// Runs `ipatool` while nobody else does. Whoever runs it holds the file `lock`, and macOS lets go of that when they end, however they do.
-priv fn run_alone(tool: Ipatool, args: [str], seconds: u64) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StoreError } {
-    if tool.lock.is_empty() { return run_program(tool.path, args, seconds)? }
+priv fn run_alone(tool: Ipatool, args: [str], seconds: u64, into: Option<str> = Option<str>.None) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StoreError } {
+    if tool.lock.is_empty() { return run_program(tool.path, args, seconds, into)? }
     for _ in 0..=std.u64.saturating_mul(tool.patience, LOOKS_A_SECOND) {
-        let kind = try { return std.sys.Fs.with_lock(tool.lock, .ExclusiveNonBlocking) { run_program(tool.path, args, seconds)? }? } catch {
+        let kind = try { return std.sys.Fs.with_lock(tool.lock, .ExclusiveNonBlocking) { run_program(tool.path, args, seconds, into)? }? } catch {
             std.sys.IoError { kind, .. } => kind,
             e => fail e,
         }
         // Where no such file can be, as for an agent that may write to nothing but its project, everybody looks out for themselves.
-        if kind != .WouldBlock { return run_program(tool.path, args, seconds)? }
+        if kind != .WouldBlock { return run_program(tool.path, args, seconds, into)? }
         if (try std.tasks.sleep(std.time.millis(1_000 / LOOKS_A_SECOND.to_i64()))).is_err() { break }
     }
     fail .InUse
@@ -209,6 +210,49 @@ priv fn said(out: std.sys.Output) -> str fails { StoreError } {
 
 /// Asks `ipatool` something, and answers what it has printed.
 priv fn ask_ipatool(tool: Ipatool, args: [str], seconds: u64) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StoreError } { said(run_alone(tool, question(args), seconds)?)? }
+
+/// Where `ipatool` says how far a download is, beside the app that arrives, and how much of the end of that is worth reading.
+priv const SAID: str = ".said"
+priv const SAID_BYTES: u64 = 65_536
+
+/// Has `ipatool` download something into the folder `into`, and answers what it has said. It says how far it is only when it may ask something as well.
+/// All that it could ask here is the password of a keychain of its own, which it has on no Mac, and nobody would answer.
+priv fn have_downloaded(tool: Ipatool, args: [str], into: str) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StoreError } {
+    let all = args.to_vec()
+    all.append_move(["--format", "json"])
+    let out = run_alone(tool, all, DOWNLOAD_SECONDS, .Some("$into/$SAID"))?
+    let (text, _) = end_of("$into/$SAID")
+    said(std.sys.Output { stdout: text, ..out })?
+}
+
+/// The end of the file at `path`, and how large that is. One that cannot be read is empty.
+priv fn end_of(path: str) -> (str, u64) needs { std.sys.Fs } {
+    try {
+        let file = std.sys.Fs.open(path, .Read)?
+        defer std.sys.close_quiet(move file)
+        let (size, out) = (std.sys.Fs.size(file)?, std.bytes.Bytes.new())
+        let _ = std.sys.Fs.read_at(file, std.u64.saturating_sub(size, SAID_BYTES), SAID_BYTES, mut out)?
+        (std.text.from_utf8_lossy(out), size)
+    } catch { std.sys.IoError { .. } => ("", 0) }
+}
+
+/// What somebody sees of a download who looks again and again: how many bytes are here, and how many percent of all that is, once `ipatool` says so.
+/// At 100 it only has to put the license of the account into the app.
+@derive(Eq, Show, Copy)
+pub struct Arrival {
+    pub bytes: u64 = 0,
+    pub percent: Option<u64> = Option<u64>.None,
+    /// How much `ipatool` had said by then.
+    said: u64 = 0,
+}
+
+/// Looks at the download in `folder` after `last`, which was a moment ago.
+pub fn Arrival.next(last: Arrival, folder: str) -> Arrival needs { std.sys.Fs } {
+    let (text, size) = end_of("$folder/$SAID")
+    // Before each new line it wipes the one before, and writes the new one at once. So it only stays wiped when all is here.
+    let is_whole = size == last.said && parsers.store.is_wiped(text)
+    Arrival { bytes: bytes_below(folder), percent: if is_whole { .Some(100) } else { parsers.store.percent_in(text) }, said: size }
+}
 
 priv fn odd(what: str) -> StoreError { .Failed { why: "ipatool said nothing about $what" } }
 
@@ -282,7 +326,7 @@ pub fn fetch_app(tool: Ipatool, app: StoreRef, version: Option<str>, license: bo
     args.append_move(["--output", path.clone()])
     if version is .Some(id) { args.append_move(["--external-version-id", id.clone()]) }
     if license { args.push("--purchase") }
-    let (at, license_added) = parsers.store.download_in(ask_ipatool(tool, args, DOWNLOAD_SECONDS)?) ?? (fail odd("the download"))
+    let (at, license_added) = parsers.store.download_in(have_downloaded(tool, args, into)?) ?? (fail odd("the download"))
     if at != path { fail .Failed { why: "ipatool has put the app somewhere else, at ${parsers.store.one_line(at, 1_024)}" } }
     // What counts is what is in there, and not what anybody says about it.
     let (name, build) = try { look_into_ipa(path)? } catch { _ => fail .Failed { why: "what came from the App Store is no app that can be opened" } }
@@ -314,6 +358,7 @@ pub fn in_name(text: str, most: u64) -> str {
 pub fn bytes_below(folder: str) -> u64 needs { std.sys.Fs } {
     let total: u64 = 0
     for e in entries(folder) {
+        if e.name == SAID { continue }
         let path = "$folder/${e.name}"
         if e.kind == .Dir { for x in entries(path) { total = std.u64.saturating_add(total, bytes_at_rest("$path/${x.name}")) } } else { total = std.u64.saturating_add(total, bytes_at_rest(path)) }
     }

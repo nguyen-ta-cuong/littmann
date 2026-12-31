@@ -137,6 +137,27 @@ test "versions come in pages, each with the version that it is" {
     }
 }
 
+/// A terminal, which keeps what it is told in the file `shown` in the folder `at`.
+priv layer Terminal(at: str): std.sys.Stdio needs { std.sys.Fs } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_out_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { add_to("$at/shown", bytes)? }
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { true }
+}
+
+/// Waits until the terminal in `at` has shown `text`, for a minute at most.
+priv fn is_shown(at: str, text: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    while std.perf.now_ns() - from < 60_000_000_000 {
+        if (std.sys.Fs.read_text("$at/shown") ?? "").contains(text) { return true }
+        rest()
+    }
+    false
+}
+
 test "a signal ends a download, and leaves nothing of it" {
     provide { Mac, std.sys.SystemEnv } {
         let dir = std.test.TempDir.new()?
@@ -146,19 +167,28 @@ test "a signal ends a download, and leaves nothing of it" {
         sign_in(at)?
         std.sys.Fs.make_dir_all("$at/out-here")?
         for name in ["owned-6400000001", "slow"] { std.sys.write_text("$at/$name", "")? }
-        let line: Vec<str> = ["store", "download", "6400000001", "--output", "$at/out-here", "--quiet"]
+        let line: Vec<str> = ["store", "download", "6400000001", "--output", "$at/out-here"]
         let env = std.sys.EnvMap.from([(host.macos.STORE_PROGRAMS, at.clone()), ("PATH", "/usr/bin:/bin"), ("HOME", "$at/home")])?
-        provide { std.sys.Env.Fixed(move env), std.sys.Signals.Test } {
+        let wiped = " \r\r${std.text.repeat(" ", 47)}\r"
+        provide { std.sys.Env.Fixed(move env), std.sys.Signals.Test, Terminal(at) } {
             let ended = ""
             scope {
-                let somebody = fork { if wait_for_half(at) { std.sys.Signals.Test.inject(.Term) } }
+                // It says how far it is, and its place is empty in the end.
+                let somebody = fork { if is_shown(at, "\rlittmann: 50% downloaded ") { std.sys.Signals.Test.inject(.Term) } }
                 ended = match respond_or_end(line, [.Int, .Term]) { .Ok(reply) => "an answer: ${reply.out}${reply.err}", .Err(signal) => "${signal.number()}" }
                 somebody.join_ok()
             }
-            assert ended == "15" && std.sys.Fs.list("$at/out-here")?.is_empty()
+            assert ended == "15" && std.sys.Fs.list("$at/out-here")?.is_empty() && std.sys.Fs.read_text("$at/shown")?.ends_with(wiped)
             // Without one there is an answer, as always.
             std.sys.write_text("$at/go", "")?
+            std.sys.Fs.remove("$at/shown")?
             assert respond_or_end(line, [.Int, .Term]) is .Ok(reply) && reply.code == 0 && std.json.decode<ir.StoreDownloadReport>(reply.out)?.path.starts_with("$at/out-here/")
+            // Whoever wants it quiet has it quiet.
+            let quiet = line.clone()
+            quiet.push("--quiet")
+            assert is_watched(line) && !is_watched(quiet) && !is_watched(["store", "status"])
+            std.sys.Fs.remove("$at/shown") ?? ()
+            assert respond_or_end(quiet, []) is .Ok(_) && !(std.sys.Fs.exists("$at/shown")?)
         }
     }
 }

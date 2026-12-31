@@ -68,7 +68,7 @@ The app opens the sheet after a click on "Sign in" or on something that needs an
 | Step | What happens |
 | :--- | :--- |
 | 1 | An empty folder is made on the same disk as the place of the app (`arrival_room`) |
-| 2 | `ipatool` downloads into it. The size of that folder says how far it is |
+| 2 | `ipatool` downloads into it, and says how many percent are here ([below](#how-far-a-download-is)) |
 | 3 | The app in the file is opened. When that fails, the download has failed |
 | 4 | One rename puts it in its place. Nobody ever finds half of an app, and no other file is replaced |
 
@@ -76,13 +76,26 @@ The app keeps downloads in `store` in [its own folder](mac-app.md#what-it-keeps-
 
 An account that does not have an app gets it only after a yes: "Get it free" in the window, `--purchase` on the command line, `purchase` in the tool. `ipatool` refuses to buy what costs something, and so do we.
 
+### How far a download is
+
+The window, a terminal and an agent all show the percent that `ipatool` counts. Only that knows how large the file is. The App Store shows another size, that of the app on one device, so Littmann never works with it here.
+
+`ipatool` draws them as a line, `downloading  25% |█████       | (22/89 MB, 88 MB/s)`, and draws that again a few times each second. It does so only without `--non-interactive`, so a download is the one question that is asked without it. What it says goes to the file `.said` beside the arriving app, and whoever wants to know reads the end of that (`Arrival` in [store.blood](../host/macos/store.blood), `percent_in` in the reader):
+
+- Only the percent count. Versions differ in what a MB is: 85 and 89 MB are the same file for 2.7.0 and 2.8.3.
+- When all is here, `ipatool` wipes the line and puts the license of the account into the app. That is 100, and the window says "Finishing".
+- The number can fall, because after a break in the network `ipatool` may have to begin again.
+- A line of another kind is no number. Then the window says how many MB are here, and nothing else changes.
+
+The file gets its text through a pipe (`Stoppable` in [stoppable.blood](../host/macos/stoppable.blood)). After each line, `ipatool` has the system write its output to the disk for good, and with a file at its other end that would hold up the download.
+
 ## For agents
 
 `littmann mcp` speaks the [Model Context Protocol](https://modelcontextprotocol.io/) on stdin and stdout. [tools.blood](../apps/cli/tools.blood) lists what it offers, and each tool is a command line of `littmann`: `line_of` turns the arguments into one, and `respond` answers it. So a tool can do nothing that the command cannot, and its answer is [the same document](formats.md).
 
 - An option becomes `--name=value`, and what is no option stands behind `--`. So no text of an agent, and no name that it has read somewhere, becomes another option.
 - `store purchases` is no tool. What somebody has ever bought is nobody's business but theirs, and the command is there for whoever wants it.
-- A `ping` is answered while a tool runs, a cancelled tool stops with everything that it has started, and a long one says every five seconds that it goes on.
+- A `ping` is answered while a tool runs, a cancelled tool stops with everything that it has started, and a long one says every five seconds that it goes on, or how many percent of a download are here.
 
 To offer more, add an entry to `offers()`. [tools_tests.blood](../apps/cli/tools_tests.blood) checks that each argument belongs to an option that the command has, and has whole conversations with the server.
 
@@ -106,12 +119,12 @@ The first lines of [the made-up `ipatool`](../tests/store/ipatool) say which fil
 
 ## When a new ipatool is out
 
-All tests rest on that stand-in, so it has to say what the real one says. [store.py](../tests/judge/store.py) is the referee. It builds the real commands of a version around a made-up store, asks both the same questions, signs in to both in four ways, and compares every byte:
+All tests rest on that stand-in, so it has to say what the real one says. [store.py](../tests/judge/store.py) is the referee. It builds the real commands of a version around a made-up store, asks both the same questions, has both download and sign in, and compares every byte, also of the line that says how far a download is:
 
 ```sh
-python3 tests/judge/store.py v2.8.3    # 27 tried, 0 differ from ipatool v2.8.3
+python3 tests/judge/store.py v2.8.3    # 29 tried, 0 differ from ipatool v2.8.3
 ```
 
-It takes [Go](https://go.dev/) and a minute the first time. When something differs, correct the stand-in first, and then what reads it: `WORDS` in the reader, the questions at the top of `signin.m`, or `LEAST_IPATOOL` when an older version no longer fits.
+It takes [Go](https://go.dev/) and a minute the first time. When something differs, correct the stand-in first, and then what reads it: `WORDS` and `percent_on` in the reader, the questions at the top of `signin.m`, or `LEAST_IPATOOL` when an older version no longer fits.
 
 No test and no referee knows what Apple answers. Before a release, somebody with an account has to sign in, download an app and list its versions once.
