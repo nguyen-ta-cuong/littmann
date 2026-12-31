@@ -346,14 +346,16 @@ priv fn use_quoted(text: [u8], whole: Whole, names: Names, mut out: Found) {
     }
 }
 
-/// Whether `text`, which quotes something, can be there for people: it has words around the quotes, and nothing in it looks like code, data or a page, as in `show("hero")`, `{"icon": "hero"}` and
-/// `<img src='hero'>`.
+/// Whether `text`, which quotes something, can be there for people: it has words around the quotes, and nothing in it looks like code.
 priv fn is_sentence(text: [u8]) -> bool {
     let first = text.find_byte3(0, text.len(), '"', '\'', '`')
     let last = text.len()
     while last > first && !(text[last - 1] is '"' | '\'' | '`') { last -= 1 }
-    weight(text[..first]) + weight(text[last..]) > 0 && !text.any({ c => c is '{' | '}' | '[' | ']' | '<' | '>' | '=' | ';' | '|' }) && !has_one(text, ["(\"", "('", "(`"])
+    weight(text[..first]) + weight(text[last..]) > 0 && !is_code_like(text)
 }
+
+/// Whether something in `text` looks like code, data or a page, as in `show("hero")`, `{"icon": "hero"}` and `<img src='hero'>`, so that it is no sentence.
+priv fn is_code_like(text: [u8]) -> bool { text.any({ c => c is '{' | '}' | '[' | ']' | '<' | '>' | '=' | ';' | '|' }) || has_one(text, ["(\"", "('", "(`"]) }
 
 /// The same as [[use_text]] for a text of some data. It can be a part of a name as well: `splash_$(BRAND)`.
 priv fn use_said(text: [u8], depth: u64, names: Names, mut out: Found) {
@@ -546,9 +548,9 @@ priv const MAX_NAME: u64 = 512
 priv enum Whole {
     /// A file.
     File,
-    /// A text of code on many lines.
+    /// A text of code on many lines. The next piece of it can go on where it ends.
     Block,
-    /// A text of code on one line. That can also be a sentence, and it can go on in the next piece of a script.
+    /// A text of code on one line. So can this, and it can also be a sentence.
     Line,
     /// A text within so many others. It can be a sentence as well.
     Inner { depth: u64 },
@@ -573,6 +575,8 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
     let ends: [u64; 3] = [0; 3]
     // Where the last text with such a quote in it ends that stands there twice.
     let doubled: u64 = 0
+    // Whether a text within others is code, data or a page, once somebody has asked.
+    let is_script: Option<bool> = .None
     while i < data.len() {
         let c = data[i]
         let quote: u64 = if c == '"' { 0 } else if c == '\'' { 1 } else if c == '`' && syntax == .Other { 2 } else { 3 }
@@ -590,13 +594,18 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
             if !is_within { ends[quote] = text_end(data, i) }
             let end = ends[quote]
             let text = data[i + 1..end]
-            if depth > 0 {
-                // In a sentence, the quote of `can't` parts no text. In a script without blanks, the one of `return'map_%@.png'` does, and then all behind it is a name.
-                let is_apostrophe: bool = c != '`' && i > 0 && (std.text.is_ascii_alnum(data[i - 1]) || data[i - 1] >= 0x80)
+            if whole != .File {
+                // The quote of `can't`, and not that of `return'map_%@.png'` in a script without blanks.
+                let is_apostrophe: bool = c != '`' && i > 0 && in_word(data[i - 1]) && !is_among(word_in_front(data, i), KEYWORDS)
+                let (is_last, is_added): (bool, bool) = (end == data.len(), data.ends_with(std.bytes.of_str(parsers.escapes.UNKNOWN)))
                 // What no quote ends goes on in the next piece of the script: `script = "show('map"`, and then `script += harbor`.
-                let goes_on: bool = whole == .Line && end == data.len() && !data.ends_with(b"%@") && (!is_apostrophe || KEYWORDS[..].any({ w => data[0..i].ends_with(std.bytes.of_str(w)) }))
-                if goes_on || is_apostrophe { use_form(text, .Text, false, goes_on, false, names, mut out) }
-                if is_apostrophe {
+                if whole is .Line | .Block && is_last && !is_added && !is_apostrophe { use_form(text, .Text, false, true, false, names, mut out) }
+                // Without anything behind it, that is all of the name.
+                if whole == .Block && is_last && is_added && text.len() > 2 { use_text(text[0..text.len() - 2], depth, names, mut out) }
+                if is_apostrophe && depth > 0 && !(is_script ?? is_code_like(data)) {
+                    is_script = .Some(false)
+                    // In a sentence, it parts no text, and `It's map_%@.png's turn` has no name in it. Only what stands behind it without a blank can be one, and all of that.
+                    if text.find_byte(0, text.len(), ' ') == text.len() { use_form(text, .Text, false, false, false, names, mut out) }
                     use_text(text, depth, names, mut out)
                     i += 1
                     continue
@@ -697,7 +706,14 @@ priv fn scan_words(data: [u8], names: Names, mut out: Found) {
 }
 
 /// Words of a script behind which a text can stand without a blank.
-priv const KEYWORDS: [str; 6] = ["return", "case", "typeof", "else", "await", "yield"]
+priv const KEYWORDS: [str; 12] = ["return", "case", "typeof", "else", "await", "yield", "in", "of", "from", "import", "default", "throw"]
+
+/// The word that ends in front of `at`.
+priv fn word_in_front(data: [u8], at: u64) -> [u8] {
+    let from = at
+    while from > 0 && in_word(data[from - 1]) { from -= 1 }
+    data[from..at]
+}
 
 /// What is only known later is shorter than this where nobody knows how long a text is: `${user.country.code}`.
 priv const MAX_HOLE: u64 = 128
@@ -843,9 +859,10 @@ priv fn use_shape(shape: [u8], last: u64, only_files: bool, names: Names, mut ou
     if !is_last && names.may_be(shape) { out.made.push(std.text.from_utf8_lossy(shape)) }
 }
 
-/// Notes the name in front of where an address goes on behind it: `flag_*.png?v=2`, `flag_*#pin`. In a sentence, these signs mean something else.
+/// Notes the name in front of where an address goes on behind it: `flag_*.png?v=2`, `flag_*#pin`. In a sentence, these signs mean something else. Where only a file counts, `flag_*.png*` has the end of such an address as well.
 priv fn use_front(shape: [u8], only_files: bool, names: Names, mut out: Found) {
     let end = std.num.min(shape.find_byte(0, shape.len(), '?'), shape.find_byte(0, shape.len(), '#'))
+    if end == shape.len() && only_files && shape.ends_with(b"*") && has_extension(shape[0..end - 1]) { end -= 1 }
     let front = shape[0..end]
     if end < shape.len() && front.rfind_byte('*') is .Some(star) && (has_extension(front) || star + 1 == end && front.find_byte(0, end, ' ') == end) { use_shape(front, star, only_files, names, mut out) }
 }
@@ -1127,12 +1144,13 @@ priv fn use_ends(text: [u8], within: Within, before: bool, after: bool, names: N
 priv fn ask_elsewhere(data: [u8], mut out: Found) {
     // Constants that somebody asks for a name.
     let constants: Vec<(str, Lookup)> = []
-    let about = About {}
-    ask_by_calls(data, mut about, mut constants, mut out)
+    // Whose words are in there, as far as somebody asks.
+    let owners: Map<str, bool> = Map.new()
+    ask_by_calls(data, mut owners, mut constants, mut out)
     ask_by_address(data, .Media, mut constants, mut out)
     ask_in_components(data, mut constants, mut out)
     ask_by_constants(data, constants, mut out)
-    ask_for_any(data, mut about, mut out)
+    ask_for_any(data, mut owners, mut out)
 }
 
 /// The same for `{uri: name}`, which asks for something of this kind.
@@ -1185,6 +1203,7 @@ priv fn is_short(data: [u8], at: u64, end: u64, mut out: Found) -> bool {
 
 /// The bracket around `at` that is still open there, as far as it does not stand too far in front of that: `{` of `{type: 'mp4', uri}`. One in a text opens nothing.
 priv fn opening(data: [u8], at: u64, mut out: Found) -> Option<u64> {
+    if out.is_cut { return .None }
     let (i, first, closed): (u64, u64, u64) = (at, at - std.num.min(at, MAX_IMPORT), 0)
     let found: Option<u64> = .None
     while i > first && found.is_none() {
@@ -1368,12 +1387,12 @@ priv fn is_open(data: [u8], at: u64) -> bool {
 /// Whether `word` is written as a constant is: `APP_LOGO`.
 priv fn is_in_capitals(word: [u8]) -> bool { word.len() > 1 && std.text.is_ascii_upper(word[0]) && word.all({ c => std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == '_' }) }
 
-/// Whether an expression ends with the word that ends at `at`: a bracket, a comma or another line stands behind it, or something that only speaks of its type, `LOGO as any` and `LOGO!!`. In `LOGO || name`, it goes on.
+/// Whether an expression ends with the word or the text that ends at `at`: a bracket, a comma or another line stands behind it, or something that only speaks of its type, `LOGO as any` and `LOGO!!`. In `LOGO || name`, it goes on.
 priv fn ends_there(data: [u8], at: u64) -> bool {
     let next = skip_space(data, at)
     if next >= data.len() || data[next] is ')' | '}' | ']' | ',' | ';' | '!' || ["as ", "satisfies ", "//", "/*"][..].any({ x => data[next..].starts_with(std.bytes.of_str(x)) }) { return true }
     // A sign at the beginning of a line belongs to the one above it.
-    data.find_byte(at, next, '\n') < next && (is_of_word(data[next]) || data[next] is '"' | '\'' | '`' | '@' | '#')
+    data.find_byte(at, next, '\n') < next && (is_of_word(data[next]) || data[next] is '"' | '\'' | '`' | '@' | '#' | '<')
 }
 
 /// The same as [[is_open]] for the text between the quotes at `from` and `to`.
@@ -1394,6 +1413,23 @@ priv fn is_open_part(text: [u8], within: Within, after: bool) -> bool {
     while k < text.len() && hole_end(text, k, within) == k { k += 1 }
     // With enough around the hole, the name leaves a pattern.
     if k < text.len() { !leaves_pattern(text, within) } else { after && !(says_enough(text, false, true) && leaves_pattern(text, within)) }
+}
+
+/// Whether the text at `at` says nothing about a name but how it ends, `"$name.png"`. An image of a catalog is found with any extension, so for whoever asks for one, that is nothing at all. With `is_address`, a folder is mostly
+/// one of a server, `${host}/${name}.png`.
+priv fn says_only_ending(data: [u8], at: u64, is_address: bool) -> bool {
+    let i = at
+    while i + 1 < data.len() && data[i] is '$' | '@' && data[i + 1] is '$' | '@' | '"' { i += 1 }
+    if i >= data.len() || !(data[i] is '"' | '\'' | '`') { return false }
+    let (text, within) = (data[i + 1..(end_of(data, i) ?? (return false)) - 1], within_at(data, i))
+    is_only_ending(text, within, is_address) || parsers.escapes.others(text).view_of().any({ plain => is_only_ending(plain, within, is_address) })
+}
+
+/// The same for `text` as it stands there.
+priv fn is_only_ending(text: [u8], within: Within, is_address: bool) -> bool {
+    let known = without_holes(text, within)
+    let name = known.view_of()[0..known.view_of().rfind_byte('.') ?? known.len()]
+    known.len() < text.len() && weight(std.bytes.of_str(before_scale(std.text.from_utf8_lossy(name)))) == 0 && !(is_address && text.find_byte(0, text.len(), '/') < text.len())
 }
 
 /// Whether the text that ends with the quote at `at` is made another one, and not only a longer one: `'HERO'.toLowerCase()`, `'Flag_'.concat(code).trim()`.
@@ -1521,8 +1557,6 @@ priv struct Frame {
     waits: bool = false,
     /// There was such a one, and nobody can read it.
     pending: bool = false,
-    /// It is a list of names, and each of them is a lookup of this kind.
-    each: Option<Lookup> = Option<Lookup>.None,
 }
 
 /// Brackets inside brackets, further than this, are not told apart.
@@ -1545,6 +1579,8 @@ priv struct Scan {
     is_lottie: bool = false,
     /// Something in this file of C++ makes texts with `std::format` or the library that it comes from.
     formats: bool = false,
+    /// The last text ended within the brackets of a link of Markdown, and something is added to it there.
+    in_link: bool = false,
     /// What got a value last: `icon` of `row.icon = .init(name)`.
     set_from: u64 = 0,
     set_to: u64 = 0,
@@ -1558,7 +1594,9 @@ priv fn lookup_of(callee: [u8], label: [u8]) -> Option<Lookup> {
     // `textureWithImageNamed:`, and `UIImage.animatedImageNamed(name, duration: 1)`.
     let said = if label.eq(b"_") { callee } else { label }
     if said.ends_with(b"mageNamed") && !said.ends_with(b"ystemImageNamed") || said.ends_with(b"emplateImageName") || said.eq(b"textureNamed") || said.eq(b"atlasNamed") { return .Some(.Image) }
-    if takes_several(said) { return if said.starts_with(b"CTFont") { .Some(.Data) } else { .Some(.Image) } }
+    // A list of names, `cubeWithImagesNamed: ["left", "right"]`. Few apps have such a call, so nobody looks into the list, and any name can be in it.
+    if said.ends_with(b"magesNamed") && !said.ends_with(b"ystemImagesNamed") || said.ends_with(b"tlasesNamed") { return .Some(.Image) }
+    if said.eq(b"CTFontManagerRegisterFontsWithAssetNames") { return .Some(.Data) }
     if said.ends_with(b"ileNamed") || said.ends_with(b"oundNamed") || said.ends_with(b"GIFNamed") || said.eq(b"sceneNamed") || said.eq(b"audioSourceNamed") { return .Some(.File) }
     match std.text.from_utf8_lossy(label) {
         "imageLiteralResourceName" | "decorative" | "textureWithName" | "newTextureWithName" | "newTexturesWithNames" | "alertLaunchImage" => .Some(.Image),
@@ -1612,9 +1650,6 @@ priv fn lookup_of(callee: [u8], label: [u8]) -> Option<Lookup> {
         _ => .None,
     }
 }
-
-/// Whether what `said` begins is a list of names: `cubeWithImagesNamed: ["left", "right"]`, `preloadTextureAtlasesNamed(names)`.
-priv fn takes_several(said: [u8]) -> bool { said.ends_with(b"magesNamed") && !said.ends_with(b"ystemImagesNamed") || said.ends_with(b"tlasesNamed") || said.eq(b"CTFontManagerRegisterFontsWithAssetNames") }
 
 /// Whether `label` begins the argument with the extension of files that a call lists, whatever they are called.
 priv fn lists_by_ending(label: [u8]) -> bool {
@@ -1676,8 +1711,7 @@ priv fn end_argument(src: [u8], mut s: Scan, mut out: Found) {
     let f = s.frames[last - 1]
     // Without anything behind its label, it is a function that somebody hands on: `names.compactMap(UIImage.init(named:))`.
     let pending = f.pending
-    // A list can end with a comma, or have nothing in it.
-    if f.lookup is .Some(kind) && !(f.each.is_some() && f.empty) && (f.empty || f.open || !f.settled || f.fallback || f.lists_all) {
+    if f.lookup is .Some(kind) && (f.empty || f.open || !f.settled || f.fallback || f.lists_all) {
         if f.waits { pending = true } else if f.implied && f.first {
             // `Text(.init(name))` makes a text of it.
             let place = place_in_call(src, s)
@@ -1685,7 +1719,7 @@ priv fn end_argument(src: [u8], mut s: Scan, mut out: Found) {
             if place is .Some(x) { out.given.push(x) }
         } else { out.blind.push(kind) }
     }
-    s.frames[last - 1] = Frame { callee_from: f.callee_from, callee_to: f.callee_to, square: f.square, first: false, later: f.later, implied: f.implied, pending, lookup: f.each, each: f.each }
+    s.frames[last - 1] = Frame { callee_from: f.callee_from, callee_to: f.callee_to, square: f.square, first: false, later: f.later, implied: f.implied, pending }
 }
 
 /// What the call around the innermost one calls the argument that this is in, `icon` of `Row(icon: .init(name))` and of `Row(icon: [.init(name)])`, or `Row(` when it has no label. In
@@ -2261,17 +2295,9 @@ priv fn read_word(src: [u8], before: parsers.lexer.Token, earlier: parsers.lexer
 priv fn read_mark(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token, earlier: parsers.lexer.Token, first: parsers.lexer.Token, next: parsers.lexer.Token, mut s: Scan, mut out: Found) {
     match t.mark {
         '(' | '[' => {
-            let each: Option<Lookup> = .None
             if s.deeper == 0 && s.frames.len() > 0 {
-                let last = s.frames.len() - 1
-                let f = s.frames[last]
+                let f = s.frames[s.frames.len() - 1]
                 if f.empty { begin_argument(src, mut s) } else if f.lookup.is_some() && (before.mark == '+' && !f.goes_on || before.mark is ':' | '?' && before.to != t.from) { open_up(mut s) }
-                // `cubeWithImagesNamed: ["left", name]` asks for two. What is done to the list afterwards makes other names of them.
-                if f.empty && t.mark == '[' && takes_several(if f.label_to > f.label_from { src[f.label_from..f.label_to] } else { src[f.callee_from..f.callee_to] }) {
-                    each = s.frames[last].lookup
-                    s.frames[last].settled = true
-                    s.frames[last].by_text = true
-                }
             }
             if s.frames.len() == MAX_FRAMES {
                 s.deeper += 1
@@ -2285,7 +2311,7 @@ priv fn read_mark(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
             // In an extension of `Image`, `self.init(name)` and `Self(name)` are calls of that.
             let own: bool = s.in_image && (typed && (is_word(src, first, b"self") || is_word(src, first, b"Self")) || named && !makes && is_word(src, before, b"Self"))
             let callee = if typed && !own && is_type(src[first.from..first.to]) { first } else { before }
-            s.frames.push(Frame { callee_from: if named { callee.from } else { 0 }, callee_to: if named { callee.to } else { 0 }, square, implied: makes && !typed || own, lookup: each, each })
+            s.frames.push(Frame { callee_from: if named { callee.from } else { 0 }, callee_to: if named { callee.to } else { 0 }, square, implied: makes && !typed || own })
         },
         ')' | ']' => {
             if s.deeper > 0 {
@@ -2593,16 +2619,20 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     let goes_on: bool = next.mark == '+' || (next.kind == .Word && appends(src, next)) || (next.mark == '.' && follows_append(src, next))
     if t.block {
         if one_line_of(src, t) is .Some(line) { return read_text(src, line, before, earlier, first, next, rest, language, names, depth, mut s, mut out) }
-        // Data or a page written into the code, with something in it that only the running app knows. The lines with its quotes are no part of it.
+        // Data or a page written into the code, with something in it that only the running app knows.
         let page = as_shown(src, t)
         use_readings(page, parsers.escapes.others(page), names, mut out)
         ask_elsewhere(page, mut out)
-        use_piece(std.bytes.trim_ascii(page), added, goes_on, .Block, names, mut out)
+        // The lines with its quotes are no part of it.
+        let end = page.len()
+        while end > 0 && page.byte(end - 1) is ' ' | '\t' { end -= 1 }
+        if end > 0 && page.byte(end - 1) == '\n' { end -= 1 }
+        use_piece(std.bytes.trim_ascii_start(page.view_of()[..end]), added, goes_on, .Block, names, mut out)
         // As in all other files, what stands there counts too, whatever a compiler makes of it.
         if t.escaped {
             let written = as_shown(src, parsers.lexer.Token { escaped: false, ..t })
             use_names_in(written, names, mut out)
-            scan_quoted(written, .Other, .Block, names, mut out)
+            scan_quoted(written, .Other, .File, names, mut out)
         }
         if t.computed && depth < MAX_NESTING { for p in parsers.lexer.pieces(src, t) { if p.computed { scan_code(src[p.from..p.to], language, names, depth + 1, true, s.is_lottie, mut out) } } }
         // Nobody here knows what comes of it as an argument.
@@ -2621,7 +2651,7 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
         if s.frames[s.frames.len() - 1].listing && !t.computed && text.len() > 0 {
             out.endings.push(ending_in(text))
             // With something added to it or done to it, it is another one.
-            if !(added || goes_on || front || back || next.mark == '.') { s.frames[s.frames.len() - 1].lists_all = false }
+            if !(added || goes_on || front || back) && (next.kind is .Word | .End || next.mark is ',' | ':' | ')' | ']') { s.frames[s.frames.len() - 1].lists_all = false }
         }
     }
     let goal = sought(src, s)
@@ -2659,11 +2689,21 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     let (is_streamed, streams): (bool, bool) = (language == .C && before.mark == '<' && earlier.mark == '<', language == .C && next.mark == '<' && is_doubled(next, rest))
     if is_streamed { use_form(text, .Text, true, false, true, names, mut out) }
     // `[page appendString:@"_big.png'>"]`
-    let continues: bool = added || front || is_streamed || before.mark == '@' && earlier.mark == ':' && appends(src, first)
+    let (continues, follows): (bool, bool) = (added || front || is_streamed || before.mark == '@' && earlier.mark == ':' && appends(src, first), goes_on || back || streams)
     // Data, code and pages in one line: `"{\"icon\": \"hero\"}"`, `"show('hero')"`, `"<img src=flag_\(code).png>"`. An expression in there is read by itself.
     let shown = if t.computed { as_shown(src, t) } else { std.bytes.Bytes.new() }
     let page: [u8] = if t.computed { shown.view_of() } else { text }
-    if is_written(page) || parsers.escapes.others(page).view_of().any({ x => is_written(x) }) || continues && page.any({ c => c is '.' | ',' }) { use_piece(page, continues, goes_on || back || streams, .Line, names, mut out) }
+    if is_written(page) || parsers.escapes.others(page).view_of().any({ x => is_written(x) }) || continues && page.any({ c => c is '.' | ',' }) { use_piece(page, continues, follows, .Line, names, mut out) }
+    // `"![A flag](" + code + "_" + size + "_big)"`: what stands in between does not end the link.
+    if continues && s.in_link {
+        let link = std.bytes.Bytes.new()
+        link.push_str("](")
+        link.push_bytes(with_ends(page, true, follows))
+        use_links_in(link, true, names, mut out)
+    }
+    let open: Option<u64> = page.rfind_byte('(')
+    let is_link: bool = if open is .Some(k) { k > 0 && page[k - 1] == ']' } else { continues && s.in_link }
+    s.in_link = is_link && follows && page.find_byte(open ?? 0, page.len(), ')') == page.len()
     // The braces in `std::format("flag_{}.png", code)` of C++, also when the format is a constant, or another function takes it. Without an extension, somebody has to format something there.
     if language == .C && text.find_byte(0, text.len(), '{') < text.len() { use_form(text, .Text, false, false, !s.formats, names, mut out) }
     if goes_on || back { pattern.push_byte('*') }
@@ -2699,7 +2739,7 @@ priv fn dot_of(shape: [u8]) -> u64 { if shape.rfind_byte('.') is .Some(dot) && !
 /// Whether `shape` says nothing about what `goal` looks for. Neither a scale nor an extension says which image of a catalog it is, `UIImage(named: "\\(icon).png")`, and of a file the extension does.
 priv fn can_be_any(shape: [u8], goal: Option<Lookup>) -> bool {
     let dot = dot_of(shape)
-    weight(std.bytes.of_str(before_scale(std.text.from_utf8_lossy(shape[..dot])))) == 0 && (goal != .Some(.File) || weight(shape[dot..]) == 0)
+    weight(std.bytes.of_str(before_scale(without_scale(std.text.from_utf8_lossy(shape[..dot]))))) == 0 && (goal != .Some(.File) || weight(shape[dot..]) == 0)
 }
 
 /// How much `shape` says about a name, or 0 when that is only a scale. With something in front of a scale or behind it, all that is written down says how the name looks: `us@2x*`.

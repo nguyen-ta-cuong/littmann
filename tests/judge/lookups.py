@@ -110,9 +110,10 @@ LANGUAGES = {
         'forms': r'''<a.> + <b.>   <h.> + <m.> + <t.>   `<A>${<b>}`   `${<a>}<B>`   `${<a>}${<b>}`   `<H>${<m>}<T>`   `<H>${<m>}<G>${<v>}`   `<K>${<n>}`   decodeURIComponent(`<I>${<b>}`)   <k.> + <n>   <a.>.concat(<b>)   [<a>, <b>].join('')   [<l>, <r>].join('_')   let name<0> = <a>\nname<0> += <b> ==> name<0>   const named<0> = code => '<A>' + code ==> named<0>(<b>)   on ? <x> : <o>
             off ? <o> : <x>   chosen || <x.>   chosen ?? <x.>   perhaps(<0>) || <o.>   ({ a: <x>, b: <o> })[on ? 'a' : 'b']   [<o>, <x>][on ? 1 : 0]   <u.>.toLowerCase()   <s.>.replace(/ /g, '_')   <p.>.trim()   <q.>.slice(1)   <e.>.split('.')[0]   (<x>)   String(<x>)   clean(<x>)   const name<0> = <x> ==> name<0>
             const { icon: name<0> } = { icon: <x> } ==> name<0>   (() => <x>)()   Object.keys({ <J>: 1 })[0]''',
-        'picture': r'''<Image source={{uri: <x>}} />   <Image source={{ uri: <x>, width: 24, height: 24 }} />   <Image source={{width: 24, uri: <x>}} />   <Image source={on ? {uri: <x>} : null} />   [{uri: <x>}].map(one => <Image source={one} />)''',
+        'picture': r'''<Image source={{uri: <x>}} />   <Image source={{ uri: <x>, width: 24, height: 24 }} />   <Image source={{width: 24, uri: <x>}} />   <Image source={on ? {uri: <x>} : null} />   [{uri: <x>}].map(one => <Image source={one} />)
+            <Image source={{uri: <z>}} />   [<x>].map(uri => <Image source={{width: 24, uri, height: 24}} />)   <Photo src={<x>} />   Skia.useImage(<x>)''',
         'film': '<Video source={{uri: <x>}} />   <Video source={{ uri: <x>, type: "<Y>" }} muted />   <Video muted source={on ? {uri: <x>} : null} />',
-        'wave': '<LottieView source={<x>} />   <LottieView autoPlay source={<x>} style={{width: 3}} />',
+        'wave': '<LottieView source={<x>} />   <LottieView autoPlay source={<x>} style={{width: 3}} />   <LottieView source={{uri: <f>}} />',
         'file': "RNFS.readFile(RNFS.MainBundlePath + '/' + <f.>)   `${RNFS.MainBundlePath}/${<f>}`   new File(Paths.bundle, <f>)   new File(Paths['bundle'], <f>)   FileSystem.bundleDirectory + <f.>   fs.readFile(fs.asset(<f>))   FileSystem.cpAsset(<f>, 'x')",
     },
     'kotlin': {
@@ -126,13 +127,13 @@ LANGUAGES = {
         'forms': r'''<a.> + <b.>   <h.> + <m.> + <t.>   "<A>${<b>}"   "${<a>}<B>"   "${<a>}${<b>}"   "<H>${<m>}<T>"   "<H>${<m>}<G>${<v>}"   "<C>${<d>}.${<y>}"   "<K>${<n>}"   val name<0> = <b> ==> "<A>$name<0>"   <a.>.plus(<b>)   listOf(<a>, <b>).joinToString("")   listOf(<l>, <r>).joinToString("_")   buildString { append(<a>); append(<b>) }
             var name<0> = <a>\nname<0> += <b> ==> name<0>   fun named<0>(code: String) = "<A>" + code ==> named<0>(<b>)   if (on) <x> else <o>   if (off) <o> else <x>   chosen ?: <x.>   perhaps(<0>) ?: <o.>   listOf(<o>, <x>)[if (on) 1 else 0]   <u.>.lowercase()   <s.>.replace(" ", "_")   <p.>.trim()   <q.>.drop(1)
             <e.>.removeSuffix(".png")   <e.>.substringBeforeLast(".")   (<x>)   clean(<x>)   val name<0> = <x> ==> name<0>''',
-        'picture': 'UIImage.imageNamed(<x>)   UIImage.imageNamed(name = <x>)   UIImage.imageNamed(<x>, inBundle = null, compatibleWithTraitCollection = null)',
+        'picture': 'UIImage.imageNamed(<x>)   UIImage.imageNamed(name = <x>)   UIImage.imageNamed(<x>, inBundle = null, compatibleWithTraitCollection = null)   UIImage.imageNamed(<z>)',
         'file': 'NSBundle.mainBundle.pathForResource(<x>, "<Y>")   NSBundle.mainBundle.pathForResource(name = <x>, ofType = "<Y>")   NSBundle.mainBundle.URLForResource(<x>, withExtension = "<Y>")   NSBundle.mainBundle.pathForResource(<f>, null)   NSBundle.mainBundle.resourcePath + "/" + <f.>   "${NSBundle.mainBundle.bundlePath}/${<f>}"   with(NSBundle.mainBundle) { pathForResource(<x>, "<Y>") }   NSBundle.mainBundle.pathForResource(ofType = "<Y>", name = <x>)',
     },
 }
 PLACE = re.compile(r'<(\w)(\.?)>')
 # What a script takes from a library. One that takes it and never says what it is for could use it for anything.
-TAKEN = {'LottieView': "import LottieView from 'lottie-react-native'\n", 'Paths': "import { File, Paths } from 'expo-file-system'\n"}
+TAKEN = {'LottieView': "import LottieView from 'lottie-react-native'\n", 'Paths': "import { File, Paths } from 'expo-file-system'\n", 'Photo': "import { Image as Photo } from 'react-native'\n", 'Skia': "import * as Skia from '@shopify/react-native-skia'\n"}
 # How each language writes a character as something else. In C, one of ASCII has no `\u`, and so has its bytes.
 units = lambda c: [int.from_bytes(c.encode('utf-16-be')[i:i + 2], 'big') for i in range(0, len(c.encode('utf-16-be')), 2)]
 ESCAPES = {

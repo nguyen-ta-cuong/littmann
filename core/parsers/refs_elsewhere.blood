@@ -26,18 +26,12 @@ priv fn is_in_comment(data: [u8], at: u64) -> bool {
     if from > 0 && data[from - 1] != '\n' { return false }
     let line = data[skip_space(data, from)..at]
     // `* files() { ... }` is a function of JavaScript.
-    line.starts_with(b"//") || line.starts_with(b"/*") && !has(line, "*/") || line.starts_with(b"* ") && !line.any({ c => c is '(' | '{' | '=' })
-}
-
-/// What somebody has found out about a file by now, so that nobody reads it for that again.
-priv struct About {
-    /// Whether it has to do with each of these.
-    owners: Map<str, bool> = Map.new(),
+    line.starts_with(b"//") || line.starts_with(b"/*") && !has(line, "*/") || line.starts_with(b"* ") && line.find_byte(line.find_byte(0, line.len(), '('), line.len(), '{') == line.len()
 }
 
 /// What asks for an image or a file of the app by a name that comes first: Kotlin and Java as Objective-C calls it, C# as Xamarin and .NET MAUI do, and then react-native-file-access, react-native-blob-util,
 /// react-native-skia and expo-image. A word without a dot in front of it needs something in the same file that says whose it is, `with(NSBundle.mainBundle) { pathForResource(name, "json") }`.
-/// Others have those with a `true` as well, and what a script takes from a library never has a dot.
+/// Others have those with a `true` as well, and what a script takes from a library has a dot only behind the name of all of it.
 priv const ASKERS: [(str, str, Lookup, bool); 16] = [
     ("imageNamed", "UIImage", .Image, false), ("FromBundle", "UIImage", .Image, false), ("FromFile", "UIImage", .Image, false), ("NSDataAsset", "", .Data, false), ("pathForResource", "NSBundle", .File, false),
     ("PathForResource", "NSBundle", .File, false), ("URLForResource", "NSBundle", .File, false), ("GetUrlForResource", "NSBundle", .File, false), ("soundNamed", "UNNotificationSound", .File, false),
@@ -46,7 +40,8 @@ priv const ASKERS: [(str, str, Lookup, bool); 16] = [
 ]
 
 /// Notes the calls in `data` that ask for something by a name that nobody can read there, and the constants that some of them ask for it.
-priv fn ask_by_calls(data: [u8], mut about: About, mut constants: Vec<(str, Lookup)>, mut out: Found) {
+priv fn ask_by_calls(data: [u8], mut owners: Map<str, bool>, mut constants: Vec<(str, Lookup)>, mut out: Found) {
+    let taken: Option<Map<str, (str, str)>> = .None
     for (word, owner, kind, is_common) in ASKERS {
         let at: u64 = 0
         loop {
@@ -58,8 +53,12 @@ priv fn ask_by_calls(data: [u8], mut about: About, mut constants: Vec<(str, Look
             let (is_member, is_reference): (bool, bool) = (from > 0 && data[from - 1] == '.', data[..from].ends_with(b"::"))
             // Somebody says here what the call is.
             if data[..from].ends_with(b"fun ") || data[..from].ends_with(b"function ") { continue }
-            if is_common && is_member { continue }
-            if (is_common || !(is_member || is_reference)) && !about.speaks_of(data, owner) { continue }
+            if (is_common || !(is_member || is_reference)) && !speaks_of(data, owner, mut owners) { continue }
+            if is_common && is_member {
+                // `Skia.useImage(name)` with `import * as Skia from '@shopify/react-native-skia'`.
+                if taken.is_none() { taken = .Some(taken_in(data)) }
+                if !(taken is .Some(names) && names.lookup_bytes(owner_of(data, from)) is .Some((library, _)) && library.contains(owner)) { continue }
+            }
             let bracket = skip_space(data, end)
             let next: u8 = if bracket < data.len() { data[bracket] } else { 0 }
             if next == '(' {
@@ -74,13 +73,13 @@ priv fn ask_by_calls(data: [u8], mut about: About, mut constants: Vec<(str, Look
     }
 }
 
-/// Notes a lookup whose name stands at `at`, when nobody can read it there. Of a constant, `{uri: LOGO}`, that is not known yet. What a call gets is never a type, so there any other word with a capital can be one as well,
-/// or a property of C#: `FromBundle(FileName)`.
+/// Notes a lookup whose name stands at `at`, when nobody can read it there. Of a constant, `{uri: LOGO}`, that is not known yet. What a call gets is no type, but where somebody declares it, `imageNamed(name: String)`. So there
+/// any other word with a capital can be a constant as well, or a property of C#: `FromBundle(FileName)`.
 priv fn ask_at(data: [u8], at: u64, kind: Lookup, is_call: bool, mut constants: Vec<(str, Lookup)>, mut out: Found) {
     let from = std.num.min(at, data.len())
     let end = parsers.lexer.word_end(data, from)
     let word = data[from..end]
-    if is_open(data, at) { out.blind.push(kind) } else if is_in_capitals(word) || is_call && is_type(word) && !is_among(word, NO_NAME) && ends_there(data, end) { constants.push((std.text.from_utf8_lossy(word), kind)) }
+    if is_open(data, at) || kind != .File && says_only_ending(data, at, !is_call) { out.blind.push(kind) } else if is_in_capitals(word) || is_call && is_type(word) && !is_among(word, ["String", "NSString", "None"]) && ends_there(data, end) { constants.push((std.text.from_utf8_lossy(word), kind)) }
 }
 
 /// So many constants of one file are looked up in it. A person asks for a handful.
@@ -98,14 +97,11 @@ priv fn ask_by_constants(data: [u8], constants: [(str, Lookup)], mut out: Found)
 /// Whether `data` says once and for all which text `name` is: `const LOGO = 'app-logo'`, `const val LOGO: String = "app-logo"`, `static readonly string Logo = "app-logo";`. Whatever else gives it a value can be anything,
 /// and so can what another file may change: `var LOGO: String? = loadLogo()`, and the property `string Logo { get; set; }` of C#.
 priv fn is_text_here(data: [u8], name: str) -> bool {
-    let (at, found): (u64, bool) = (0, false)
-    loop {
-        at = std.bytes.find(data, at, data.len(), name)
-        if at == data.len() { return found }
-        let (from, end) = (at, at + name.len())
-        at = end
-        if !is_apart(data, from, end) { continue }
-        let sign = skip_space(data, end)
+    let (at, found): (u64, bool) = (next_use(data, name, 0), false)
+    while at < data.len() {
+        let from = at
+        let sign = skip_space(data, from + name.len())
+        at = next_use(data, name, from + name.len())
         // Its type stands on the same line, `Array<String>?`.
         if sign < data.len() && data[sign] == ':' {
             let last = std.num.min(data.len(), sign + MAX_HOLE)
@@ -115,9 +111,10 @@ priv fn is_text_here(data: [u8], name: str) -> bool {
         let .Some((_, close)) = whole_text(data, skip_space(data, sign + 1)) else { return false }
         // In `class Card(val LOGO: String = "app-logo")`, somebody can give it another one.
         let next = skip_space(data, close)
-        if adds_behind(data, close - 1) || next < data.len() && data[next] is ')' | ',' || !is_declared_for_good(data, from) { return false }
+        if !ends_there(data, close) || next < data.len() && data[next] is ')' | ',' || !is_declared_for_good(data, from) { return false }
         found = true
     }
+    found
 }
 
 /// Whether the word at `at` is declared as something that keeps its value: with `const`, `val`, `readonly` or `final` in the same statement in front of it.
@@ -127,12 +124,12 @@ priv fn is_declared_for_good(data: [u8], at: u64) -> bool {
     std.text.from_utf8_lossy(data[from..at]).split(" ").view_of().any({ w => is_among(std.bytes.of_str(w.trim()), ["const", "val", "readonly", "final"]) })
 }
 
-/// Whether the file says somewhere that it has to do with `owner`. For `NSBundle`, code that works within something like `appBundle` does so too, since another file can say what that is. Few files have a word
-/// that needs an owner, so nobody looks for one before that.
-priv fn About.speaks_of(mut a: About, data: [u8], owner: str) -> bool {
-    if a.owners.lookup_str(owner) is .Some(known) { return known }
+/// Whether the file says somewhere that it has to do with `owner`. For `NSBundle`, code that works within something like `appBundle` does so too, since another file can say what that is. `known` has the answers so
+/// far, so that nobody reads the file for the same one again, and nobody asks before a word needs an owner, which few files have.
+priv fn speaks_of(data: [u8], owner: str, mut known: Map<str, bool>) -> bool {
+    if known.lookup_str(owner) is .Some(is_so) { return is_so }
     let is_so: bool = owner.is_empty() || has(data, owner) || owner == "NSBundle" && is_within_bundle(data)
-    a.owners.insert(owner.clone(), is_so)
+    known.insert(owner.clone(), is_so)
     is_so
 }
 
@@ -153,19 +150,19 @@ priv fn is_within_bundle(data: [u8]) -> bool {
 
 /// Notes what in `data` can ask for any file of the app, or for all of a kind.
 pub fn ask_for_files(data: [u8], mut out: Found) {
-    let about = About {}
-    ask_for_any(data, mut about, mut out)
+    let owners: Map<str, bool> = Map.new()
+    ask_for_any(data, mut owners, mut out)
 }
 
-/// The same, with what is known about `data` by now.
-priv fn ask_for_any(data: [u8], mut about: About, mut out: Found) {
-    if opens_any_file(data, mut about) { out.blind.push(.File) }
+/// The same, with what [[speaks_of]] knows by now.
+priv fn ask_for_any(data: [u8], mut owners: Map<str, bool>, mut out: Found) {
+    if opens_any_file(data, mut owners) { out.blind.push(.File) }
     for call in LISTERS {
         let at = next_use(data, call, 0)
         while at < data.len() {
             let (from, end) = (at, at + call.len())
             at = next_use(data, call, end)
-            if (from == 0 || data[from - 1] != '.') && !about.speaks_of(data, "NSBundle") { continue }
+            if (from == 0 || data[from - 1] != '.') && !speaks_of(data, "NSBundle", mut owners) { continue }
             let bracket = skip_space(data, end)
             if bracket == data.len() || data[bracket] != '(' { continue }
             // With an ending that nobody can read, with none or with an empty one, it lists files of any kind.
@@ -195,13 +192,15 @@ priv const HOME_ADDRESSES: [str; 2] = ["bundle-assets://", "cdvfile://localhost/
 
 /// Whether a path in `data` that begins with the folder of the app can end in any of its files: `NSBundle.mainBundle.resourcePath + "/" + name`, `Path.Combine(NSBundle.MainBundle.BundlePath, name)`,
 /// `${RNFS.MainBundlePath}/${name}`.
-priv fn opens_any_file(data: [u8], mut about: About) -> bool {
+priv fn opens_any_file(data: [u8], mut owners: Map<str, bool>) -> bool {
+    // A script can have another name for `Paths`.
+    let taken: Map<str, (str, str)> = if has(data, "expo-file-system") { taken_in(data) } else { Map.new() }
     for (home, needs, owner) in HOMES {
         let at = next_use(data, home, 0)
         while at < data.len() {
             let (from, end) = (at, at + home.len())
             at = next_use(data, home, end)
-            let is_meant: bool = is_called(owner_of(data, from), owner) || is_taken_from(data, end, owner) || needs is .Some(x) && about.speaks_of(data, x)
+            let is_meant: bool = is_called(owner_of(data, from), owner, taken) || needs is .Some(x) && speaks_of(data, x, mut owners) || is_called(taken_from(data, end), owner, taken)
             // The path goes on behind the bracket of `Paths['bundle']`.
             if is_meant && goes_anywhere(data, if is_boxed(data, from) { std.num.min(end + 2, data.len()) } else { end }) { return true }
         }
@@ -226,24 +225,25 @@ priv fn opens_any_file(data: [u8], mut about: About) -> bool {
     }
 }
 
-/// Whether `name` is `owner`, or a bundle of any name when that is meant.
-priv fn is_called(name: [u8], owner: str) -> bool { !owner.is_empty() && name.ends_with(std.bytes.of_str(owner)) && (owner == "undle" || name.len() == owner.len()) }
+/// Whether `name` is `owner`, a bundle of any name when that is meant, or what a script calls the owner that it has `taken` from a library.
+priv fn is_called(name: [u8], owner: str, taken: Map<str, (str, str)>) -> bool {
+    !owner.is_empty() && (name.ends_with(std.bytes.of_str(owner)) && (owner == "undle" || name.len() == owner.len()) || taken.lookup_bytes(name) is .Some((_, there)) && there == owner)
+}
 
 /// Whether the word at `at` stands in quotes and in a bracket: `Paths['bundle']`.
 priv fn is_boxed(data: [u8], at: u64) -> bool { at > 1 && data[at - 1] is '"' | '\'' && data[at - 2] == '[' }
 
-/// Whether a script takes the word that ends at `end` out of `owner`, with or without others beside it: `const { cache, bundle: root } = Paths`.
-priv fn is_taken_from(data: [u8], end: u64, owner: str) -> bool {
+/// What a script takes the word out of that ends at `end`, with or without others beside it: `Paths` of `const { cache, bundle: root } = Paths` and of `const { bundle } = FileSystem.Paths`. It is empty when nothing says so.
+priv fn taken_from(data: [u8], end: u64) -> [u8] {
     let (i, last) = (end, std.num.min(data.len(), end + MAX_NAME))
     while i < last && (is_of_word(data[i]) || data[i] <= ' ' || data[i] is ',' | ':' | '.') { i += 1 }
-    if i == last || data[i] != '}' { return false }
+    if i == last || data[i] != '}' { return data[0..0] }
     let sign = skip_space(data, i + 1)
-    if sign == data.len() || data[sign] != '=' { return false }
-    // `FileSystem.Paths` as well.
+    if sign == data.len() || data[sign] != '=' { return data[0..0] }
     let from = skip_space(data, sign + 1)
     let close = from
     while close < data.len() && (is_of_word(data[close]) || data[close] == '.') { close += 1 }
-    is_called(data[from + (if data[from..close].rfind_byte('.') is .Some(dot) { dot + 1 } else { 0 })..close], owner)
+    data[from + (if data[from..close].rfind_byte('.') is .Some(dot) { dot + 1 } else { 0 })..close]
 }
 
 /// The name in front of the word at `at`: `appBundle` of `appBundle!!.resourcePath`, `bundle` of `bundle().resourcePath`, and `Paths` of `Paths['bundle']`. It is empty when that stands by itself.
@@ -322,7 +322,7 @@ priv fn whole_text(data: [u8], at: u64) -> Option<([u8], u64)> {
 priv const PLAYERS: [(str, Lookup); 3] = [("react-native-video", .Film), ("lottie-react-native", .Animation), ("expo-image", .Image)]
 
 /// Notes what such a component gets in a file that brings one of these libraries along: `<Video source={film} />`, `<LottieView {...props} />`, `createElement(Video, {source: film})`. The component can
-/// have another name there, and it can go on to other files. So only a file in which each `source` can be read says nothing.
+/// have another name there, and it can go on to other files. So a file says nothing only when it has a `source` for it and each of them can be read.
 priv fn ask_in_components(data: [u8], mut constants: Vec<(str, Lookup)>, mut out: Found) {
     let brought = [(library.clone(), kind) for (library, kind) in PLAYERS if brings(data, library)]
     let is_native: bool = brings(data, "react-native")
@@ -330,7 +330,7 @@ priv fn ask_in_components(data: [u8], mut constants: Vec<(str, Lookup)>, mut out
     let (tags, taken, own) = (tags_in(data, mut out), taken_in(data), brought_along(data))
     // `<Image src={name} />` of React Native itself is another way to write `{uri: name}`.
     if is_native {
-        let pictures = places_of([t for t in tags if has(data[t.from..t.to], "Image")])
+        let pictures = places_of([t for t in tags if has(data[t.from..t.to], "Image") || taken.lookup_bytes(data[t.from..t.to]) is .Some((library, name)) && library == "react-native" && name.contains("Image")])
         if given(data, "src", mut out).view_of().any({ g => is_within(pictures, g.at) && is_unknown(data, g, own) }) { out.blind.push(.Image) }
     }
     if brought.is_empty() { return }
@@ -338,15 +338,18 @@ priv fn ask_in_components(data: [u8], mut constants: Vec<(str, Lookup)>, mut out
     let is_open: bool = sources.view_of().any({ g => is_unknown(data, g, own) })
     for (library, kind) in brought {
         let mine = tags_of(data, tags, library, taken)
-        // Whether other files say what a component gets, or whoever starts it.
-        let is_elsewhere: bool = sources.is_empty() || mine.view_of().any({ t => t.is_spread })
+        let (here, all) = (places_of(mine), places_of(tags))
+        // Whether other files say what the component gets. In a tag of somebody else, `source` says nothing about this one.
+        let is_elsewhere: bool = !sources.view_of().any({ g => is_within(here, g.at) || !is_within(all, g.at) }) || mine.view_of().any({ t => t.is_spread })
         if is_elsewhere || is_open { out.blind.push(kind) }
         // What stands there before the film begins.
         if kind == .Film && (is_elsewhere || given(data, "poster", mut out).view_of().any({ g => is_unknown(data, g, own) })) { out.blind.push(.Image) }
-        // `<LottieView source={{uri: name}} />` asks for an animation, by its path in the app. In other tags, the same is an image.
-        if kind == .Animation {
-            let (here, all) = (places_of(mine), places_of(tags))
-            for g in sources { if g.value is .Some(value) && value < data.len() && data[value] == '{' && (is_within(here, g.at) || !is_within(all, g.at)) && end_of(data, value) is .Some(close) { ask_by_address(data[g.at..close], kind, mut constants, mut out) } }
+        // `<LottieView source={{uri: name}} />` asks for an animation, by its path in the app. In a tag of somebody else, the same is an image.
+        if kind != .Animation { continue }
+        for g in sources {
+            let .Some(value) = g.value else { continue }
+            if is_within(all, g.at) && !is_within(here, g.at) || value == data.len() || data[value] != '{' { continue }
+            if end_of(data, value) is .Some(close) { ask_by_address(data[g.at..close], kind, mut constants, mut out) }
         }
     }
 }
@@ -367,9 +370,16 @@ priv fn brings(data: [u8], library: str) -> bool {
         if before.ends_with(b"require(") || before.ends_with(b"import(") { return true }
         if !(before.ends_with(b"from") || before.ends_with(b"import")) { continue }
         // Where the statement begins.
-        let begin = std.num.max(last_of(before, b"import "), last_of(before, b"export "))
-        if !before[begin..].starts_with(b"import type ") && !before[begin..].starts_with(b"export type ") { return true }
+        if !brings_types(before[std.num.max(last_of(before, b"import"), last_of(before, b"export"))..]) { return true }
     }
+}
+
+/// Whether the statement `text`, up to where it says from where, is only about types: `import type { VideoRef } from`, `import { type VideoRef, type OnLoadData } from`.
+priv fn brings_types(text: [u8]) -> bool {
+    let rest = text[std.num.min(skip_space(text, b"import".len()), text.len())..]
+    if rest.starts_with(b"type ") { return true }
+    if !rest.starts_with(b"{") { return false }
+    std.text.from_utf8_lossy(rest[1..rest.find_byte(0, rest.len(), '}')]).split(",").view_of().all({ x => x.trim().is_empty() || x.trim().starts_with("type ") })
 }
 
 /// An import with all of its names is no longer than this, and neither is an object in front of one of its names.
@@ -462,7 +472,7 @@ priv fn tags_in(data: [u8], mut out: Found) -> Vec<Tag> {
         let from = at + 1
         let to = from
         while to < data.len() && (is_of_word(data[to]) || data[to] == '.') { to += 1 }
-        if to > from && data[from..to].any({ c => std.text.is_ascii_upper(c) || c == '.' }) {
+        if to > from && std.text.is_ascii_alpha(data[from]) && data[from..to].any({ c => std.text.is_ascii_upper(c) || c == '.' }) {
             let (end, is_spread, steps) = read_tag(data, to, out.steps)
             if !spend(mut out, steps) { return tags }
             tags.push(Tag { from, to, end, is_spread })
@@ -588,7 +598,6 @@ priv struct Given {
     /// Where its name stands, and its value. In `{source}`, one is the other, and a text of an attribute, `source="wave"`, is there for everybody to read.
     at: u64,
     value: Option<u64>,
-    is_attribute: bool,
 }
 
 /// All places where `what` gets something.
@@ -603,10 +612,22 @@ priv fn given(data: [u8], what: str, mut out: Found) -> Vec<Given> {
         let sign = skip_space(data, next)
         if sign == data.len() { return all }
         let value = skip_space(data, sign + 1)
-        if is_short(data, at, next, mut out) { all.push(Given { at, value: .Some(at), is_attribute: false }) } else if data[sign] == ':' { all.push(Given { at, value: .Some(value), is_attribute: false }) } else if data[sign] == '=' && value < data.len() && data[value] is '"' | '\'' | '{' {
-            all.push(Given { at, value: if data[value] == '{' { .Some(skip_space(data, value + 1)) } else { .None }, is_attribute: true })
+        if is_short(data, at, next, mut out) { all.push(Given { at, value: .Some(at) }) } else if data[sign] == ':' {
+            if !is_type_there(data, value) { all.push(Given { at, value: .Some(value) }) }
+        } else if data[sign] == '=' && value < data.len() && data[value] is '"' | '\'' | '{' {
+            all.push(Given { at, value: if data[value] == '{' { .Some(skip_space(data, value + 1)) } else { .None } })
         }
     }
+}
+
+/// Whether what stands at `at` in an object of TypeScript only says what can come there: `{ source: VideoSource; muted: boolean }`, `source: VideoSource | number`, `source: string`.
+priv fn is_type_there(data: [u8], at: u64) -> bool {
+    let end = parsers.lexer.word_end(data, std.num.min(at, data.len()))
+    let next = skip_space(data, end)
+    if is_among(data[at..end], ["string", "number", "object", "any", "unknown", "never"]) { return true }
+    if next == data.len() || !is_type(data[at..end]) || is_in_capitals(data[at..end]) { return false }
+    let rest = data[next..]
+    data[next] is ';' | '=' | '<' || rest.starts_with(b"[]") || data[next] is '|' | '&' && !(rest.starts_with(b"||") || rest.starts_with(b"&&")) || data.find_byte(end, next, '\n') < next && is_of_word(data[next])
 }
 
 /// Whether nobody can read what a component gets there: it is no text, no object that says itself what it is, and no file that the script brings along, as `own` has them.
@@ -616,13 +637,10 @@ priv fn is_unknown(data: [u8], g: Given, own: Map<str, bool>) -> bool {
     // What is in the object says itself what it is, unless it takes in another one.
     if data[value] == '{' { return !(end_of(data, value) is .Some(close) && !has(data[value..close], "...")) }
     let close = parsers.lexer.word_end(data, value)
-    let next = skip_space(data, close)
-    // In TypeScript, a type says what can come there: `{ source: VideoSource; muted: boolean }`, with a semicolon behind it or another line.
-    let is_type: bool = !g.is_attribute && next < data.len() && !(data[next] is '}' | ',' | ')') && (data[next] == ';' || data.find_byte(close, next, '\n') < next)
-    let is_name: bool = close > value && !std.text.is_ascii_digit(data[value]) && !is_among(data[value..close], NO_NAME) && !is_type
+    let is_name: bool = close > value && !std.text.is_ascii_digit(data[value]) && !is_among(data[value..close], NO_NAME)
     if is_name && ends_there(data, close) { return own.lookup_bytes(data[value..close]) != .Some(true) }
     // `Film || other`
-    is_open(data, value) || g.is_attribute && is_name && std.text.is_ascii_upper(data[value])
+    is_open(data, value) || says_only_ending(data, value, true) || is_name && is_type(data[value..close])
 }
 
 /// The names that a script has for files of its own, `import film from './film.mp4'` and `const film = require('./film.mp4')`, and for texts, `const wave = 'wave_1'`, each with whether it means nothing else there. A function
