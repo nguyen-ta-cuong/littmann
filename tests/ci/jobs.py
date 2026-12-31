@@ -5,7 +5,8 @@ It makes a small app in a repository of its own, for each pull request the merge
 stands there, with the runner of the skill, `try_job.py`. The exit code, the notes and the summary have to be what is written here. `brew` and `gh` are
 stand-ins, and nothing goes online. The job that opens a pull request with a removal gets patches of a hostile build as well, and has to refuse them.
 That takes some seconds. With --build, Xcode builds the app as well, for the job that takes dead code out, which takes two minutes or so. One of these
-builds leaves a hook and tools of its own behind, and none of them may ever see a token.
+builds leaves a hook and tools of its own behind, and none of them may ever see a token. A file that is no workflow, or has a job that the runner
+cannot do, has to get one line that says why.
 $LITTMANN is the program, and without that build/littmann.
 """
 import json
@@ -358,12 +359,42 @@ def by_hand(place):
     return [] if said.returncode == 1 and report['verdict'] == 'review' and reasons else ['a change by hand ended with %d, %s: %s' % (said.returncode, report['verdict'], report['reasons'])]
 
 
+def refused(place):
+    """What is no workflow, or has a job that the runner cannot do, gets one line that says why, and no traceback. A job of that kind that is skipped is no reason."""
+    os.makedirs(os.path.join(place, 'folder.yml'))
+    cases = {
+        'gone.yml': (None, 'cannot read gone.yml: '), 'folder.yml': (None, 'cannot read folder.yml: '), 'picture.yml': (b'\x89PNG\r\n', 'cannot read picture.yml: it is no text\n'),
+        'broken.yml': (b'jobs: [\n', 'this is no workflow: '), 'alias.yml': (b'jobs: *gone\n', 'this is no workflow: '), 'object.yml': (b'jobs: !ruby/object:Object {}\n', 'this is no workflow: '),
+        'empty.yml': (b'', 'this is no workflow: it has no jobs\n'), 'list.yml': (b'jobs: [look]\n', 'this is no workflow: it has no jobs\n'), 'nothing.yml': (b'jobs:\n  look:\n', 'this is no workflow: the job look has no steps\n'),
+        'stepless.yml': (b'jobs:\n  "lo\\nok":\n    runs-on: macos-26\n', 'this is no workflow: the job lo ok has no steps\n'), 'idle.yml': (b'jobs:\n  look:\n    steps:\n      - run: [echo hello]\n', 'this is no workflow: a step of the job look has no text behind `run` or `uses`\n'),
+        'calling.yml': (b'jobs:\n  look:\n    uses: ./.github/workflows/other.yml\n', 'the job look calls another workflow, and this runner cannot do that\n'),
+        'skipped.yml': (b'jobs:\n  look:\n    steps:\n      - run: echo hello\n      - run: false\n        if: failure()\n  tell:\n    needs: look\n    if: failure()\n    uses: ./.github/workflows/other.yml\n', None),
+    }
+    for name, (data, _) in cases.items():
+        if data is not None:
+            with open(os.path.join(place, name), 'wb') as f:
+                f.write(data)
+    git(place, 'init', '-q')
+    git(place, 'add', '-A')
+    git(place, 'commit', '-qm', 'Workflows')
+    wrong = []
+    for name, (_, line) in cases.items():
+        r = subprocess.run([sys.executable, '-B', os.path.join(SKILL, 'scripts', 'try_job.py'), name], cwd=place, env=dict(os.environ, LITTMANN=LITTMANN), capture_output=True, text=True)
+        if line is None:
+            fits = r.returncode == 0 and '== look: passed' in r.stdout and '== tell: skipped' in r.stdout
+        else:
+            fits = r.returncode == 1 and r.stderr.startswith(line) and len(r.stderr.splitlines()) == 1 and not r.stderr.endswith(': \n') and '/ruby/' not in r.stderr
+        if not fits:
+            wrong.append('%s ended with %d and said: %s%s' % (name, r.returncode, r.stdout, r.stderr))
+    return wrong
+
+
 def main():
     if not os.path.isfile(LITTMANN):
         sys.exit('there is no program at %s' % LITTMANN)
     place, wrong, builds = tempfile.mkdtemp(prefix='littmann-ci-'), [], '--build' in sys.argv[1:]
     try:
-        for case in (gate, handed) + ((removal, broken, planted, by_hand) if builds else ()):
+        for case in (refused, gate, handed) + ((removal, broken, planted, by_hand) if builds else ()):
             wrong += case(os.path.join(place, case.__name__))
     finally:
         shutil.rmtree(place, ignore_errors=True)
