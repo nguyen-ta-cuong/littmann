@@ -269,13 +269,13 @@ pub fn scan(data: [u8], syntax: Syntax, names: Names) -> Found {
             }
         },
         .Xml => scan_xml(data, names, mut out),
-        .Quoted => scan_quoted(data, .Quoted, false, names, mut out),
+        .Quoted => scan_quoted(data, .Quoted, .File, names, mut out),
         .Other => {
-            scan_quoted(data, .Other, false, names, mut out)
+            scan_quoted(data, .Other, .File, names, mut out)
             ask_elsewhere(data, mut out)
         },
         .Words => {
-            scan_quoted(data, .Words, false, names, mut out)
+            scan_quoted(data, .Words, .File, names, mut out)
             use_made_words(data, .Words, false, names, mut out)
             use_values(data, names, mut out)
         },
@@ -283,7 +283,7 @@ pub fn scan(data: [u8], syntax: Syntax, names: Names) -> Found {
             use_links_in(data, false, names, mut out)
             let dot = data.find_byte(0, data.len(), '.')
             if dot < data.len() { use_files_in(data, dot, names, mut out) }
-            scan_quoted(data, .Other, false, names, mut out)
+            scan_quoted(data, .Other, .File, names, mut out)
             ask_elsewhere(data, mut out)
         },
         .Archive => if data.len() > 0 && data[0] == '<' { scan_xml(data, names, mut out) } else { parsers.plist.each_text(data, MAX_NAME) { text => use_text(text, names, mut out) } },
@@ -438,8 +438,19 @@ priv fn ends_file(c: u8) -> bool { c <= ' ' || c is '"' | '\'' | '\\' | '`' | '<
 /// The longest text that is worth comparing with a name.
 priv const MAX_NAME: u64 = 512
 
-/// Reads strings in single or double quotes, and in words whatever stands between separators. `is_line` says that `data` is a text on one line of code, which can be a sentence.
-priv fn scan_quoted(data: [u8], syntax: Syntax, is_line: bool, names: Names, mut out: Found) {
+/// What it is that has texts in quotes in it.
+@derive(Eq, Copy)
+priv enum Whole {
+    /// A file.
+    File,
+    /// A text of code on many lines. The next piece of it can go on where it ends.
+    Block,
+    /// A text of code on one line. That can also be a sentence.
+    Line,
+}
+
+/// Reads strings in single or double quotes, and in words whatever stands between separators.
+priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut out: Found) {
     let (words, is_data): (bool, bool) = (syntax == .Words, syntax == .Quoted)
     let i: u64 = 0
     let word: u64 = 0
@@ -458,14 +469,19 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, is_line: bool, names: Names, mut
                 end = std.num.min(end, data.len())
                 if c == '"' { double = end } else { single = end }
             }
-            if is_line {
-                // In a sentence, the quote of `can't` parts no text. In a script without blanks, the one of `return'map_%@.png'` does, and then all behind it is a name.
+            if whole != .File {
+                let text = data[i + 1..end]
+                // In a sentence, the quote of `can't` parts no text, and `It's map_%@.png's turn` has no name in it. In a script without blanks, the one of `return'map_%@.png'` does, and then all behind it is a name.
                 let is_apostrophe: bool = i > 0 && (std.text.is_ascii_alnum(data[i - 1]) || data[i - 1] >= 0x80)
+                let is_code: bool = !is_apostrophe || KEYWORDS[..].any({ w => data[0..i].ends_with(std.bytes.of_str(w)) })
                 // What no quote ends goes on in the next piece of the script: `script = "show('map"`, and then `script += harbor`.
-                let goes_on: bool = end == data.len() && !data.ends_with(b"%@") && (!is_apostrophe || KEYWORDS[..].any({ w => data[0..i].ends_with(std.bytes.of_str(w)) }))
-                if goes_on || is_apostrophe { use_form(data[i + 1..end], .Text, false, goes_on, false, names, mut out) }
-                if is_apostrophe {
-                    use_text(data[i + 1..end], names, mut out)
+                let (is_last, is_added): (bool, bool) = (end == data.len(), data.ends_with(b"%@"))
+                let goes_on: bool = is_last && !is_added && is_code
+                if goes_on || whole == .Line && is_apostrophe && (is_code || text.find_byte(0, text.len(), ' ') == text.len()) { use_form(text, .Text, false, goes_on, false, names, mut out) }
+                // Without anything behind it, that is all of the name.
+                if whole == .Block && is_last && is_added && text.len() > 2 { use_text(text[0..text.len() - 2], names, mut out) }
+                if whole == .Line && is_apostrophe {
+                    use_text(text, names, mut out)
                     i += 1
                     continue
                 }
@@ -644,9 +660,10 @@ priv fn use_shape(shape: [u8], last: u64, only_files: bool, names: Names, mut ou
     if !is_last && names.may_be(shape) { out.made.push(std.text.from_utf8_lossy(shape)) }
 }
 
-/// Notes the name in front of where an address goes on behind it: `flag_*.png?v=2`, `flag_*#pin`. In a sentence, these signs mean something else.
+/// Notes the name in front of where an address goes on behind it: `flag_*.png?v=2`, `flag_*#pin`. In a sentence, these signs mean something else. Where only a file counts, `flag_*.png*` has the end of such an address as well.
 priv fn use_front(shape: [u8], only_files: bool, names: Names, mut out: Found) {
     let end = std.num.min(shape.find_byte(0, shape.len(), '?'), shape.find_byte(0, shape.len(), '#'))
+    if end == shape.len() && only_files && shape.ends_with(b"*") && has_extension(shape[0..end - 1]) { end -= 1 }
     let front = shape[0..end]
     if end < shape.len() && front.rfind_byte('*') is .Some(star) && (has_extension(front) || star + 1 == end && front.find_byte(0, end, ' ') == end) { use_shape(front, star, only_files, names, mut out) }
 }
@@ -1268,6 +1285,8 @@ priv struct Scan {
     is_lottie: bool = false,
     /// Something in this file of C++ makes texts with `std::format` or the library that it comes from.
     formats: bool = false,
+    /// The last text ended within the brackets of a link of Markdown, and something is added to it there.
+    in_link: bool = false,
     /// What got a value last: `icon` of `row.icon = .init(name)`.
     set_from: u64 = 0,
     set_to: u64 = 0,
@@ -2222,12 +2241,12 @@ priv const OF_PAGES: [str; 4] = ["<", "src", "url(", "href"]
 
 /// Notes the names in `page`, a text of code that is a page, a script, data or Markdown, as [[as_shown]] gives it. On one line and on many, each text in quotes there can be a name, and so can what a link leads to. In a
 /// page, a name can stand without quotes: `<img src=flag_%@.png>`. It needs an extension there, unless a page has the name of a file at that place.
-priv fn use_page(page: [u8], is_line: bool, names: Names, mut out: Found) {
-    scan_quoted(page, .Other, is_line, names, mut out)
+priv fn use_page(page: [u8], whole: Whole, names: Names, mut out: Found) {
+    scan_quoted(page, .Other, whole, names, mut out)
     use_links_in(page, true, names, mut out)
     if !OF_PAGES[..].any({ x => has(page, x) }) { return }
     // `<a onclick="show(&quot;flag_%@.png&quot;)">` has another text in its quotes.
-    if INNER_QUOTES[..].any({ x => has(page, x) }) { scan_quoted(std.bytes.of_str(as_plain(page)), .Other, is_line, names, mut out) }
+    if INNER_QUOTES[..].any({ x => has(page, x) }) { scan_quoted(std.bytes.of_str(as_plain(page)), .Other, whole, names, mut out) }
     use_made_words(page, .Text, true, names, mut out)
     use_attributes(page, .Text, names, mut out)
 }
@@ -2243,8 +2262,8 @@ priv fn past_quote(page: [u8], at: u64) -> u64 {
 }
 
 /// Notes the name that ends in `page` and began in a text in front of it: `flag_` of `"<img src='flag_" + code + "_big.png'>"`. The first two characters of `page` stand for what comes in between. A quote with a letter
-/// behind it is mostly an apostrophe, `name + " isn't here"`, so there it takes an extension.
-priv fn use_end(page: [u8], names: Names, mut out: Found) {
+/// behind it is mostly an apostrophe, `name + " isn't here"`, so there it takes an extension. In a link, `"![A flag](" + code + "_big)"`, the bracket is enough.
+priv fn use_end(page: [u8], in_link: bool, names: Names, mut out: Found) {
     // What stands behind the first word.
     let end: u64 = 0
     while end < page.len() && in_name(page[end]) { end += 1 }
@@ -2267,7 +2286,7 @@ priv fn use_end(page: [u8], names: Names, mut out: Found) {
     let is_address: bool = page[end] is '?' | '#' && end + 1 < page.len() && (std.text.is_ascii_alnum(page[end + 1]) || page[end + 1] == '#')
     let close = page.find_byte(next, page.len(), '>')
     let is_in_tag: bool = close < page.len() && !(page[close - 1] is '-' | '=') && page.find_byte(next, close, '<') == close
-    if is_address || is_in_tag || page[next] == ')' || word > next && word < page.len() && page[word] == '=' { use_form(page[0..end], .Text, false, false, true, names, mut out) }
+    if is_address || is_in_tag || page[next] == ')' || word > next && word < page.len() && page[word] == '=' { use_form(page[0..end], .Text, false, false, !(in_link && page[end] == ')'), names, mut out) }
 }
 
 /// Reads one string: a name in full, or a pattern when part of it is only known at run time.
@@ -2280,27 +2299,21 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
         // Data or a page written into the code, with something in it that only the running app knows.
         let page = as_shown(src, t, false, false)
         use_text(page, names, mut out)
-        use_page(page, false, names, mut out)
         ask_elsewhere(page, mut out)
-        // All of it can be a name, or a piece of a page as below. The lines with its quotes are no part of it.
+        // It can be a piece of that as below, and all of it can be a name. The lines with its quotes are no part of it.
         let piece = std.bytes.Bytes.new()
         if added { piece.push_bytes(b"%@") }
         piece.push_bytes(std.bytes.trim_ascii(page))
         if goes_on { piece.push_bytes(b"%@") }
+        use_page(piece, .Block, names, mut out)
         use_form(piece, .Text, false, false, false, names, mut out)
-        if added || goes_on { use_page(piece, false, names, mut out) }
-        if added { use_end(piece, names, mut out) }
+        if added { use_end(piece, false, names, mut out) }
         if t.computed && depth < MAX_NESTING { for p in parsers.lexer.pieces(src, t) { if p.computed { scan_code(src[p.from..p.to], language, names, depth + 1, true, s.is_lottie, mut out) } } }
         return
     }
     if s.deeper == 0 && s.frames.len() > 0 {
         if s.frames[s.frames.len() - 1].empty { begin_argument(src, mut s) }
         if s.frames[s.frames.len() - 1].system { return }
-        if s.frames[s.frames.len() - 1].listing && !t.computed && text.len() > 0 {
-            out.endings.push(ending_in(text))
-            // With something added to it or done to it, it is another one.
-            if !(added || goes_on || next.mark == '.') { s.frames[s.frames.len() - 1].lists_all = false }
-        }
     }
     let goal = sought(src, s)
     let looking = goal.is_some()
@@ -2308,6 +2321,11 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     // In C, two texts beside each other are one.
     let front: bool = language == .C && joins_front(src, t, before, earlier, first)
     let beside: bool = front || language == .C && joins_back(src, before, earlier, first, next, rest)
+    if s.deeper == 0 && s.frames.len() > 0 && s.frames[s.frames.len() - 1].listing && !t.computed && text.len() > 0 {
+        out.endings.push(ending_in(text))
+        // With something added to it or done to it, it is another one.
+        if !(added || goes_on || beside) && (next.kind is .Word | .End || next.mark is ',' | ':' | ')' | ']') { s.frames[s.frames.len() - 1].lists_all = false }
+    }
     if added || front { pattern.push_byte('*') }
     // `folder.appendingPathComponent("1.png")` is a file of that very name.
     if added && before.mark is '(' | ':' && src[earlier.from..earlier.to].ends_with(b"PathComponent") { pattern.push_byte('/') }
@@ -2333,11 +2351,15 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     if is_streamed { use_form(text, .Text, true, false, true, names, mut out) }
     // `[page appendString:@"_big.png'>"]`
     let continues: bool = added || beside || is_streamed || before.mark == '@' && earlier.mark == ':' && appends(src, first)
-    if is_written(text) || continues && text.any({ c => c is '.' | ',' }) {
+    if is_written(text) || continues && (s.in_link || text.any({ c => c is '.' | ',' })) {
         let page = as_shown(src, t, continues, goes_on || beside || streams)
-        use_page(page, true, names, mut out)
-        if continues { use_end(page, names, mut out) }
+        use_page(page, .Line, names, mut out)
+        if continues { use_end(page, s.in_link, names, mut out) }
     }
+    // `"![A flag](" + code + "_" + size + "_big)"`: what stands in between does not end the link.
+    let open: Option<u64> = text.rfind_byte('(')
+    let is_link: bool = if open is .Some(k) { k > 0 && text[k - 1] == ']' } else { continues && s.in_link }
+    s.in_link = is_link && (goes_on || beside || streams) && text.find_byte(open ?? 0, text.len(), ')') == text.len()
     // The braces in `std::format("flag_{}.png", code)` of C++, also when the format is a constant, or another function takes it. Without an extension, somebody has to format something there.
     if language == .C && text.find_byte(0, text.len(), '{') < text.len() { use_form(text, .Text, false, false, !s.formats, names, mut out) }
     if goes_on || language == .C && joins_back(src, before, earlier, first, next, rest) { pattern.push_byte('*') }
@@ -2356,7 +2378,7 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     // Neither a scale nor an extension says which image of a catalog it is: `UIImage(named: "\\(icon).png")`.
     let dot = if shape.rfind_byte('.') is .Some(d) && !shape[d..].any({ c => c is '*' | '/' }) { d } else { shape.len() }
     let name = std.text.from_utf8_lossy(shape[0..dot])
-    let is_any: bool = weight(before_scale(name)) == 0 && (dot == shape.len() || goal is .Some(kind) && kind != .File)
+    let is_any: bool = weight(before_scale(without_scale(name))) == 0 && (dot == shape.len() || goal is .Some(kind) && kind != .File)
     // With something in front of a scale or behind it, all that is written down says how the name looks: `us@2x*`.
     let enough = if weight(without_scale(name)) + weight(shape[dot..]) == 0 { 0 } else { weight(shape) }
     // Unless its other half says something, on the other side of a `+`.
