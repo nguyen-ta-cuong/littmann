@@ -593,11 +593,15 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
     let ends: [u64; 3] = [0; 3]
     // Where the last text with such a quote in it ends that stands there twice.
     let doubled: u64 = 0
+    // Where the last text ends that can go on for many lines.
+    let block: u64 = 0
     // Whether a text within others is code, data or a page, once somebody has asked.
     let is_script: Option<bool> = .None
+    // Whether the last text to which something is added leaves a link of Markdown open.
+    let in_link: bool = false
     while i < data.len() {
         let c = data[i]
-        let quote: u64 = if c == '"' { 0 } else if c == '\'' { 1 } else if c == '`' && syntax == .Other { 2 } else { 3 }
+        let quote: u64 = if c == '"' { 0 } else if c == '\'' { 1 } else if c == '`' && !is_data { 2 } else { 3 }
         if quote < 3 {
             if words {
                 use_text(data[word..i], MAX_WITHIN, names, mut out)
@@ -607,6 +611,7 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
                 use_phrases(data, word, last, names, mut out)
                 begin = end_word(data, begin, word, i, names, mut out)
             }
+            if whole == .File && !is_data && i >= block { block = use_block(data, i, names, mut out) }
             // A quote within such a text has the same end, so nobody looks for that again, and all files in there are known.
             let is_within: bool = ends[quote] > i
             if !is_within { ends[quote] = text_end(data, i) }
@@ -616,10 +621,12 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
                 let (is_last, is_added): (bool, bool) = (end == data.len(), data.ends_with(std.bytes.of_str(parsers.escapes.UNKNOWN)))
                 // The quote of `can't open it`, and neither that of `x'map_'` nor that of `return'map_%@.png'` in a script without blanks.
                 let is_apostrophe: bool = c != '`' && i > 0 && data[i - 1] != '_' && in_word(data[i - 1]) && !is_among(word_in_front(data, i), KEYWORDS) && (is_last || text.find_byte(0, text.len(), ' ') < text.len())
-                // What no quote ends goes on in the next piece of the script: `script = "show('map"`, and then `script += harbor`.
-                if whole is .Line | .Block && is_last && !is_added && !is_apostrophe { use_form(text, .Text, false, true, false, names, mut out) }
-                // Without anything behind it, that is all of the name.
-                if whole == .Block && is_last && is_added && text.len() > 2 { use_text(text[0..text.len() - 2], depth, names, mut out) }
+                if whole is .Line | .Block && is_last && text.len() <= MAX_NAME {
+                    // What no quote ends goes on in the next piece of the script: `script = "show('map"`, and then `script += harbor`.
+                    if !is_added && !is_apostrophe { use_form(text, .Text, false, true, false, names, mut out) }
+                    // Without anything behind it, that is all of the name.
+                    if is_added && text.len() > 2 { use_text(text[0..text.len() - 2], depth, names, mut out) }
+                }
                 if is_apostrophe && depth > 0 && !(is_script ?? is_code_like(data)) {
                     is_script = .Some(false)
                     // In a sentence, it parts no text, and `It's map_%@.png's turn` has no name in it. Only all that stands behind it can be one.
@@ -636,11 +643,11 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
                     // What stands in such a text is read with that when nothing in it is escaped anymore.
                     let others: Vec<std.bytes.Bytes> = if is_within { [] } else { parsers.escapes.others(text) }
                     use_forms(text, others, depth, names, mut out)
-                    use_joined(data, i, end, !words, others, names, mut out)
+                    use_joined(data, i, end, text, !words, others, mut in_link, names, mut out)
                 }
                 // `'it''s'` in YAML. From the first of such pairs on, this reads all of it.
                 if !is_within && i >= doubled && signs_behind(data, end) > 0 && (i == 0 || data[i - 1] != c) { doubled = use_doubled(data, i, names, mut out) }
-                use_whole(data, i, end, !words, names, mut out)
+                use_whole(data, i, end, depth, !words, mut in_link, names, mut out)
             }
             // Of several words in quotes, each may be one as well: `sh -c "cp hero.png there"`. And only in data a quote is never one of a comment.
             i = if is_data { end + 1 } else { i + 1 }
@@ -660,6 +667,21 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
         use_phrases(data, word, data.len(), names, mut out)
     }
     if words && begin < word { let _ = end_word(data, begin, word, data.len(), names, mut out) }
+}
+
+/// Reads the text over many lines that begins at `at`, `"""` of Kotlin and Python or a backtick of JavaScript, and answers where it ends. What stands in quotes there, as it is written, is read like everything else in the file.
+priv fn use_block(data: [u8], at: u64, names: Names, mut out: Found) -> u64 {
+    let mark: [u8] = if data[at] == '`' { data[at..at + 1] } else { data[at..std.num.min(at + 3, data.len())] }
+    if data[at] != '`' && !(mark.len() == 3 && mark.all({ c => c == mark[0] })) { return at }
+    let end = std.bytes.find(data, at + mark.len(), data.len(), mark)
+    let text = data[std.num.min(at + mark.len(), end)..end]
+    if end < data.len() && text.find_byte(0, text.len(), '\n') < text.len() {
+        let others = parsers.escapes.others(text)
+        use_readings(text, others, names, mut out)
+        use_undone(others, .Block, names, mut out)
+        use_bare(text, names, mut out)
+    }
+    std.num.min(end + mark.len(), data.len())
 }
 
 /// Where the text ends that begins with the quote at `at`: at the next one, or with the line. A line that ends with a backslash goes on in the next one.
@@ -758,17 +780,25 @@ priv fn within_at(data: [u8], at: u64) -> Within {
 
 /// Where the text or the bracket ends that begins at `at`, one behind it, or nothing when that is further away than any name is long. A quote within a hole begins a text of its own, a
 /// bracket within that ends nothing, and there can be holes in it again: `"flag_${codes.first { it != "}" }}"`.
-priv fn end_of(data: [u8], at: u64) -> Option<u64> {
+priv fn end_of(data: [u8], at: u64) -> Option<u64> { walk(data, at).0 }
+
+/// So many texts and brackets can be open within each other in a name. Nobody writes more.
+priv const MAX_OPEN: u64 = 12
+
+/// The same, and how many steps it took to find that out.
+priv fn walk(data: [u8], at: u64) -> (Option<u64>, u64) {
+    let (i, last): (u64, u64) = (at + 1, std.num.min(data.len(), at + MAX_NAME))
+    // Without the sign that ends it, nobody has to look any closer.
+    if data.find_byte(i, last, ending(data[at])) == last { return (.None, 1) }
     // The signs that end what is open, and whether that is a text with code in all of its braces.
     let open: Vec<(u8, bool)> = [(ending(data[at]), within_at(data, at) == .Filled)]
-    let (i, last): (u64, u64) = (at + 1, std.num.min(data.len(), at + MAX_NAME))
-    while i < last {
+    while i < last && open.len() <= MAX_OPEN {
         let c = data[i]
         let (end, is_filled) = open[open.len() - 1]
         i += 1
         if c == end {
             open.truncate(open.len() - 1)
-            if open.is_empty() { return .Some(i) }
+            if open.is_empty() { return (.Some(i), i - at) }
         } else if end is '"' | '\'' | '`' {
             let next: u8 = if i < last { data[i] } else { 0 }
             if c == '\\' {
@@ -784,10 +814,10 @@ priv fn end_of(data: [u8], at: u64) -> Option<u64> {
         } else if c is '"' | '\'' | '`' {
             open.push((c, within_at(data, i - 1) == .Filled))
         } else if c is '}' | ')' {
-            return .None
+            return (.None, i - at)
         }
     }
-    .None
+    (.None, i - at)
 }
 
 /// What ends that which begins with `c`, a quote or a bracket.
@@ -1175,14 +1205,16 @@ priv fn says_enough(text: [u8], before: bool, after: bool) -> bool {
 }
 
 /// Notes what becomes of the text between the quotes at `from` and `to`, with what `data` adds to it: `'flag_' + code`, `"flag_" .. code`, `"flag_".plus(code)`. In `code`, one
-/// like `'flag_'` is there to be added to, wherever that happens. The `others` are what that text stands for: `'caf\u00e9_' + code`.
-priv fn use_joined(data: [u8], from: u64, to: u64, code: bool, others: [std.bytes.Bytes], names: Names, mut out: Found) {
-    let (text, within) = (data[from + 1..to], within_at(data, from))
+/// like `'flag_'` is there to be added to, wherever that happens. That is `text`, and the `others` are what it stands for: `'caf\u00e9_' + code`.
+priv fn use_joined(data: [u8], from: u64, to: u64, text: [u8], code: bool, others: [std.bytes.Bytes], mut in_link: bool, names: Names, mut out: Found) {
+    let within = within_at(data, from)
     let i = from
     while i > 0 && data[i - 1] <= ' ' { i -= 1 }
     // `name += '_big'` as well.
     let before: bool = i > 0 && data[i - 1] == '+' || i > 1 && (data[i - 1] == '=' && data[i - 2] == '+' || data[i - 1] == '.' && data[i - 2] == '.')
     let after = adds_behind(data, to)
+    // Between two texts stands code, to which nobody adds anything.
+    if before || after { use_link(text, before, after, mut in_link, names, mut out) }
     use_part(text, within, before, after, code, names, mut out)
     for plain in others { use_part(plain, within, before, after, code, names, mut out) }
 }
@@ -1190,29 +1222,41 @@ priv fn use_joined(data: [u8], from: u64, to: u64, code: bool, others: [std.byte
 /// The same for `text`, when something is added to it in front with `before`, and at its end with `after`.
 priv fn use_part(text: [u8], within: Within, before: bool, after: bool, code: bool, names: Names, mut out: Found) {
     if text.len() == 0 { return }
-    if before || after { use_ends(text, within, before, after, names, mut out) }
+    if before || after { use_line(text, before, after, names, mut out) }
     if !(before || after) || next_sign(text, 0) < text.len() || says_enough(text, before, after) { use_made(text, within, before, after, names, mut out) }
     if !code || before || after || weight(text) < MIN_WEIGHT { return }
     if is_joint(text[0]) { use_made(text, within, true, false, names, mut out) }
     if is_joint(text[text.len() - 1]) { use_made(text, within, false, true, names, mut out) }
 }
 
-/// The same for the text that begins with the quote at `from`, when the one at `to` does not end it, but begins a text within a hole: `"${codes["de"]}_flag"`.
-priv fn use_whole(data: [u8], from: u64, to: u64, code: bool, names: Names, mut out: Found) {
+/// Reads the text that begins with the quote at `from`, when the one at `to` does not end it, but begins a text within a hole: `"${codes["de"]}_flag"`.
+priv fn use_whole(data: [u8], from: u64, to: u64, depth: u64, code: bool, mut in_link: bool, names: Names, mut out: Found) {
     let text = data[from + 1..std.num.min(to, from + MAX_NAME)]
-    if next_sign(text, 0) < text.len() && end_of(data, from) is .Some(end) && end - 1 > to { use_joined(data, from, end - 1, code, parsers.escapes.others(data[from + 1..end - 1]), names, mut out) }
+    if next_sign(text, 0) == text.len() { return }
+    let (whole, steps) = walk(data, from)
+    if !spend(mut out, steps) { return }
+    if whole is .Some(end) && end - 1 > to {
+        let shown = with_holes_shown(data[from + 1..end - 1], within_at(data, from), mut out)
+        let others = parsers.escapes.others(shown)
+        use_forms(shown, others, depth, names, mut out)
+        use_joined(data, from, end - 1, shown, code, others, mut in_link, names, mut out)
+    }
 }
 
-/// What stands in a page right in front of the name of a picture, when no quote does.
-priv const IN_FRONT_OF_NAMES: [str; 3] = ["src=", "url(", "href="]
-
-/// Notes the names that begin or end in a piece of a page, to which something is added there: `'<img src="flag_' + code + '.png">'`, `'url(flag_' + code + '.png)'`, and `'{"icon": "flag_' + code + '_big"}'`.
-priv fn use_ends(text: [u8], within: Within, before: bool, after: bool, names: Names, mut out: Found) {
-    let (left, right): (u64, u64) = (0, text.len())
-    while left < text.len() && in_name(text[left]) { left += 1 }
-    while right > 0 && in_name(text[right - 1]) { right -= 1 }
-    if before && left > 0 && left < text.len() && (has_extension(text[0..left]) || text[left] is '"' | '\'') { use_form(text[0..left], within, true, false, false, names, mut out) }
-    if after && right > 0 && right < text.len() && (text[right - 1] is '"' | '\'' || IN_FRONT_OF_NAMES[..].any({ x => text[0..right].ends_with(std.bytes.of_str(x)) })) { use_form(text[right..], within, false, true, false, names, mut out) }
+/// `text` with [[parsers.escapes.UNKNOWN]] for each hole that has a quote in it, so that nobody takes that for one of `text`.
+priv fn with_holes_shown(text: [u8], within: Within, mut out: Found) -> std.bytes.Bytes {
+    let shown = std.bytes.Bytes.with_capacity(text.len())
+    let i: u64 = 0
+    while i < text.len() {
+        let at = next_sign(text, i)
+        shown.push_bytes(text[i..at])
+        if at == text.len() { return shown }
+        let end = hole_end(text, at, within)
+        if !spend(mut out, if end > at { end - at } else { price_of(text, at, within) }) { return shown }
+        i = std.num.max(end, at + 1)
+        if has_quote(text[at..i]) { shown.push_str(parsers.escapes.UNKNOWN) } else { shown.push_bytes(text[at..i]) }
+    }
+    shown
 }
 
 /// Notes the lookups in code of other languages whose name nobody can read: `UIImage.imageNamed(name)`, and `<Image source={{uri: name}}>` of React Native, which takes a
@@ -2640,6 +2684,24 @@ priv fn is_written(text: [u8]) -> bool { text.any({ c => c is '"' | '\'' | '`' |
 /// What is in the text of a page or of a style, and in few others.
 priv const OF_PAGES: [str; 4] = ["<", "src", "url(", "href"]
 
+/// Reads a text of code on one line in the same way, when it can be more than a name or a text for people.
+priv fn use_line(text: [u8], before: bool, after: bool, names: Names, mut out: Found) {
+    if is_written(text) || parsers.escapes.others(text).view_of().any({ x => is_written(x) }) || before && text.any({ c => c is '.' | ',' }) { use_piece(text, before, after, .Line, names, mut out) }
+}
+
+/// Reads the end of a link of Markdown that began in a text in front of `text`, `_big)` of `"![A flag](" + code + "_" + size + "_big)"`, and finds out whether one goes on behind it. What stands in between does not end the link.
+priv fn use_link(text: [u8], before: bool, after: bool, mut in_link: bool, names: Names, mut out: Found) {
+    if before && in_link {
+        let link = std.bytes.Bytes.new()
+        link.push_str("](")
+        link.push_bytes(with_ends(text, true, after))
+        use_links_in(link, true, names, mut out)
+    }
+    let open: Option<u64> = text.rfind_byte('(')
+    let is_link: bool = if open is .Some(k) { k > 0 && text[k - 1] == ']' } else { before && in_link }
+    in_link = is_link && after && text.find_byte(open ?? 0, text.len(), ')') == text.len()
+}
+
 /// Reads `text`, a page, a script, data or Markdown in the code, as somebody gets it who reads that. Something is added to it in front with `before`, and at its end with `after`.
 priv fn use_piece(text: [u8], before: bool, after: bool, whole: Whole, names: Names, mut out: Found) {
     let page = with_ends(text, before, after)
@@ -2769,17 +2831,8 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     // Data, code and pages in one line: `"{\"icon\": \"hero\"}"`, `"show('hero')"`, `"<img src=flag_\(code).png>"`. An expression in there is read by itself.
     let shown = if t.computed { as_shown(src, t) } else { std.bytes.Bytes.new() }
     let page: [u8] = if t.computed { shown.view_of() } else { text }
-    if is_written(page) || parsers.escapes.others(page).view_of().any({ x => is_written(x) }) || continues && page.any({ c => c is '.' | ',' }) { use_piece(page, continues, follows, .Line, names, mut out) }
-    // `"![A flag](" + code + "_" + size + "_big)"`: what stands in between does not end the link.
-    if continues && s.in_link {
-        let link = std.bytes.Bytes.new()
-        link.push_str("](")
-        link.push_bytes(with_ends(page, true, follows))
-        use_links_in(link, true, names, mut out)
-    }
-    let open: Option<u64> = page.rfind_byte('(')
-    let is_link: bool = if open is .Some(k) { k > 0 && page[k - 1] == ']' } else { continues && s.in_link }
-    s.in_link = is_link && follows && page.find_byte(open ?? 0, page.len(), ')') == page.len()
+    use_line(page, continues, follows, names, mut out)
+    use_link(page, continues, follows, mut s.in_link, names, mut out)
     // The braces in `std::format("flag_{}.png", code)` of C++, also when the format is a constant, or another function takes it. Without an extension, somebody has to format something there.
     if language == .C && text.find_byte(0, text.len(), '{') < text.len() { use_form(text, .Text, false, false, !s.formats, names, mut out) }
     if goes_on || back { pattern.push_byte('*') }
