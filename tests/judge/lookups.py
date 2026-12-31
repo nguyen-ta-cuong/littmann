@@ -65,7 +65,7 @@ LANGUAGES = {
         # What a web view gets. The name has its extension there, or three of its letters stand there (`script`), since nothing is known of a name that comes in as a whole.
         'page': r'''"<img src=\"<C>\(<d>).<Y>\">"   "show('<C>\(<d>).<Y>')"   "p { background: url(<C>\(<d>).<Y>) }"   String(format: "<img src='<C>%@.<Y>' width=24>", <d>)   "<img src='<C>" + <d.> + ".<Y>'>"   "fetch('<C>" + <d.> + ".<Y>')"   "img.src = '<C>' + '\(<d>)' + '.<Y>'"
             "show(\"\(on)'s map\", '<C>\(<d>).<Y>')"   "show('" + String(on) + "', '<C>\(<d>).<Y>')"   "say('Let\\'s go!'); show('<C>\(<d>).<Y>')"   "function f(){return'<C>\(<d>).<Y>'}"   "fetch('<C>\(<d>).<Y>?v=1.2')"   "show('<C>\(<d>).<Y>' + '?v=' + Date.now())"   "<svg><use href='<C>\(<d>).<Y>#pin'/></svg>"   "<a onclick=\"show(&quot;<C>\(<d>).<Y>&quot;)\">"
-            "<img src=<C>\(<d>).<Y> width=24>"   "<video poster=" + <c.> + "<D>.<Y> controls>"   "<img srcset='sky.png 1x, " + <c.> + "<D>.<Y> 2x'>"   "![A map](" + <c.> + "<D>.<Y> \"A map\")"   "<p>Hi</p><img src='" + <c.> + """\n<D>.<Y>'>\n<p>Bye</p>\n"""''',
+            "<img src=<C>\(<d>).<Y> width=24>"   "<video poster=" + <c.> + "<D>.<Y> controls>"   "<img srcset='sky.png 1x, " + <c.> + "<D>.<Y> 2x'>"   "![A map](" + <c.> + "<D>.<Y> \"A map\")"   "<div>Hi</div><img src='" + <c.> + """\n<D>.<Y>'>\n<div>Bye</div>\n"""''',
         'script': r'''"map.src = '<C>\(<r>)'"   "<img src = <C>\(<r>)>"   "<video poster='<C>\(<r>)'>"   "{\"icon\": \"<C>\(<r>)\"}"   "show('<C>\(<d>).\(<y>)')"   "show('<C>" + <r.> + "')"   "<img srcset='<C>\(<r>) 1x, other.png 2x'>"   """\n<img src="<C>\(<r>)">\n"""''',
     },
     'objc': {
