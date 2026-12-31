@@ -149,7 +149,7 @@ The word comes from the sentence: `waits_for` in `find.blood` compares the text 
 | In a heading, `// MARK:`, `#pragma mark` or one that somebody has drawn, or right above or below one | All up to the next heading of its level or a higher one, or to the end of the type or the branch around it. Right above a declaration, a comment is about that, also below a heading. One that stands alone there, with empty lines around it, counts only when it is a ban |
 | Above an `#if`, or behind it on its line | All up to the `#endif`. At an `#else`, all in that branch |
 | Above an extension, or behind the bracket that opens an extension or a type | All that is in it |
-| Anywhere in a type or outside of all, with `these`, `below` or `following` in it | All below it there. With a word for code in front of `above`, `the texts above`, all above it, but not with `on iOS 17 and above` or `see the note above` |
+| Anywhere in a type or outside of all, with `these`, `below` or `following` in it | All below it there. With `the texts above are needed` or `do not remove the texts above`, all above it, but not with `on iOS 17 and above` or `see the note above` |
 | Above everything else in a file | The whole file. An `#if` can come first when it is around all of the file and has no other branch. Below a header in `/* */`, a heading, documentation and what stands right above some code are about that. In `/* */`, `RemindersView.swift` or `used by the list` only say what the file is, as in a heading. In a license in `/* */`, only a ban counts, and none about its notice or header. In lines with `//`, that goes only for those with a word of law in them, so `// This notice may not be removed` counts |
 
 The more a comment is about, the less it says about each of them (`asks`):
