@@ -301,7 +301,7 @@ Once a week, [another workflow](../.github/workflows/weekly.yml) lets every fuzz
 
 `node site/build.mjs` builds the website and follows every link in the user docs. `node site/check.mjs` uses the result like a visitor, in Chrome and WebKit. [The page about the website](../site/README.md) says what both need.
 
-[tests/ci/jobs.py](../tests/ci/jobs.py) tries the two workflows for GitHub that the skill has for other projects ([skills/littmann/assets](../skills/littmann/assets)). It makes a small app and seven pull requests, runs every step as it stands in the file, and compares exit codes, notes and summaries. The job that opens a pull request with a removal also gets patches as a hostile build could write them, and has to refuse each, with no other programs at hand than the few that it needs. That takes 20 seconds, or 2 minutes with `--build`, which has Xcode build the app too. One of these builds leaves a hook and tools of its own behind, and none of them may see a token.
+[tests/ci/jobs.py](../tests/ci/jobs.py) tries the two workflows for GitHub that the skill has for other projects ([skills/littmann/assets](../skills/littmann/assets)). It makes a small app and seven pull requests, runs every step as it stands in the file, and compares exit codes, notes and summaries. The job that opens a pull request with a removal also gets patches as a hostile build could write them, and has to refuse each, with no other programs at hand than the few that it needs. Files that are no workflow have to get one line that says why. That takes 20 seconds, or 2 minutes with `--build`, which has Xcode build the app too. One of these builds leaves a hook and tools of its own behind, and none of them may see a token.
 
 ## What to run after a change
 
