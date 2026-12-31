@@ -17,6 +17,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - **⌘Z** does what **Undo** in the message does, on every tab. On **Changes** and **History** it did nothing, and after code was removed it could bring back files instead.
 - SceneKit takes the name of a picture where it takes a color, as in `material.diffuse.contents = name`. No image is certain beside such a line anymore, unless a word in it speaks of a color or of a picture that is there already.
 - When a storyboard has an AR view, a room capture view, a location button, a Look Around view or an old iAd banner, the last code that uses its framework is no longer certain. Without that code, the app could lose the framework and crash when it loads the storyboard.
+- `dead-code --patch --format markdown` no longer shows a command for an empty patch, which git refuses with "No valid patches in input". It says why the patch is empty, and what to do next.
 - Another worktree of the repository in a hidden folder such as `.worktrees` no longer counts as a part of the project. Names in its scripts kept dead code off the list, and with more than 50,000 files in there nothing was certain.
 
 ## [0.2.2] - 2026-12-31
