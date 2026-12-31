@@ -162,7 +162,7 @@ So a reader skips members that it does not know, is ready for new words, and nev
 | :--- | :--- |
 | `id`, `rule` | The [id](#ids), and one of the rules below |
 | `severity`, `confidence` | `high`, `medium` or `low`: how much it matters, and how safe it is to act on it |
-| `reclaimable_install_bytes` | What acting on it saves. 0 when only the next build can tell, and for a file without anything in it |
+| `reclaimable_install_bytes` | What acting on it saves. 0 when only the next build can tell, and for what really takes nothing, such as an empty file |
 | `reclaimable_basis` | Where that was measured: `artifact` or `source` |
 | `owner?` | That of the first of `source_paths` that has one, or else of `bundle_paths`. For `other_app_resource`, the one with the most bytes |
 | `bundle_paths[]`, `bundle_paths_total` | Where it is in the app, sorted |
