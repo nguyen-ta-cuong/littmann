@@ -4,6 +4,14 @@ title: What is *new.*
 about: What each version of Littmann brought.
 lead: The latest version first. The app says the same before you update it.
 ---
+## 0.2.2 {#v0-2-2}
+
+- The app no longer disappears when you quit, cancel or open something else while it looks through a project for dead code.
+- Names with a text in their braces, such as `"${ids["de"]}_flag"` of Kotlin, no longer make images and files in use look certain.
+- Quitting takes less than a second, also in the middle of an analysis. Before, it could take 15 seconds and more.
+- A new archive always gets its size on the start screen, and **History** no longer says that it is measuring for ever.
+- The sources are public, on GitHub, under the Apache License 2.0.
+
 ## 0.2.1 {#v0-2-1}
 
 - Images and files are only certain while the code of every library that the app uses is on your disk. A note says what is missing.

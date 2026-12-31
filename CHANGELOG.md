@@ -6,6 +6,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ## [Unreleased]
 
+## [0.2.2] - 2026-12-31
+
 ### Added
 
 - The sources are public, under the [Apache License 2.0](LICENSE). The app, the website and the skill have that license in them.
@@ -137,7 +139,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 The first version: the map of an app, the rules about size, the comparison of two builds, and the command for the terminal, for agents and for CI.
 
-[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.2.1...main
+[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.2.2...main
+[0.2.2]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.2
 [0.2.1]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.1
 [0.2.0]: https://littmann.dev/docs/news/#v0-2-0
 [0.1.4]: https://littmann.dev/docs/news/#v0-1-4
