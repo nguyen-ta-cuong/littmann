@@ -1294,6 +1294,8 @@ priv fn scan_code(src: [u8], language: parsers.lexer.Language, names: Names, dep
                     leads = leads || leads_on(src, s, next, l, goes_on)
                 }
                 bundles = bundles || speaks_of_bundles(word)
+                // SceneKit has no function for this: `material.diffuse.contents = name`.
+                if covers_something(src, t, before, earlier, next) && is_covered_by_name(src, l) { out.blind.push(.Image) }
                 // Whoever asks as C does it can ask for any name.
                 if word[0] == 'C' && word.starts_with(b"CFBundleCopyResourceURL") { out.blind.push(.File) }
                 if t.fresh { typed = nothing }
@@ -1527,6 +1529,85 @@ priv fn leads_on(src: [u8], s: Scan, next: parsers.lexer.Token, rest: parsers.le
         }
     }
     true
+}
+
+/// What SceneKit covers with a picture or a color: the properties of the type `SCNMaterialProperty` in its headers.
+priv const COVERED: [str; 21] = [
+    "diffuse", "ambient", "specular", "emission", "transparent", "reflective", "multiply", "normal", "displacement", "ambientOcclusion", "selfIllumination", "metalness", "roughness", "clearCoat", "clearCoatRoughness", "clearCoatNormal",
+    "background", "lightingEnvironment", "colorGrading", "probeEnvironment", "gobo",
+]
+
+/// Whether the word `t` says that SceneKit gets something to cover a thing with, and `next` stands in front of that: `material.diffuse.contents = name`, `[material.diffuse setContents:name]`,
+/// `SCNMaterialProperty(contents: name)`, and `smoke.particleImage = name` for the particles of a system.
+priv fn covers_something(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token, earlier: parsers.lexer.Token, next: parsers.lexer.Token) -> bool {
+    let word = src[t.from..t.to]
+    if next.mark == '=' {
+        // Two of them compare.
+        if before.mark != '.' || next.to < src.len() && src[next.to] == '=' { return false }
+        return word.eq(b"particleImage") || word.eq(b"contents") && earlier.kind == .Word && is_among(src[earlier.from..earlier.to], COVERED)
+    }
+    if next.mark != ':' { return false }
+    word.eq(b"setParticleImage") || word.eq(b"materialPropertyWithContents") || word.eq(b"setContents") && before.kind == .Word && is_among(src[before.from..before.to], COVERED) || word.eq(b"contents") && before.mark == '(' && is_word(src, earlier, b"SCNMaterialProperty")
+}
+
+/// What a word is made of that stands for a color, a picture or something else that is there already, and what one ends with that stands for a name.
+priv const COVERS: [str; 14] = ["color", "colour", "image", "texture", "layer", "scene", "view", "player", "video", "camera", "device", "gradient", "material", "bundle"]
+priv const NAMES: [str; 6] = ["name", "names", "path", "file", "string", "key"]
+
+/// Whether `name` has one of `all` in it, by itself or for several, `primaryColor` and `colors`. With `at_end`, that has to be its end: a `viewModel` is no view.
+priv fn is_made_of(name: [u8], all: [str], at_end: bool) -> bool {
+    let (from, found): (u64, bool) = (0, false)
+    for i in 1..name.len() + 1 {
+        // `UIColor` has two parts.
+        let is_end: bool = i == name.len() || name[i] == '_' || std.text.is_ascii_upper(name[i]) && (!std.text.is_ascii_upper(name[i - 1]) || i + 1 < name.len() && std.text.is_ascii_lower(name[i + 1]))
+        if !is_end { continue }
+        if name[from] == '_' { from += 1 }
+        let part = std.text.ascii_lower_str(std.text.from_utf8_lossy(name[from..std.num.max(from, i)]))
+        let one = if part.ends_with("s") { part[0..part.len() - 1].clone() } else { part.clone() }
+        let is_one: bool = all.any({ a => part == a || one == a })
+        found = is_one || found && !at_end
+        from = i
+    }
+    found
+}
+
+/// Whether what follows can be the name of a picture that nobody can read: SceneKit takes colors, pictures, layers and numbers in the same place, and a word that speaks of one of these has no
+/// name. A text is read where it stands. `rest` goes on behind the `=` or the `:`.
+priv fn is_covered_by_name(src: [u8], rest: parsers.lexer.Lexer) -> bool {
+    let ahead = rest
+    let t = ahead.next()
+    // The brackets around all of it, `[self name]` and `(name as NSString)`, and those within it, whose content says nothing about the whole. In a message, neither does what stands behind a colon.
+    let (around, within, message): (u64, u64, u64) = (0, 0, 0)
+    // `on ? name : other` has a colon as well.
+    let choices: u64 = 0
+    let (is_first, asks, covers): (bool, bool, bool) = (true, false, false)
+    for _ in 0..MAX_PATH_STEPS {
+        let next = ahead.next()
+        if t.kind == .End || t.mark is ';' | '{' | '}' { break }
+        if around == 0 && within == 0 && !is_first && (t.fresh && !(t.mark is '.' | '?' | ':') || t.mark is ',' | ')' | ']') { break }
+        if t.mark is '(' | '[' {
+            if is_first { around += 1 } else { within += 1 }
+        } else if t.mark is ')' | ']' {
+            if within > 0 { within -= 1 } else { around = std.u64.saturating_sub(around, 1) }
+            if message > around { message = 0 }
+        } else if t.mark != '@' {
+            is_first = false
+        }
+        if within == 0 && t.mark == '?' && !(next.mark is '.' | '?' | '[') { choices += 1 }
+        if within == 0 && t.mark == ':' && choices > 0 { choices -= 1 }
+        if t.kind == .Word && within == 0 {
+            let word = src[t.from..t.to]
+            let is_label: bool = next.mark == ':' && choices == 0 && around > 0
+            if is_label || message == 0 {
+                covers = covers || is_made_of(word, COVERS, next.mark is '.' | '?' && !is_type(word))
+                if !is_label && NAMES[..].any({ n => std.text.ascii_lower_str(std.text.from_utf8_lossy(word)).ends_with(n) }) { return true }
+                asks = asks || !(std.text.is_ascii_digit(word[0]) || ["nil", "self", "super", "true", "false", "YES", "NO", "try", "await", "as", "Any", "id"][..].any({ w => word.eq(w) }))
+            }
+            if is_label { message = around }
+        }
+        t = next
+    }
+    asks && !covers
 }
 
 /// Whether `word` is a method that says what is in a folder.

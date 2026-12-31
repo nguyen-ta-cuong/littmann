@@ -123,6 +123,7 @@ Comments in code, the lists in a catalog, SF Symbols, and reports of Littmann do
 | `"Flags/\(code)"` | All images in the folder `Flags` of a catalog are `low`, when that provides a namespace |
 | `"onboarding"`, for a candidate `onboarding_backup` | `low`, because code may add the rest. The beginning needs eight characters, except for images in a numbered series |
 | `UIImage(named: name)`, `<Image source={{uri: name}}>` of React Native, `UIImage.imageNamed(name)` of Kotlin, or a call that lists the folder of the app | All candidates of that kind are `medium` at most |
+| `material.diffuse.contents = name`, where SceneKit takes a color, a picture or the name of one | All images are `medium` at most, unless a word there speaks of a color, a picture or something else that has no name (`COVERS`) |
 | `$(LOGO)` behind `UIImageName` in a property list, when that setting is made of others alone, or when nothing in the project sets it | All images are `medium` at most |
 | `img.src = name`, `<img src="{{name}}">` or `fetch(name)`, in a page or a script that the app ships | All files are `medium` at most |
 | `Asset.allImages`, when SwiftGen wrote a list of them | All images are `medium` at most |
@@ -143,7 +144,7 @@ These gaps are known. In each of them, something in use can be `high`.
 
 - **A name that nothing puts together in one place.** Swift, C and the languages in the table above are read. `["icon", id].joined(separator: "_")` does not show where the rest of the name goes, so it gives no pattern. When a lookup by variable asks for the result, everything of that kind is still `medium`. The use stays unseen only when `lookup_of` does not know that lookup either.
 - **A closed framework that puts a name together from short pieces.** Whole names in machine code are found, and so are names like `settings-%@` (`built_in`). Swift hides texts of up to 15 bytes in its instructions. So with a framework in Swift that asks for something by a name, everything with a name that short is `medium` (`hides_names`), and so is everything with one that is too large to be read. A longer name in pieces of 15 bytes and less stays unseen.
-- **A text where nobody expects a name.** SceneKit takes one for a picture (`material.diffuse.contents = name`), a web view shows pictures of a page that Swift puts together or in which it fills in a word (`__NAME__`), and a script of a page can ask through a library of its own (`$.ajax`, `axios`). None of these is a lookup here.
+- **A text where nobody expects a name.** A web view shows pictures of a page that Swift puts together or in which it fills in a word (`__NAME__`), and a script of a page can ask through a library of its own (`$.ajax`, `axios`). None of these is a lookup here.
 - **An `Image` that is made far from where it goes.** With `let icon: Image` in one file and `Row(icon: .init(name))` in another, the label says what is made there (`place_in_call`). `icons.append(.init(name))`, and what a closure gives back for a view in another file, say nothing.
 - **What the walk leaves out.** Files of more than 64 MB that are no library (`MAX_CLOSER_BYTES`), `node_modules`, and most other folders that git ignores.
 - **What a server sends** counts through the lookup that asks for it, as above. A push message can name a sound, so `.wav` and `.mp3` are never `high`.
