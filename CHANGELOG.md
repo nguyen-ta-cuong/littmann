@@ -9,6 +9,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 ### Changed
 
 - **esc** clears the search on the tabs **Symbols** and **Code** too.
+- When there is a slip in `.littmann-dead-code.json` or in the list for `--decisions`, the message says near which line. A comma too many was hard to find in a long list.
 
 ### Fixed
 
