@@ -32,7 +32,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - A name in an address counts without what stands around it: `map.png?v=1.2`, `film.mp4#t=0.5`, `app:map.png`, `my%20map_${harbor}.png`.
 - `std::format("map_{}.png", harbor)` and other formats of C++ with braces make the files that fit doubtful, and so does a scale that comes in later, `badge@\(scale).png`.
 - More calls count as lookups by a variable, so that nothing they can ask for is certain:
-  - `{uri: name}` of React Native for films as well as for images, also as `{width: 24, uri}`, `<Image src={name} />`, and what a script gives to react-native-video, lottie-react-native, expo-image and react-native-skia.
+  - `{uri: name}` of React Native for films as well as for images, also as `{width: 24, uri}` or with a comment in front of it, `<Image src={name} />`, and what a script gives to react-native-video, lottie-react-native, expo-image and react-native-skia.
   - `LottieAnimationView(dotLottieName: name)` and `DotLottieAnimation(fileName: name)`. What Lottie finds by a name, as in `LottieAnimation.named(name)`, can also be a data set of a catalog.
   - `loadGif(asset: name)`, `SelectedMarker("Pier", image: name, …)` of iOS 27, `path(forAuxiliaryExecutable: name)`, and `UIImage.FromFile(name)` of C#.
   - `CTFontManagerRegisterFontsWithAssetNames(names, …)`, `MDLTexture(cubeWithImagesNamed: names)` and `SKTextureAtlas.preloadTextureAtlasesNamed(names)`, also when the names in the list are written down.
