@@ -464,9 +464,7 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
             // A quote within such a text has the same end, so nobody looks for that again, and all files in there are known.
             let is_within: bool = end > i
             if !is_within {
-                end = i + 1
-                while end < data.len() && data[end] != c && data[end] != '\n' { end += if data[end] == '\\' { 2 } else { 1 } }
-                end = std.num.min(end, data.len())
+                end = text_end(data, i + 1, data.len(), c)
                 if c == '"' { double = end } else { single = end }
             }
             // Files in the rest of a longer text were looked up with that. As a name, it is too long.
@@ -958,16 +956,18 @@ priv fn is_short(data: [u8], from: u64, next: u64, mut out: Found) -> bool {
     if from == 0 || next == data.len() || !(data[from - 1] is '{' | ',') || !(data[next] is '}' | ',') { return false }
     // `{headers: all, uri}}` ends what a tag gets, whatever stands in front of it there, also a bracket in a regular expression.
     if data[from - 1] == ',' && data[next..].starts_with(b"}}") { return true }
+    if is_in_comment(data, from - 1) { return false }
     // When it begins too far in front of that, nobody knows.
     let .Some(open) = opening(data, from, mut out) else { return from > MAX_IMPORT }
     data[open] == '{' && gives_value(data, open, mut out)
 }
 
-/// The bracket around `at` that is still open there, as far as it does not stand too far in front of that: `{` of `{type: 'mp4', uri}`. One in a text or in a comment opens nothing.
+/// The bracket around `at` that is still open there, as far as it does not stand too far in front of that: `{` of `{type: 'mp4', uri}`. One in a text or in a comment opens nothing. In its place stands the beginning of the comment
+/// that `at` is in, and when there is no bracket, where a statement ends or begins: an object has none of its own.
 priv fn opening(data: [u8], at: u64, mut out: Found) -> Option<u64> {
     if out.is_cut { return .None }
     let (i, first, closed): (u64, u64, u64) = (at, at - std.num.min(at, MAX_IMPORT), 0)
-    let found: Option<u64> = .None
+    let (found, statement): (Option<u64>, Option<u64>) = (.None, .None)
     while i > first && found.is_none() {
         i = std.u64.saturating_sub(skip_back(data, i, mut out), 1)
         let c = data[i]
@@ -976,9 +976,15 @@ priv fn opening(data: [u8], at: u64, mut out: Found) -> Option<u64> {
             let from = i
             while from > first && !(data[from - 1] is '\n') && data[from - 1] != c { from -= 1 }
             if from > first && data[from - 1] == c { i = from - 1 }
-        }
+        } else if data[i..at].starts_with(b"/*") && !(i > 0 && data[i - 1] is '\\' | '[' | '^') { found = .Some(i) } else if closed == 0 && is_statement(data, i) { statement = .Some(i) }
     }
-    if spend(mut out, at - i) { found } else { .None }
+    if !spend(mut out, at - i) { .None } else if found.is_some() { found } else { statement }
+}
+
+/// Whether a statement ends or begins at `at`: `;`, or a word such as `const` with a blank behind it.
+priv fn is_statement(data: [u8], at: u64) -> bool {
+    let end = if at > 0 && is_of_word(data[at - 1]) { at } else { parsers.lexer.word_end(data, at) }
+    data[at] == ';' || end < data.len() && data[end] <= ' ' && is_among(data[at..end], ["const", "let", "var", "import", "export", "function"])
 }
 
 /// Whether the bracket at `at` begins an object that something gets: `const source = {uri}`, `icon && {uri}`, `return {uri}`, `names.map(uri => ({uri}))`, `setSource({uri})`. In `const {uri} = props` it takes one apart, and in
@@ -1149,20 +1155,28 @@ priv fn skip_back(data: [u8], at: u64, mut out: Found) -> u64 {
     i
 }
 
-/// Where the code ends of a line from `from` to `end`: in front of the comment of `width: 24, // in points`. In a text, two slashes begin none, and neither do they behind a colon, `https://nimbus.app`, behind the
-/// backslash of a regular expression, or where a tag ends right behind another comment, `<Image /* wide *//>`.
+/// Where the code ends of a line from `from` to `end`: in front of the comment of `width: 24, // in points`. In a text and in a comment that ends before that, `/* in // points */`, two slashes begin none, and neither do they behind
+/// a colon, `https://nimbus.app`, behind the backslash of a regular expression, or where a tag ends right behind another comment, `<Image /* wide *//>`.
 priv fn code_end(data: [u8], from: u64, end: u64) -> u64 {
     let i = from
     while i < end {
         let c = data[i]
-        if c == '/' && data[i..end].starts_with(b"//") && (i == from || !(data[i - 1] is ':' | '\\' | '*')) { return i }
-        i += 1
+        let is_comment: bool = c == '/' && i + 1 < end && data[i + 1] is '/' | '*' && (i == from || !(data[i - 1] is ':' | '\\' | '*'))
+        if is_comment && data[i + 1] == '/' { return i }
+        i = if is_comment { past_comment(data, i, end) } else { i + 1 }
         if c is '"' | '\'' | '`' && (i < 2 || !std.text.is_ascii_alnum(data[i - 2])) {
-            let close = data.find_byte(i, end, c)
+            let close = text_end(data, i, end, c)
             if close < end { i = close + 1 }
         }
     }
     end
+}
+
+/// Where the text ends that begins at `at` with the quote `c` in front of it: at its other quote, or when it has none, at the end of the line or at `last`.
+priv fn text_end(data: [u8], at: u64, last: u64, c: u8) -> u64 {
+    let i = at
+    while i < last && data[i] != c && data[i] != '\n' { i += if data[i] == '\\' { 2 } else { 1 } }
+    std.num.min(i, last)
 }
 
 /// Where the first argument begins whose bracket ends at `at`, without the name that Kotlin and C# can put in front of it: `imageNamed(name = x)`.
