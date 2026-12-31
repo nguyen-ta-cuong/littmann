@@ -26,6 +26,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - SceneKit takes the name of a picture where it takes a color, as in `material.diffuse.contents = name`. No image is certain beside such a line anymore, unless a word in it speaks of a color or of a picture that is there already.
 - When a storyboard has an AR view, a room capture view, a location button, a Look Around view or an old iAd banner, the last code that uses its framework is no longer certain. Without that code, the app could lose the framework and crash when it loads the storyboard.
 - Another worktree of the repository in a hidden folder such as `.worktrees` no longer counts as a part of the project. Names in its scripts kept dead code off the list, and with more than 50,000 files in there nothing was certain.
+- The pages of `summary` and `diff` no longer say "Frees 0 bytes" about a build setting or something else whose size nobody knows yet. They say that only the next build can tell.
 
 ## [0.2.2] - 2026-12-31
 
