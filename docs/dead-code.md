@@ -145,22 +145,24 @@ The word comes from the sentence: `waits_for` in `find.blood` compares the text 
 | Where it stands | What it speaks for |
 | :--- | :--- |
 | In the lines of a declaration or above it, also with empty lines or an `#if` between the two | That one |
-| Right above several that follow each other | All of them, up to an empty line or a comment of their own. Documentation is about the first one alone, and so is what says `this method` or names only that one. Each extension needs a comment of its own |
-| In a heading, `// MARK:`, `#pragma mark` or one that somebody has drawn, or right above or below one | All up to the next heading of its level or a higher one, or to the end of the type around it |
-| Above an `#if`, or behind it on its line | All up to the `#endif`. At an `#else`, all in that branch |
+| Right above several that follow each other | All of them, up to an empty line or a comment of their own. Documentation is about the first one alone, and so is what says `this method` or names only that one. A name of one word counts when it is written as code, `close()`. Each extension needs a comment of its own |
+| In a heading, `// MARK:`, `#pragma mark` or one that somebody has drawn, or right above or below one | All up to the next heading of its level or a higher one, or to the end of the type around it. With empty lines between the two, only a ban counts |
+| Above an `#if`, or behind it on its line | All up to the `#endif`. At an `#else`, all in that branch. One in a branch never reaches out of it |
 | Above an extension, or behind the bracket that opens an extension or a type | All that is in it |
-| Anywhere in a type, with `these`, `below` or `following` in it | All below it in that type. With `the above`, all above it |
-| Above everything else in a file | The whole file. In a license, only a ban counts, and none about its notice |
+| Anywhere in a type or outside of all, with `these`, `below` or `following` in it | All below it there. The same goes for a ban with `in this enum` and the like. With `the texts above`, all above it, but not with `on iOS 17 and above` |
+| Above everything else in a file | The whole file. An `#if` can come first when it is around all of the file. In `/* */`, `used by` and the like only say what the file is. In a license in `/* */`, only a ban counts, and none about its notice or header. In lines with `//`, that goes only for those with a word of law in them, so `// This notice may not be removed` counts |
+| Outside of all types, with `this file` in it | The whole file |
 
 The more a comment is about, the less it says about each of them (`asks`):
 
-- `Used by the table view` above an extension or in a heading only says what stands there. The same goes for headings such as `Reminders`, `Debugger` and `Save for later` (`TELLING`), unless they say why something is there: `For the debugger`. These count for the next declaration alone.
-- What stands outside of a type in use reaches its members only with a ban, such as `Do not remove`. The same goes for a comment that stands alone below a heading, and for one in the middle of a file that no target compiles.
+- `Used by the table view` above an extension or in a heading only says what stands there. The same goes for headings such as `Reminders`, `Debugger` and `Save for later` (`TELLING`), unless they say why something is there: `For the debugger`. Such a heading counts for the next declaration alone, and for none in an extension that it stands above.
+- A comment above a type in use reaches its members only with a ban, such as `Do not remove`. The same goes for one about all that stands below it, `these texts`, for one that stands alone above or below a heading, and for one in the middle of a file that no target compiles.
+- `The banner should be removed when it is old` can be about a banner or about the code for it. Right above a declaration it counts, and anywhere else only with `this` or a `TODO` in it.
 - A mark for a tool, such as `littmann:keep`, is about the next declaration, and above the imports about the whole file.
 
 A comment only takes certainty away: which lines a removal cuts out does not depend on it.
 
-A phrase has to ask for something. `Can be removed when the kiosk is gone` does, and `The banner is removed when somebody taps it` says what the code does (`can_go_later`). Before you add one, look at how the comments of real projects use it.
+A phrase has to ask for something. `Can be removed when the kiosk is gone` does, and so does `Once the kiosk is gone, this can be removed`. `The banner is removed when somebody taps it` says what the code does (`can_go_later`), and `Themes that came with the app can't be deleted` is about themes (`forbids`). Before you add one, look at how the comments of real projects use it: `not to be removed` looks like a ban, and nearly always stands in the license of OpenSSL.
 
 ### What keeps code
 
