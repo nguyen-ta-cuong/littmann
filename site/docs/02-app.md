@@ -87,7 +87,7 @@ Some copies cannot replace themselves, and say why: one that still runs from the
 | <kbd>⌘O</kbd> | Open an app |
 | <kbd>⌘R</kbd> | Analyze the same files again |
 | <kbd>⌘F</kbd> | Find a file, a module or an image; on the tabs Symbols and Code, a symbol or a piece of code |
-| <kbd>esc</kbd> | Out of a folder, a search on the map or a finding; while an app is analyzed, stop that |
+| <kbd>esc</kbd> | Out of a folder, a search or a finding; while an app is analyzed, stop that |
 | <kbd>↑</kbd> <kbd>↓</kbd> | The next finding, change, build or piece of code |
 | <kbd>←</kbd> <kbd>→</kbd> | In the History, the build before or after |
 | <kbd>space</kbd> | On the tab Code, tick what is on the right |
