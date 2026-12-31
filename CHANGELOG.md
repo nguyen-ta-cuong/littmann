@@ -17,6 +17,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 - **`littmann store` goes online,** to Apple alone, and so does `littmann mcp` when an agent uses that through it. Until now, no command did. All others still never do, and [Privacy](https://littmann.dev/docs/privacy/#network) says how to check that.
 - **esc** clears the search on the tabs **Symbols** and **Code** too.
+- When `.littmann-dead-code.json` or the list for `--decisions` cannot be read, the message says near which line the slip is. A comma too many was hard to find in a long list.
 
 ### Fixed
 
