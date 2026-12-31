@@ -2,8 +2,8 @@
 """lookups.py [--all] SEED COUNT [--only LANGUAGE] [--keep FOLDER] [--lanes N]
 
 Asks whether a picture or a file is called unused with certainty although code can ask for it. Chance writes COUNT projects in each language: `swift`, `objc`, `js` as in React Native, and `kotlin` as
-in an app for iPhone and Android. The code in each asks for one picture, data set or file by a name that it puts together in up to three steps: it adds, formats, chooses, changes and hands on texts,
-constants, and what only the running app knows.
+in an app for iPhone and Android. The code in each asks for one picture, atlas, data set or file by a name that it puts together in up to three steps: it adds, formats, chooses, changes and hands on
+texts, constants, and what only the running app knows. In every third project, some letters in quotes are escapes, such as `\\u{e9}`.
 
 What chance writes can be nonsense. So swiftc and Clang have to take each source as it is in the project, and a program of the same code has to come to that name: swiftc, Clang and JavaScriptCore run
 it, with the answers that the running app would get. When one does not, this script is wrong, and ends. Nothing in Xcode runs Kotlin, so nobody but a reader has checked its forms.
@@ -33,8 +33,9 @@ from pictures import add_set, write
 EXACT = 70
 # What the code asks for, by kind. The folders of the catalog give their names to what is in them.
 THINGS = {
-    'picture': ['sun', 'flag_de', 'icon-home', 'cardBack', 'Flags/de', 'Cards/c3', 'level_12', 'ic_a', 'Weather/01d', 'big photo', 'icon.close', 'tab_bar_on', 'TAB_3', '7'], 'data': ['words', 'prices_de', 'Levels/7'],
-    'photo': ['IMG_1.JPG', 'photo.png', 'back-2.jpg', 'badge@2x.png'], 'file': ['intro_de.json', 'level-3.json', 'Inter-Bold.ttf', 'film7.mp4', 'map_a.svg', 'bill.pdf'],
+    'picture': ['sun', 'flag_de', 'icon-home', 'cardBack', 'Flags/de', 'Cards/c3', 'level_12', 'ic_a', 'Weather/01d', 'big photo', 'icon.close', 'tab_bar_on', 'TAB_3', '7', 'café', 'Flags/été_2', 'sun 🌞', 'sale_50%'], 'data': ['words', 'prices_de', 'Levels/7', 'mots_élevés'],
+    # An atlas, by its own name. What is in it is called like none of them.
+    'atlas': ['Ships', 'level_12', 'été_2', 'big sea'], 'photo': ['IMG_1.JPG', 'photo.png', 'back-2.jpg', 'badge@2x.png'], 'file': ['intro_de.json', 'level-3.json', 'Inter-Bold.ttf', 'film7.mp4', 'map_a.svg', 'bill.pdf'],
     'page': ['IMG_1.JPG', 'photo.png', 'back-2.jpg', 'badge@2x.png', 'level-3.json', 'map_a.svg', 'film7.mp4'], 'film': ['film7.mp4', 'intro_de.mov'],
     'script': ['photo.png', 'back-2.jpg', 'level-3.json', 'map_a.svg', 'film7.mp4'], 'wave': ['wave_1.json', 'intro_de.json', 'sun.lottie'],
 }
@@ -48,16 +49,17 @@ LANGUAGES = {
         'source': 'import ModelIO\nimport SpriteKit\nimport SwiftUI\n\n$constants\nstruct Screen$number {\n    let on = known(0) == "yes", off = known(1) == "yes", chosen = perhaps(2)\n    $fields\n    func ask() -> Any? {\n        $lines\n        return $call\n    }\n}\n',
         'known': 'import Foundation\nstruct Row { let name: String }\nfunc perhaps(_ i: Int) -> String? { UserDefaults.standard.string(forKey: String(i)) }\nfunc known(_ i: Int) -> String { perhaps(i) ?? "" }\nfunc clean(_ text: String) -> String { text.trimmingCharacters(in: .newlines) }\n',
         'texts': '"<X>"',
-        'constants': r'''let kName<0> = "<X>" ==> kName<0>   enum Names<0> { static let first = "<X>" } ==> Names<0>.first   enum Names<0> { static var first: String { "<X>" } } ==> Names<0>.first   enum Icon<0>: String { case first = "<X>" } ==> Icon<0>.first.rawValue   enum Icon<0>: String { case <J> } ==> Icon<0>.<J>.rawValue''',
+        'constants': r'''let kName<0> = "<X>" ==> kName<0>   let kName<0> = """\n<X>\n""" ==> kName<0>   enum Names<0> { static let first = "<X>" } ==> Names<0>.first   enum Names<0> { static var first: String { "<X>" } } ==> Names<0>.first   enum Icon<0>: String { case first = "<X>" } ==> Icon<0>.first.rawValue   enum Icon<0>: String { case <J> } ==> Icon<0>.<J>.rawValue''',
         'fields': r'''let word<0> = known(<0>) ==> word<0>   let word<0> = known(<0>) ==> self.word<0>   let word<0> = perhaps(<0>) ==> word<0>!   let words<0> = ["", known(<0>)] ==> words<0>[1]   let row<0> = Row(name: known(<0>)) ==> row<0>.name   let word<0> = { known(<0>) } ==> word<0>()   known(<0>)''',
         'numbers': 'let count<0> = Int(known(<0>)) ?? 0 ==> count<0>   <X>',
         'forms': r'''<a.> + <b.>   <h.> + <m.> + <t.>   "\(<a>)<B>"   "<A>\(<b>)"   "\(<a>)\(<b>)"   "<H>\(<m>)<T>"   "<H>\(<m>)<G>\(<v>)"   "<C>\(<d>).\(<y>)"   "<H>" + <m.> + "<G>" + <v.>   <a.>.appending(<b>)   <a.>.appendingFormat("%@", <b>)   [<a>, <b>].joined()   [<l>, <r>].joined(separator: "_")   var name<0> = <a>\nname<0> += <b> ==> name<0>   var name<0> = <a>\nname<0>.append(<b>) ==> name<0>
             func named<0>(_ code: String) -> String { "<A>" + code } ==> named<0>(<b>)   let code<0>: String? = <b> ==> code<0>.map { "<A>" + $0 } ?? <o.>   String(format: "<A>%@", <b>)   String(format: "%@<B>", <a>)   String(format: "%@%@", <a>, <b>)   String(format: "%2$@%1$@", <b>, <a>)   String(format: "<H>%@<T>", <m>)   String(format: "<H>%@<G>%@", <m>, <v>)   String(format: "<C>%@.%@", <d>, <y>)
-            String(format: "<K>%d", <n>)   "<K>\(<n>)"   <k.> + String(<n>)   on ? <x> : <o>   off ? <o> : <x>   chosen ?? <x.>   chosen ?? <a.> + <b.>   perhaps(<0>) ?? <o.>   ["a": <x>, "b": <o>][on ? "a" : "b"]!   [<o>, <x>][on ? 1 : 0]   let info<0>: [String: Any] = ["icon": <x>] ==> info<0>["icon"] as! String
+            String(format: "<K>%d", <n>)   String(format: "<K>%0*d", 1, <n>)   let width<0> = 1 ==> String(format: "<K>%0\(width<0>)d", <n>)   let format<0> = String(format: "<K>%%0%dd", 1) ==> String(format: format<0>, <n>)   "<I>\(<b>)".removingPercentEncoding!   "<K>\(<n>)"   <k.> + String(<n>)   on ? <x> : <o>   off ? <o> : <x>   chosen ?? <x.>   chosen ?? <a.> + <b.>   perhaps(<0>) ?? <o.>   ["a": <x>, "b": <o>][on ? "a" : "b"]!   [<o>, <x>][on ? 1 : 0]   let info<0>: [String: Any] = ["icon": <x>] ==> info<0>["icon"] as! String
             let name<0> = if on { <x> } else { <o> } ==> name<0>   let name<0>: String\nswitch on {\ncase true: name<0> = <x>\ncase false: name<0> = <o>\n} ==> name<0>   <u.>.lowercased()   <s.>.replacingOccurrences(of: " ", with: "_")   <p.>.trimmingCharacters(in: .whitespaces)   String(<q.>.dropFirst())
             (<e.> as NSString).deletingPathExtension   <e.>.components(separatedBy: ".")[0]   (<x>)   String(<x>)   clean(<x>)   let name<0> = <x> ==> name<0>   { <x> }()   NSLocalizedString(<x>, comment: "")   enum Kind<0> { case <J> } ==> String(describing: Kind<0>.<J>)''',
-        'picture': r'''Image(<x>)   Image(<x>, bundle: .main)   Image(decorative: <x>)   Label("a", image: <x>)   Button(action: {}) { Image(<x>) }   UIImage(named: <x>)   UIImage(named: <x>)!   UIImage(named: .init(<x>))   UIImage(named: <z>)   UIImage(named: <x>, in: .main, with: nil)   UIImage(imageLiteralResourceName: <x>)
+        'picture': r'''Image(<x>)   Image("""\n<X>\n""")   Image(<x>, bundle: .main)   Image(decorative: <x>)   Label("a", image: <x>)   Button(action: {}) { Image(<x>) }   UIImage(named: <x>)   UIImage(named: <x>)!   UIImage(named: .init(<x>))   UIImage(named: <z>)   UIImage(named: <x>, in: .main, with: nil)   UIImage(imageLiteralResourceName: <x>)
             Image(ImageResource(name: <x>, bundle: .main))   SKTexture(imageNamed: <x>)   UIApplicationShortcutIcon(templateImageName: <x>)   [<x>].compactMap(UIImage.init(named:))   [<x>].map { Image($0) }   UIImageView(image: UIImage(named: <x>))   MDLTexture(cubeWithImagesNamed: ["sky", <x>])''',
+        'atlas': 'SKTextureAtlas(named: <x>)   SKTextureAtlas(named: <x>).textureNamed("ferry")',
         'data': 'NSDataAsset(name: <x>)   NSDataAsset(name: <x>, bundle: .main)?.data',
         'photo': 'UIImage(named: <f>)   UIImage(contentsOfFile: Bundle.main.bundlePath + "/" + <f.>)',
         'file': r'''Bundle.main.url(forResource: <x>, withExtension: "<Y>")   Bundle.main.path(forResource: <x>, ofType: "<Y>")   Bundle.main.url(forResource: <x>, withExtension: <y>)   Bundle.main.url(forResource: <f>, withExtension: nil)   Bundle.main.path(forResource: <f>, ofType: nil)
@@ -71,13 +73,14 @@ LANGUAGES = {
     'objc': {
         'paths': ('App/Use.m', 'App/Known.h'),
         'source': '#import <ModelIO/ModelIO.h>\n#import <SpriteKit/SpriteKit.h>\n#import <UIKit/UIKit.h>\n#import "Known.h"\n\n$constants\n@interface LGScreen$number : NSObject\n@end\n@implementation LGScreen$number\n+ (void)load { [[self new] ask]; }\n$fields\n- (id)ask {\n    BOOL on = [known(0) isEqual:@"yes"], off = [known(1) isEqual:@"yes"];\n    NSString *chosen = perhaps(2);\n    $lines\n    return $call;\n}\n@end\n',
-        'known': '#import <Foundation/Foundation.h>\nstatic inline NSString *perhaps(int i) { return [NSUserDefaults.standardUserDefaults stringForKey:@(i).stringValue]; }\nstatic inline NSString *known(int i) { return perhaps(i) ?: @""; }\nstatic inline NSString *clean(NSString *text) { return [text stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]; }\n',
+        'known': '#import <Foundation/Foundation.h>\n#import <inttypes.h>\nstatic inline NSString *perhaps(int i) { return [NSUserDefaults.standardUserDefaults stringForKey:@(i).stringValue]; }\nstatic inline NSString *known(int i) { return perhaps(i) ?: @""; }\nstatic inline NSString *clean(NSString *text) { return [text stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]; }\n',
         'texts': '@"<X>"',
         'constants': 'static NSString *const kName<0> = @"<X>"; ==> kName<0>   NSString *const LGName<0> = @"<X>"; ==> LGName<0>   #define kName<0> @"<X>" ==> kName<0>',
         'fields': r'''- (NSString *)word<0> { return known(<0>); } ==> self.word<0>   - (NSString *)word<0> { return known(<0>); } ==> [self word<0>]   - (NSArray<NSString *> *)words<0> { return @[@"", known(<0>)]; } ==> self.words<0>[1]
             - (NSDictionary<NSString *, NSString *> *)row<0> { return @{@"name": known(<0>)}; } ==> [[self row<0>] objectForKey:@"name"]   known(<0>)''',
         'numbers': '- (long)count<0> { return known(<0>).integerValue; } ==> self.count<0>   (long)<X>',
         'forms': r'''[NSString stringWithFormat:@"<A>%@", <b>]   [NSString stringWithFormat:@"%@<B>", <a>]   [NSString stringWithFormat:@"%@%@", <a>, <b>]   [NSString stringWithFormat:@"%2$@%1$@", <b>, <a>]   [NSString stringWithFormat:@"<H>%@<T>", <m>]   [NSString stringWithFormat:@"<H>%@<G>%@", <m>, <v>]   [NSString stringWithFormat:@"<C>%@.%@", <d>, <y>]   [NSString stringWithFormat:@"<K>%ld", <n>]
+            [NSString stringWithFormat:@"<K>%0*ld", 1, <n>]   [NSString stringWithFormat:@"<K>%" PRId64, (int64_t)<n>]   NSString *format<0> = [NSString stringWithFormat:@"<K>%%0%dld", 1]; ==> [NSString stringWithFormat:format<0>, <n>]   [[@"<I>" stringByAppendingString:<b>] stringByRemovingPercentEncoding]
             [[NSString alloc] initWithFormat:@"%@%ld", <k>, <n>]   [<a.> stringByAppendingString:<b>]   [<a.> stringByAppendingFormat:@"%@", <b>]   [@[<a>, <b>] componentsJoinedByString:@""]   [@[<l>, <r>] componentsJoinedByString:@"_"]   NSMutableString *name<0> = [<a.> mutableCopy];\n[name<0> appendString:<b>]; ==> name<0>
             NSString *name<0> = <a>;\nname<0> = [name<0> stringByAppendingString:<b>]; ==> name<0>   NSString *(^named<0>)(NSString *) = ^(NSString *code) { return [@"<A>" stringByAppendingString:code]; }; ==> named<0>(<b>)   @"<A>" @"<B>"   #define kPart<0> @"<A>"\n ==> kPart<0> @"<B>"
             #define LGNamed<0>(x) @"<A>" @#x\n ==> LGNamed<0>(<W>)   on ? <x> : <o>   off ? <o> : <x>   chosen ?: <x.>   perhaps(<0>) ?: <o.>   NSDictionary *info<0> = @{@"icon": <x.>}; ==> (NSString *)info<0>[@"icon"]   NSArray<NSString *> *names<0> = @[<o.>, <x.>]; ==> names<0>[on ? 1 : 0]
@@ -86,6 +89,7 @@ LANGUAGES = {
             NSLocalizedString(@"<X>", nil)   NSStringFromSelector(@selector(<J>))''',
         'picture': r'''[UIImage imageNamed:<x>]   [UIImage imageNamed:<z>]   [UIImage imageNamed:<x> inBundle:nil compatibleWithTraitCollection:nil]   [UIImage imageNamed:<x> inBundle:nil withConfiguration:nil]   [SKTexture textureWithImageNamed:<x>]   [UIApplicationShortcutIcon iconWithTemplateImageName:<x>]
             [[UIImageView alloc] initWithImage:[UIImage imageNamed:<x>]]   [MDLTexture textureCubeWithImagesNamed:@[@"sky", <x>]]''',
+        'atlas': '[SKTextureAtlas atlasNamed:<x>]   [[SKTextureAtlas atlasNamed:<x>] textureNamed:@"ferry"]',
         'data': '[[NSDataAsset alloc] initWithName:<x>]   [[NSDataAsset alloc] initWithName:<x> bundle:NSBundle.mainBundle].data',
         'photo': '[UIImage imageNamed:<f>]   [UIImage imageWithContentsOfFile:[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:<f>]]',
         'file': r'''[[NSBundle mainBundle] URLForResource:<x> withExtension:@"<Y>"]   [NSBundle.mainBundle pathForResource:<x> ofType:@"<Y>"]   [[NSBundle mainBundle] pathForResource:<x> ofType:<y>]   [[NSBundle mainBundle] pathForResource:<f> ofType:nil]
@@ -103,7 +107,7 @@ LANGUAGES = {
         'constants': "const NAME_<0> = '<X>' ==> NAME_<0>   const Names<0> = { first: '<X>' } ==> Names<0>.first",
         'fields': "const word<0> = known(<0>) ==> word<0>   const words<0> = ['', known(<0>)] ==> words<0>[1]   const row<0> = { name: known(<0>) } ==> row<0>.name   known(<0>)",
         'numbers': 'const count<0> = Number(known(<0>)) ==> count<0>   <X>',
-        'forms': r'''<a.> + <b.>   <h.> + <m.> + <t.>   `<A>${<b>}`   `${<a>}<B>`   `${<a>}${<b>}`   `<H>${<m>}<T>`   `<H>${<m>}<G>${<v>}`   `<K>${<n>}`   <k.> + <n>   <a.>.concat(<b>)   [<a>, <b>].join('')   [<l>, <r>].join('_')   let name<0> = <a>\nname<0> += <b> ==> name<0>   const named<0> = code => '<A>' + code ==> named<0>(<b>)   on ? <x> : <o>
+        'forms': r'''<a.> + <b.>   <h.> + <m.> + <t.>   `<A>${<b>}`   `${<a>}<B>`   `${<a>}${<b>}`   `<H>${<m>}<T>`   `<H>${<m>}<G>${<v>}`   `<K>${<n>}`   decodeURIComponent(`<I>${<b>}`)   <k.> + <n>   <a.>.concat(<b>)   [<a>, <b>].join('')   [<l>, <r>].join('_')   let name<0> = <a>\nname<0> += <b> ==> name<0>   const named<0> = code => '<A>' + code ==> named<0>(<b>)   on ? <x> : <o>
             off ? <o> : <x>   chosen || <x.>   chosen ?? <x.>   perhaps(<0>) || <o.>   ({ a: <x>, b: <o> })[on ? 'a' : 'b']   [<o>, <x>][on ? 1 : 0]   <u.>.toLowerCase()   <s.>.replace(/ /g, '_')   <p.>.trim()   <q.>.slice(1)   <e.>.split('.')[0]   (<x>)   String(<x>)   clean(<x>)   const name<0> = <x> ==> name<0>
             const { icon: name<0> } = { icon: <x> } ==> name<0>   (() => <x>)()   Object.keys({ <J>: 1 })[0]''',
         'picture': r'''<Image source={{uri: <x>}} />   <Image source={{ uri: <x>, width: 24, height: 24 }} />   <Image source={{width: 24, uri: <x>}} />   <Image source={on ? {uri: <x>} : null} />   [{uri: <x>}].map(one => <Image source={one} />)''',
@@ -129,6 +133,12 @@ LANGUAGES = {
 PLACE = re.compile(r'<(\w)(\.?)>')
 # What a script takes from a library. One that takes it and never says what it is for could use it for anything.
 TAKEN = {'LottieView': "import LottieView from 'lottie-react-native'\n", 'Paths': "import { File, Paths } from 'expo-file-system'\n"}
+# How each language writes a character as something else. In C, one of ASCII has no `\u`, and so has its bytes.
+units = lambda c: [int.from_bytes(c.encode('utf-16-be')[i:i + 2], 'big') for i in range(0, len(c.encode('utf-16-be')), 2)]
+ESCAPES = {
+    'swift': [lambda c: f'\\u{{{ord(c):x}}}', lambda c: f'\\u{{{ord(c):06X}}}'], 'objc': [lambda c: ''.join(f'\\{b:03o}' for b in c.encode()), lambda c: f'\\U{ord(c):08x}' if ord(c) > 0xa0 else c],
+    'js': [lambda c: ''.join(f'\\u{x:04x}' for x in units(c)), lambda c: f'\\u{{{ord(c):X}}}', lambda c: f'\\x{ord(c):02x}' if ord(c) < 0x100 else c], 'kotlin': [lambda c: ''.join(f'\\u{x:04X}' for x in units(c))],
+}
 
 
 def is_one(form):
@@ -146,14 +156,17 @@ class Case:
         self.language, self.seed, self.chance = language, seed, random.Random(f'{language} {seed}')
         self.count, self.answers, self.lines = 100 * seed + 10, {0: 'yes', 1: 'no'}, {'constants': [], 'fields': [], 'lines': []}
         # Some people begin a new line at each operator.
-        self.is_plain, self.is_long = seed % 5 == 0, self.chance.random() < 0.2
-        kinds = ('picture', 'picture', 'picture', 'file', 'file', 'photo', 'data', 'film', 'wave', *(() if self.is_plain else ('page', 'script')))
+        self.is_plain, self.is_long, self.is_escaped = seed % 5 == 0, self.chance.random() < 0.2, self.chance.random() < 1 / 3
+        kinds = ('picture', 'picture', 'picture', 'file', 'file', 'photo', 'data', 'atlas', 'film', 'wave', *(() if self.is_plain else ('page', 'script')))
         kind = self.chance.choice([x for x in kinds if x in LANGUAGES[language]])
         thing = self.chance.choice(THINGS[kind])
         stem, ending = (thing, '') if kind in ('picture', 'data') else os.path.splitext(thing)
         # What it asks for, what else it names now and then, and what nobody asks for.
-        self.things, self.kind = [stem + ending, 'other' + ending, 'zebra' + ending], {'picture': 'imageset', 'data': 'dataset'}.get(kind)
-        self.paths = [f'App/M.xcassets/{x}.{self.kind}' if self.kind else 'App/' + x for x in self.things]
+        self.things, self.kind = [stem + ending, 'other' + ending, 'zebra' + ending], {'picture': 'imageset', 'data': 'dataset', 'atlas': 'imageset'}.get(kind)
+        # What lies in each of them in the catalog. Some atlases provide a namespace.
+        self.sets = [f'{x}.spriteatlas/{sprite}' for x, sprite in zip(self.things, ('boat', 'raft', 'canoe'))] if kind == 'atlas' else self.things
+        self.named = {os.path.dirname(x) for x in self.sets if '/' in x} if kind != 'atlas' or self.chance.random() < 0.5 else set()
+        self.paths = [f'App/M.xcassets/{x}.{self.kind}' if self.kind else 'App/' + x for x in self.sets]
         # `UIImage(named: "sun.png")` finds the image `sun` of a catalog, and the file `sun@2x.png`.
         parts, steps = {'x': stem, 'f': thing.replace('@2x', ''), 'y': ending[1:] or 'png', 'z': stem + '.png'}, 0 if self.is_plain else self.chance.randint(1, 3)
         if kind in ('page', 'script'):
@@ -187,10 +200,10 @@ class Case:
             parts.update(k=text[:number.start()], n=number.group())
         if joint:
             parts.update(l=text[:joint.start()], r=text[joint.end():])
-        # `w` can be a word in C, and `j` a name in code.
+        # `w` can be a word in C, `j` a name in code, and `i` the beginning of an address.
         for place, fits, before in (
                 ('u', text.title().lower() == text, text.title()), ('s', '_' in text and ' ' not in text, text.replace('_', ' ')), ('p', text == text.strip(), f' {text} '),
-                ('e', re.search(r'[^/]$', text) and '.' not in text, text + '.png'), ('w', re.fullmatch(r'\w+', parts['b']), parts['b']), ('j', text.isidentifier() and len(text) > 2, text)):
+                ('e', re.search(r'[^/]$', text) and '.' not in text, text + '.png'), ('w', re.fullmatch(r'\w+', parts['b']), parts['b']), ('j', text.isidentifier() and len(text) > 2, text), ('i', '%' not in text, parts['a'])):
             if fits:
                 parts[place] = before
         return parts
@@ -220,7 +233,15 @@ class Case:
                 return str(number)
             if what == 'n':
                 return self.fill(self.pick('numbers'), {'x': parts['n']}, 0, 'fields')
-            return parts[what.lower()] if what.isupper() else self.say(parts[what], steps - 1, m.group(2))
+            if what.isupper():
+                # An escape is one in quotes alone, and a format has two `%` for one.
+                is_quoted = len(re.findall('["\'`]', m.string[:m.start()])) % 2
+                text = parts[what.lower()].replace('%', '%%') if re.search('format:|WithFormat:|appendingFormat', m.string[:m.start()]) else parts[what.lower()]
+                if what == 'I':
+                    # An address has `%c3%A9` for an `é`.
+                    text = ''.join(c if c.isascii() and c != ' ' else ''.join(self.chance.choice(['%{:02x}', '%{:02X}']).format(b) for b in c.encode()) for c in text)
+                return ''.join(self.chance.choice(ESCAPES[self.language])(c) if self.is_escaped and is_quoted and self.chance.random() < 0.3 else c for c in text)
+            return self.say(parts[what], steps - 1, m.group(2))
         *lines, code = form.split(' ==> ')
         # What is in its places can need lines as well, and these come first.
         for x in [PLACE.sub(place, x) for x in lines]:
@@ -240,13 +261,13 @@ class Case:
         write(folder, known, LANGUAGES[self.language]['known'])
         if self.language == 'swift':
             write(folder, 'App/App.swift', f'import SwiftUI\n@main struct Main: App {{\n    init() {{ _ = Screen{self.seed}().ask() }}\n    var body: some Scene {{ WindowGroup {{ Text(verbatim: "a") }} }}\n}}\n')
-        for path, name in zip(self.paths, self.things):
-            if not self.kind:
-                write(folder, path, name)
-            else:
+        for path, name in zip(self.paths, self.sets):
+            if self.kind:
                 add_set(folder, name, self.kind)
-                if '/' in name:
-                    write(folder, f'App/M.xcassets/{os.path.dirname(name)}/Contents.json', '{"properties": {"provides-namespace": true}}')
+            else:
+                write(folder, path, name)
+        for name in self.named:
+            write(folder, f'App/M.xcassets/{name}/Contents.json', '{"properties": {"provides-namespace": true}}')
 
 
 def run(*command, given=None):
