@@ -1,7 +1,7 @@
 ---
 name: The app
 title: The *app.*
-about: The six tabs of Littmann for Mac, its search, its sidebars and its keys.
+about: The six tabs of Littmann for Mac, apps from the App Store, its search, its sidebars and its keys.
 lead: Six tabs for one build. What is in it, what changed, how it got there, what the linker put in, and which code nothing uses.
 ---
 ## Map {#map}
@@ -47,7 +47,7 @@ One step for each build, from the size of the one before to its own. Point at a 
 - **Compare** puts it beside the app on screen.
 - **Open** opens it, and a comparison that is on stays on.
 
-A build stays in the history when its archive is gone.
+A build stays in the history when its archive is gone. For versions that you never had here, look in the [App Store](#store).
 
 ## Binaries and symbols {#binaries}
 
@@ -60,6 +60,27 @@ A build stays in the history when its archive is gone.
 **Code** lists the Swift and Objective-C code of the project that nothing uses, with the reason and the lines of each piece. It needs the [project folder](/docs/#project), and opens with that alone too: choose the folder like an app, or drop it on the window.
 
 Nothing goes that you have not ticked, but for two things that go along with it: an Xcode preview that shows it, and a `static` function of C that nothing else uses. Littmann names them once they are gone. **Remove code** takes it out of the files. **Undo** in the message, and after that **Put back** above the list or <kbd>⌘Z</kbd>, brings it back, until you refresh, add a file or open something else. Build the app and run its tests before you commit. [How sure is it, and what to watch out for?](/docs/dead-code/)
+
+## The App Store {#store}
+
+How large are other apps, and how large was yours a year ago? **App Store** on the start screen and in the menu **File** has the answer. Type a name, or paste a link from the App Store. Each app is listed with the size that the App Store shows, and that takes no account.
+
+To look inside, click **Get and analyze**. Littmann downloads the app, and opens it like any other build. The first time, two things are missing, and it asks for both when you need them:
+
+1. **[ipatool](https://github.com/majd/ipatool)**, a free, open source program that talks to the App Store. One click has [Homebrew](https://brew.sh/) install it.
+2. **Your Apple Account.** The password goes to ipatool, which signs in at Apple and keeps it in your keychain. Littmann never stores it. [Who gets to see what](/docs/privacy/#network)
+
+What else is there:
+
+- **Get and compare** puts the version that people have now beside the build that you have open, on the tab [Changes](#changes). It is there when both are the same app. **App Store** on that tab looks yours up.
+- **List versions** shows what was in the App Store before. Get a few of them, and the tab [History](#history) shows how the app has grown.
+- **Purchased** lists the apps that your account has.
+
+An app that your account does not have is added to it only when you say yes, as with the button in the App Store, and only a free one. What costs something has to be bought there first.
+
+**Country** is the one whose App Store is searched. Downloads come from that of your account, so an app of another country may not come. Everything that you download is kept on your Mac, also after you quit. **Show in Finder** at the bottom leads to the files, and you can delete them there.
+
+Apple encrypts the code of these apps. [What that means for their sizes](/docs/trouble/#store)
 
 ## New archives {#archives}
 
@@ -85,6 +106,7 @@ Some copies cannot replace themselves, and say why: one that still runs from the
 | :--- | :--- |
 | <kbd>⌘1</kbd> to <kbd>⌘6</kbd> | Map, Changes, History, Binaries, Symbols, Code |
 | <kbd>⌘O</kbd> | Open an app |
+| <kbd>⇧⌘O</kbd> | Look in the App Store |
 | <kbd>⌘R</kbd> | Analyze the same files again |
 | <kbd>⌘F</kbd> | Find a file, a module or an image; on the tabs Symbols and Code, a symbol or a piece of code |
 | <kbd>esc</kbd> | Out of a folder, a search or a finding; while an app is analyzed, stop that |

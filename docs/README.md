@@ -9,6 +9,7 @@ These pages are about how Littmann works inside. How to use it is on [littmann.d
 | [Findings](findings.md) | understand or change a rule about size, what `high`, `medium` and `low` mean, and what may go to the Trash |
 | [Dead code](dead-code.md) | understand or change how unused Swift and Objective-C is found and taken out |
 | [The Mac app](mac-app.md) | change the window, the jobs behind it, what the app keeps on disk, or how it updates itself |
+| [The App Store](app-store.md) | change its screen, `littmann store`, what agents get as tools, or how somebody signs in |
 | [Testing](testing.md) | run the tests, the fuzzers and the referees, try a change on real projects, or measure speed |
 | [Releasing](releasing.md) | bring out a version |
 

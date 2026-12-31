@@ -1,0 +1,420 @@
+/// What people type to find an app in the App Store, the address that has the answer, and what comes back. Two strangers
+/// answer: Apple's public search, which needs no account, and `ipatool`, the program that talks to the App Store for one.
+/// Nothing of theirs is believed: what makes no sense is left out or refused, and no name brings a line break or a color of
+/// the terminal along.
+namespace parsers.store
+
+/// What somebody looks for.
+@derive(Eq, Show)
+pub enum Ask {
+    /// Words, as in the search of the App Store.
+    Words(str),
+    /// The number in the address of an app.
+    Id(u64),
+    /// The id that all builds of an app have.
+    Bundle(str),
+    /// Several numbers at once. Nobody types that. It is how a list of apps gets its sizes and icons.
+    Ids(Vec<u64>),
+}
+
+/// Numbers of apps are longer than what somebody means who looks for the game 2048.
+priv const LEAST_DIGITS: u64 = 8
+
+/// The largest number that every reader of JSON takes as it is.
+priv const MOST_NUMBER: u64 = 9_007_199_254_740_991
+
+/// How ids of apps with only two parts begin. `com.nimbus` is one, and `Harbor.com` is a name.
+priv const FIRST_PARTS: [str; 24] = ["com", "org", "net", "io", "co", "de", "app", "dev", "me", "tv", "ch", "at", "fr", "it", "es", "nl", "uk", "jp", "cn", "vn", "ru", "br", "eu", "edu"]
+
+priv fn is_number(text: str) -> bool { !text.is_empty() && std.bytes.of_str(text).view_of().all({ b => std.text.is_ascii_digit(b) }) }
+
+/// The number that `text` begins with, or `.None` when that is none which an app can have.
+priv fn number_at(text: str) -> Option<u64> {
+    let bytes = std.bytes.of_str(text)
+    let end: u64 = 0
+    while end < bytes.len() && std.text.is_ascii_digit(bytes[end]) { end += 1 }
+    let n = std.text.parse_u64(text[0..end]) ?? (return .None)
+    if n > 0 && n <= MOST_NUMBER { .Some(n) } else { .None }
+}
+
+/// Whether `text` has the form of a bundle id.
+priv fn is_bundle_id(text: str) -> bool {
+    let fits = std.bytes.of_str(text).view_of().all({ b => std.text.is_ascii_alnum(b) || b is '.' | '-' | '_' })
+    let parts = text.split(".")
+    if !fits || text.len() > 255 || parts.len() < 2 || parts.any({ p => p.is_empty() }) || is_number(text.replace(".", "")) { return false }
+    parts.len() > 2 || FIRST_PARTS.to_vec().contains(parts[0])
+}
+
+/// What a link to the App Store says after the name of its server, `us/app/nimbus/id6400000001`, or `.None` when `text` is no such link.
+priv fn way_in(text: str) -> Option<str> {
+    for host in ["apps.apple.com/", "itunes.apple.com/"] {
+        let at = text.find(host) ?? continue
+        // `notapps.apple.com` is somebody else.
+        if at == 0 || text[0..at].ends_with("//") { return .Some(text[at + host.len()..].clone()) }
+    }
+    .None
+}
+
+/// What `text` asks for: a link, a number and an id are about one app, and all else are words. `.None` when there is nothing in it.
+pub fn ask_of(text: str) -> Option<Ask> {
+    let said = text.trim()
+    if said.is_empty() { return .None }
+    if way_in(said) is .Some(way) {
+        for part in way.replace("?", "/").replace("&", "/").replace("id=", "id").split("/") {
+            if part.starts_with("id") && number_at(part[2..]) is .Some(n) { return .Some(.Id(n)) }
+        }
+    }
+    let digits = if said.starts_with("id") { said[2..].clone() } else { said.clone() }
+    if is_number(digits) && digits.len() >= LEAST_DIGITS && number_at(digits) is .Some(n) { return .Some(.Id(n)) }
+    if is_bundle_id(said) { return .Some(.Bundle(said)) }
+    .Some(.Words(said))
+}
+
+/// The country of an App Store as its addresses have it, `us`, or `.None` when `text` is no such code.
+pub fn country_of(text: str) -> Option<str> {
+    let code = std.text.ascii_lower_str(text.trim())
+    if code.len() == 2 && std.bytes.of_str(code).view_of().all({ b => std.text.is_ascii_lower(b) }) { .Some(code) } else { .None }
+}
+
+/// The country that a link in `text` is about: that of `https://apps.apple.com/vn/app/nimbus/id6400000001` is `vn`.
+pub fn country_in(text: str) -> Option<str> {
+    let way = way_in(text.trim())?
+    country_of(way.split("/")[0])
+}
+
+/// The country of a Mac that has the locale `text`: `vn` for `en_VN`, and for `en_US@rg=vnzzzz`, which macOS writes when somebody
+/// wants the words of one country and the dates of another.
+pub fn country_of_locale(text: str) -> Option<str> {
+    if (try text.find("rg=")).ok() is .Some(at) && text.len() >= at + 5 && country_of(text[at + 3..at + 5]) is .Some(code) { return .Some(code) }
+    // `zh_Hans_CN` names a script before the country.
+    for part in text.split("@")[0].replace("-", "_").split("_")[1..] { if country_of(part) is .Some(code) { return .Some(code) } }
+    .None
+}
+
+/// Where Apple's public search has the answer to `ask`, for the App Store of `country`, with `most` apps at most.
+pub fn address(ask: Ask, country: str, most: u64) -> str {
+    let out = "https://itunes.apple.com/"
+    match ask {
+        .Words(words) => {
+            out.push("search?media=software&entity=software,iPadSoftware&limit=$most&term=")
+            std.enc.push_percent(mut out, words, .Form)
+        },
+        .Id(n) => out.push("lookup?id=$n"),
+        .Ids(all) => out.push("lookup?id=${std.text.join(["$n" for n in all], ",")}"),
+        .Bundle(id) => {
+            out.push("lookup?bundleId=")
+            std.enc.push_percent(mut out, id, .Form)
+        },
+    }
+    out.push("&country=")
+    std.enc.push_percent(mut out, country, .Form)
+    out
+}
+
+/// An app as the search has it, and where its icon is.
+@derive(Eq, Show)
+pub struct Listing {
+    pub app: ir.StoreApp,
+    pub icon: Option<str>,
+}
+
+@derive(Eq, Show, Copy)
+pub enum Error {
+    /// It is not what the search answers.
+    NoList,
+}
+
+/// How long a name is at most, in bytes.
+priv const MOST_NAME: u64 = 200
+
+/// `text` as one line of at most `most` bytes, with nothing in it that moves the cursor of a terminal or colors its words.
+pub fn one_line(text: str, most: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    let bytes = std.bytes.of_str(text)
+    let i: u64 = 0
+    while i < bytes.len() {
+        let b = bytes[i]
+        i += 1
+        if b == 0x1b {
+            // An order to the terminal ends with a letter: `ESC [ 31 m`.
+            if i < bytes.len() && bytes[i] == '[' {
+                while i < bytes.len() && !std.text.is_ascii_alpha(bytes[i]) { i += 1 }
+                i += 1
+            }
+            continue
+        }
+        // The first byte of the second page of control characters, U+0080 to U+009F, is that of real letters as well.
+        if b == 0xc2 && i < bytes.len() && bytes[i] < 0xa0 {
+            i += 1
+            continue
+        }
+        out.push_byte(if b < ' ' || b == 0x7f { ' ' } else { b })
+    }
+    let line = std.text.join(std.text.split_whitespace(std.text.from_utf8_lossy(out)), " ")
+    if line.len() <= most { line } else { "${line[0..line.floor_char_boundary(most)].trim_end()}…" }
+}
+
+/// A text of `item`, or `.None` when it has none under this key.
+priv fn text_in(item: std.json.Cursor, key: str) -> Option<str> {
+    let found = item.opt_str(key) ?? (return .None)
+    let line = one_line(found?, MOST_NAME)
+    if line.is_empty() { .None } else { .Some(line) }
+}
+
+/// A number of `item`. The size of an app is a text there: `"88080384"`.
+priv fn number_in(item: std.json.Cursor, key: str) -> Option<u64> {
+    let found = item.opt_field(key) ?? (return .None)
+    let value = found?
+    let n = value.as_u64() ?? std.text.parse_u64(value.as_str() ?? (return .None)) ?? (return .None)
+    if n <= MOST_NUMBER { .Some(n) } else { .None }
+}
+
+/// `text` when it is a time as `2026-12-18T16:40:00Z`.
+priv fn time_of(text: Option<str>) -> Option<str> {
+    let said = text?.clone()
+    if (try std.time.parse_rfc3339(said)).is_ok() { .Some(said) } else { .None }
+}
+
+/// The address `url` when it leads to a server of `domain`.
+priv fn address_at(url: Option<str>, domain: str) -> Option<str> {
+    let said = url?.clone()
+    let rest = std.text.strip_prefix(said, "https://") ?? (return .None)
+    let host = rest.split("/")[0].split("?")[0]
+    // Whatever else can stand in a name before the first `/` says that the server is another one: `https://a.example#.apple.com/`.
+    let is_plain = std.bytes.of_str(host).view_of().all({ b => std.text.is_ascii_alnum(b) || b is '.' | '-' })
+    if is_plain && (host == domain || host.ends_with(".$domain")) && !said.contains(" ") && !said.contains("\"") { .Some(said) } else { .None }
+}
+
+/// How many points wide an icon is asked for, twice for every point of the screen.
+pub const ICON: u64 = 144
+
+/// The icon at `url` in the size that the window shows. Apple's server makes any size that the end of the address says.
+priv fn icon_at(url: Option<str>) -> Option<str> {
+    let said = address_at(url, "mzstatic.com")?
+    let stem = std.text.strip_suffix(said, "/100x100bb.jpg") ?? (return .Some(said))
+    .Some("$stem/${ICON}x${ICON}bb.jpg")
+}
+
+/// The app that `item` of the search is, or `.None` when it is none for an iPhone or an iPad.
+priv fn listing_of(item: std.json.Cursor) -> Option<Listing> {
+    if !(text_in(item, "kind") is .Some(kind) && kind == "software") { return .None }
+    let app_id = number_in(item, "trackId")?
+    let name = text_in(item, "trackName")?
+    if app_id == 0 { return .None }
+    let cost: Option<f64> = item.opt_f64("price") ?? Option<f64>.None
+    let app = ir.StoreApp {
+        app_id,
+        bundle_id: text_in(item, "bundleId"),
+        name,
+        developer: text_in(item, "artistName"),
+        version: text_in(item, "version"),
+        released: time_of(text_in(item, "currentVersionReleaseDate")),
+        store_bytes: number_in(item, "fileSizeBytes"),
+        min_os_version: text_in(item, "minimumOsVersion"),
+        price: text_in(item, "formattedPrice"),
+        is_free: if cost is .Some(x) { .Some(x == 0.0) } else { .None },
+        // What follows the number only says which program led there.
+        url: if address_at(text_in(item, "trackViewUrl"), "apps.apple.com") is .Some(url) { .Some(url.split("?")[0].clone()) } else { .None },
+    }
+    .Some(Listing { app, icon: icon_at(text_in(item, "artworkUrl100")) })
+}
+
+/// The apps in `json`, which Apple's search has answered, in its order and each once.
+pub fn listings(json: [u8]) -> Vec<Listing> fails { Error } {
+    let out: Vec<Listing> = []
+    try {
+        let list = std.json.Cursor.new(json).field("results")?
+        while list.next_elem()? is .Some(item) {
+            if listing_of(item) is .Some(found) && !out.any({ x => x.app.app_id == found.app.app_id }) { out.push(found) }
+        }
+    } catch { std.json.Bad { .. } => fail .NoList }
+    out
+}
+
+/// Why `ipatool` did not do what it was asked for.
+@derive(Eq, Show)
+pub enum Trouble {
+    /// It knows no account, or Apple wants the password or a code once more.
+    SignedOut,
+    /// The account does not have this app.
+    NoLicense,
+    /// The App Store of the account does not have it.
+    NoApp,
+    /// It costs something, and `ipatool` buys nothing.
+    Paid,
+    /// Apple's servers cannot be reached.
+    Offline,
+    /// macOS did not let it into the keychain, where it has the account.
+    Locked,
+    /// Something else, in its own words.
+    Odd { why: str },
+}
+
+/// Words of `ipatool` 2.6 to 2.8, and of Apple where it passes these on, and what they mean. The first that fits counts. When a session has
+/// expired, it signs in once more with the password that it keeps, so a wrong password there means that somebody has to sign in again.
+priv const WORDS: [(str, Trouble); 18] = [
+    ("could not be found in the keyring", Trouble.SignedOut),
+    ("password token is expired", Trouble.SignedOut),
+    ("invalid credentials", Trouble.SignedOut),
+    ("password was incorrect", Trouble.SignedOut),
+    ("auth code is required", Trouble.SignedOut),
+    ("2FA code", Trouble.SignedOut),
+    ("license is required", Trouble.NoLicense),
+    ("app not found", Trouble.NoApp),
+    ("catalog lookup returned HTTP 404", Trouble.NoApp),
+    ("paid apps is not supported", Trouble.Paid),
+    ("no such host", Trouble.Offline),
+    ("network is unreachable", Trouble.Offline),
+    ("connection refused", Trouble.Offline),
+    ("i/o timeout", Trouble.Offline),
+    ("Client.Timeout", Trouble.Offline),
+    ("User interaction is not allowed", Trouble.Locked),
+    ("user name or passphrase you entered is not correct", Trouble.Locked),
+    ("User canceled the operation", Trouble.Locked),
+]
+
+/// How long a reason is at most, in bytes.
+priv const MOST_WORDS: u64 = 400
+
+/// `text` without what stands behind a `?` in the addresses in it. A mistake of the network names the whole address, and there
+/// the App Store gets the hardware address of the Mac, which is nobody else's business.
+priv fn without_queries(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let is_in = false
+    let bytes = std.bytes.of_str(text)
+    for i in 0..bytes.len() {
+        let b = bytes[i]
+        if is_in && b is ' ' | '"' | '\'' | ')' { is_in = false }
+        if !is_in { out.push_byte(b) }
+        // A question ends with a space behind it.
+        if b == '?' && i + 1 < bytes.len() && !(bytes[i + 1] is ' ' | '"') { is_in = true }
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// The documents that `ipatool --format json` has written to `out`, one on each line, the last one first. It may write other lines too.
+priv fn documents(out: str) -> Vec<str> {
+    let all = [line.trim() for line in out.lines() if line.trim().starts_with("{")]
+    all.reverse()
+    all
+}
+
+/// What stands for a reason that nobody gave.
+pub const NO_REASON: str = "it gave no reason"
+
+/// Why it ended without success, in its own words or in those of Apple, by what it has written to `out` and `err`.
+pub fn reason_in(out: str, err: str) -> str {
+    let why = one_line(without_queries(raw_reason(out, err)), MOST_WORDS)
+    if why.is_empty() { NO_REASON } else { why }
+}
+
+priv fn raw_reason(out: str, err: str) -> str {
+    let said = ""
+    for doc in documents(out) {
+        let c = std.json.Cursor.new(doc)
+        if said.is_empty() { said = (c.opt_str("error") ?? Option<str>.None) ?? "" }
+    }
+    // What it cannot parse it says in words: `11:23AM ERR error="unknown flag: --nope" success=false`.
+    if said.is_empty() { for line in err.lines() { if !line.trim().is_empty() { said = line.clone() } } }
+    said
+}
+
+/// The same as what it means.
+pub fn trouble_in(out: str, err: str) -> Trouble {
+    let said = raw_reason(out, err)
+    for (words, what) in WORDS { if said.contains(words) { return what.clone() } }
+    .Odd { why: reason_in(out, err) }
+}
+
+/// The list that the document `doc` has under `key`, or `.None` when it has none.
+priv fn list_in(doc: std.json.Cursor, key: str) -> Option<std.json.Cursor> {
+    let found = doc.opt_field(key) ?? (return .None)
+    let list = found?
+    if (try list.kind()).ok() is .Some(.Array) { .Some(list) } else { .None }
+}
+
+/// The version in `ipatool version 2.8.3`, or `.None` when that names none, as for one that somebody has built.
+pub fn tool_version(out: str) -> Option<str> {
+    let words = std.text.split_whitespace(out)
+    let last = words.get_cloned(std.u64.saturating_sub(words.len(), 1))?
+    let number = std.text.strip_prefix(last, "v") ?? last.clone()
+    let parts = number.split(".")
+    if words.len() >= 3 && words[0] == "ipatool" && parts.len() == 3 && parts.all({ p => is_number(p) && p.len() <= 6 }) { .Some(number) } else { .None }
+}
+
+/// Whether the version `a` comes before `b`. Both are three numbers.
+pub fn is_older(a: str, b: str) -> bool {
+    let (x, y) = (a.split("."), b.split("."))
+    for i in 0..std.num.min(x.len(), y.len()) {
+        let (n, m) = (std.text.parse_u64(x[i]) ?? 0, std.text.parse_u64(y[i]) ?? 0)
+        if n != m { return n < m }
+    }
+    false
+}
+
+/// The address of the account that is signed in, by the answer to `ipatool auth info`.
+pub fn account_in(out: str) -> Option<str> {
+    for doc in documents(out) {
+        let c = std.json.Cursor.new(doc)
+        if (c.opt_bool("success") ?? Option<bool>.None) == .Some(true) { return text_in(c, "email") }
+    }
+    .None
+}
+
+/// The number of a version of an app: digits alone, so that it can stand on a command line.
+pub fn is_version_id(text: str) -> bool { is_number(text) && text.len() <= 20 }
+
+/// The numbers of all versions of an app, the latest first, by the answer to `ipatool list-versions`. Apple counts them up.
+pub fn versions_in(out: str) -> Option<Vec<str>> {
+    for doc in documents(out) {
+        let list = list_in(std.json.Cursor.new(doc), "externalVersionIdentifiers") ?? continue
+        let found: Vec<(u64, str)> = []
+        let seen: Set<u64> = Set.new()
+        while (list.next_elem() ?? Option<std.json.Cursor>.None) is .Some(item) {
+            let id = item.as_str() ?? continue
+            let n = std.text.parse_u64(id) ?? continue
+            if is_version_id(id) && seen.insert(n) { found.push((n, id)) }
+        }
+        found.sort_by { a, b => b.0.cmp(a.0) }
+        return .Some([x.1.clone() for x in found])
+    }
+    .None
+}
+
+/// What the version with the number `id` is, by the answer to `ipatool get-version-metadata`.
+pub fn version_in(out: str, id: str) -> Option<ir.StoreVersion> {
+    for doc in documents(out) {
+        let c = std.json.Cursor.new(doc)
+        if text_in(c, "displayVersion") is .Some(version) { return .Some(ir.StoreVersion { version_id: id.clone(), version: .Some(version), released: time_of(text_in(c, "releaseDate")) }) }
+    }
+    .None
+}
+
+/// The file that it has written, and whether the account got the app only for that, by the answer to `ipatool download`.
+pub fn download_in(out: str) -> Option<(str, bool)> {
+    for doc in documents(out) {
+        let c = std.json.Cursor.new(doc)
+        // A path is what it is. It is compared with the one that was asked for, and shown to nobody.
+        if (c.opt_str("output") ?? Option<str>.None) is .Some(path) { return .Some((path, (c.opt_bool("purchased") ?? Option<bool>.None) ?? false)) }
+    }
+    .None
+}
+
+/// Apps that the account has, and how many those are together, by the answer to `ipatool list-purchases`.
+pub fn purchases_in(out: str) -> Option<(Vec<ir.StoreApp>, u64)> {
+    for doc in documents(out) {
+        let c = std.json.Cursor.new(doc)
+        let list = list_in(c, "apps") ?? continue
+        let all: Vec<ir.StoreApp> = []
+        while (list.next_elem() ?? Option<std.json.Cursor>.None) is .Some(item) {
+            let app_id = number_in(item, "id") ?? continue
+            let bundle_id = text_in(item, "bundleID")
+            // What is gone from the App Store may have no name anymore.
+            let name = text_in(item, "name") ?? bundle_id.clone() ?? "App $app_id"
+            let cost: Option<f64> = item.opt_f64("price") ?? Option<f64>.None
+            all.push(ir.StoreApp { app_id, bundle_id, name, developer: .None, version: text_in(item, "version"), released: .None, store_bytes: .None, min_os_version: .None, price: .None, is_free: if cost is .Some(x) { .Some(x == 0.0) } else { .None }, url: .None })
+        }
+        return .Some((all, std.num.max(number_in(c, "totalCount") ?? 0, all.len())))
+    }
+    .None
+}

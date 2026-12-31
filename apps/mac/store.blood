@@ -1,0 +1,338 @@
+/// The App Store for the window: who asks it, one question after the other, and where the apps are that came from there. Nothing
+/// is asked before somebody opens that screen. The asking itself is in [[host.macos.StorePrograms]], and the sheet in which
+/// somebody signs in is in `signin.m`.
+namespace viewer.mac
+
+/// Something that the window wants to know from the App Store, or have from it.
+@derive(Eq, Show)
+priv enum Question {
+    /// What the public search has for `text`. That needs no account. `drawn` are the apps whose pictures are here.
+    Find { turn: u64, text: str, country: str, drawn: Vec<u64> },
+    /// A page of the apps that the account has, and what the search of `country` says about them.
+    Mine { turn: u64, page: u64, country: str, drawn: Vec<u64> },
+    /// Which apps from there are on this Mac. That needs neither Apple nor `ipatool`.
+    Here { turn: u64 },
+    /// Whether apps can be downloaded.
+    Check,
+    Install,
+    SignIn,
+    SignOut,
+    /// The versions of an app, with names for the first `named`. Those that are `known` need no question.
+    Editions { app: u64, named: u64, known: Vec<ir.StoreVersion> },
+    /// An app, or its version with the number `id`, which came out at `released`, as far as anybody knows.
+    Get { number: u64, app: u64, id: str, license: bool, released: Option<str> },
+}
+
+/// What is over with the last word about `q`. A look at the folder takes nobody's turn.
+priv fn Question.ends(q: Question) -> Ends { match q { .Find { turn, .. } => .Search { turn }, .Here { .. } => .Look, _ => .Turn } }
+
+/// What a worker has heard from the App Store.
+priv struct Heard {
+    /// What the window takes in, in this order, and the pictures that it gets.
+    told: Vec<viewer.StoreMsg> = [],
+    icons: Vec<(u64, viewer.Icon)> = [],
+    /// What is worth remembering: how large a download is, and what versions are called.
+    sizes: Vec<Weight> = [],
+    versions: Vec<ir.StoreVersion> = [],
+    /// The `ipatool` of this Mac, after somebody has looked.
+    tool: Option<host.macos.Ipatool> = Option<host.macos.Ipatool>.None,
+    ends: Ends = Ends.Nothing,
+}
+
+/// What this was the last word about.
+@derive(Eq, Show, Copy)
+priv enum Ends {
+    Nothing,
+    /// The search with this number.
+    Search { turn: u64 },
+    /// A look at what is on this Mac.
+    Look,
+    /// The question that `ipatool` had.
+    Turn,
+}
+
+/// What the app remembers about the App Store: whose it is, and what versions are called, because that never changes and takes a question to
+/// Apple for each. Nothing here is about an account.
+@derive(Eq, Show, std.Json)
+priv struct Shopped {
+    version: u64 = 1,
+    country: str = "",
+    versions: Vec<ir.StoreVersion> = [],
+}
+
+/// How many versions are remembered, of all apps together. The oldest ones go first.
+priv const NAMED_VERSIONS: u64 = 5_000
+
+priv fn shopped_file(home: str) -> str { "${own_folder(home)}/store.json" }
+
+/// A damaged file is like none.
+priv fn read_shopped(home: str) -> Shopped needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(shopped_file(home)) ?? (return Shopped {})
+    let s = (try std.json.decode<Shopped>(text)).ok() ?? (return Shopped {})
+    if s.version == 1 { s } else { Shopped {} }
+}
+
+/// Answers whether it could. Nothing depends on it.
+priv fn write_shopped(home: str, s: Shopped) -> bool needs { std.sys.Fs } { write_whole(shopped_file(home), std.json.encode(s)) }
+
+/// Adds what `more` versions are called, and answers whether that is news.
+priv fn name_versions(mut s: Shopped, more: [ir.StoreVersion]) -> bool {
+    let news = false
+    for v in more {
+        if v.version.is_none() || s.versions.any({ x => x.version_id == v.version_id }) { continue }
+        s.versions.push(v.clone())
+        news = true
+    }
+    if s.versions.len() > NAMED_VERSIONS { s.versions = s.versions[s.versions.len() - NAMED_VERSIONS..].to_vec() }
+    news
+}
+
+/// Where downloads are kept. macOS asks nobody before an app writes there, as it does for the folder Downloads.
+priv fn store_folder(home: str) -> str { "${own_folder(home)}/store" }
+
+/// The time that Apple writes as `2026-12-18T16:40:00Z`, in seconds since 1970.
+priv fn released_at(time: Option<str>) -> Option<u64> {
+    let .Some(text) = time else { return .None }
+    let at = std.time.parse_rfc3339(text) ?? (return .None)
+    if at.ns > 0 { .Some(seconds(at)) } else { .None }
+}
+
+/// The day of that, for people.
+priv fn released_text(time: Option<str>) -> str needs { Dates } { if released_at(time) is .Some(at) { day_text(at) } else { "" } }
+
+/// The app in the file at `path`, if it is one.
+priv fn local_at(path: str) -> Option<viewer.Local> needs { std.sys.Fs } {
+    let (name, build) = host.macos.look_into_ipa(path) ?? (return .None)
+    let stat = std.sys.Fs.stat(path) ?? (return .None)
+    .Some(viewer.Local { path: path.clone(), name, bundle_id: build.bundle_id.clone() ?? "", version: build.version.clone() ?? "", bytes: stat.len })
+}
+
+/// The apps that came from the App Store and are still here, the one that came out last first.
+priv fn locals(home: str) -> Vec<viewer.Local> needs { std.sys.Fs } {
+    let all: Vec<(i64, viewer.Local)> = []
+    for e in std.sys.Fs.list(store_folder(home)) ?? [] {
+        if !e.name.ends_with(".ipa") || e.name.starts_with(".") { continue }
+        if local_at("${store_folder(home)}/${e.name}") is .Some(x) { all.push((host.macos.changed(x.path).ns, x)) }
+    }
+    all.sort_by { a, b => b.0.cmp(a.0).then(a.1.path.cmp(b.1.path)) }
+    [x.1.clone() for x in all]
+}
+
+/// What gives Claude Code all that the program can do as tools of its own. The app at `app` has the program in it. One that was started
+/// from another place leaves it to the shell to know it.
+priv fn setup_for_agent(app: str) -> str needs { std.sys.Fs } {
+    let own = "$app/Contents/Helpers/littmann"
+    "claude mcp add --scope user littmann -- ${engine.shell_word(if std.sys.Fs.exists(own) ?? false { own } else { "littmann" })} mcp"
+}
+
+/// How many apps a search lists, and a page of those that the account has.
+priv const MOST_FOUND: u64 = 50
+priv const MOST_MINE: u64 = 50
+
+priv fn listed_of(app: ir.StoreApp) -> viewer.Listed needs { Dates } { viewer.Listed { app: app.clone(), when: released_text(app.released) } }
+
+priv fn edition_of(v: ir.StoreVersion) -> viewer.Edition needs { Dates } { viewer.Edition { id: v.version_id.clone(), version: v.version.clone() ?? "", when: released_text(v.released) } }
+
+/// Why something did not work, as the window goes on from it.
+priv fn why_of(e: host.macos.StoreError) -> viewer.StoreWhy {
+    match e { .SignedOut => .SignedOut, .NoLicense => .NoLicense, .Paid => .Paid, _ => .Other { text: e.message() } }
+}
+
+/// What stands between the user and a download, after `e` came in the way.
+priv fn access_after(programs: host.macos.StorePrograms, e: host.macos.StoreError) -> viewer.Access needs { std.sys.Fs } {
+    match e {
+        .NoTool => .NoTool { old: "", brew: programs.brew().is_some() },
+        .OldTool { version } => .NoTool { old: version.clone(), brew: programs.brew().is_some() },
+        .SignedOut => .SignedOut,
+        _ => .Stuck { why: e.message() },
+    }
+}
+
+/// Looks for `ipatool` and for an account in it.
+priv fn look_for_access(programs: host.macos.StorePrograms) -> Heard needs { std.sys.Fs, std.sys.Process } {
+    let tool: Option<host.macos.Ipatool> = .None
+    let access: viewer.Access = try {
+        let found = programs.tool()?
+        tool = .Some(found.clone())
+        if host.macos.account_of(found)? is .Some(who) { .Ready { who } } else { .SignedOut }
+    } catch { e => access_after(programs, e) }
+    Heard { told: [.Have(access)], tool }
+}
+
+/// Asks `question`, and answers with the last word about it. What comes before that goes to `news`. Once `stop` closes, nothing of it goes
+/// on, and nothing is left of it on the disk. Only a sign-out goes on in any case, also when the app ends: it takes a moment.
+priv fn ask_store(home: str, scratch: str, programs: host.macos.StorePrograms, question: Question, stop: std.sync.Channel<()>, news: std.sync.Channel<News>) -> Heard needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let room: Option<str> = match question {
+        .Find { turn, .. } | .Mine { turn, .. } => (try host.macos.arrival_room(scratch, turn)).ok(),
+        // On the same disk as its place, so that it gets there in one step.
+        .Get { number, .. } => (try host.macos.arrival_room(store_folder(home), number)).ok(),
+        _ => .None,
+    }
+    let heard: Option<Heard> = if question is .SignOut { .Some(answer_to(home, programs, question, room, news)) } else if stop.is_closed() { .None } else {
+        // The first to come back ends the others, and with them whatever they have started.
+        race {
+            .Some(answer_to(home, programs, question, room, news)),
+            stopped_asking(stop),
+            count_bytes(question, room, news),
+        }
+    }
+    if room is .Some(folder) { std.sys.Fs.remove_tree(folder) ?? () }
+    let out = heard ?? (if question is .Get { number, .. } { refused(number, .Stopped) } else { Heard {} })
+    out.ends = question.ends()
+    out
+}
+
+/// Waits until `stop` closes, or until the question has its answer and this scope is over.
+priv fn stopped_asking(stop: std.sync.Channel<()>) -> Option<Heard> {
+    try {
+        stop.recv()?
+        .None
+    } catch { std.sync.ChannelClosed => .None }
+}
+
+/// How often the window hears how much of a download is here.
+priv const COUNT_MS: i64 = 200
+
+/// Says how much of a download is in `room`, for as long as that takes.
+priv fn count_bytes(question: Question, room: Option<str>, news: std.sync.Channel<News>) -> Option<Heard> needs { std.sys.Fs, std.tasks.Tasks } {
+    let last: u64 = 0
+    loop {
+        if (try std.tasks.sleep(std.time.millis(COUNT_MS))).is_err() { return .None }
+        if question is .Get { number, .. } && room is .Some(folder) {
+            let bytes = host.macos.bytes_below(folder)
+            if bytes == last { continue }
+            last = bytes
+            let _ = news.send(.Store(Heard { told: [.Arriving { number, bytes }] }))
+        }
+    }
+}
+
+priv fn answer_to(home: str, programs: host.macos.StorePrograms, question: Question, room: Option<str>, news: std.sync.Channel<News>) -> Heard needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    match question {
+        .Find { turn, text, country, drawn } => find_apps(programs, turn, text, country, drawn, room, news),
+        .Mine { turn, page, country, drawn } => list_own(programs, turn, page, country, drawn, room, news),
+        .Here { turn } => Heard { told: [.HaveHere { turn, files: locals(home) }] },
+        .Check => look_for_access(programs),
+        .Install => match try programs.install() { .Ok(_) => look_for_access(programs), .Err(e) => Heard { told: [.Have(.Stuck { why: e.message() })] } },
+        .SignOut => {
+            let access: viewer.Access = try {
+                host.macos.sign_out(programs.tool()?)?
+                .SignedOut
+            } catch { e => access_after(programs, e) }
+            Heard { told: [.Have(access)] }
+        },
+        .Editions { app, named, known } => list_versions(programs, app, named, known, news),
+        .Get { number, app, id, license, released } => fetch_to(home, programs, number, app, id, license, released, room),
+        // That takes a window, and is for the main thread.
+        .SignIn => Heard {},
+    }
+}
+
+/// The pictures of `found` that are not `drawn` yet, by way of the folder `room`.
+priv fn pictures(programs: host.macos.StorePrograms, found: [parsers.store.Listing], drawn: [u64], room: Option<str>) -> Vec<(u64, viewer.Icon)> needs { std.sys.Fs, std.sys.Process } {
+    let .Some(folder) = room else { return [] }
+    let wanted = [(x.app.app_id, x.icon.clone() ?? "") for x in found if x.icon.is_some() && !drawn.any({ n => n == x.app.app_id })]
+    programs.fetch_icons([w.1.clone() for w in wanted], folder)
+    let out: Vec<(u64, viewer.Icon)> = []
+    for i in 0..wanted.len() { if viewer.icon_of(std.sys.Fs.read("$folder/$i.jpg") ?? []) is .Some(icon) { out.push((wanted[i].0, icon)) } }
+    out
+}
+
+priv fn find_apps(programs: host.macos.StorePrograms, turn: u64, text: str, country: str, drawn: [u64], room: Option<str>, news: std.sync.Channel<News>) -> Heard needs { Dates, std.sys.Fs, std.sys.Process } {
+    let .Some(ask) = parsers.store.ask_of(text) else { return Heard { told: [.Found { turn, apps: [], next: .None, trouble: "" }] } }
+    match try programs.search(ask, country, MOST_FOUND) {
+        .Err(e) => Heard { told: [.Found { turn, apps: [], next: .None, trouble: e.message() }] },
+        .Ok(found) => {
+            // The sizes are what somebody waits for. The pictures come after them.
+            let _ = news.send(.Store(Heard { told: [.Found { turn, apps: [listed_of(x.app) for x in found], next: .None, trouble: "" }] }))
+            Heard { icons: pictures(programs, found, drawn, room) }
+        },
+    }
+}
+
+priv fn list_own(programs: host.macos.StorePrograms, turn: u64, page: u64, country: str, drawn: [u64], room: Option<str>, news: std.sync.Channel<News>) -> Heard needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let (rows, total) = try { host.macos.purchases_of(programs.tool()?, page, MOST_MINE)? } catch {
+        e => {
+            let out = Heard { told: [.Found { turn, apps: [], next: .None, trouble: if e is .SignedOut { "" } else { e.message() } }] }
+            if e is .SignedOut | .NoTool | .OldTool { .. } { out.told.push(.Have(access_after(programs, e))) }
+            return out
+        },
+    }
+    // The account only knows names. The search has the sizes and the pictures, but for what is gone from the App Store.
+    let found = if rows.is_empty() { Vec.new<parsers.store.Listing>() } else { programs.search(.Ids([r.app_id for r in rows]), country, MOST_MINE) ?? [] }
+    let apps: Vec<viewer.Listed> = []
+    for r in rows { apps.push(if found.find_index({ x => x.app.app_id == r.app_id }) is .Some(i) { listed_of(found[i].app) } else { listed_of(r) }) }
+    let next: Option<u64> = if std.u64.saturating_mul(page, MOST_MINE) < total && !rows.is_empty() { .Some(page + 1) } else { .None }
+    let _ = news.send(.Store(Heard { told: [.Found { turn, apps, next, trouble: "" }] }))
+    Heard { icons: pictures(programs, found, drawn, room) }
+}
+
+/// Lists the versions of `app`, and finds out what the first `named` are called. Each of them takes a moment, so the window hears of every one,
+/// and remembers it: whoever fetches it meanwhile has the time of its release then.
+priv fn list_versions(programs: host.macos.StorePrograms, app: u64, named: u64, known: [ir.StoreVersion], news: std.sync.Channel<News>) -> Heard needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let all: Vec<viewer.Edition> = []
+    let done: u64 = 0
+    let (asked, odd): (u64, Vec<host.macos.StoreError>) = (0, [])
+    let why: Option<viewer.StoreWhy> = try {
+        let tool = programs.tool()?
+        for id in host.macos.versions_of(tool, .Id(app))? { all.push(if known.find_index({ k => k.version_id == id }) is .Some(i) { edition_of(known[i]) } else { viewer.Edition { id: id.clone() } }) }
+        let most = std.num.min(named, all.len())
+        let _ = news.send(.Store(Heard { told: [.HaveEditions { app, all: all.clone(), named: 0, why: .None, done: false }] }))
+        while done < most {
+            if all[done].version.is_empty() {
+                // One that Apple does not name leaves the others their turn, but not when nothing works anymore.
+                let id = all[done].id.clone()
+                asked += 1
+                match try host.macos.version_of(tool, .Id(app), id) {
+                    .Ok(v) => {
+                        all[done] = edition_of(v)
+                        let _ = news.send(.Store(Heard { told: [.HaveEditions { app, all: all.clone(), named: done + 1, why: .None, done: false }], versions: [v.clone()] }))
+                    },
+                    .Err(e) => if e is .Failed { .. } | .NoApp { odd.push(e.clone()) } else { fail e.clone() },
+                }
+            }
+            done += 1
+        }
+        // When there is nothing about any of them, it is not about a version.
+        if asked > 1 && odd.len() == asked { .Some(why_of(odd[0])) } else { .None }
+    } catch { e => .Some(why_of(e)) }
+    Heard { told: [.HaveEditions { app, all, named: done, why, done: true }] }
+}
+
+/// Where the app `f` goes: over an earlier download of the very same build, or beside anything else that has its name.
+priv fn place_for(home: str, f: host.macos.Fetched) -> str needs { std.sys.Fs } {
+    let (folder, name) = (store_folder(home), f.file_name())
+    let stem = std.text.strip_suffix(name, ".ipa") ?? name.clone()
+    let at = "$folder/$name"
+    let n: u64 = 1
+    while (std.sys.Fs.exists(at) ?? false) && host.macos.build_at(at) != f.build && n <= 1_000 {
+        n += 1
+        at = "$folder/$stem $n.ipa"
+    }
+    at
+}
+
+priv fn refused(number: u64, why: viewer.StoreWhy) -> Heard { Heard { told: [.Got { number, file: .None, why: .Some(why.clone()) }] } }
+
+/// Fetches an app to the folder with the downloads. It has the time at which it came out, so that it has its place in the history of the app.
+priv fn fetch_to(home: str, programs: host.macos.StorePrograms, number: u64, app: u64, id: str, license: bool, released: Option<str>, room: Option<str>) -> Heard needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let .Some(folder) = room else { return refused(number, .Other { text: "there is no room for it in ${store_folder(home)}" }) }
+    let versions: Vec<ir.StoreVersion> = []
+    let when = released.clone()
+    let f = try {
+        let tool = programs.tool()?
+        let f = host.macos.fetch_app(tool, .Id(app), if id.is_empty() { .None } else { .Some(id.clone()) }, license, folder)?
+        // Nobody has asked about this version yet. Without an answer it is as old as its download.
+        if when.is_none() && !id.is_empty() && (try host.macos.version_of(tool, .Id(app), id)) is .Ok(v) {
+            when = v.released.clone()
+            versions.push(v)
+        }
+        f
+    } catch { e => return refused(number, why_of(e)) }
+    if released_at(when) is .Some(at) && at < Dates.now() { std.sys.Fs.set_times(f.path, .Now, .At { value: std.time.Timestamp { ns: at.to_i64() * 1_000_000_000 } }) ?? () }
+    let path = place_for(home, f)
+    try { std.sys.Fs.rename(f.path, path)? } catch { e => return refused(number, .Other { text: "it cannot be kept at $path: ${e.kind.message()}" }) }
+    let size = Weight { path: path.clone(), made: seconds(host.macos.built(path)), bytes: .Some(f.install_bytes), app: f.build.bundle_id.clone(), version: f.build.version.clone(), number: f.build.number.clone() }
+    let file = viewer.Local { path, name: f.name.clone(), bundle_id: f.build.bundle_id.clone() ?? "", version: f.build.version.clone() ?? "", bytes: f.file_bytes }
+    Heard { told: [.Got { number, file: .Some(file), why: .None }], sizes: [size], versions }
+}

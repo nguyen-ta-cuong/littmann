@@ -1,0 +1,243 @@
+/// `littmann mcp`: the tools of `tools.blood` for an agent that speaks the Model Context Protocol, one JSON message on each line of standard input
+/// and output. One task reads, one does what is asked, one thing after the other, and the loop between them answers at once: also while a
+/// download goes on, an agent hears how it stands and can call it off.
+namespace littmann
+
+/// Something that the loop hears.
+priv enum Heard {
+    /// What the agent has written, cut wherever it came.
+    Piece { bytes: Vec<u8> },
+    /// It writes nothing more.
+    Over,
+    /// This is what came of the call at work.
+    Done { reply: Reply },
+}
+
+/// Something to do: the command line, and what closes when nobody wants it anymore.
+priv struct Task {
+    line: Vec<str>,
+    stop: std.sync.Channel<()>,
+}
+
+/// A call that waits for its turn.
+priv struct Waiting {
+    call: mcp.CallId,
+    line: Vec<str>,
+}
+
+/// How often an agent hears that a call is still at work, and how long calls go on after the agent has written its last line. A script that
+/// pipes some questions into this gets its answers, and nobody has to end the server by force.
+priv const PULSE_SECONDS: u64 = 5
+priv const GRACE_NS: u64 = 3_000_000_000
+/// How long the loop sleeps at most while nothing is to be done.
+priv const IDLE_NS: u64 = 1_000_000_000
+
+/// What of the environment the commands look at. Programs that they start have all of it.
+priv const ENVIRONMENT: [str; 5] = ["HOME", "PATH", "TMPDIR", "DEVELOPER_DIR", "LITTMANN_STORE_PROGRAMS"]
+
+priv fn environment() -> Vec<(str, str)> needs { std.sys.Env } {
+    let out: Vec<(str, str)> = []
+    for name in ENVIRONMENT { if std.sys.Env.var(name) is .Some(value) { out.push((name.clone(), value)) } }
+    out
+}
+
+/// Reads until there is nothing more.
+priv fn listen(heard: std.sync.Channel<Heard>) needs { std.sys.Stdio } {
+    loop {
+        let piece = std.bytes.Bytes.new()
+        let n = std.sys.Stdio.read_in_max(mut piece, 65_536) ?? 0
+        if n == 0 {
+            let _ = heard.send(.Over)
+            return
+        }
+        let _ = heard.send(.Piece { bytes: piece.into_vec() })
+    }
+}
+
+/// Does what comes, one after the other: `ipatool` changes what it remembers of the account with every question, and two of them at once would
+/// get into each other's way.
+priv fn work(tasks: std.sync.Channel<Task>, heard: std.sync.Channel<Heard>, env: Vec<(str, str)>) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    loop {
+        let task = try { tasks.recv()? } catch { std.sync.ChannelClosed => return }
+        let Task { line, stop } = move task
+        // The first to come back ends the other.
+        let reply = race {
+            answer(line, env),
+            called_off(stop),
+        }
+        stop.release()
+        let _ = heard.send(.Done { reply })
+    }
+}
+
+priv fn answer(line: Vec<str>, env: Vec<(str, str)>) -> Reply needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let map = std.sys.EnvMap.from(env) ?? std.sys.EnvMap.empty()
+    // A program that a command has started ends with it.
+    provide { std.sys.Env.Fixed(move map), host.macos.Stoppable } { respond(line) }
+}
+
+priv fn called_off(stop: std.sync.Channel<()>) -> Reply {
+    // Nothing is ever sent, so this comes back when the channel closes.
+    let _ = stop.recv() ?? ()
+    failure_reply(Failure { code: .Internal, message: "called off" }, .Json, "")
+}
+
+/// Writes what the session has to say, a line each. Answers whether somebody still listens.
+priv fn speak(mut session: mcp.Session) -> bool needs { std.sys.Stdio } {
+    for frame in session.take_outbound() {
+        let line = frame.bytes.clone()
+        line.push_byte('\n')
+        if (try std.sys.Stdio.write_out_no_sigpipe(line)).is_err() { return false }
+    }
+    true
+}
+
+/// The call at work: which it is, what stops it, since when, and how many seconds that were when the agent heard of it the last time.
+priv struct AtWork {
+    call: mcp.CallId,
+    stop: std.sync.Sink<()>,
+    since: u64,
+    told: u64 = 0,
+}
+
+/// Hands the next call to the task that does them.
+priv fn hand_on(mut waiting: Vec<Waiting>, mut now: Vec<AtWork>, tasks: std.sync.Channel<Task>) {
+    let next = waiting.remove(0) ?? (return)
+    let stop = std.sync.Channel.new<()>(1)
+    now.push(AtWork { call: next.call, stop: stop.sink(), since: std.perf.now_ns() })
+    match tasks.send(Task { line: next.line, stop }) {
+        .Ok(_) => {},
+        .Err(.Full { item } | .Closed { item }) => {
+            let Task { stop: unused, .. } = move item
+            unused.release()
+        },
+    }
+}
+
+/// Takes in what the agent wants. What makes no sense is answered at once.
+priv fn react(mut session: mcp.Session, move event: mcp.Event, mut waiting: Vec<Waiting>, now: [AtWork]) {
+    match move event {
+        .CallTool { call } => {
+            let refused = try {
+                let all = offers()
+                let at = all.find_index({ o => o.name == call.name }) ?? (fail invalid("there is no tool '${parsers.store.one_line(call.name, 60)}'"))
+                waiting.push(Waiting { call: call.id, line: line_of(all[at], call.arguments_raw)? })
+                Option<Failure>.None
+            } catch { Failure { code, message } => .Some(Failure { code, message }) }
+            if refused is .Some(f) { let _ = session.reply_tool(call.id, result_of(failure_reply(f, .Json, ""))) }
+        },
+        .Cancelled { call: .Some(call), .. } => {
+            waiting.retain { w => w.call != call }
+            for x in now { if x.call == call { x.stop.close() } }
+        },
+        // Nothing here changes with who asks.
+        _ => {},
+    }
+}
+
+/// How a talk ends: the agent has all that it asked for, it reads no more, or a signal ends the program.
+@derive(Eq, Show, Copy)
+priv enum Ending { Over, Deaf, Signal(std.sys.Signal) }
+
+/// Talks with the agent until it is gone, or until `w` has a signal: many agents send one to a server that does not end at once by itself.
+/// Whatever is still at work then has been told to stop.
+priv fn talk(mut session: mcp.Session, heard: std.sync.Channel<Heard>, tasks: std.sync.Channel<Task>, w: std.sys.SignalWatcher) -> Ending needs { std.sys.Signals, std.sys.Stdio } {
+    let framer = mcp.LineFramer.new(session.max_message_bytes()) ?? (return .Over)
+    let ending = Ending.Over
+    let line = std.bytes.Bytes.new()
+    let waiting: Vec<Waiting> = []
+    let now: Vec<AtWork> = []
+    // When the agent has written its last line.
+    let over: Option<u64> = .None
+    loop {
+        if now.is_empty() && waiting.len() > 0 { hand_on(mut waiting, mut now, tasks) }
+        if over is .Some(at) && (now.is_empty() || std.perf.now_ns() - at >= GRACE_NS) { break }
+        let came = heard.recv_timeout(if now.is_empty() { IDLE_NS } else { LOOK_NS })
+        if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(signal)) {
+            ending = .Signal(signal)
+            break
+        }
+        match move came {
+            .Ok(.Piece { bytes }) => {
+                let from: u64 = 0
+                loop {
+                    match framer.feed(bytes.view_of()[from..], mut line) {
+                        .Line(used) => {
+                            from += used
+                            if session.feed(line.view_of()) is .Some(event) { react(mut session, move event, mut waiting, now) }
+                        },
+                        .TooLong(used) => {
+                            from += used
+                            session.reject_oversized()
+                        },
+                        .NeedMore => break,
+                    }
+                }
+            },
+            .Ok(.Over) => over = .Some(std.perf.now_ns()),
+            .Ok(.Done { reply }) => if (try now.swap_remove(0)) is .Ok(done) {
+                let AtWork { call, stop, .. } = move done
+                stop.release()
+                let _ = session.reply_tool(call, result_of(reply))
+            },
+            .Err(.Timeout) => for i in 0..now.len() {
+                let seconds = (std.perf.now_ns() - now[i].since) / 1_000_000_000
+                if seconds < now[i].told + PULSE_SECONDS { continue }
+                now[i].told = seconds
+                // One who has not asked to hear of it gets nothing.
+                let _ = session.notify_progress(now[i].call, mcp.Progress { progress: seconds.to_f64(), total: .None, message: .Some("at work for $seconds s") })
+            },
+            .Err(.Closed) => break,
+        }
+        if !speak(mut session) {
+            ending = .Deaf
+            break
+        }
+    }
+    for x in move now {
+        let AtWork { stop, .. } = move x
+        stop.close()
+        stop.release()
+    }
+    ending
+}
+
+/// Serves the tools until the agent is gone, or one of `signals` ends the program. Answers how the process ends.
+priv fn serve(signals: Vec<std.sys.Signal>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    let env = environment()
+    let session = try { mcp.Session.new(mcp.Session.Config { instructions: .Some(TOOLS_ABOUT.clone()), ..mcp.Session.Config.new("littmann", TOOL_VERSION.clone()) }, catalog()?)? } catch {
+        mcp.Error { message, .. } => {
+            std.sys.Stdio.eprintln("littmann: error[E_INTERNAL]: $message")
+            return EXIT_INTERNAL
+        },
+    }
+    let w = std.sys.Signals.open(signals) ?? {
+        std.sys.Stdio.eprintln("littmann: error[E_INTERNAL]: macOS does not say when somebody ends the program")
+        return EXIT_INTERNAL
+    }
+    // Whoever types this by hand sees that nothing is broken.
+    if std.sys.Stdio.is_tty(0) { std.sys.Stdio.eprintln("littmann: this waits for an agent, which starts it by itself. Set it up with: claude mcp add littmann -- littmann mcp") }
+    let heard = std.sync.Channel.unbounded<Heard>()
+    let tasks = std.sync.Channel.unbounded<Task>()
+    scope {
+        let ear = fork { listen(heard) }
+        let hand = fork { work(tasks, heard, env) }
+        let ending = talk(mut session, heard, tasks, w)
+        tasks.close()
+        hand.join_ok()
+        std.sys.Signals.close(move w) ?? ()
+        match ending {
+            .Over => {},
+            // Whoever has gone without a word may never close the other stream either, and nobody would read an answer.
+            .Deaf => std.sys.Process.exit(EXIT_OK),
+            .Signal(signal) => std.sys.Process.exit(end_by(signal)),
+        }
+        ear.join_ok()
+    }
+    tasks.close_drain() { move task =>
+        let Task { stop, .. } = move task
+        stop.release()
+    }
+    heard.release()
+    EXIT_OK
+}

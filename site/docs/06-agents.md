@@ -23,6 +23,28 @@ If you copied the skill out of the disk image of an older version, delete the fo
 
 Start the agent again. It uses the skill whenever the size of an iOS app is the question, or code that nothing uses.
 
+## As tools {#mcp}
+
+An agent can have Littmann as tools as well, over the [Model Context Protocol](https://modelcontextprotocol.io/). Each tool is one of the commands and says itself what it is for, so an agent without a terminal can measure apps too:
+
+```bash
+# Claude Code
+claude mcp add --scope user littmann -- littmann mcp
+
+# Codex
+codex mcp add littmann -- littmann mcp
+```
+
+Other clients take this in the file with their servers:
+
+```json
+{ "mcpServers": { "littmann": { "command": "littmann", "args": ["mcp"] } } }
+```
+
+When the client does not find the program, write where it is: `/Applications/Littmann.app/Contents/Helpers/littmann`. **Copy agent setup** at the bottom of the screen [App Store](/docs/app/#store) copies the line for Claude Code with that in it.
+
+The server is started by your agent and ends with it. It runs on your Mac, and what it reads goes only to that agent. It writes no file but those that a tool is asked for: a snapshot, a patch, a download. The skill is worth having beside it, because it says in which order things are done and how to prove a change.
+
 ## What to ask {#ask}
 
 Open the agent in the folder of your Xcode project, and say what you want:
@@ -33,6 +55,8 @@ Open the agent in the folder of your Xcode project, and say what you want:
 - “Fail our pull requests when the app grows by more than 500 KB.”
 - “Take out the dead code in App/Checkout, and prove that the app still builds and passes its tests.”
 - “Is LegacyBanner still used?”
+- “How large are the five weather apps at the top of the App Store, and what makes the largest one so large?”
+- “Compare this build with the version that is in the App Store.”
 
 ## How it works {#loop}
 
@@ -53,6 +77,16 @@ The skill has a way of its own for [code that nothing uses](/docs/dead-code/): f
 - What the agent decides by itself never counts as certain: the answer to a doubt, or a class that nothing in the project names. It has to say so in its report to you, and will ask whether a server or anything else knows classes of your app by name. You save time when you say that at once.
 
 Each entry says in one word what it waits for: a look at a place in the code, a build without it, or an answer that only you can give. So the agent does what it can, and asks you the rest at once.
+
+## The App Store {#store}
+
+An agent can look up how large apps are in the App Store, and download one to measure it. There are three things that only you can do, and it is told to ask you:
+
+- **Sign in.** It never sees your password, nor whose account it is. When nobody is signed in, it says so, and you [sign in in the app](/docs/app/#store).
+- **Get an app for your account.** That needs a yes, because the app stays among your purchases.
+- **Buy one.**
+
+What you have bought before is no tool. The command `littmann store purchases` lists it, for when you want the agent to know.
 
 ## In CI {#ci}
 
@@ -79,4 +113,4 @@ Everything that an agent has to know is in one command:
 littmann agent-guide
 ```
 
-It prints the workflow, every option and every field in about 600 lines, or what one subcommand needs in less than half of that: `littmann agent-guide dead-code`. The answers are bounded: as it is, a summary has at most 16 KB, about 4,000 tokens, and lists have pages. These docs are one text file as well, [llms.txt](/llms.txt).
+It prints the workflow, every option and every field in about 700 lines, or what one subcommand needs in less than half of that: `littmann agent-guide dead-code`. The answers are bounded: as it is, a summary has at most 16 KB, about 4,000 tokens, and lists have pages. These docs are one text file as well, [llms.txt](/llms.txt).

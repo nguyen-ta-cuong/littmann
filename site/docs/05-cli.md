@@ -14,9 +14,9 @@ sudo ln -sf /Applications/Littmann.app/Contents/Helpers/littmann /usr/local/bin/
 littmann --version
 ```
 
-With the link, a [new version](/docs/app/#updates) of the app is a new version of the command too. The command itself never goes online.
+With the link, a [new version](/docs/app/#updates) of the app is a new version of the command too. Only [`store`](#store) goes online, to the App Store. No other command ever does.
 
-## Four commands {#commands}
+## Five commands {#commands}
 
 ```bash
 # Measure an app, and keep everything that was found out
@@ -30,6 +30,9 @@ littmann diff base.json head.json
 
 # List the code of a project that nothing uses
 littmann dead-code .
+
+# How large are apps in the App Store?
+littmann store search weather radar
 ```
 
 Each prints JSON. Add `--format markdown` to read it yourself. Progress goes to stderr, and `--quiet` turns it off.
@@ -129,6 +132,28 @@ Write a name as you have it: `LegacyBanner`, `App.LegacyBanner` from a crash, `-
 littmann dead-code . --path-prefix App/Checkout/ --patch ../checkout.patch
 ```
 
+## `store` {#store}
+
+Asks the App Store, and downloads an app that the other commands can measure.
+
+| | |
+| :--- | :--- |
+| `store search WORDS` | Apps with the size that the App Store shows, their version and their price. Words, a bundle id, a number or a link. It needs no account. `--country us` says whose App Store, and `--limit` how many, up to 200 |
+| `store versions APP` | What was in the App Store before, the latest first, each with its `version_id` |
+| `store download APP --output PATH` | Downloads the app to a folder, or to an `.ipa` that is not there yet. `--version-id` takes an earlier version, and `--purchase` gets a free app for the account that does not have it |
+| `store purchases` | The apps that the account has |
+| `store status` | Whether apps can be downloaded, and what is missing for that |
+
+`APP` is a bundle id, the number of the app, or a link to it. All but `search` and `status` need [ipatool](https://github.com/majd/ipatool) (`brew install ipatool`) and an Apple Account that is signed in. Sign in [in the app](/docs/app/#store), or with `ipatool auth login` in a terminal. Littmann never asks for the password on the command line.
+
+```bash
+# The version that people have now, beside the next one
+littmann store download com.example.nimbus --output store.ipa
+littmann diff store.ipa MyApp.ipa --format markdown
+```
+
+The address of your Apple Account is in every `.ipa` that comes this way, so do not pass it on. To use another `ipatool` than the first one in your `PATH`, name its folder in `LITTMANN_STORE_PROGRAMS`.
+
 ## Exit codes {#exit}
 
 | Code | |
@@ -137,6 +162,7 @@ littmann dead-code . --path-prefix App/Checkout/ --patch ../checkout.patch
 | `1` | A budget of `diff` was broken, something new is dead with `--fail-on-new`, or `--verify` found something that should be gone |
 | `2` | Something is wrong with the command line or a file, or two states of a project cannot be compared |
 | `3` | `--strict-assets`, and a catalog could not be read |
+| `4` | `store` did not get what it was asked for. The code in the answer says why: `E_STORE_TOOL`, `E_STORE_SIGN_IN`, `E_STORE_LICENSE`, `E_STORE_NO_APP` or `E_STORE_FAILED` |
 | `70` | Littmann itself failed, or could not write a file |
 
 On an error, stdout has one line of JSON with a code and a message, and stderr says the same in words. With `--format markdown`, stdout stays empty then, but for `dead-code`: it says there what went wrong, since that is what the summary of a job shows. With `--format github` it is a note.
@@ -165,4 +191,4 @@ A warning means that something was left out, not that the run failed. These come
 
 ## Everything else {#guide}
 
-`littmann agent-guide` prints the whole contract: every field of every document, with its meaning. `littmann agent-guide dead-code` prints what one subcommand needs of it. The same files give the same bytes, however many processors work on them. What is in an asset catalog comes from Apple’s `assetutil`, and what iOS can call from the SDK in your Xcode, so another Xcode may say something else about images and about dead code. When you have several, `DEVELOPER_DIR=/Applications/Xcode-beta.app littmann dead-code .` takes that one, as `xcodebuild` does.
+`littmann agent-guide` prints the whole contract: every field of every document, with its meaning. `littmann agent-guide dead-code` prints what one subcommand needs of it. `littmann mcp` hands all of this to an agent [as tools](/docs/agents/#mcp). The same files give the same bytes, however many processors work on them. What is in an asset catalog comes from Apple’s `assetutil`, and what iOS can call from the SDK in your Xcode, so another Xcode may say something else about images and about dead code. When you have several, `DEVELOPER_DIR=/Applications/Xcode-beta.app littmann dead-code .` takes that one, as `xcodebuild` does.

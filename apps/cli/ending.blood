@@ -1,0 +1,46 @@
+/// What happens when somebody ends the program in the middle of a question to the App Store: with Control-C, with `kill`, or because the
+/// terminal is gone. `ipatool` is in a group of processes of its own then, so nobody else ends it, and half of an app is on the disk.
+namespace littmann
+
+/// How often somebody who does something looks whether a signal has come.
+priv const LOOK_NS: u64 = 50_000_000
+
+/// The signals that end a program. A terminal that closes sends the last one, and `nohup` keeps a program from it: then what it prints goes to a
+/// file, and it has to go on.
+priv fn ending_signals() -> Vec<std.sys.Signal> needs { std.sys.Stdio } { if std.sys.Stdio.is_tty(1) { [.Int, .Term, .Hup] } else { [.Int, .Term] } }
+
+/// Does what `line` says, unless one of `signals` comes first. All that it has started is gone then, and so is what it has half done.
+priv fn respond_or_end(line: Vec<str>, signals: Vec<std.sys.Signal>) -> Result<Reply, std.sys.Signal> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks } {
+    // Without this the system ends the program, as it does with any other.
+    let w = std.sys.Signals.open(signals) ?? (return .Ok(respond(line)))
+    let (env, done) = (environment(), std.sync.Channel.new<Reply>(1))
+    let out: Result<Reply, std.sys.Signal> = .Ok(failure_reply(Failure { code: .Internal, message: "there is no answer" }, .Json, ""))
+    scope {
+        let job = fork { let _ = done.send(answer(line, env)) }
+        loop {
+            match done.recv_timeout(LOOK_NS) {
+                .Ok(reply) => {
+                    out = .Ok(reply.clone())
+                    break
+                },
+                .Err(.Timeout) => if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(signal)) {
+                    out = .Err(signal)
+                    break
+                },
+                .Err(.Closed) => break,
+            }
+        }
+        // This ends what the job has started, and waits until it has cleaned up.
+        job.cancel()
+    }
+    done.release()
+    std.sys.Signals.close(move w) ?? ()
+    out
+}
+
+/// Ends the process as `signal` does when nobody listens for it, so that a script that runs this knows, and stops as well.
+priv fn end_by(signal: std.sys.Signal) -> u8 needs { std.sys.Process } {
+    std.sys.Process.kill(std.sys.Process.pid().to_u64(), signal.number()) ?? ()
+    // It has arrived by now, unless whoever has started this has it ignored, as a script does with Control-C for what it starts in the background.
+    128 + signal.number().to_u8()
+}

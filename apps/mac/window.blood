@@ -72,6 +72,17 @@ priv struct Desk {
     release: Option<Release> = Option<Release>.None,
     fresh: Option<Fresh> = Option<Fresh>.None,
     leaving: bool = false,
+    /// What is still to be asked of `ipatool`, the first question first, and the one that it has now, with what stops it. The number is
+    /// that of a download, or 0. Two of them at once would write over what the other remembers.
+    questions: Vec<Question> = [],
+    asking: Vec<(u64, std.sync.Sink<()>)> = [],
+    /// The searches without an answer, by their numbers, each with what stops it.
+    searching: Vec<(u64, std.sync.Sink<()>)> = [],
+    /// The `ipatool` of this Mac, once somebody has looked, and whether the sheet is open in which it signs somebody in.
+    tool: Option<host.macos.Ipatool> = Option<host.macos.Ipatool>.None,
+    at_door: bool = false,
+    /// What is remembered about the App Store.
+    shopped: Shopped = Shopped {},
     /// Whether the window takes files that are dropped on it, which it can once it is open.
     takes_files: bool = false,
     /// Tests keep the window off the screen.
@@ -87,15 +98,31 @@ priv fn open_desk(home: str, visible: bool) -> Desk needs { Extras, std.sys.Fs }
     state.recall_sides(m.sides)
     state.can_look = true
     state.looks = m.looks
-    Desk { state, home: home.clone(), visible, watches: m.watches, sides: m.sides, known: read_ledger(home), looks: m.looks, look_at: std.u64.saturating_add(m.looked, DAY) }
+    let shopped = read_shopped(home)
+    state.store.able = true
+    state.store.country = parsers.store.country_of(shopped.country) ?? host.macos.country_here(home)
+    state.store.typed_country = std.text.ascii_upper_str(state.store.country)
+    shopped.country = state.store.country.clone()
+    Desk { state, home: home.clone(), visible, watches: m.watches, sides: m.sides, known: read_ledger(home), looks: m.looks, look_at: std.u64.saturating_add(m.looked, DAY), shopped }
 }
 
-/// Stops every job. Nobody waits for them anymore.
-priv fn close_desk(move d: Desk) needs { std.sys.Fs, Updates } {
+/// Stops every job. Nobody waits for them anymore, but whoever has signed out is signed out when the app is gone.
+priv fn close_desk(move d: Desk, todo: std.sync.Channel<Errand>) needs { Extras, std.sys.Fs, Updates } {
     save_sizes(mut d)
+    // The click can have come with the one that closes the window.
+    if d.questions.any({ q => q is .SignOut }) || d.state.orders.any({ o => o is .Store(.SignOut) }) { send(todo, .AskStore { question: .SignOut, stop: std.sync.Channel.new<()>(1) }) }
     // The highest of all turns, so nothing goes online after this.
     Updates.stop(std.u64.MAX)
-    let Desk { running, quiet, .. } = move d
+    Extras.close_door()
+    let Desk { running, quiet, asking, searching, .. } = move d
+    for x in move asking {
+        let (_, stop) = move x
+        stop.release()
+    }
+    for x in move searching {
+        let (_, stop) = move x
+        stop.release()
+    }
     for x in move running {
         let (_, _, stop) = move x
         // The last one to let go closes the channel.
@@ -362,8 +389,153 @@ priv fn perform(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo
                 ask(mut d, todo, .StartNewer { fresh, with: d.state.inputs.artifact.clone() ?? d.state.inputs.project.clone() ?? "" })
             },
             .Visit { url } => if (try ui.desktop.open_url(url)).is_err() { tell(mut d, mut r, .Say { note: "Your browser did not open $url" }) },
+            .Store(what) => ask_for(mut d, mut r, todo, what),
         }
     }
+}
+
+/// Does what the state ordered from the App Store. A search goes to a worker at once, and takes the place of the one before it. All else is for
+/// `ipatool`, and has its turn.
+priv fn ask_for(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, what: viewer.StoreOrder) needs { Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
+    let drawn = d.state.store.icons.keys_view().to_vec()
+    match what {
+        .Find { turn, text, country } => {
+            for x in d.searching { x.1.close() }
+            let stop = std.sync.Channel.new<()>(1)
+            d.searching.push((turn, stop.sink()))
+            return send(todo, .AskStore { question: .Find { turn, text: text.clone(), country: country.clone(), drawn }, stop })
+        },
+        .Stop { number } => {
+            for x in d.asking { if x.0 == number { x.1.close() } }
+            // One that still waits for its turn never gets it, and nobody else would say so.
+            let waiting = d.questions.len()
+            d.questions.retain { q => !(q is .Get { number: n, .. } && n == number) }
+            if d.questions.len() < waiting { tell(mut d, mut r, .Store(.Got { number, file: .None, why: .Some(.Stopped) })) }
+            return
+        },
+        .LookHere { turn } => return ask(mut d, todo, .AskStore { question: .Here { turn }, stop: std.sync.Channel.new<()>(1) }),
+        .CopySetup => {
+            let text = setup_for_agent(Updates.home())
+            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.clipboard_write(text) }
+            return
+        },
+        .Reveal => {
+            if (try ui.desktop.reveal_file(store_folder(d.home))) is .Err(_) { tell(mut d, mut r, .Say { note: "There is nothing at ${store_folder(d.home)}" }) }
+            return
+        },
+        .Mine { turn, page, country } => d.questions.push(.Mine { turn, page, country: country.clone(), drawn }),
+        .Check => d.questions.push(.Check),
+        .Install => d.questions.push(.Install),
+        .SignIn => d.questions.push(.SignIn),
+        .SignOut => {
+            // Nothing comes before that. What `ipatool` does now could sign in once more with what it still remembers, so it ends first.
+            for x in d.asking { x.1.close() }
+            match try d.questions.insert(0, .SignOut) { .Ok(_) | .Err(_) => {} }
+        },
+        .Editions { app, named } => d.questions.push(.Editions { app, named, known: d.shopped.versions.clone() }),
+        .Get { number, app, id, license } => d.questions.push(.Get { number, app, id: id.clone(), license, released: .None }),
+    }
+    next_question(mut d, todo)
+}
+
+/// When that came out: the version `id`, or without one the app of the download `number`, which is the latest.
+priv fn release_of(d: Desk, number: u64, id: str) -> Option<str> {
+    if id.is_empty() { return if d.state.store.gets.find_index({ g => g.number == number }) is .Some(i) { d.state.store.gets[i].app.released.clone() } else { .None } }
+    if d.shopped.versions.find_index({ v => v.version_id == id }) is .Some(i) { d.shopped.versions[i].released.clone() } else { .None }
+}
+
+/// Asks the next thing, unless `ipatool` is still at the one before, or somebody signs in.
+priv fn next_question(mut d: Desk, todo: std.sync.Channel<Errand>) needs { Extras } {
+    if d.asking.len() > 0 || d.at_door { return }
+    let .Some(question) = (try d.questions.remove(0)).ok() else { return }
+    if question is .SignIn {
+        if d.tool.clone() is .Some(tool) {
+            Extras.open_door(tool.path, tool.lock)
+            d.at_door = true
+            return
+        }
+        // Without it nobody can sign in, and to look again is what helps.
+        question = .Check
+    }
+    // The list of versions, for which this may have waited, has said it by now.
+    if question is .Get { number, app, id, license, .. } { question = .Get { number, app, id: id.clone(), license, released: release_of(d, number, id) } }
+    let stop = std.sync.Channel.new<()>(1)
+    d.asking.push((if question is .Get { number, .. } { number } else { 0 }, stop.sink()))
+    send(todo, .AskStore { question, stop })
+}
+
+/// Takes in what a worker has heard from the App Store.
+priv fn have_heard(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, move h: Heard) needs { Extras, std.sys.Fs, ui.WindowHost } {
+    let Heard { told, icons, sizes, versions, tool, ends } = move h
+    if tool.is_some() { d.tool = tool }
+    if name_versions(mut d.shopped, versions) { let _ = write_shopped(d.home, d.shopped) }
+    // Whoever gets several versions of an app sees them in its history, also those that were never open.
+    if learn(mut d.known, sizes) {
+        d.unsaved = true
+        save_sizes(mut d)
+        find_builds(mut d, todo)
+    }
+    if ends is .Look { d.asked = std.u64.saturating_sub(d.asked, 1) }
+    let done: Vec<(u64, std.sync.Sink<()>)> = match ends {
+        .Turn => std.mem.take(mut d.asking),
+        .Search { turn } => if d.searching.find_index({ x => x.0 == turn }) is .Some(i) { match try d.searching.swap_remove(i) { .Ok(x) => [move x], .Err(_) => [] } } else { [] },
+        .Nothing | .Look => [],
+    }
+    for x in move done {
+        let (_, stop) = move x
+        stop.release()
+    }
+    for msg in move told { tell(mut d, mut r, .Store(move msg)) }
+    if icons.len() > 0 { hang_icons(mut d, mut r, icons) }
+    next_question(mut d, todo)
+}
+
+/// How many pictures of apps the window has at most. Each takes 83 KB of the memory for pictures.
+priv const MOST_ICONS: u64 = 400
+
+/// Gives the window the pictures of apps. When there are too many, those go that are on no list.
+priv fn hang_icons(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, icons: [(u64, viewer.Icon)]) needs { ui.WindowHost } {
+    let given: Vec<(u64, ui.ImageId)> = []
+    let old: Vec<(u64, ui.ImageId)> = []
+    for (app, icon) in icons { if d.state.store.icons.get_cloned(app) is .Some(image) { old.push((app, image)) } }
+    if d.state.store.icons.len() + icons.len() > MOST_ICONS {
+        d.state.store.icons.for_each { app, image => if !d.state.store.apps.any({ x => x.app.app_id == app }) && !old.any({ x => x.0 == app }) { old.push((app, image)) } }
+    }
+    let _ = r.with_window(ui.app.MAIN) { mut sh =>
+        for (_, image) in old { sh.release_image(image) }
+        for (app, icon) in icons { given.push((app, sh.upload_image(icon.rgba, icon.side, icon.side))) }
+    }
+    for (app, _) in old { let _ = d.state.store.icons.remove(app) }
+    tell(mut d, mut r, .Store(.HaveIcons { icons: [g for g in given if !g.1.is_none()] }))
+}
+
+/// What `signin.m` has to say about the account.
+priv fn door_words() -> str needs { Extras } {
+    let room = [0u8; 16_384]
+    let len = Extras.door_words(mut room)
+    std.text.from_utf8_lossy(room[0..len])
+}
+
+/// Looks how far somebody is who signs in.
+priv fn watch_door(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>) needs { Extras, ui.WindowHost } {
+    if !d.at_door { return }
+    let access: viewer.Access = match Extras.door() {
+        1 => return,
+        2 => .Ready { who: parsers.store.one_line(door_words(), 200) },
+        3 => return Extras.refuse_at_door(host.macos.sign_in_trouble(door_words())),
+        _ => .SignedOut,
+    }
+    Extras.close_door()
+    d.at_door = false
+    tell(mut d, mut r, .Store(.Have(access)))
+    next_question(mut d, todo)
+}
+
+/// Remembers whose App Store the user looks at.
+priv fn keep_country(mut d: Desk) needs { std.sys.Fs } {
+    if d.state.store.country == d.shopped.country { return }
+    d.shopped.country = d.state.store.country.clone()
+    let _ = write_shopped(d.home, d.shopped)
 }
 
 /// Has the next thing done that changes a project, unless a worker does that already. Two of them would take turns in
@@ -557,6 +729,11 @@ priv fn frame_up(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>) nee
     }
     Extras.complete_menu()
     if Extras.next_look() != 0 { tell(mut d, mut r, .LookForNewer { aloud: true }) }
+    match Extras.next_choice() {
+        1 => tell(mut d, mut r, .Pick(.Artifact)),
+        2 => tell(mut d, mut r, .Store(.Open { bundle_id: d.state.store_id() ?? "" })),
+        _ => {},
+    }
     let (left, right, beside) = d.state.open_sides(window.w)
     let bits: u64 = (if left { 1 } else { 0 }) + (if right { 2 } else { 0 }) + (if d.state.report().is_some() { 4 } else { 0 }) + (if beside { 8 } else { 0 })
     if d.menu != .Some(bits) {
@@ -574,6 +751,8 @@ priv fn listen(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo:
     keep_word(mut d, todo)
     keep_looking(mut d, mut r)
     keep_count(mut d, mut r)
+    watch_door(mut d, mut r, todo)
+    keep_country(mut d)
     loop {
         let came = news.try_recv()
         if move came is .Ok(what) {
@@ -688,6 +867,7 @@ priv fn listen(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo:
                     d.asked = std.u64.saturating_sub(d.asked, 1)
                     if why.is_none() { d.leaving = true } else { tell(mut d, mut r, .GotNewer { turn: d.state.online, why }) }
                 },
+                .Store(heard) => have_heard(mut d, mut r, todo, move heard),
                 .CaughtUp => d.caught_up = true,
                 .Arrived { archive } => {
                     d.settled = false
@@ -739,11 +919,13 @@ priv fn come_or_go(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, h
 /// How long the window sleeps when nothing happens, and how long while it waits for an answer.
 priv const IDLE_MS: u64 = 1_000
 priv const BUSY_MS: u64 = 20
+/// A download takes minutes, and says five times a second how far it is.
+priv const SLOW_MS: u64 = 100
 
 /// One turn of the window. Answers whether it is still open.
 priv fn turn(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) -> bool needs { Dates, Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
     perform(mut d, mut r, todo)
-    r.set_idle_wait_ms(if d.state.jobs.is_busy() || d.asked > 0 { BUSY_MS } else { IDLE_MS })
+    r.set_idle_wait_ms(if d.state.jobs.is_busy() || d.asked > 0 || d.searching.len() > 0 { BUSY_MS } else if d.asking.len() > 0 || d.at_door { SLOW_MS } else { IDLE_MS })
     let visible = d.visible
     let title = if d.state.report() is .Some(x) && x.analysis.artifact is .Some(a) { a.name.clone() } else { viewer.APP }
     let open = r.next(
@@ -776,7 +958,7 @@ priv fn run_window(given: [str], home: str, todo: std.sync.Channel<Errand>, news
     hand_over(mut d, mut r, todo, given)
     while turn(mut d, mut r, todo, news) {}
     let fresh = d.fresh.clone()
-    close_desk(move d)
+    close_desk(move d, todo)
     leave(fresh)
     if r.open_error_count() > 0 { 2 } else { 0 }
 }
@@ -792,7 +974,7 @@ priv bundle Hands = { std.tasks.PoolTasks, host.macos.Stoppable }
 
 /// Runs `body` with the workers beside it, and comes back once nothing of them is left. One of them looks for new archives, every `every_ns`.
 @inline
-priv fn with_workers(home: str, scratch: str, every_ns: u64, body: (std.sync.Channel<Errand>, std.sync.Channel<News>) -> ()) needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Trash, Updates } {
+priv fn with_workers(home: str, scratch: str, programs: host.macos.StorePrograms, every_ns: u64, body: (std.sync.Channel<Errand>, std.sync.Channel<News>) -> ()) needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Trash, Updates } {
     let todo = std.sync.Channel.unbounded<Errand>()
     let news = std.sync.Channel.unbounded<News>()
     // Closes with the window.
@@ -802,14 +984,17 @@ priv fn with_workers(home: str, scratch: str, every_ns: u64, body: (std.sync.Cha
     scope {
         // One for each of two builds, and as many again, so that new ones do not have to wait until
         // the jobs before them have cleaned up, one for archives that nobody waits for, one that finds out
-        // sizes, and one for a newer version of the app, which can take minutes to arrive.
-        let one = fork { work(todo, news, home, scratch) }
-        let two = fork { work(todo, news, home, scratch) }
-        let three = fork { work(todo, news, home, scratch) }
-        let four = fork { work(todo, news, home, scratch) }
-        let five = fork { work(todo, news, home, scratch) }
-        let six = fork { work(todo, news, home, scratch) }
-        let seven = fork { work(todo, news, home, scratch) }
+        // sizes, one for a newer version of the app, which can take minutes to arrive, and two for the App Store: a download takes as
+        // long, and somebody can search for the next app meanwhile.
+        let one = fork { work(todo, news, home, scratch, programs) }
+        let two = fork { work(todo, news, home, scratch, programs) }
+        let three = fork { work(todo, news, home, scratch, programs) }
+        let four = fork { work(todo, news, home, scratch, programs) }
+        let five = fork { work(todo, news, home, scratch, programs) }
+        let six = fork { work(todo, news, home, scratch, programs) }
+        let seven = fork { work(todo, news, home, scratch, programs) }
+        let eight = fork { work(todo, news, home, scratch, programs) }
+        let nine = fork { work(todo, news, home, scratch, programs) }
         let watcher = fork { watch(home, since, every_ns, done, news) }
         body(todo, news)
         todo.close()
@@ -821,6 +1006,8 @@ priv fn with_workers(home: str, scratch: str, every_ns: u64, body: (std.sync.Cha
         five.join_ok()
         six.join_ok()
         seven.join_ok()
+        eight.join_ok()
+        nine.join_ok()
         watcher.join_ok()
     }
     done.release()
@@ -828,10 +1015,10 @@ priv fn with_workers(home: str, scratch: str, every_ns: u64, body: (std.sync.Cha
     end_news(move news)
 }
 
-/// The whole app: the window on this thread, and its workers beside it. Answers how the process ends.
-pub fn show(given: [str], home: str, scratch: str) -> u8 needs { Dates, Extras, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Trash, ui.WindowHost, ui.desktop.Host, Updates } {
+/// The whole app: the window on this thread, and its workers beside it. `programs` ask the App Store. Answers how the process ends.
+pub fn show(given: [str], home: str, scratch: str, programs: host.macos.StorePrograms) -> u8 needs { Dates, Extras, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Trash, ui.WindowHost, ui.desktop.Host, Updates } {
     let code: u8 = 0
-    with_workers(home, scratch, WATCH_NS) { todo, news => code = run_window(given, home, todo, news) }
+    with_workers(home, scratch, programs, WATCH_NS) { todo, news => code = run_window(given, home, todo, news) }
     code
 }
 

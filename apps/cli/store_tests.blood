@@ -1,0 +1,207 @@
+/// `littmann store`, with an App Store that is made up: the programs in `tests/store` say what the real ones say. Real files and real
+/// programs, and nobody's account.
+namespace littmann
+
+/// The disk and the programs of this Mac.
+priv bundle Mac = { std.sys.SystemFs, std.sys.SystemProcess, std.tasks.PoolTasks }
+
+/// Puts the made-up programs into the folder `at`, where they remember everything.
+priv fn open_store(at: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = std.sys.Fs.resolve("tests/store")?
+    for name in ["ipatool", "curl"] { std.sys.Fs.symlink("$from/$name", "$at/$name")? }
+    std.sys.Fs.make_dir_all("$at/out")?
+    std.sys.Fs.write("$at/app.ipa", harness.sample_ipa())?
+}
+
+/// Somebody signs in.
+priv fn sign_in(at: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.write_text("$at/account", "robin@example.com")? }
+
+/// Runs `littmann store` with these arguments and the programs in the folder `at`.
+priv fn ask_store(at: str, args: [str]) -> Reply needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let env = std.sys.EnvMap.from([(host.macos.STORE_PROGRAMS, at.clone()), ("PATH", "/usr/bin:/bin"), ("HOME", "$at/home")]) ?? std.sys.EnvMap.empty()
+    let all: Vec<str> = ["store"]
+    all.append_cloned(args.to_vec())
+    provide { std.sys.Env.Fixed(move env) } { respond(all) }
+}
+
+/// The code and the exit code of a run that failed.
+priv fn refusal(r: Reply) -> str { if (try error_of(r)) is .Ok(e) && e.exit_code == r.code { "${e.code} ${r.code}" } else { "no error: ${r.code} ${r.out}" } }
+
+test "the App Store says how large apps are, to anybody" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        open_store(at)?
+        let r = ask_store(at, ["search", "Weather", "&", "radar", "--country", "VN", "--limit", "3"])
+        let doc = std.json.decode<ir.StoreSearchReport>(r.out)?
+        assert r.code == 0 && r.err.is_empty() && r.out.ends_with("}\n") && doc.schema_version == ir.SCHEMA_VERSION && doc.tool_version == TOOL_VERSION
+        assert doc.country == "vn" && doc.asked == "Weather & radar" && doc.rows.len() == 1 && doc.rows[0].app_id == 6_400_000_001 && doc.rows[0].store_bytes == .Some(89_249_310)
+        // A link says its own country, and without one it is that of the Mac.
+        let link = std.json.decode<ir.StoreSearchReport>(ask_store(at, ["search", "https://apps.apple.com/de/app/id6400000002"]).out)?
+        assert link.country == "de" && link.rows[0].name == "Ferry Timetable" && std.json.decode<ir.StoreSearchReport>(ask_store(at, ["search", "tides"]).out)?.country == "us"
+        let page = ask_store(at, ["search", "nimbus", "--format", "markdown"]).out
+        assert page.contains("\n1 app in the App Store of us.\n") && page.contains("| Nimbus: Weather & Radar | Example Weather | 7.3.2 | 2026-12-18 | 85.1 MB | Free | 6400000001 | com.example.nimbus |\n")
+        assert ask_store(at, ["search", "nothing", "like", "it", "--format", "markdown"]).out == "# nothing like it\n\nNo app in the App Store of us.\n"
+        let calls = std.sys.Fs.read_text("$at/calls.log")?
+        assert calls.contains("&limit=3&term=Weather+%26+radar&country=vn\n") && !calls.contains("ipatool") && !calls.contains("auth")
+    }
+}
+
+test "what stands in the way of a download is said before anything is fetched" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        // No programs at all.
+        let none = std.json.decode<ir.StoreStatusReport>(ask_store(at, ["status"]).out)?
+        assert !none.ready && none.ipatool.is_none() && !none.signed_in && none.next_step is .Some(step) && step.contains("brew install ipatool")
+        assert refusal(ask_store(at, ["versions", "com.example.nimbus"])) == "E_STORE_TOOL 4"
+        open_store(at)?
+        std.sys.write_text("$at/version", "2.3.0")?
+        assert refusal(ask_store(at, ["purchases"])) == "E_STORE_TOOL 4" && std.json.decode<ir.StoreStatusReport>(ask_store(at, ["status"]).out)?.next_step is .Some(step) && step.contains("brew upgrade ipatool")
+        std.sys.Fs.remove("$at/version")?
+        let out = std.json.decode<ir.StoreStatusReport>(ask_store(at, ["status"]).out)?
+        assert !out.ready && out.ipatool == .Some(ir.StoreTool { path: "$at/ipatool", version: .Some("2.8.3") }) && out.next_step is .Some(step) && step.starts_with("Sign in under App Store in the Littmann app")
+        let r = ask_store(at, ["download", "com.example.nimbus", "--output", "$at/out"])
+        assert refusal(r) == "E_STORE_SIGN_IN 4" && error_of(r)?.message.contains("ipatool auth login")
+        sign_in(at)?
+        let ready = ask_store(at, ["status"]).out
+        // Whose account it is, nobody has to know.
+        let now = std.json.decode<ir.StoreStatusReport>(ready)?
+        assert now.ready && now.signed_in && now.next_step.is_none() && !ready.contains("robin")
+        assert ask_store(at, ["status", "--format", "markdown"]).out.contains("| Downloads | ready |\n")
+        let license = ask_store(at, ["download", "com.example.nimbus", "--output", "$at/out"])
+        assert refusal(license) == "E_STORE_LICENSE 4" && error_of(license)?.message.contains("--purchase")
+        assert refusal(ask_store(at, ["download", "com.example.ferry", "--output", "$at/out", "--purchase"])) == "E_STORE_LICENSE 4"
+        assert refusal(ask_store(at, ["versions", "com.example.gone"])) == "E_STORE_NO_APP 4"
+        std.sys.write_text("$at/offline", "")?
+        assert refusal(ask_store(at, ["search", "nimbus"])) == "E_STORE_FAILED 4" && refusal(ask_store(at, ["versions", "com.example.nimbus"])) == "E_STORE_FAILED 4"
+        // Nothing of all that has left a trace.
+        assert std.sys.Fs.list("$at/out")?.is_empty()
+    }
+}
+
+test "a download can be measured, and never takes the place of another file" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        open_store(at)?
+        sign_in(at)?
+        let r = ask_store(at, ["download", "6400000001", "--output", "$at/out", "--purchase"])
+        let doc = std.json.decode<ir.StoreDownloadReport>(r.out)?
+        assert r.code == 0 && r.err.starts_with("littmann: downloaded ") && doc.path == "$at/out/Sample 4.12.0.ipa" && doc.license_added && doc.version_id.is_none() && doc.name == "Sample" && doc.bundle_id == .Some("com.acme.sample") && doc.build == .Some("1842")
+        let again = std.json.decode<ir.StoreDownloadReport>(ask_store(at, ["download", "6400000001", "--output", "$at/out", "--version-id", "870001000", "-q"]).out)?
+        assert again.path == "$at/out/Sample 4.12.0 2.ipa" && !again.license_added && again.version_id == .Some("870001000")
+        let named = ask_store(at, ["download", "https://apps.apple.com/app/id6400000001", "--output", "$at/out/it's.ipa", "--format", "markdown", "--quiet"])
+        assert named.code == 0 && named.err.is_empty() && named.out.starts_with("# Sample 4.12.0 (1842)\n") && std.sys.Fs.exists("$at/out/it's.ipa")?
+        // The command that comes with it is one that this program takes.
+        let words = doc.summary_cmd.replace("'", "")
+        assert words == "littmann summary ${doc.path}"
+        let measured = provide { std.sys.Env.Empty } { respond(["summary", doc.path.clone(), "--quiet"]) }
+        assert measured.code == 0 && measured.out.contains("\"install_bytes\":${doc.install_bytes}")
+        let left = [e.name.clone() for e in std.sys.Fs.list("$at/out")?]
+        left.sort()
+        assert left == ["Sample 4.12.0 2.ipa", "Sample 4.12.0.ipa", "it's.ipa"]
+        for (output, why) in [("$at/out/it's.ipa", "exists, so it was left alone"), ("$at/none/a.ipa", "there is no folder"), ("$at/out/a.zip", "needs a folder that is there, or the path of an .ipa"), ("$at/none", "needs a folder that is there, or the path of an .ipa")] {
+            let wrong = ask_store(at, ["download", "6400000001", "--output", output.clone()])
+            assert "$output ${refusal(wrong)} ${error_of(wrong)?.message.contains(why)}" == "$output E_INVALID_ARGS 2 true"
+        }
+    }
+}
+
+test "versions come in pages, each with the version that it is" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        open_store(at)?
+        sign_in(at)?
+        std.sys.write_text("$at/owned-6400000001", "")?
+        let first = std.json.decode<ir.StoreVersionsReport>(ask_store(at, ["versions", "com.example.nimbus", "--limit", "2"]).out)?
+        assert first.rows_total == 23 && first.bundle_id == .Some("com.example.nimbus") && first.app_id.is_none() && [v.version_id.clone() for v in first.rows] == ["870022000", "870021000"] && first.rows[0].version == .Some("7.6.1") && first.next_cursor == .Some("870021000")
+        let last = std.json.decode<ir.StoreVersionsReport>(ask_store(at, ["versions", "6400000001", "--cursor", "870001000"]).out)?
+        assert last.rows.len() == 1 && last.next_cursor.is_none() && last.app_id == .Some(6_400_000_001)
+        assert ask_store(at, ["versions", "6400000001", "--limit", "1", "--format", "markdown"]).out.ends_with("| 7.6.1 | 2026-11-23 | 870022000 |\n\nNext page: `--cursor 870022000`\n")
+        assert refusal(ask_store(at, ["versions", "6400000001", "--cursor", "7"])) == "E_INVALID_ARGS 2"
+        // One about which Apple says nothing has its place all the same. When it says nothing at all, somebody has to hear why.
+        std.sys.write_text("$at/nameless", "870021000\n870001000\n870000000\n")?
+        let holed = std.json.decode<ir.StoreVersionsReport>(ask_store(at, ["versions", "6400000001", "--limit", "3"]).out)?
+        assert holed.rows.len() == 3 && holed.rows[1] == ir.StoreVersion { version_id: "870021000", version: .None, released: .None } && holed.rows[2].version.is_some() && holed.next_cursor == .Some("870020000")
+        assert ask_store(at, ["versions", "6400000001", "--limit", "2", "--format", "markdown"]).out.contains("\n| - | - | 870021000 |\n")
+        let none = ask_store(at, ["versions", "6400000001", "--cursor", "870002000"])
+        assert refusal(none) == "E_STORE_FAILED 4" && none.out.contains("no longer available")
+        let mine = std.json.decode<ir.StorePurchasesReport>(ask_store(at, ["purchases"]).out)?
+        assert mine.rows_total == 1 && mine.next_page.is_none() && mine.rows[0].name == "Nimbus: Weather & Radar"
+    }
+}
+
+test "a signal ends a download, and leaves nothing of it" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        open_store(at)?
+        sign_in(at)?
+        std.sys.Fs.make_dir_all("$at/out-here")?
+        for name in ["owned-6400000001", "slow"] { std.sys.write_text("$at/$name", "")? }
+        let line: Vec<str> = ["store", "download", "6400000001", "--output", "$at/out-here", "--quiet"]
+        let env = std.sys.EnvMap.from([(host.macos.STORE_PROGRAMS, at.clone()), ("PATH", "/usr/bin:/bin"), ("HOME", "$at/home")])?
+        provide { std.sys.Env.Fixed(move env), std.sys.Signals.Test } {
+            let ended = ""
+            scope {
+                let somebody = fork { if wait_for_half(at) { std.sys.Signals.Test.inject(.Term) } }
+                ended = match respond_or_end(line, [.Int, .Term]) { .Ok(reply) => "an answer: ${reply.out}${reply.err}", .Err(signal) => "${signal.number()}" }
+                somebody.join_ok()
+            }
+            assert ended == "15" && std.sys.Fs.list("$at/out-here")?.is_empty()
+            // Without one there is an answer, as always.
+            std.sys.write_text("$at/go", "")?
+            assert respond_or_end(line, [.Int, .Term]) is .Ok(reply) && reply.code == 0 && std.json.decode<ir.StoreDownloadReport>(reply.out)?.path.starts_with("$at/out-here/")
+        }
+    }
+}
+
+test "a store command that makes no sense starts no program" {
+    provide { TestHost } {
+        for (line, why) in [
+            ("store search", "store search needs a name"),
+            ("store search nimbus --limit 0", "--limit must be between 1 and 200"),
+            ("store search nimbus --country usa", "--country needs two letters"),
+            ("store versions nimbus", "'nimbus' names no app"),
+            ("store versions com.example.nimbus --limit 26", "--limit must be between 1 and 25"),
+            ("store download com.example.nimbus --output . --version-id 7.3.2", "--version-id needs a number"),
+            ("store purchases --page 0", "--page must be at least 1"),
+            ("store purchases --limit 101", "--limit must be between 1 and 100"),
+        ] {
+            let r = run(line)
+            assert "$line: ${refusal(r)} ${error_of(r)?.message.contains(why)}" == "$line: E_INVALID_ARGS 2 true"
+        }
+        // What is missing is named by whoever reads the options.
+        assert refusal(run("store")) == "E_INVALID_ARGS 2" && refusal(run("store download com.example.nimbus")) == "E_INVALID_ARGS 2" && refusal(run("store buy x")) == "E_INVALID_ARGS 2"
+    }
+}
+
+test "a name with one dot is an id where only an app can stand" {
+    assert app_named("example.nimbus")? == host.macos.StoreRef.Bundle("example.nimbus") && app_named("id6400000001")? == host.macos.StoreRef.Id(6_400_000_001)
+    for text in ["", "nimbus", "two words", "a/b.c", "--output.x", "2048"] { assert (try app_named(text)).is_err() }
+}
+
+test "agent-guide names every member that store prints" {
+    provide { TestHost } {
+        let guide = section(run("agent-guide store").out, "STORE REPORTS")
+        let app = ir.StoreApp { app_id: 1, bundle_id: .None, name: "", developer: .None, version: .None, released: .None, store_bytes: .None, min_os_version: .None, price: .None, is_free: .None, url: .None }
+        let version = ir.StoreVersion { version_id: "", version: .None, released: .None }
+        let docs = [
+            std.json.encode(ir.StoreSearchReport { schema_version: "", tool_version: "", country: "", asked: "", rows: [app.clone()] }),
+            std.json.encode(ir.StoreVersionsReport { schema_version: "", tool_version: "", app_id: .None, bundle_id: .None, rows_total: 0, next_cursor: .None, rows: [version] }),
+            std.json.encode(ir.StoreDownloadReport { schema_version: "", tool_version: "", path: "", file_bytes: 0, name: "", bundle_id: .None, version: .None, build: .None, install_bytes: 0, version_id: .None, license_added: false, summary_cmd: "" }),
+            std.json.encode(ir.StorePurchasesReport { schema_version: "", tool_version: "", page: 1, rows_total: 0, next_page: .None, rows: [app] }),
+            std.json.encode(ir.StoreStatusReport { schema_version: "", tool_version: "", ready: false, ipatool: .Some(ir.StoreTool { path: "", version: .None }), signed_in: false, next_step: .None }),
+        ]
+        let names: Vec<str> = []
+        for doc in docs { for piece in doc.split("\"") { if std.bytes.of_str(piece).view_of().any({ b => std.text.is_ascii_lower(b) }) && !(piece.contains(":") || piece.contains(",")) { names.push(piece.clone()) } } }
+        assert names.len() > 40 && [n.clone() for n in names if !guide.contains(n)] == []
+    }
+}

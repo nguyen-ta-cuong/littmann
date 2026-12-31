@@ -4,7 +4,7 @@ What others have made and what is in the app, in the program `littmann` or on th
 
 ## Blood: MIT License
 
-Everything here is compiled with [Blood](https://blood-lang.org/) 0.0.23. So its runtime and its standard library are part of both programs and of the WebAssembly on the website, and its window library `pkg/ui` is part of the app, and of the live app on the website.
+Everything here is compiled with [Blood](https://blood-lang.org/) 0.0.23. So its runtime and its standard library are part of both programs and of the WebAssembly on the website, and its window library `pkg/ui` and its reader of pictures `pkg/image` are part of the app, and of the live app on the website. `pkg/mcp` and `pkg/jsonrpc`, which talk to agents, are part of the program.
 
 - Copyright (c) 2026 Anomaly
 - [License](licenses/blood/LICENSE), and [the notices for what Blood has from others](licenses/blood/THIRD-PARTY-NOTICES.md)
@@ -30,6 +30,12 @@ The scan for dead code reads in the SDK of the installed Xcode what iOS declares
 
 [`core/dead/private_table.blood`](core/dead/private_table.blood) stands for the names of methods that classes of iOS have and that [`private_table.py`](core/dead/private_table.py), which writes it, did not find in the headers. It is a Bloom filter: asked about a name, it answers “maybe” or “no”, and no list of names can be read out of it. Littmann only asks it about the methods of the project that it scans.
 
+## Programs that Littmann starts
+
+For the App Store, Littmann starts [`ipatool`](https://github.com/majd/ipatool) (MIT License, by Majd Alfhaily and contributors) and `curl`, when they are on the Mac. Neither is a part of Littmann, nor in any copy of it. Homebrew installs the first, and macOS has the second.
+
 ## In this repository alone
+
+The made-up `ipatool` in [`tests/store`](tests/store/ipatool) says word for word what the real one says, so that the tests can trust it. It has no code of it.
 
 The [code of conduct](CODE_OF_CONDUCT.md) is the [Contributor Covenant](https://www.contributor-covenant.org/) 2.1, with a contact of our own.

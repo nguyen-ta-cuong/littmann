@@ -49,7 +49,18 @@ When something in the project does use it, and Littmann calls it certain, that i
 
 ## An app from the App Store {#store}
 
-It opens, and its sizes are right. Its code is encrypted, so the download size runs high, and its symbols are gone.
+It opens, and its sizes are right. Apple has encrypted its code, so the download size runs high, and nobody can say which module something is from. It is made for no particular device, so it has the images for all of them, and is usually larger than what one iPhone gets.
+
+## The App Store does not answer {#app-store}
+
+- **ipatool is missing or too old.** The button on the screen has Homebrew install it. Without Homebrew, get it from [brew.sh](https://brew.sh/) first, and click **Look again**.
+- **The sign-in fails.** Use the password of your Apple Account itself, not one for a single app. Apple sends the code to your other devices, or to your phone, and takes it three times at most. The first sign-in can take a few minutes.
+- **“macOS did not let ipatool into the keychain.”** After an update of ipatool, macOS may ask whether it can still read what it has kept there. Choose **Always Allow**.
+- **An app is not there.** It may be in the App Store of one country and not in that of your account. Downloads always come from that one.
+- **Apple wants no more questions.** Wait a minute. Each name of an earlier version is one question.
+- **“Another ipatool is still at work.”** There can only be one at a time, for the app, the command and every agent together. One of them is downloading something. Try again when that is done.
+
+When something else is wrong, try the same in a terminal, such as `ipatool auth info`. What fails there as well is for [the people behind ipatool](https://github.com/majd/ipatool/issues).
 
 ## A catalog is one block {#catalog}
 

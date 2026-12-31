@@ -1,0 +1,504 @@
+/// The App Store in the window: what somebody clicks and types, what the window orders for it, and what it says when Apple, an
+/// account or a download gets in the way. The apps do not exist, and nothing is asked.
+namespace viewer
+
+priv fn shop_app(app_id: u64, name: str, price: str) -> ir.StoreApp {
+    let id = std.text.ascii_lower_str(name)
+    ir.StoreApp {
+        app_id, bundle_id: .Some("com.$id.app"), name: name.clone(), developer: .Some("$name Labs"), version: .Some("7.4.0"), released: .Some("2026-12-18T16:40:00Z"), store_bytes: .Some(95_600_000),
+        min_os_version: .Some("17.0"), price: .Some(price.clone()), is_free: .Some(price == "Free"), url: .Some("https://apps.apple.com/us/app/$id/id$app_id"),
+    }
+}
+
+/// Nimbus is free, Ferry costs something, and Tides is free too.
+priv fn shop() -> Vec<Listed> { [Listed { app: app.clone(), when: "Dec 18, 2026" } for app in [shop_app(1, "Nimbus", "Free"), shop_app(2, "Ferry", "$4.99"), shop_app(3, "Tides", "Free")]] }
+
+/// What the window orders, but for the looks at what is on this Mac, which come with every visit.
+priv fn wants(mut t: Window) -> Vec<Order> { [o.clone() for o in orders(mut t) if !(o is .Store(.LookHere { .. }))] }
+
+/// `t` with the App Store on screen, where `access` stands between the user and a download.
+priv fn open_shop(mut t: Window, access: Access) {
+    t.state.store.able = true
+    t.scene.invalidate()
+    pass(mut t, 50)
+    click(mut t, find_from(t, 0.0, "App Store"))
+    assert wants(mut t) == [Order.Store(.Check)]
+    tell(mut t, .Store(.Have(access.clone())))
+}
+
+/// The same after a search that found all three.
+priv fn with_shop(access: Access) -> Window {
+    let t = open_window(1_240.0, 780.0)
+    open_shop(mut t, access)
+    type_in(mut t, "weather")
+    press(mut t, ui.engine.HOST_KEY_ENTER)
+    assert wants(mut t) == [Order.Store(.Find { turn: t.state.store.turn, text: "weather", country: "us" })]
+    answer_with(mut t, shop())
+    t
+}
+
+/// Apple's answer to the last question.
+priv fn answer_with(mut t: Window, move apps: Vec<Listed>) { tell(mut t, .Store(.Found { turn: t.state.store.turn, apps, next: .None, trouble: "" })) }
+
+priv fn type_in(mut t: Window, text: str) {
+    for c in std.bytes.of_str(text) { send(mut t, ui.engine.EV_TEXT, 0, 0, c.to_i32()) }
+    pass(mut t, 20)
+}
+
+priv fn sam() -> Access { .Ready { who: "sam@nimbus.example" } }
+
+/// A click on the word `text`, right of the list.
+priv fn click_on(mut t: Window, text: str) { click(mut t, find_from(t, 366.0, text)) }
+
+priv fn shop_file(version: str) -> Local { Local { path: "/store/Nimbus $version.ipa", name: "Nimbus", bundle_id: "com.nimbus.app", version: version.clone(), bytes: 60_000_000 } }
+
+priv fn get_order(number: u64, app: u64, id: str, license: bool) -> Order { .Store(.Get { number, app, id: id.clone(), license }) }
+
+test "the App Store is only there where somebody can ask it" {
+    let t = open_window(1_240.0, 780.0)
+    send(mut t, ui.engine.EV_KEY, 1 | 2, 'o', 0)
+    tell(mut t, .Store(.Open { bundle_id: "" }))
+    assert !shows(t, "App Store") && !t.state.store.open && wants(mut t) == []
+    t.state.store.able = true
+    t.scene.invalidate()
+    pass(mut t, 50)
+    // Until somebody opens it, nothing is asked at all.
+    assert shows(t, "App Store") && wants(mut t) == []
+    click(mut t, find_from(t, 0.0, "App Store"))
+    assert t.state.store.open && shows(t, "Which app?") && wants(mut t) == [Order.Store(.Check)]
+    // The cursor is in the field, and Escape leads back.
+    type_in(mut t, "nimbus")
+    assert t.state.store.text == "nimbus" && wants(mut t) == []
+    press(mut t, ui.engine.HOST_KEY_ESCAPE)
+    assert !t.state.store.open && shows(t, "Drop an app here")
+    // What is known is not looked for again.
+    tell(mut t, .Store(.Have(sam())))
+    tell(mut t, .Store(.Open { bundle_id: "" }))
+    assert wants(mut t) == [] && shows(t, "sam@nimbus.example")
+    click(mut t, find_from(t, 1_100.0, "Done"))
+    assert !t.state.store.open
+}
+
+test "somebody finds an app, signs in and has it analyzed" {
+    let t = with_shop(.SignedOut)
+    // The size is there before anything is downloaded.
+    assert shows(t, "Nimbus") && shows(t, "Ferry") && shows(t, "91.1 MB") && shows(t, "Version 7.4.0, Dec 18, 2026, needs iOS 17.0, free") && shows(t, "$4.99")
+    click_on(mut t, "Get and analyze")
+    assert wants(mut t) == [Order.Store(.SignIn)] && t.state.store.access == Access.SigningIn && shows(t, "Nimbus 7.4.0 comes after the sign-in")
+    // It goes on by itself then.
+    tell(mut t, .Store(.Have(sam())))
+    assert wants(mut t) == [get_order(1, 1, "", false)] && shows(t, "Asking Apple for Nimbus 7.4.0")
+    tell(mut t, .Store(.Arriving { number: 1, bytes: 38_400_000 }))
+    assert shows(t, "Getting Nimbus 7.4.0, 36.6 MB of about 91.1 MB")
+    // A smaller number is an old one.
+    tell(mut t, .Store(.Arriving { number: 1, bytes: 1_000 }))
+    assert shows(t, "36.6 MB of")
+    tell(mut t, .Store(.Got { number: 1, file: .Some(shop_file("7.4.0")), why: .None }))
+    assert wants(mut t) == [Order.Open { path: "/store/Nimbus 7.4.0.ipa" }] && !t.state.store.open && t.state.store.gets.is_empty() && t.state.store.here == [shop_file("7.4.0")]
+    // It is here now, and nothing has to be fetched again.
+    tell(mut t, .Store(.Open { bundle_id: "" }))
+    click_on(mut t, "Open")
+    assert wants(mut t) == [Order.Open { path: "/store/Nimbus 7.4.0.ipa" }] && !t.state.store.open
+}
+
+test "who closes the sign-in is not asked again, and nothing is lost" {
+    let t = with_shop(.SignedOut)
+    click_on(mut t, "Get and analyze")
+    let _ = wants(mut t)
+    tell(mut t, .Store(.Have(.SignedOut)))
+    assert wants(mut t) == [] && shows(t, "Apple wants you to sign in again")
+    click_on(mut t, "Sign in")
+    assert wants(mut t) == [Order.Store(.SignIn)]
+    tell(mut t, .Store(.Have(sam())))
+    assert wants(mut t) == [get_order(1, 1, "", false)]
+    // The account can go in the middle of it, and the same way leads back.
+    tell(mut t, .Store(.Got { number: 1, file: .None, why: .Some(.SignedOut) }))
+    assert t.state.store.access == Access.SignedOut && wants(mut t) == [] && shows(t, "Apple wants you to sign in again")
+    tell(mut t, .Store(.SignIn))
+    tell(mut t, .Store(.Have(sam())))
+    assert wants(mut t) == [Order.Store(.SignIn), get_order(1, 1, "", false)]
+    // Whoever clicks before it is known that nobody is signed in is asked then, and only once.
+    let early = open_window(1_240.0, 780.0)
+    early.state.store.able = true
+    tell(mut early, .Store(.Open { bundle_id: "com.nimbus.app" }))
+    assert wants(mut early) == [Order.Store(.Check), Order.Store(.Find { turn: 1, text: "com.nimbus.app", country: "us" })]
+    answer_with(mut early, shop())
+    click_on(mut early, "Get and analyze")
+    assert wants(mut early) == [] && shows(early, "waits for its turn")
+    tell(mut early, .Store(.Have(.SignedOut)))
+    assert wants(mut early) == [Order.Store(.SignIn)]
+    tell(mut early, .Store(.Have(.SignedOut)))
+    assert wants(mut early) == []
+}
+
+test "what a download needs is one click away" {
+    let t = with_shop(.NoTool { old: "", brew: true })
+    // Without the program there is nothing that would not work.
+    assert shows(t, "Downloads need ipatool") && !shows(t, "Get and analyze") && !shows(t, "List versions")
+    click_on(mut t, "About ipatool")
+    assert wants(mut t) == [Order.Visit { url: IPATOOL }]
+    click_on(mut t, "Install ipatool")
+    assert wants(mut t) == [Order.Store(.Install)] && shows(t, "Homebrew is installing ipatool")
+    tell(mut t, .Store(.Install))
+    assert wants(mut t) == []
+    tell(mut t, .Store(.Have(.Stuck { why: "Homebrew could not do it: no space left" })))
+    assert shows(t, "Homebrew could not do it: no space left.")
+    click_on(mut t, "Try again")
+    assert wants(mut t) == [Order.Store(.Check)]
+    tell(mut t, .Store(.Have(.NoTool { old: "2.1.4", brew: true })))
+    assert shows(t, "ipatool 2.1.4 is too old") && shows(t, "Update ipatool")
+    tell(mut t, .Store(.Have(.NoTool { old: "", brew: false })))
+    click_on(mut t, "Get Homebrew")
+    click_on(mut t, "Look again")
+    assert wants(mut t) == [Order.Visit { url: HOMEBREW }, Order.Store(.Check)]
+    tell(mut t, .Store(.Have(sam())))
+    assert shows(t, "Get and analyze") && wants(mut t) == []
+}
+
+test "an account gets an app only after a yes, and what costs something not at all" {
+    let t = with_shop(sam())
+    click_on(mut t, "Get and analyze")
+    assert wants(mut t) == [get_order(1, 1, "", false)]
+    tell(mut t, .Store(.Got { number: 1, file: .None, why: .Some(.NoLicense) }))
+    assert wants(mut t) == [] && shows(t, "Your account does not have Nimbus yet. Get it for free")
+    click_on(mut t, "Get it free")
+    assert wants(mut t) == [get_order(1, 1, "", true)]
+    tell(mut t, .Store(.Got { number: 1, file: .None, why: .Some(.Stopped) }))
+    assert t.state.store.gets.is_empty() && shows(t, "Get and analyze")
+    // Ferry has to be bought, and that is for the App Store.
+    click(mut t, find_from(t, 0.0, "Ferry Labs"))
+    click_on(mut t, "Get and analyze")
+    tell(mut t, .Store(.Got { number: 2, file: .None, why: .Some(.NoLicense) }))
+    let _ = wants(mut t)
+    assert shows(t, "It costs $4.99, and your account has not bought it.") && !shows(t, "Get it free")
+    click_on(mut t, "App Store page")
+    assert wants(mut t) == [Order.Visit { url: "https://apps.apple.com/us/app/ferry/id2" }]
+    click_on(mut t, "Not now")
+    assert t.state.store.gets.is_empty() && wants(mut t) == []
+}
+
+test "one download comes after the other, and each can be stopped" {
+    let t = with_shop(sam())
+    click_on(mut t, "Get and analyze")
+    press(mut t, ui.engine.HOST_KEY_DOWN)
+    press(mut t, ui.engine.HOST_KEY_DOWN)
+    assert t.state.store.shown == .Some(2u64) && shows(t, "Getting Nimbus")
+    click_on(mut t, "Get and analyze")
+    // A second click on the same one changes nothing.
+    tell(mut t, .Store(.Get { wanted: .Open, edition: .None }))
+    assert wants(mut t) == [get_order(1, 1, "", false)] && t.state.store.gets.len() == 2 && shows(t, "Tides 7.4.0 waits for its turn")
+    // The account is in use, and whatever else is asked of it comes after the download.
+    assert !shows(t, "Sign out")
+    tell(mut t, .Store(.ListEditions))
+    assert shows(t, "The versions come after the download") && wants(mut t) == [Order.Store(.Editions { app: 3, named: EDITIONS })]
+    tell(mut t, .Store(.HaveEditions { app: 3, all: [], named: 0, why: .Some(.NoLicense), done: true }))
+    // The one that is on its way has to say that it has stopped. The other one has never begun.
+    click(mut t, find_from(t, 0.0, "Cancel"))
+    assert wants(mut t) == [] && t.state.store.gets.len() == 1
+    tell(mut t, .Store(.Stop { number: 1 }))
+    assert wants(mut t) == [Order.Store(.Stop { number: 1 })] && t.state.store.gets.len() == 1
+    click_on(mut t, "Get and analyze")
+    assert wants(mut t) == []
+    tell(mut t, .Store(.Got { number: 1, file: .None, why: .Some(.Stopped) }))
+    assert wants(mut t) == [get_order(3, 3, "", false)]
+    tell(mut t, .Store(.Got { number: 3, file: .None, why: .Some(.Other { text: "ipatool failed: no space left on device" }) }))
+    assert shows(t, "ipatool failed: no space left on device.")
+    click_on(mut t, "Try again")
+    assert wants(mut t) == [get_order(3, 3, "", false)]
+    // An answer to one that nobody knows does nothing.
+    tell(mut t, .Store(.Got { number: 99, file: .Some(shop_file("1.0")), why: .None }))
+    assert t.state.store.here.is_empty() && wants(mut t) == []
+}
+
+test "whoever signs out is not asked to sign in for what still waits" {
+    let t = with_shop(sam())
+    click_on(mut t, "Get and analyze")
+    press(mut t, ui.engine.HOST_KEY_DOWN)
+    press(mut t, ui.engine.HOST_KEY_DOWN)
+    click_on(mut t, "Get and analyze")
+    let _ = wants(mut t)
+    tell(mut t, .Store(.SignOut))
+    tell(mut t, .Store(.Have(.SignedOut)))
+    assert wants(mut t) == [Order.Store(.SignOut)] && t.state.store.access == Access.SignedOut && shows(t, "Apple wants you to sign in again")
+    // A list of versions that was on its way ends with it, and goes on after the next sign-in.
+    let u = with_shop(sam())
+    click_on(mut u, "List versions")
+    tell(mut u, .Store(.SignOut))
+    assert !u.state.store.naming && wants(mut u) == [Order.Store(.Editions { app: 1, named: EDITIONS }), Order.Store(.SignOut)]
+    tell(mut u, .Store(.Have(.SignedOut)))
+    tell(mut u, .Store(.SignIn))
+    tell(mut u, .Store(.Have(sam())))
+    assert u.state.store.naming && wants(mut u) == [Order.Store(.SignIn), Order.Store(.Editions { app: 1, named: EDITIONS })]
+}
+
+test "what is on this Mac is looked for whenever somebody comes to this screen" {
+    let t = open_window(1_240.0, 780.0)
+    t.state.store.able = true
+    tell(mut t, .Store(.Open { bundle_id: "" }))
+    assert orders(mut t) == [Order.Store(.LookHere { turn: 1 }), Order.Store(.Check)]
+    tell(mut t, .Store(.Have(sam())))
+    tell(mut t, .Store(.HaveHere { turn: 1, files: [shop_file("7.4.0"), shop_file("7.3.2")] }))
+    assert shows(t, "Downloaded before") && t.state.store.here.len() == 2
+    // They can have been in the Finder meanwhile, and only the answer to the last look counts.
+    tell(mut t, .Attend { here: false })
+    tell(mut t, .Attend { here: true })
+    tell(mut t, .Store(.Close))
+    tell(mut t, .Store(.Open { bundle_id: "" }))
+    assert orders(mut t) == [Order.Store(.LookHere { turn: 2 }), Order.Store(.LookHere { turn: 3 })]
+    tell(mut t, .Store(.HaveHere { turn: 3, files: [] }))
+    tell(mut t, .Store(.HaveHere { turn: 2, files: [shop_file("7.4.0")] }))
+    assert t.state.store.here.is_empty()
+    // Who looks at something else has no use for it.
+    tell(mut t, .Store(.Close))
+    tell(mut t, .Attend { here: false })
+    tell(mut t, .Attend { here: true })
+    assert orders(mut t) == []
+    // A download that arrives during a look is not in its answer.
+    let u = with_shop(sam())
+    click_on(mut u, "Get and analyze")
+    tell(mut u, .Store(.Get { wanted: .Keep, edition: .None }))
+    tell(mut u, .Attend { here: false })
+    tell(mut u, .Attend { here: true })
+    let turn = u.state.store.looks
+    tell(mut u, .Store(.Got { number: 1, file: .Some(shop_file("7.4.0")), why: .None }))
+    tell(mut u, .Store(.HaveHere { turn, files: [] }))
+    assert u.state.store.here == [shop_file("7.4.0")]
+}
+
+test "whoever has gone on to something else is told, and not pulled away" {
+    let t = with_shop(sam())
+    click_on(mut t, "Get and analyze")
+    press(mut t, ui.engine.HOST_KEY_ESCAPE)
+    let _ = wants(mut t)
+    tell(mut t, .Store(.Got { number: 1, file: .Some(shop_file("7.4.0")), why: .None }))
+    assert wants(mut t) == [] && shows(t, "Nimbus 7.4.0 is on this Mac")
+    click(mut t, find_from(t, 0.0, "Open"))
+    assert wants(mut t) == [Order.Open { path: "/store/Nimbus 7.4.0.ipa" }]
+    // So is somebody who looks at another app by then.
+    let u = with_shop(sam())
+    click_on(mut u, "Get and analyze")
+    press(mut u, ui.engine.HOST_KEY_DOWN)
+    let _ = wants(mut u)
+    tell(mut u, .Store(.Got { number: 1, file: .Some(shop_file("7.4.0")), why: .None }))
+    assert wants(mut u) == [] && u.state.store.open && shows(u, "Nimbus 7.4.0 is on this Mac")
+    // Whoever works with another program meanwhile hears of it there, and finds it done when they are back.
+    let w = with_shop(sam())
+    click_on(mut w, "Get and analyze")
+    tell(mut w, .Attend { here: false })
+    let _ = wants(mut w)
+    tell(mut w, .Store(.Got { number: 1, file: .Some(shop_file("7.4.0")), why: .None }))
+    assert wants(mut w) == [Order.Notify(Notice { title: "Nimbus 7.4.0 is downloaded", text: "Click to see what is in it.", path: "/store/Nimbus 7.4.0.ipa" }), Order.Open { path: "/store/Nimbus 7.4.0.ipa" }] && !w.state.store.open
+    // A refusal finds them as well.
+    let v = with_shop(sam())
+    click_on(mut v, "Get and analyze")
+    press(mut v, ui.engine.HOST_KEY_ESCAPE)
+    tell(mut v, .Store(.Got { number: 1, file: .None, why: .Some(.NoLicense) }))
+    assert shows(v, "Nimbus was not downloaded: your account does not have it yet")
+}
+
+test "the app on screen can be compared with the one in the App Store" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        t.state.store.able = true
+        // A history with nothing in it leads there too.
+        tell(mut t, .OfferHistory { artifact: "/b/Sample.ipa", history: [Place { inputs: Inputs { artifact: .Some("/b/Sample.ipa") }, about: "Sample.ipa", ..past("1242", tenths(340)) }] })
+        tell(mut t, .ShowTab(.History))
+        assert shows(t, "This is the only build so far") && shows(t, "versions are in the App Store.") && texts(t).any({ x => x.text == "App Store" })
+        tell(mut t, .ShowTab(.Changes))
+        // Its id is looked up, and nobody has to type anything.
+        click(mut t, find_from(t, MAP_X, "App Store"))
+        assert wants(mut t) == [Order.Store(.Check), Order.Store(.Find { turn: 1, text: "com.acme.sample", country: "us" })] && shows(t, "Asking the App Store")
+        let own = Listed { app: ir.StoreApp { bundle_id: .Some("com.acme.sample"), ..shop_app(9, "Sample", "Free") }, when: "" }
+        tell(mut t, .Store(.Have(sam())))
+        answer_with(mut t, [own])
+        click_on(mut t, "Get and compare")
+        assert wants(mut t) == [get_order(1, 9, "", false)]
+        assert arrival_notice(t.state, .Compare, shop_file("7.4.0")) == Notice { title: "Nimbus 7.4.0 is downloaded", text: "Click to see what changed since then.", path: "/b/Sample.ipa", earlier: .Some("/store/Nimbus 7.4.0.ipa") }
+        tell(mut t, .Store(.Got { number: 1, file: .Some(Local { path: "/store/Sample 7.4.0.ipa", name: "Sample", bundle_id: "com.acme.sample", version: "7.4.0", bytes: 5 }), why: .None }))
+        assert !t.state.store.open && t.state.tab == Tab.Changes && t.state.inputs.base == .Some("/store/Sample 7.4.0.ipa") && wants(mut t) == [Order.Base(.Start { job: 1 })]
+        // The same id is not looked up twice.
+        tell(mut t, .Store(.Open { bundle_id: "com.acme.sample" }))
+        assert wants(mut t) == [] && shows(t, "Compare")
+        // An analysis that somebody starts from here is what they want to see.
+        tell(mut t, .Give { files: [(.Artifact, "/b/Other.ipa")] })
+        assert !t.state.store.open
+    }
+}
+
+test "every version is one click away once it has a name, and before that too" {
+    let t = with_shop(sam())
+    click_on(mut t, "List versions")
+    assert wants(mut t) == [Order.Store(.Editions { app: 1, named: EDITIONS })] && shows(t, "Asking Apple for the versions")
+    let all: Vec<Edition> = [Edition { id: "${900 - i}" } for i in 0u64..30]
+    all[0] = Edition { id: "900", version: "7.4.0", when: "Dec 18, 2026" }
+    all[1] = Edition { id: "899", version: "7.3.2", when: "Dec 2, 2026" }
+    tell(mut t, .Store(.HaveEditions { app: 1, all: all.clone(), named: 2, why: .None, done: false }))
+    assert shows(t, "30 versions") && shows(t, "7.3.2") && shows(t, "Dec 2, 2026") && shows(t, "898") && !shows(t, "Look up")
+    tell(mut t, .Store(.HaveEditions { app: 1, all: [], named: EDITIONS, why: .None, done: true }))
+    assert t.state.store.editions.len() == 30 && t.state.store.named == 2
+    tell(mut t, .Store(.HaveEditions { app: 1, all, named: EDITIONS, why: .None, done: true }))
+    click_on(mut t, "Look up 8 more")
+    assert wants(mut t) == [Order.Store(.Editions { app: 1, named: 2 * EDITIONS })]
+    // Whoever wants an earlier one has it here then, and stays where they are.
+    tell(mut t, .Store(.Get { wanted: .Keep, edition: .Some(1) }))
+    assert wants(mut t) == [get_order(1, 1, "899", false)] && shows(t, "Asking Apple for Nimbus 7.3.2")
+    tell(mut t, .Store(.Got { number: 1, file: .Some(shop_file("7.3.2")), why: .None }))
+    assert t.state.store.open && wants(mut t) == [] && shows(t, "Nimbus 7.3.2 is on this Mac") && shows(t, "1 download on this Mac, 57.2 MB")
+    tell(mut t, .Store(.Get { wanted: .Open, edition: .Some(1) }))
+    assert wants(mut t) == [Order.Open { path: "/store/Nimbus 7.3.2.ipa" }]
+    // Versions of an app that is no longer on the right are of no use there.
+    tell(mut t, .Store(.Open { bundle_id: "" }))
+    press(mut t, ui.engine.HOST_KEY_DOWN)
+    tell(mut t, .Store(.HaveEditions { app: 1, all: [Edition { id: "5" }], named: 1, why: .None, done: true }))
+    assert t.state.store.editions.is_empty() && !t.state.store.naming
+    // What Apple says instead of them is said here.
+    click_on(mut t, "List versions")
+    tell(mut t, .Store(.HaveEditions { app: 2, all: [], named: 0, why: .Some(.NoLicense), done: true }))
+    assert shows(t, "Your account does not have Ferry yet.") && shows(t, "Try again")
+}
+
+test "a link is asked at once and in its own country, and a late answer counts for nothing" {
+    let t = open_window(1_240.0, 780.0)
+    open_shop(mut t, sam())
+    tell(mut t, .Store(.Type { text: "https://apps.apple.com/vn/app/nimbus/id6400000001" }))
+    assert wants(mut t) == [Order.Store(.Find { turn: 1, text: "https://apps.apple.com/vn/app/nimbus/id6400000001", country: "vn" })] && shows(t, "VN")
+    // Another country does not change what a link is about.
+    tell(mut t, .Store(.TypeCountry { text: "d" }))
+    tell(mut t, .Store(.TypeCountry { text: "de" }))
+    assert t.state.store.country == "de" && shows(t, "DE") && wants(mut t) == []
+    tell(mut t, .Store(.Type { text: "nimbus" }))
+    tell(mut t, .Store(.Find))
+    tell(mut t, .Store(.TypeCountry { text: "Vnx" }))
+    assert wants(mut t) == [Order.Store(.Find { turn: 2, text: "nimbus", country: "de" }), Order.Store(.Find { turn: 3, text: "nimbus", country: "vn" })]
+    tell(mut t, .Store(.Found { turn: 2, apps: shop(), next: .None, trouble: "" }))
+    assert t.state.store.apps.is_empty() && shows(t, "Asking the App Store")
+    tell(mut t, .Store(.Found { turn: 3, apps: [], next: .None, trouble: "" }))
+    assert shows(t, "Nothing found") && shows(t, "The App Store of VN has nothing for “nimbus”.")
+    tell(mut t, .Store(.Find))
+    tell(mut t, .Store(.Found { turn: 4, apps: [], next: .None, trouble: "the App Store cannot be reached" }))
+    let _ = wants(mut t)
+    assert shows(t, "The App Store cannot be reached.")
+    click(mut t, find_from(t, 0.0, "Try again"))
+    assert wants(mut t) == [Order.Store(.Find { turn: 5, text: "nimbus", country: "vn" })]
+}
+
+test "the apps of an account come page by page, and go with it" {
+    let t = open_window(1_240.0, 780.0)
+    open_shop(mut t, .SignedOut)
+    click(mut t, find_from(t, 0.0, "Purchased"))
+    assert wants(mut t) == [] && shows(t, "Downloads need your Apple Account") && shows(t, "The password goes to ipatool")
+    tell(mut t, .Store(.SignIn))
+    tell(mut t, .Store(.Have(sam())))
+    assert wants(mut t) == [Order.Store(.SignIn), Order.Store(.Mine { turn: 2, page: 1, country: "us" })]
+    tell(mut t, .Store(.Found { turn: 2, apps: shop(), next: .Some(2), trouble: "" }))
+    click(mut t, find_from(t, 0.0, "Tides Labs"))
+    click(mut t, find_from(t, 0.0, "Show more"))
+    assert wants(mut t) == [Order.Store(.Mine { turn: 3, page: 2, country: "us" })]
+    // A page that does not come leaves the others where they are.
+    tell(mut t, .Store(.Found { turn: 3, apps: [], next: .Some(2), trouble: "the App Store cannot be reached" }))
+    assert t.state.store.apps.len() == 3 && t.state.store.shown == .Some(2u64) && shows(t, "The App Store cannot be reached.")
+    tell(mut t, .Store(.NextPage))
+    tell(mut t, .Store(.Found { turn: 4, apps: [Listed { app: shop_app(4, "Pollen", "Free") }], next: .None, trouble: "" }))
+    assert t.state.store.apps.len() == 4 && shows(t, "Pollen") && !shows(t, "Show more")
+    let _ = wants(mut t)
+    click(mut t, find_from(t, 1_100.0, "Sign out"))
+    assert wants(mut t) == [Order.Store(.SignOut)] && t.state.store.apps.is_empty() && !shows(t, "sam@nimbus.example")
+    tell(mut t, .Store(.Have(.SignedOut)))
+    assert shows(t, "Downloads need your Apple Account")
+}
+
+test "an agent gets what is on screen, and the whole of it" {
+    let t = with_shop(sam())
+    click_on(mut t, "Copy agent query")
+    assert wants(mut t) == [Order.Copy { text: "littmann store download com.nimbus.app --output com.nimbus.app.ipa && littmann summary com.nimbus.app.ipa --format markdown" }]
+    click_on(mut t, "Copy agent setup")
+    assert wants(mut t) == [Order.Store(.CopySetup)] && shows(t, "Paste it into a terminal")
+    // An id comes from Apple, and still goes into no command as it is.
+    assert store_query(ir.StoreApp { bundle_id: .Some("a; rm -rf ~"), ..shop_app(1, "Nimbus", "Free") }).starts_with("littmann store download 'a; rm -rf ~' --output 'a; rm -rf ~.ipa' && ")
+}
+
+/// What there is to see of the App Store, one after the other.
+priv fn shop_scenes() -> Vec<StoreMsg> {
+    let long = Listed { app: ir.StoreApp { developer: .Some("Gesellschaft für angewandte Wetterkunde und Seewetterdienste mbH"), version: .Some("2026.12.18.4120-release"), price: .Some("NT$1,290.00"), is_free: .Some(false), store_bytes: .Some(4_890_000_000), ..shop_app(7, "Donaudampfschifffahrtselektrizitätenhauptbetriebswerk", "Free") }, when: "September 28, 2026" }
+    let bare = Listed { app: ir.StoreApp { app_id: 8, bundle_id: .None, name: "", developer: .None, version: .None, released: .None, store_bytes: .None, min_os_version: .None, price: .None, is_free: .None, url: .None } }
+    let list = shop()
+    list.push(long)
+    list.push(bare)
+    let versions: Vec<Edition> = [Edition { id: "${900_000_000 - i}", version: if i < 9 { "7.$i.0" } else { "" }, when: if i < 9 { "Dec 1$i, 2026" } else { "" } } for i in 0u64..60]
+    [
+        .Open { bundle_id: "" }, .Have(.NoTool { old: "", brew: true }), .Have(.NoTool { old: "2.1.4", brew: true }), .Have(.NoTool { old: "", brew: false }), .Have(.Installing), .Have(.Stuck { why: "Homebrew could not do it: something that takes far more words than anybody would like to read in a small window, and says so in one line without an end" }), .Have(.SignedOut),
+        .HaveHere { turn: 1, files: [shop_file("7.4.0"), shop_file("7.3.2"), shop_file("7.3.1"), shop_file("7.3.0"), shop_file("7.2.0"), shop_file("7.1.0")] }, .Turn(.Mine), .Turn(.Search), .Type { text: "weather" }, .Find, .Found { turn: 3, apps: list, next: .Some(2), trouble: "" }, .Have(sam()), .ListEditions, .HaveEditions { app: 1, all: versions, named: 9, why: .None, done: false },
+        .Get { wanted: .Open, edition: .None }, .Get { wanted: .Keep, edition: .Some(3) }, .Get { wanted: .Keep, edition: .Some(40) }, .Get { wanted: .Keep, edition: .Some(41) }, .Arriving { number: 1, bytes: 38_400_000 }, .Show { at: 3, room: 100.0 }, .Get { wanted: .Open, edition: .None }, .Got { number: 1, file: .None, why: .Some(.NoLicense) }, .Show { at: 0, room: 100.0 },
+        .Show { at: 4, room: 100.0 }, .Show { at: 3, room: 100.0 }, .Got { number: 5, file: .None, why: .Some(.Paid) }, .Have(.NoTool { old: "", brew: false }), .Have(.SignedOut),
+    ]
+}
+
+test "the App Store can be drawn in every size, cuts no number and has no pale word" {
+    for (w, h) in [(320.0f32, 240.0f32), (660.0, 400.0), (760.0, 480.0), (899.0, 1_200.0), (900.0, 300.0), (1_240.0, 780.0), (2_560.0, 1_440.0)] {
+        for dark in [true, false] {
+            let t = open_window(w, h)
+            t.state.dark = dark
+            t.state.store.able = true
+            for msg in shop_scenes() {
+                tell(mut t, .Store(msg.clone()))
+                let seen = texts(t)
+                assert seen.len() > 0 && !seen.any({ x => is_cut_number(x.text) })
+                // From the smallest window of the app on, nothing leaves it, and no word lies on another one.
+                if w < 760.0 { continue }
+                for x in seen { assert x.at.x >= -0.5 && x.at.x + x.at.w <= w + 0.5 }
+                assert overlaps(t) == []
+                if w == 1_240.0 { assert pale(t) == [] }
+            }
+            let _ = wants(mut t)
+        }
+    }
+}
+
+/// The pairs of words that lie on each other, but for what is cut off by the edge of a list.
+priv fn overlaps(t: Window) -> Vec<str> {
+    let seen = texts(t)
+    let out: Vec<str> = []
+    // The rows of a list go on below its edge, where nobody sees them.
+    let (top, bottom) = (TOP + STORE_BAR, t.h - STORE_FOOT)
+    for i in 0..seen.len() {
+        for k in i + 1..seen.len() {
+            let (a, b) = (seen[i].at, seen[k].at)
+            if seen[i].text.trim().is_empty() || seen[k].text.trim().is_empty() || a.y < top || b.y < top || a.y + a.h > bottom || b.y + b.h > bottom { continue }
+            // A box is a little higher than its letters.
+            if a.x + 0.5 < b.x + b.w && b.x + 0.5 < a.x + a.w && a.y + 4.0 < b.y + b.h && b.y + 4.0 < a.y + a.h { out.push("${seen[i].text} | ${seen[k].text}") }
+        }
+    }
+    out
+}
+
+/// A picture with `w` by `h` pixels of one color, as a file.
+priv fn made_picture(w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let pixels: Vec<u8> = []
+    for _ in 0..w.to_u64() * h.to_u64() { pixels.push_bytes([40, 120, 220, 255]) }
+    image.png_encode(image.Image { w, h, pixels })?
+}
+
+test "the picture of an app has the corners of iOS, and is refused when it is none" {
+    let .Some(icon) = icon_of(made_picture(144, 144)?) else {
+        assert false
+        return
+    }
+    assert icon.side == 144 && icon.rgba.len() == 144 * 144 * 4
+    // Nothing in the corners, everything in the middle of each side, and steps in between.
+    for (x, y) in [(0u64, 0u64), (143, 0), (0, 143), (143, 143), (4, 4)] { assert icon.rgba[(y * 144 + x) * 4 + 3] == 0 }
+    for (x, y) in [(72u64, 0u64), (0, 72), (143, 72), (72, 143), (72, 72), (20, 20)] { assert icon.rgba[(y * 144 + x) * 4 + 3] == 255 }
+    let steps: u64 = 0
+    for i in 0..144u64 * 144 { if icon.rgba[i * 4 + 3] > 0 && icon.rgba[i * 4 + 3] < 255 { steps += 1 } }
+    assert steps > 40
+    assert icon_of(made_picture(1, 1)?).is_some() && icon_of(made_picture(20, 10)?).is_none() && icon_of([]).is_none() && icon_of(std.bytes.of_str("<html>not found</html>")).is_none()
+    // One that is far too large is not even opened.
+    assert icon_of(made_picture(1_100, 1_100)?).is_none()
+}
+
+test "fuzz: whatever comes as a picture is one or is none" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let png = made_picture(6, 6)?
+    // Some bytes of a real one are changed, which gets further in than bytes that begin with nothing.
+    for _ in 0..t.pick(6) { png[t.pick(png.len())] = t.pick(256).to_u8() }
+    if icon_of(png[0..t.pick(png.len() + 1)]) is .Some(icon) { assert icon.rgba.len() == icon.side * icon.side * 4 }
+}

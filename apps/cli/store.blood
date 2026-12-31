@@ -1,0 +1,219 @@
+/// `littmann store`: apps in the App Store, their versions, and a download of one that the other commands can measure. This is the
+/// only command that goes online. It does so through `curl` and `ipatool` ([[host.macos.StorePrograms]]), and has no code of its own
+/// that could.
+namespace littmann
+
+/// The most rows of a page: what Apple's search has in one answer, how many versions somebody waits for, and what `ipatool` lists at once.
+priv const MOST_APPS: u64 = 200
+priv const MOST_VERSIONS: u64 = 25
+priv const MOST_PURCHASES: u64 = 100
+
+/// How people and agents get an account into this. Neither the command nor an agent ever sees the password.
+priv const SIGN_IN: str = "sign in under App Store in the Littmann app, or run ipatool auth login in a terminal. It asks for the password, so that is for a person"
+
+priv fn store_programs() -> host.macos.StorePrograms needs { std.sys.Env, std.sys.Fs } { host.macos.StorePrograms.of(std.sys.home_dir() ?? "", std.sys.Env.var("PATH") ?? "", std.sys.Env.var(host.macos.STORE_PROGRAMS)) }
+
+/// `e` as a code of the catalog, with what to do about it.
+priv fn store_failure(e: host.macos.StoreError) -> Failure {
+    let said = e.message()
+    match e {
+        .NoTool | .OldTool { .. } => Failure { code: .StoreTool, message: said },
+        .SignedOut => Failure { code: .StoreSignIn, message: "$said: $SIGN_IN" },
+        .Locked => Failure { code: .StoreSignIn, message: "$said: allow it when macOS asks" },
+        .NoLicense => Failure { code: .StoreLicense, message: "$said: --purchase gets it for free, as the button in the App Store does, and it stays among the purchases of the account" },
+        .Paid => Failure { code: .StoreLicense, message: said },
+        .NoApp => Failure { code: .StoreNoApp, message: said },
+        .Offline | .Busy | .InUse | .TimedOut { .. } | .Failed { .. } => Failure { code: .StoreFailed, message: said },
+    }
+}
+
+/// `text` as the one app that it stands for.
+priv fn app_named(text: str) -> host.macos.StoreRef fails { Failure } {
+    match parsers.store.ask_of(text) {
+        .Some(.Id(n)) => .Id(n),
+        .Some(.Bundle(id)) => .Bundle(id.clone()),
+        // An id can begin with any word, and a name with a dot in it is no app here in any case.
+        .Some(.Words(w)) if w.contains(".") && !w.contains(" ") && !w.contains("/") && !w.starts_with("-") => .Bundle(w.clone()),
+        _ => fail invalid("'$text' names no app: give its bundle id, a link to it in the App Store, or the app_id that littmann store search prints"),
+    }
+}
+
+priv fn in_range(flag: str, n: u64, most: u64) -> () fails { Failure } { if n == 0 || n > most { fail invalid("$flag must be between 1 and $most, got $n") } }
+
+priv fn store(c: StoreCommand) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    match c {
+        .Search(a) => store_search(a)?,
+        .Versions(a) => store_versions(a)?,
+        .Download(a) => store_download(a)?,
+        .Purchases(a) => store_purchases(a)?,
+        .Status(a) => store_status(a)?,
+    }
+}
+
+priv fn store_search(a: StoreSearchArgs) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    in_range("--limit", a.limit, MOST_APPS)?
+    let asked = std.text.join(a.asked, " ")
+    let .Some(ask) = parsers.store.ask_of(asked) else { fail invalid("store search needs a name, a bundle id, an app_id or a link to an app") }
+    let country = if a.country is .Some(code) { parsers.store.country_of(code) ?? (fail invalid("--country needs two letters, such as us, got '$code'")) } else { parsers.store.country_in(asked) ?? host.macos.country_here(std.sys.home_dir() ?? "") }
+    let found = try { store_programs().search(ask, country, a.limit)? } catch { e => fail store_failure(e) }
+    let report = ir.StoreSearchReport { schema_version: ir.SCHEMA_VERSION, tool_version: TOOL_VERSION, country, asked, rows: [f.app.clone() for f in found] }
+    Reply { code: EXIT_OK, out: match a.out.format { .Json => json_line(report), .Markdown => store_search_markdown(report) }, err: "" }
+}
+
+priv fn store_versions(a: StoreVersionsArgs) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    in_range("--limit", a.limit, MOST_VERSIONS)?
+    let app = app_named(a.app)?
+    let (ids, rows, next) = try {
+        let tool = store_programs().tool()?
+        let ids = host.macos.versions_of(tool, app)?
+        // A cursor is the last version of the page before, so one that comes out meanwhile moves nothing.
+        let from: u64 = 0
+        if a.cursor is .Some(last) { from = (ids.find_index({ id => id == last }) ?? (fail invalid("--cursor '$last' is no version of this app"))) + 1 }
+        let to = std.num.min(from + a.limit, ids.len())
+        let rows: Vec<ir.StoreVersion> = []
+        let why: Vec<host.macos.StoreError> = []
+        for i in from..to {
+            match try host.macos.version_of(tool, app, ids[i]) {
+                .Ok(v) => rows.push(v.clone()),
+                // One that Apple does not describe leaves the others their place.
+                .Err(e) => {
+                    if !(e is .Failed { .. } | .NoApp) { fail e.clone() }
+                    why.push(e.clone())
+                    rows.push(ir.StoreVersion { version_id: ids[i].clone(), version: .None, released: .None })
+                },
+            }
+        }
+        // When there is nothing about any of them, it is not about a version.
+        if why.len() > 1 && why.len() == rows.len() { fail why[0].clone() }
+        let next: Option<str> = if to > from && to < ids.len() { .Some(ids[to - 1].clone()) } else { .None }
+        (ids, rows, next)
+    } catch { Failure { code, message } => fail Failure { code, message }, e => fail store_failure(e) }
+    let report = ir.StoreVersionsReport { schema_version: ir.SCHEMA_VERSION, tool_version: TOOL_VERSION, app_id: if app is .Id(n) { .Some(n) } else { .None }, bundle_id: if app is .Bundle(id) { .Some(id.clone()) } else { .None }, rows_total: ids.len(), next_cursor: next, rows }
+    Reply { code: EXIT_OK, out: match a.out.format { .Json => json_line(report), .Markdown => store_versions_markdown(report) }, err: "" }
+}
+
+/// Where a download goes: the folder, and the name of the file, if somebody has said one.
+priv struct Target {
+    folder: str,
+    file: Option<str>,
+}
+
+/// What `path` says about that, checked before anything is fetched. Nothing that is there is ever replaced.
+priv fn target_of(path: str) -> Target needs { std.sys.Fs } fails { Failure } {
+    if host.macos.is_folder(path) { return Target { folder: path.clone(), file: .None } }
+    let folder = std.path.parent(path) ?? ""
+    let place = if folder.is_empty() { "." } else { folder }
+    // The other commands know an app by this ending.
+    if !std.text.ascii_lower_str(path).ends_with(".ipa") { fail invalid("--output needs a folder that is there, or the path of an .ipa, got '$path'") }
+    if !host.macos.is_folder(place) { fail invalid("--output: there is no folder '$place'") }
+    if std.sys.Fs.exists(path) ?? false { fail invalid("--output: '$path' exists, so it was left alone") }
+    Target { folder: place, file: .Some(std.path.file_name(path) ?? path.clone()) }
+}
+
+/// A path in `folder` for a file called `name` where there is none yet: `Nimbus 7.3.2.ipa`, or else `Nimbus 7.3.2 2.ipa`.
+priv fn free_place(folder: str, name: str) -> str needs { std.sys.Fs } {
+    let stem = std.text.strip_suffix(name, ".ipa") ?? name.clone()
+    let at = std.path.join(folder, name)
+    let n: u64 = 1
+    while (std.sys.Fs.exists(at) ?? false) && n <= 1_000 {
+        n += 1
+        at = std.path.join(folder, "$stem $n.ipa")
+    }
+    at
+}
+
+priv fn store_download(a: StoreDownloadArgs) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    let started = std.perf.now_ns()
+    let app = app_named(a.app)?
+    if a.version_id is .Some(id) && !parsers.store.is_version_id(id) { fail invalid("--version-id needs a number that littmann store versions prints, got '$id'") }
+    let target = target_of(a.output)?
+    let tool = try { store_programs().tool()? } catch { e => fail store_failure(e) }
+    // It arrives beside its place, and gets there in one step, so nobody ever finds half of an app.
+    let room = try { host.macos.arrival_room(target.folder, 1)? } catch { e => fail Failure { code: ErrorCode.Internal, message: "cannot write to ${target.folder}: ${e.kind.message()}" } }
+    defer remove_quietly(room)
+    let f = try { host.macos.fetch_app(tool, app, a.version_id, a.purchase, room)? } catch { e => fail store_failure(e) }
+    let path = free_place(target.folder, target.file ?? f.file_name())
+    try { std.sys.Fs.rename(f.path, path)? } catch { e => fail Failure { code: ErrorCode.Internal, message: "cannot write $path: ${e.kind.message()}" } }
+    let report = ir.StoreDownloadReport {
+        schema_version: ir.SCHEMA_VERSION, tool_version: TOOL_VERSION, path: path.clone(), file_bytes: f.file_bytes, name: f.name.clone(), bundle_id: f.build.bundle_id.clone(), version: f.build.version.clone(), build: f.build.number.clone(),
+        install_bytes: f.install_bytes, version_id: a.version_id.clone(), license_added: f.license_added, summary_cmd: "littmann summary ${engine.shell_word(path)}",
+    }
+    let err = if a.out.quiet { "" } else { "littmann: downloaded ${engine.size_text(f.file_bytes)} in ${(std.perf.now_ns() - started) / 1_000_000_000} s" }
+    Reply { code: EXIT_OK, out: match a.out.format { .Json => json_line(report), .Markdown => store_download_markdown(report) }, err }
+}
+
+priv fn remove_quietly(folder: str) needs { std.sys.Fs } { std.sys.Fs.remove_tree(folder) ?? () }
+
+priv fn store_purchases(a: StorePurchasesArgs) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    in_range("--limit", a.limit, MOST_PURCHASES)?
+    must_be_positive("--page", a.page)?
+    let (rows, total) = try { host.macos.purchases_of(store_programs().tool()?, a.page, a.limit)? } catch { e => fail store_failure(e) }
+    let more = std.u64.saturating_mul(a.page, a.limit) < total && !rows.is_empty()
+    let report = ir.StorePurchasesReport { schema_version: ir.SCHEMA_VERSION, tool_version: TOOL_VERSION, page: a.page, rows_total: total, next_page: if more { .Some(a.page + 1) } else { .None }, rows }
+    Reply { code: EXIT_OK, out: match a.out.format { .Json => json_line(report), .Markdown => store_purchases_markdown(report) }, err: "" }
+}
+
+/// Says what is missing instead of failing because of it. Only what nobody expects is an error here.
+priv fn store_status(a: StoreStatusArgs) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process } fails { Failure } {
+    let report = ir.StoreStatusReport { schema_version: ir.SCHEMA_VERSION, tool_version: TOOL_VERSION, ready: false, ipatool: .None, signed_in: false, next_step: .None }
+    try {
+        let tool = store_programs().tool()?
+        report.ipatool = .Some(tool.about())
+        // Who that is does not matter here, and whoever reads this need not know it.
+        report.signed_in = host.macos.account_of(tool)?.is_some()
+        report.ready = report.signed_in
+        if !report.signed_in { report.next_step = .Some("S${SIGN_IN[1..]}.") }
+    } catch {
+        host.macos.StoreError.NoTool => report.next_step = .Some(ir.as_sentence(host.macos.StoreError.NoTool.message())),
+        host.macos.StoreError.OldTool { version } => report.next_step = .Some(ir.as_sentence(host.macos.StoreError.OldTool { version }.message())),
+        e => fail store_failure(e),
+    }
+    Reply { code: EXIT_OK, out: match a.out.format { .Json => json_line(report), .Markdown => store_status_markdown(report) }, err: "" }
+}
+
+/// `text` as a cell of a table, or a dash for what nobody has said.
+priv fn said_cell(text: Option<str>) -> str { if text is .Some(t) { prose(t) } else { "-" } }
+
+/// The day in `2026-12-18T16:40:00Z`.
+priv fn day_cell(time: Option<str>) -> str { if time is .Some(t) { t.split("T")[0].clone() } else { "-" } }
+
+priv fn store_search_markdown(r: ir.StoreSearchReport) -> str {
+    let out = "# ${prose(r.asked)}\n\n${if r.rows.is_empty() { "No app" } else if r.rows.len() == 1 { "1 app" } else { "${engine.grouped(r.rows.len())} apps" }} in the App Store of ${r.country}.\n"
+    push_store_apps(mut out, r.rows)
+    out
+}
+
+priv fn push_store_apps(mut out: str, rows: [ir.StoreApp]) {
+    if rows.is_empty() { return }
+    out.push("\n| App | Developer | Version | Released | Size in the App Store | Price | app_id | Bundle id |\n| :--- | :--- | :--- | :--- | ---: | :--- | :--- | :--- |\n")
+    for a in rows { out.push("| ${prose(a.name)} | ${said_cell(a.developer)} | ${said_cell(a.version)} | ${day_cell(a.released)} | ${if a.store_bytes is .Some(n) { engine.size_text(n) } else { "-" }} | ${said_cell(a.price)} | ${a.app_id} | ${said_cell(a.bundle_id)} |\n") }
+}
+
+priv fn store_versions_markdown(r: ir.StoreVersionsReport) -> str {
+    let out = "# Versions of ${if r.app_id is .Some(n) { "$n" } else { prose(r.bundle_id ?? "") }}\n\n${engine.grouped(r.rows_total)} in all, the latest first.\n"
+    if r.rows.len() > 0 { out.push("\n| Version | Released | version_id |\n| :--- | :--- | :--- |\n") }
+    for v in r.rows { out.push("| ${said_cell(v.version)} | ${day_cell(v.released)} | ${v.version_id} |\n") }
+    if r.next_cursor is .Some(c) { out.push("\nNext page: `--cursor $c`\n") }
+    out
+}
+
+priv fn store_download_markdown(r: ir.StoreDownloadReport) -> str {
+    let out = "# ${prose(r.name)} ${prose(ir.version_text(r.version, r.build))}\n\n| | |\n| :--- | :--- |\n| File | `${plain(r.path)}` |\n| App | ${said_cell(r.bundle_id)} |\n"
+    out.push("| File bytes | ${engine.grouped(r.file_bytes)} |\n| Install bytes | ${engine.grouped(r.install_bytes)} |\n")
+    if r.license_added { out.push("| License | added to the account, for free |\n") }
+    out.push("\nMeasure it with `${plain(r.summary_cmd)}`\n")
+    out
+}
+
+priv fn store_purchases_markdown(r: ir.StorePurchasesReport) -> str {
+    let out = "# Apps of the account\n\n${engine.grouped(r.rows_total)} in all, page ${r.page}.\n"
+    if r.rows.len() > 0 { out.push("\n| App | Version | app_id | Bundle id |\n| :--- | :--- | :--- | :--- |\n") }
+    for a in r.rows { out.push("| ${prose(a.name)} | ${said_cell(a.version)} | ${a.app_id} | ${said_cell(a.bundle_id)} |\n") }
+    if r.next_page is .Some(n) { out.push("\nNext page: `--page $n`\n") }
+    out
+}
+
+priv fn store_status_markdown(r: ir.StoreStatusReport) -> str {
+    let tool = if r.ipatool is .Some(t) { "`${plain(t.path)}`${if t.version is .Some(v) { " $v" } else { "" }}" } else { "not on this Mac" }
+    "# App Store\n\n| | |\n| :--- | :--- |\n| Search | ready |\n| Downloads | ${if r.ready { "ready" } else { "not yet" }} |\n| ipatool | $tool |\n| Account | ${if r.signed_in { "signed in" } else { "not signed in" }} |\n${if r.next_step is .Some(s) { "\n${prose(s)}\n" } else { "" }}"
+}

@@ -1,0 +1,625 @@
+/// The App Store in the app, with everything real but Apple: the window, the sheet in which somebody signs in, the workers, and the
+/// programs in `tests/store`, which say what `ipatool` and `curl` say. Nothing here goes online, and nobody's account is touched.
+namespace viewer.mac
+
+priv const NIMBUS: u64 = 6_400_000_001
+priv const TIDES: u64 = 6_400_000_003
+
+/// An `.ipa` that calls itself `name`.
+priv fn made_ipa(name: str, id: str, version: str, number: str) -> Vec<u8> { harness.ipa("$name.app", [("Info.plist", harness.bplist([("CFBundleIdentifier", id.clone()), ("CFBundleShortVersionString", version.clone()), ("CFBundleVersion", number.clone()), ("CFBundleExecutable", name.clone())])), (name.clone(), harness.Macho {}.bytes())], harness.ZipStyle {}) }
+
+/// Puts the made-up programs where the app of a test looks for them, with Nimbus 7.3.2 as what a download brings. What they remember lies beside them.
+priv fn stock(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = "$home/programs"
+    std.sys.Fs.make_dir_all(at)?
+    let from = std.sys.Fs.resolve("tests/store")?
+    for name in ["ipatool", "curl"] { std.sys.Fs.symlink("$from/$name", "$at/$name")? }
+    std.sys.Fs.write("$at/app.ipa", made_ipa("Nimbus", "com.example.nimbus", "7.3.2", "4087"))?
+    at
+}
+
+/// The same for somebody who is signed in and has Nimbus.
+priv fn stock_signed_in(home: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let at = stock(home)?
+    std.sys.write_text("$at/account", "robin@example.com")?
+    std.sys.write_text("$at/owned-$NIMBUS", "")?
+    at
+}
+
+/// What the made-up programs were asked, each without what is the same for all.
+priv fn asked_of(at: str) -> Vec<str> needs { std.sys.Fs } {
+    [if line.starts_with("curl ") { if line.contains("mzstatic") { "curl pictures" } else { "curl ${line.split("--url ")[1]}" } } else { line.replace(" --format json", "").replace(" --non-interactive", "") } for line in (std.sys.Fs.read_text("$at/calls.log") ?? "").lines()]
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Whether the last `ipatool` that was started still runs.
+priv fn is_at_work(at: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let pid = std.text.parse_u64(std.sys.Fs.read_text("$at/at-work") ?? "") ?? 0
+    pid > 0 && (try std.sys.Process.kill(pid, 0)).is_ok()
+}
+
+/// The files in the folder with the downloads, also those that nobody sees.
+priv fn kept_here(home: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = [e.name.clone() for e in std.sys.Fs.list(store_folder(home)) ?? []]
+    out.sort()
+    out
+}
+
+/// What there is to read in the sheet.
+priv fn door_says() -> str needs { Extras } {
+    let room = [0u8; 4_096]
+    let len = Extras.test_door_says(mut room)
+    std.text.from_utf8_lossy(room[0..len])
+}
+
+@timeout(ms: 180_000)
+test "nothing is asked until somebody opens the App Store, and from there an app is three steps away" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock_signed_in(home)?
+        std.sys.Fs.write("$home/Sample.ipa", harness.sample_ipa())?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert drop("$home/Sample.ipa")
+            finish(mut d, mut r, todo, news)
+            for tab in [viewer.Tab.Changes, .History, .Code, .Map] {
+                tell(mut d, mut r, .ShowTab(tab))
+                finish(mut d, mut r, todo, news)
+            }
+            assert d.state.report().is_some() && d.state.store.able && asked_of(at) == []
+
+            // The menu has it, as well as the window.
+            assert Extras.test_choice(2) == 1
+            assert until(mut d, mut r, todo, news) { d => d.state.store.open }
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access == viewer.Access.Ready { who: "robin@example.com" } && d.state.store.asked == "com.acme.sample" && d.state.store.apps.is_empty()
+            let calls = asked_of(at)
+            calls.sort()
+            assert calls == ["--version", "auth info", "curl https://itunes.apple.com/lookup?bundleId=com.acme.sample&country=us"]
+
+            tell(mut d, mut r, .Store(.Type { text: "nimbus" }))
+            tell(mut d, mut r, .Store(.Find))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.apps.len() == 1 && d.state.store.apps[0].app.store_bytes == .Some(89_249_310) && d.state.store.apps[0].when == day_text(1_797_612_000)
+            // Its picture came as well, and is asked for only once.
+            assert d.state.store.icons.contains(NIMBUS) && asked_of(at)[4..] == ["curl pictures"]
+            tell(mut d, mut r, .Store(.Find))
+            finish(mut d, mut r, todo, news)
+            assert asked_of(at).len() == 6 && d.state.store.apps.len() == 1
+
+            tell(mut d, mut r, .Store(.Get { wanted: .Open, edition: .None }))
+            finish(mut d, mut r, todo, news)
+            assert !d.state.store.open && d.state.store.gets.is_empty() && kept_here(home) == ["Nimbus 7.3.2.ipa"]
+            assert d.state.report() is .Some(x) && x.analysis.artifact is .Some(a) && a.bundle_id == .Some("com.example.nimbus")
+            assert asked_of(at)[6..] == ["--version", "download --app-id $NIMBUS --output ${store_folder(home)}/.littmann-get-${std.sys.Process.pid()}-1/app.ipa"]
+            // It is as old as its release, and has its place in the history of the app with that.
+            assert host.macos.built("${store_folder(home)}/Nimbus 7.3.2.ipa").ns == 1_797_612_000_000_000_000
+            assert d.known.any({ w => w.path.ends_with("/store/Nimbus 7.3.2.ipa") && w.made == 1_797_612_000 && w.number == .Some("4087") && w.bytes.is_some() })
+            // The next time nothing has to be fetched.
+            tell(mut d, mut r, .Store(.Open { bundle_id: "" }))
+            tell(mut d, mut r, .Store(.Get { wanted: .Open, edition: .None }))
+            finish(mut d, mut r, todo, news)
+            assert !d.state.store.open && asked_of(at).len() == 8
+        }
+        assert !there("$at/twice")
+        // Neither does the next start of the app.
+        with_app(home) { mut d, mut r, todo, news =>
+            assert d.state.store.here.is_empty()
+            tell(mut d, mut r, .Store(.Open { bundle_id: "" }))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.here.len() == 1 && d.state.store.here[0].name == "Nimbus" && d.state.store.here[0].version == "7.3.2" && d.state.store.here[0].bundle_id == "com.example.nimbus" && d.state.store.here[0].bytes > 0
+        }
+    }
+}
+
+/// Types into the field 1, 2 or 3 of the sheet, or presses its button 4 or 5.
+priv fn at_door(what: u64, text: str) -> bool needs { Extras } { Extras.test_door(what, std.bytes.of_str(text)) == 1 }
+
+/// Whether any file of the app has `text` in it.
+priv fn remembers(folder: str, text: str) -> bool needs { std.sys.Fs } {
+    for e in std.sys.Fs.list(folder) ?? [] {
+        let path = "$folder/${e.name}"
+        if e.kind == .Dir { if remembers(path, text) { return true } } else if (std.sys.Fs.read_text(path) ?? "").contains(text) { return true }
+    }
+    false
+}
+
+@timeout(ms: 180_000)
+test "somebody signs in with a password and a code, and the app keeps nothing of either" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock(home)?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access == viewer.Access.SignedOut && d.state.store.apps.len() == 1 && Extras.door() == 0
+            // The sheet opens because somebody wants the app, and not before.
+            tell(mut d, mut r, .Store(.Get { wanted: .Open, edition: .None }))
+            assert until(mut d, mut r, todo, news) { _ => Extras.door() == 1 }
+            assert door_says() == "Sign in to the App Store||Sign In|" && !at_door(4, "") && d.at_door
+            assert at_door(1, "robin@example.com") && at_door(2, "wrong") && at_door(4, "")
+            assert until(mut d, mut r, todo, news) { _ => door_says().contains("Your Apple Account or password was incorrect.") }
+            assert at_door(2, "right") && at_door(4, "")
+            assert until(mut d, mut r, todo, news) { _ => door_says().starts_with("Enter the code||Continue") }
+            // Whatever else the app starts now has nothing of the terminal into which the password was typed.
+            tell(mut d, mut r, .Store(.Type { text: "tides" }))
+            tell(mut d, mut r, .Store(.Find))
+            assert until(mut d, mut r, todo, news) { d => d.state.store.apps.len() == 1 && d.state.store.apps[0].app.app_id == TIDES && d.searching.is_empty() }
+            assert !there("$at/terminal")
+            tell(mut d, mut r, .Store(.Type { text: "nimbus" }))
+            tell(mut d, mut r, .Store(.Find))
+            assert until(mut d, mut r, todo, news) { d => d.state.store.apps.len() == 1 && d.state.store.apps[0].app.app_id == NIMBUS && d.searching.is_empty() }
+            assert at_door(3, "000000") && at_door(4, "")
+            assert until(mut d, mut r, todo, news) { _ => door_says().contains("Apple did not take that code. Try again.") }
+            assert at_door(3, "123 456") && at_door(4, "")
+            assert until(mut d, mut r, todo, news) { d => !d.at_door }
+            assert d.state.store.access == viewer.Access.Ready { who: "robin@example.com" } && Extras.door() == 0
+            // What they wanted goes on by itself. The account does not have the app yet, and that takes a yes.
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.gets.len() == 1 && d.state.store.gets[0].at == viewer.GetAt.Refused { why: .NoLicense }
+            assert !there("$at/owned-$NIMBUS")
+            tell(mut d, mut r, .Store(.Allow { number: 1 }))
+            finish(mut d, mut r, todo, news)
+            assert there("$at/owned-$NIMBUS") && kept_here(home) == ["Nimbus 7.3.2.ipa"] && d.state.report().is_some()
+
+            tell(mut d, mut r, .Store(.Open { bundle_id: "" }))
+            tell(mut d, mut r, .Store(.SignOut))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access == viewer.Access.SignedOut && !there("$at/account")
+        }
+        // The password was on no command line, and nothing of the account is in a file of the app.
+        assert [c.clone() for c in asked_of(at) if c.contains("right") || c.contains("robin") || c.contains("123456")] == []
+        assert !remembers(own_folder(home), "robin") && (std.sys.Fs.read_text("$at/twice") ?? "") == ""
+    }
+}
+
+@timeout(ms: 180_000)
+test "who closes the sheet is left alone, and nothing goes on without them" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock(home)?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.Get { wanted: .Open, edition: .None }))
+            assert until(mut d, mut r, todo, news) { _ => Extras.door() == 1 }
+            assert at_door(1, "robin@example.com") && at_door(2, "right") && at_door(4, "")
+            assert until(mut d, mut r, todo, news) { _ => door_says().starts_with("Enter the code") }
+            assert at_door(5, "")
+            finish(mut d, mut r, todo, news)
+            assert !d.at_door && d.state.store.access == viewer.Access.SignedOut && d.state.store.gets[0].at == viewer.GetAt.Refused { why: .SignedOut } && !there("$at/account")
+            // The search goes on without an account.
+            tell(mut d, mut r, .Store(.Type { text: "tides" }))
+            tell(mut d, mut r, .Store(.Find))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.apps.len() == 1 && d.state.store.apps[0].app.app_id == TIDES
+            // The app can end while the sheet is open.
+            tell(mut d, mut r, .Store(.SignIn))
+            assert until(mut d, mut r, todo, news) { _ => Extras.door() == 1 }
+            assert at_door(1, "robin@example.com") && at_door(2, "right") && at_door(4, "")
+        }
+        assert !there("$at/account")
+    }
+}
+
+@timeout(ms: 180_000)
+test "a download says how far it is, and leaves nothing behind when somebody stops it" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock_signed_in(home)?
+        std.sys.write_text("$at/slow", "")?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.Get { wanted: .Keep, edition: .None }))
+            assert until(mut d, mut r, todo, news) { d => d.state.store.gets.len() == 1 && d.state.store.gets[0].at is .Coming { bytes } && bytes > 0 }
+            // Whatever else there is for `ipatool` waits, and a search does not.
+            tell(mut d, mut r, .Store(.ListEditions))
+            tell(mut d, mut r, .Store(.Type { text: "tides" }))
+            tell(mut d, mut r, .Store(.Find))
+            assert until(mut d, mut r, todo, news) { d => d.state.store.apps.len() == 1 && d.state.store.apps[0].app.app_id == TIDES }
+            assert !asked_of(at).any({ c => c.starts_with("list-versions") }) && d.questions.len() == 1
+            tell(mut d, mut r, .Store(.Stop { number: 1 }))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.gets.is_empty() && kept_here(home).is_empty() && d.state.store.here.is_empty() && asked_of(at).any({ c => c.starts_with("list-versions") })
+            // Once more, and this time the window is closed in the middle of it.
+            tell(mut d, mut r, .Store(.Type { text: "nimbus" }))
+            tell(mut d, mut r, .Store(.Find))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.Get { wanted: .Keep, edition: .None }))
+            assert until(mut d, mut r, todo, news) { d => d.state.store.gets.len() == 1 && d.state.store.gets[0].at is .Coming { bytes } && bytes > 0 }
+        }
+        assert kept_here(home).is_empty() && !there("$at/twice")
+        // Nobody is left who would go on: the program that waited for this is gone with its worker.
+        std.sys.write_text("$at/go", "")?
+        assert !is_at_work(at) && kept_here(home).is_empty()
+    }
+}
+
+@timeout(ms: 180_000)
+test "a download that waits behind something else can be called off at once" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock_signed_in(home)?
+        std.sys.write_text("$at/slow-list", "")?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.ListEditions))
+            assert until(mut d, mut r, todo, news) { _ => asked_of(at).any({ c => c.starts_with("list-versions") }) }
+            tell(mut d, mut r, .Store(.Get { wanted: .Keep, edition: .None }))
+            let _ = turn(mut d, mut r, todo, news)
+            assert d.state.store.gets.len() == 1 && d.questions.len() == 1
+            tell(mut d, mut r, .Store(.Stop { number: 1 }))
+            let _ = turn(mut d, mut r, todo, news)
+            assert d.state.store.gets.is_empty() && d.questions.is_empty() && d.state.store.naming && d.asking.len() == 1
+            // What it waited for goes on, and nobody ever asks for the app.
+            std.sys.write_text("$at/go", "") ?? ()
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.editions.len() == 23 && !asked_of(at).any({ c => c.starts_with("download") })
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "whoever signs out is signed out, whatever is at work, and also when the app ends" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock_signed_in(home)?
+        std.sys.write_text("$at/slow-list", "")?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.ListEditions))
+            assert until(mut d, mut r, todo, news) { _ => is_at_work(at) }
+            tell(mut d, mut r, .Store(.SignOut))
+            // The list of versions would wait for ever, and has to end for this.
+            finish(mut d, mut r, todo, news)
+            assert !is_at_work(at) && !there("$at/account") && d.state.store.access == viewer.Access.SignedOut && !d.state.store.naming && d.state.store.editions_why == .Some(viewer.StoreWhy.SignedOut)
+            // Once more, and this time the app ends right after the click.
+            std.sys.write_text("$at/account", "robin@example.com") ?? ()
+            tell(mut d, mut r, .Store(.Check))
+            // The list goes on by itself then, as it did before.
+            assert until(mut d, mut r, todo, news) { d => d.state.store.access is .Ready { .. } && d.state.store.naming && is_at_work(at) }
+            tell(mut d, mut r, .Store(.SignOut))
+            perform(mut d, mut r, todo)
+        }
+        assert !there("$at/account") && !is_at_work(at)
+        // Even when both clicks come at once.
+        std.sys.write_text("$at/account", "robin@example.com")?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "" }))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access is .Ready { .. }
+            tell(mut d, mut r, .Store(.SignOut))
+        }
+        assert !there("$at/account")
+    }
+}
+
+@timeout(ms: 180_000)
+test "a version is as old as its release, also when nobody knew that before it was fetched" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock_signed_in(home)?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.ListEditions))
+            finish(mut d, mut r, todo, news)
+            // One without a name yet, and nobody has asked about it.
+            let e = d.state.store.editions[10].clone()
+            assert e.version.is_empty() && !d.shopped.versions.any({ v => v.version_id == e.id })
+            tell(mut d, mut r, .Store(.Get { wanted: .Keep, edition: .Some(10) }))
+            finish(mut d, mut r, todo, news)
+            // The made-up App Store released it in January 2026.
+            let v = d.shopped.versions.find_index({ v => v.version_id == e.id })
+            assert v is .Some(i) && released_at(d.shopped.versions[i].released) is .Some(when) && host.macos.built("${store_folder(home)}/Nimbus 7.3.2.ipa").ns.to_u64() / 1_000_000_000 == when && when < 1_770_000_000
+            assert [c.clone() for c in asked_of(at) if c.contains(e.id)].len() == 2
+        }
+        // Each name is remembered as it comes, so none is lost when the list is not done.
+        assert read_shopped(home).versions.len() == 9
+    }
+}
+
+@timeout(ms: 180_000)
+test "an app that somebody has thrown away can be downloaded again" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock_signed_in(home)?
+        let file = "${store_folder(home)}/Nimbus 7.3.2.ipa"
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.Get { wanted: .Keep, edition: .None }))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.here.len() == 1 && there(file)
+            // They go to the Finder, and come back.
+            come_or_go(mut d, mut r, false)
+            std.sys.Fs.remove(file) ?? ()
+            come_or_go(mut d, mut r, true)
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.here.is_empty()
+            tell(mut d, mut r, .Store(.Get { wanted: .Keep, edition: .None }))
+            finish(mut d, mut r, todo, news)
+            assert there(file) && [c.clone() for c in asked_of(at) if c.starts_with("download")].len() == 2
+            // Or they leave the screen, and open it again.
+            tell(mut d, mut r, .Store(.Close))
+            std.sys.Fs.remove(file) ?? ()
+            tell(mut d, mut r, .Store(.Open { bundle_id: "" }))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.here.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "the sign-in waits for an ipatool that somebody else has started" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let _ = stock(home)?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.SignIn))
+            assert until(mut d, mut r, todo, news) { _ => Extras.door() == 1 }
+            assert at_door(1, "robin@example.com") && at_door(2, "right")
+            let waited = std.sys.Fs.with_lock(lock_in(home), .Exclusive) {
+                let _ = at_door(4, "")
+                let from = std.perf.now_ns()
+                while std.perf.now_ns() - from < 700_000_000 { let _ = turn(mut d, mut r, todo, news) }
+                // Nothing is lost of what they have typed, and they can still leave.
+                door_says() == "Sign in to the App Store|Waiting for a download that an agent or a terminal has started|Sign In|"
+            } ?? false
+            assert waited
+            assert until(mut d, mut r, todo, news) { _ => door_says().starts_with("Enter the code||Continue") }
+            // Now the others wait.
+            assert (try std.sys.Fs.with_lock(lock_in(home), .ExclusiveNonBlocking) {}) is .Err(_)
+            assert at_door(3, "123456") && at_door(4, "")
+            assert until(mut d, mut r, todo, news) { d => !d.at_door }
+            assert d.state.store.access == viewer.Access.Ready { who: "robin@example.com" } && (try std.sys.Fs.with_lock(lock_in(home), .ExclusiveNonBlocking) {}) is .Ok(_)
+            // Whoever leaves while the sheet waits is not signed in later on.
+            tell(mut d, mut r, .Store(.SignOut))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.SignIn))
+            assert until(mut d, mut r, todo, news) { _ => Extras.door() == 1 }
+            assert at_door(1, "robin@example.com") && at_door(2, "right")
+            let left = std.sys.Fs.with_lock(lock_in(home), .Exclusive) { at_door(4, "") && at_door(5, "") } ?? false
+            finish(mut d, mut r, todo, news)
+            assert left && !d.at_door && d.state.store.access == viewer.Access.SignedOut
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "closing the window ends a question at once" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock_signed_in(home)?
+        std.sys.write_text("$at/slow", "")?
+        let from: u64 = 0
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.Get { wanted: .Keep, edition: .None }))
+            assert until(mut d, mut r, todo, news) { d => d.state.store.gets[0].at is .Coming { bytes } && bytes > 0 }
+            from = std.perf.now_ns()
+        }
+        assert std.perf.now_ns() - from < AT_ONCE_NS
+    }
+}
+
+@timeout(ms: 180_000)
+test "versions get their names one after the other, and nobody asks for one twice" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock_signed_in(home)?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.ListEditions))
+            finish(mut d, mut r, todo, news)
+            let all = d.state.store.editions.clone()
+            assert all.len() == 23 && all[0] == viewer.Edition { id: "870022000", version: "7.6.1", when: day_text(1_795_420_800) } && !all[7].version.is_empty() && all[8] == viewer.Edition { id: "870014000" } && d.state.store.named == 8 && !d.state.store.naming
+            assert [c.clone() for c in asked_of(at) if c.starts_with("get-version-metadata")].len() == 8
+            // An earlier one comes with the time of its own release.
+            std.sys.Fs.write("$at/app.ipa", made_ipa("Nimbus", "com.example.nimbus", all[1].version, "4000")) ?? ()
+            tell(mut d, mut r, .Store(.Get { wanted: .Keep, edition: .Some(1) }))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.open && kept_here(home) == ["Nimbus ${all[1].version}.ipa"] && asked_of(at).any({ c => c.starts_with("download --app-id $NIMBUS ") && c.ends_with(" --external-version-id 870021000") })
+            assert d.known.any({ w => w.version == .Some(all[1].version.clone()) && w.made == host.macos.built("${store_folder(home)}/Nimbus ${all[1].version}.ipa").ns.to_u64() / 1_000_000_000 && w.made < 1_795_420_800 })
+        }
+        let before = asked_of(at).len()
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "com.example.nimbus" }))
+            tell(mut d, mut r, .Store(.Have(.Ready { who: "robin@example.com" })))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.ListEditions))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.editions[7].version.len() > 0 && !asked_of(at)[before..].any({ c => c.starts_with("get-version-metadata") })
+            // The account can be gone by the next time.
+            std.sys.write_text("$at/expired", "") ?? ()
+            tell(mut d, mut r, .Store(.ListEditions))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access == viewer.Access.SignedOut && d.state.store.editions.len() == 23
+        }
+        assert !there("$at/twice")
+    }
+}
+
+@timeout(ms: 180_000)
+test "the apps of the account have their sizes and pictures from the search" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock_signed_in(home)?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "" }))
+            tell(mut d, mut r, .Store(.Turn(.Mine)))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.apps.len() == 1 && d.state.store.apps[0].app.store_bytes == .Some(89_249_310) && d.state.store.next.is_none() && d.state.store.icons.contains(NIMBUS)
+            assert asked_of(at)[2..] == ["--version", "list-purchases --page 1 --max-results 50", "curl https://itunes.apple.com/lookup?id=$NIMBUS&country=us", "curl pictures"]
+            // Without the search there are still their names.
+            std.sys.write_text("$at/code", "503") ?? ()
+            tell(mut d, mut r, .Store(.Again))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.apps.len() == 1 && d.state.store.apps[0].app.name == "Nimbus: Weather & Radar" && d.state.store.apps[0].app.store_bytes.is_none() && d.state.store.trouble.is_empty()
+            std.sys.Fs.remove("$at/account") ?? ()
+            tell(mut d, mut r, .Store(.Again))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access == viewer.Access.SignedOut && d.state.store.apps.is_empty() && d.state.store.trouble.is_empty()
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "ipatool is installed with one click, and a Mac without Homebrew says so" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let at = stock(home)?
+        std.sys.Fs.remove("$at/ipatool")?
+        let from = std.sys.Fs.resolve("tests/store")?
+        with_app(home) { mut d, mut r, todo, news =>
+            tell(mut d, mut r, .Store(.Open { bundle_id: "" }))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access == viewer.Access.NoTool { old: "", brew: false }
+            std.sys.write_text("$at/brew", "#!/bin/sh\nprintf 'brew %s\\n' \"$$*\" >> \"$at/calls.log\"\nif [ \"$$1\" = list ]; then [ -e \"$at/ipatool\" ]; exit; fi\nif [ -e \"$at/full\" ]; then echo 'Error: No space left on device' >&2; exit 1; fi\nln -s \"$from/ipatool\" \"$at/ipatool\"\n") ?? ()
+            run_tool("/bin/chmod", ["755", "$at/brew"])
+            std.sys.write_text("$at/full", "") ?? ()
+            tell(mut d, mut r, .Store(.Check))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access == viewer.Access.NoTool { old: "", brew: true }
+            tell(mut d, mut r, .Store(.Install))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access is .Stuck { why } && why.contains("No space left on device")
+            std.sys.Fs.remove("$at/full") ?? ()
+            tell(mut d, mut r, .Store(.Check))
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .Store(.Install))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access == viewer.Access.SignedOut && [c.clone() for c in asked_of(at) if c.starts_with("brew") && !c.starts_with("brew list")] == ["brew install ipatool", "brew install ipatool"]
+            std.sys.write_text("$at/version", "2.3.0") ?? ()
+            tell(mut d, mut r, .Store(.Check))
+            finish(mut d, mut r, todo, news)
+            assert d.state.store.access == viewer.Access.NoTool { old: "2.3.0", brew: true }
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "the App Store is that of the user's country, or of the one that they chose" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let _ = stock(home)?
+        std.sys.Fs.make_dir_all("$home/Library/Preferences")?
+        std.sys.Fs.write("$home/Library/Preferences/.GlobalPreferences.plist", harness.bplist([("AppleLocale", "en_VN")]))?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert d.state.store.country == "vn" && d.state.store.typed_country == "VN" && !there(shopped_file(home))
+            tell(mut d, mut r, .Store(.TypeCountry { text: "de" }))
+            finish(mut d, mut r, todo, news)
+        }
+        assert read_shopped(home).country == "de"
+        with_app(home) { mut d, mut r, todo, news =>
+            assert d.state.store.country == "de"
+            finish(mut d, mut r, todo, news)
+        }
+        // A damaged file is like none, and so is one of a later version.
+        for text in ["{", "{\"version\":2,\"country\":\"fr\"}", "[]", "{\"country\":\"nowhere\"}"] {
+            std.sys.write_text(shopped_file(home), text)?
+            let d = open_desk(home, false)
+            assert d.state.store.country == "vn"
+            let todo = std.sync.Channel.unbounded<Errand>()
+            close_desk(move d, todo)
+            todo.close_drain() { move errand => discard(move errand) }
+        }
+    }
+}
+
+test "a download takes the place of the same build, and of nothing else" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        std.sys.Fs.make_dir_all(store_folder(home))?
+        let f = host.macos.Fetched { path: "/none", name: "Nimbus", build: host.macos.Build { bundle_id: .Some("com.example.nimbus"), version: .Some("7.3.2"), number: .Some("4087") }, file_bytes: 1, install_bytes: 1, license_added: false }
+        let first = "${store_folder(home)}/Nimbus 7.3.2.ipa"
+        assert place_for(home, f) == first
+        std.sys.Fs.write(first, made_ipa("Nimbus", "com.example.nimbus", "7.3.2", "4087"))?
+        assert place_for(home, f) == first
+        // Another app can have the same name and version, and so can another build.
+        std.sys.Fs.write(first, made_ipa("Nimbus", "com.other.nimbus", "7.3.2", "4087"))?
+        assert place_for(home, f) == "${store_folder(home)}/Nimbus 7.3.2 2.ipa"
+        std.sys.Fs.write("${store_folder(home)}/Nimbus 7.3.2 2.ipa", made_ipa("Nimbus", "com.example.nimbus", "7.3.2", "4086"))?
+        assert place_for(home, f) == "${store_folder(home)}/Nimbus 7.3.2 3.ipa"
+        std.sys.Fs.write("${store_folder(home)}/notes.ipa", b"no app")?
+        std.sys.Fs.write("${store_folder(home)}/.hidden.ipa", made_ipa("Hidden", "a.b", "1", "1"))?
+        let names = [x.path.clone() for x in locals(home)]
+        names.sort()
+        assert names == ["${store_folder(home)}/Nimbus 7.3.2 2.ipa", first]
+    }
+}
+
+test "what gives an agent the program names the one in the app, when it is there" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let app = "${dir.path()}/My Apps/Littmann.app"
+        assert setup_for_agent(app) == "claude mcp add --scope user littmann -- littmann mcp"
+        std.sys.Fs.make_dir_all("$app/Contents/Helpers")?
+        std.sys.write_text("$app/Contents/Helpers/littmann", "")?
+        assert setup_for_agent(app) == "claude mcp add --scope user littmann -- '$app/Contents/Helpers/littmann' mcp"
+    }
+}
+
+@timeout(ms: 180_000)
+test "whoever opens the App Store from the menu can type at once, and Return searches" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let _ = stock(home)?
+        with_app(home) { mut d, mut r, todo, news =>
+            assert Extras.test_choice(2) == 1
+            assert until(mut d, mut r, todo, news) { d => d.state.store.open }
+            finish(mut d, mut r, todo, news)
+            let from = std.perf.now_ns()
+            while std.perf.now_ns() - from < 400_000_000 { let _ = turn(mut d, mut r, todo, news) }
+            for c in std.bytes.of_str("nimbus") {
+                let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.post_event(ui.engine.EV_TEXT, 0, 0, c.to_i32()) }
+                let _ = turn(mut d, mut r, todo, news)
+            }
+            assert until(mut d, mut r, todo, news) { d => d.state.store.text == "nimbus" }
+            // What macOS says of the key: its name, and its place on the keyboard.
+            let _ = r.with_window(ui.app.MAIN) { mut sh => let _ = sh.post_event(ui.engine.EV_KEY, 0, ui.engine.HOST_KEY_ENTER, 36) }
+            assert until(mut d, mut r, todo, news) { d => d.state.store.apps.len() == 1 }
+            finish(mut d, mut r, todo, news)
+        }
+    }
+}

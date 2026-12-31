@@ -21,6 +21,9 @@ static void wake(void) {
     if (e) [NSApp postEvent:e atStart:NO];
 }
 
+// The same for signin.m.
+void littmann_mac_wake(void) { wake(); }
+
 static NSArray<NSURL *> *files_in(id<NSDraggingInfo> drag) {
     return [drag.draggingPasteboard readObjectsForClasses:@[ NSURL.class ]
                                                   options:@{ NSPasteboardURLReadingFileURLsOnlyKey : @YES }];
@@ -133,6 +136,9 @@ static NSWindow *own_window(void) {
     return nil;
 }
 
+// The same for signin.m, whose sheet belongs to that window.
+NSWindow *littmann_mac_window(void) { return own_window(); }
+
 // How far the buttons of the window reach into it from the left, in points. In full screen it has none.
 uint64_t littmann_mac_buttons_end(void) {
     NSWindow *window = own_window();
@@ -209,6 +215,56 @@ uint64_t littmann_mac_next_side(void) {
     return side;
 }
 
+// What the user chose in the menu File and the app has not taken yet: 1 to open an app, 2 for the App Store.
+static uint64_t g_choice;
+
+@interface LittmannFile : NSObject <NSMenuItemValidation>
+@end
+@implementation LittmannFile
+- (void)choose:(NSMenuItem *)item {
+    g_choice = (uint64_t)item.tag;
+    wake();
+}
+// While somebody signs in, the window waits for them.
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    (void)item;
+    return own_window().attachedSheet == nil;
+}
+@end
+
+static NSMenu *file_menu(void) {
+    for (NSMenuItem *item in NSApp.mainMenu.itemArray) {
+        if ([item.submenu.title isEqualToString:@"File"]) return item.submenu;
+    }
+    return nil;
+}
+
+// Puts the menu File where every Mac app has it, with the two ways to get an app into the window. Once there, it stays.
+static void add_file_menu(void) {
+    static LittmannFile *target;
+    if (target || NSApp.mainMenu.itemArray.count == 0) return;
+    target = [LittmannFile new];
+    NSMenu *file = [[NSMenu alloc] initWithTitle:@"File"];
+    for (NSInteger tag = 1; tag <= 2; tag++) {
+        // With Shift, the letter has to be a capital one.
+        NSMenuItem *item = [file addItemWithTitle:tag == 1 ? @"Open App…" : @"App Store" action:@selector(choose:) keyEquivalent:tag == 1 ? @"o" : @"O"];
+        item.keyEquivalentModifierMask = NSEventModifierFlagCommand | (tag == 2 ? NSEventModifierFlagShift : 0);
+        item.target = target;
+        item.tag = tag;
+        if (@available(macOS 26.0, *)) item.image = [NSImage imageWithSystemSymbolName:tag == 1 ? @"folder" : @"arrow.down.app" accessibilityDescription:nil];
+    }
+    NSMenuItem *top = [NSMenuItem new];
+    top.submenu = file;
+    [NSApp.mainMenu insertItem:top atIndex:1];
+}
+
+// Answers what the user chose in the menu File, and forgets it: 1 to open an app, 2 for the App Store, 0 for nothing.
+uint64_t littmann_mac_next_choice(void) {
+    uint64_t choice = g_choice;
+    g_choice = 0;
+    return choice;
+}
+
 // Whether the user asked in the menu for a newer version of the app, and the app has not taken that yet.
 static bool g_looks;
 
@@ -229,6 +285,7 @@ static bool g_looks;
 
 // Gives the menu of the app what every Mac app has at its top. Once there, it stays.
 void littmann_mac_complete_menu(void) {
+    add_file_menu();
     static LittmannAbout *target;
     NSMenu *own = NSApp.mainMenu.itemArray.firstObject.submenu;
     if (target || !own) return;
@@ -280,6 +337,18 @@ uint64_t littmann_mac_date(uint64_t seconds, uint8_t *into, uint64_t room) {
     }
 }
 
+// Writes which day `seconds` after 1970 was to `into`: "Dec 18, 2026". Answers its length.
+uint64_t littmann_mac_day(uint64_t seconds, uint8_t *into, uint64_t room) {
+    @autoreleasepool {
+        NSDateFormatter *format = [NSDateFormatter new];
+        [format setLocalizedDateFormatFromTemplate:@"yMMMd"];
+        NSData *text = [[format stringFromDate:[NSDate dateWithTimeIntervalSince1970:(double)seconds]] dataUsingEncoding:NSUTF8StringEncoding];
+        if (text.length > room) return 0;
+        memcpy(into, text.bytes, text.length);
+        return text.length;
+    }
+}
+
 // Moves the file or folder at `path` to the Trash, and writes to `into` where it is then. Answers the length of that, or 0
 // when it is still where it was.
 uint64_t littmann_mac_throw_away(const uint8_t *path, uint64_t len, uint8_t *into, uint64_t room) {
@@ -309,6 +378,19 @@ uint64_t littmann_mac_test_side(uint64_t side) {
         if (!item.enabled) return 0;
         uint64_t offers = [item.title hasPrefix:@"Hide"] ? 1 : 2;
         return [view performKeyEquivalent:press] ? offers : 0;
+    }
+}
+
+// Presses the keys of the item 1 or 2 in the menu File, as macOS would tell the menu. Answers 1 when it took them.
+uint64_t littmann_mac_test_choice(uint64_t choice) {
+    @autoreleasepool {
+        NSMenu *file = file_menu();
+        NSString *key = @"o";
+        NSEventModifierFlags held = NSEventModifierFlagCommand | (choice == 2 ? NSEventModifierFlagShift : 0);
+        NSEvent *press = [NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:held timestamp:0 windowNumber:0 context:nil
+                                        characters:choice == 2 ? @"O" : key charactersIgnoringModifiers:choice == 2 ? @"O" : key isARepeat:NO keyCode:31];
+        [file update];
+        return [file performKeyEquivalent:press] ? 1 : 0;
     }
 }
 

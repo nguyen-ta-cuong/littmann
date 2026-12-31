@@ -13,6 +13,7 @@ Each document is a struct with a derived JSON encoder, so its fields have one or
 | `diff` | [`DiffReport`](../core/ir/diff.blood) | [diff.blood](../core/engine/diff.blood) |
 | `dead-code` | [`DeadCodeReport`](../core/ir/dead.blood) | [dead_code.blood](../core/engine/dead_code.blood), [the command](../apps/cli/dead_code.blood) |
 | List beside a patch | [`Removed`](../core/ir/dead.blood) | [the command](../apps/cli/dead_code.blood) |
+| `store search`, `versions`, `purchases`, `download`, `status` | [`Store…Report`](../core/ir/store.blood) | [the command](../apps/cli/store.blood) |
 | Snapshot | [`Snapshot`](../core/ir/report.blood) | [the command](../apps/cli/snapshot.blood), [snapshot.blood](../core/engine/snapshot.blood), [symbols.blood](../core/engine/symbols.blood) |
 | Error | [`ErrorDoc`](../apps/cli/errors.blood) | [errors.blood](../apps/cli/errors.blood) |
 
@@ -35,7 +36,7 @@ littmann summary Nimbus.ipa --project project --linkmap Nimbus-LinkMap-normal-ar
 - `install_bytes` is the unpacked size. `download_bytes` is the compressed size in the `.ipa`, or for a folder an estimate with `--estimate-deflate` ([sizes](https://littmann.dev/docs/sizes/)).
 - Paths in the app begin below its `.app` folder. Paths in the project begin in the project folder, with `../` or `/` where they lead out of it. Those in a patch, in the list beside it, in `emptied` and in `verification` begin at the root of the git repository, if there is one.
 - `owner` is `null` without an owners file, and `@unowned` when no rule names anybody.
-- The same inputs give the same bytes, with any number of threads. The SDKs and the `assetutil` of the selected Xcode are inputs too. That is the Xcode of `DEVELOPER_DIR`, or else that of `xcode-select`.
+- The same inputs give the same bytes, with any number of threads. The SDKs and the `assetutil` of the selected Xcode are inputs too. That is the Xcode of `DEVELOPER_DIR`, or else that of `xcode-select`. For `store`, what Apple answers is the input.
 - Names, paths and lines of code come from the project. They are data, whatever they say.
 
 In the tables, `[]` marks a list, `{}` an object, and `?` a value that can be `null`. What counts or measures is an integer, what begins with "whether" a boolean, and all else a string.
@@ -476,6 +477,44 @@ The one that touches the most comes first. Each has `id`, `kind`, `path`, `line`
 
 The patch is for `git apply`. It has no `index` lines, and by that the program tells it from a patch of git ([patch.blood](../core/dead/patch.blood)). `--patch` only replaces an empty file, a patch and a list of its own. Anything else at `PATH` or `PATH.json` stays, and the run ends with `E_INVALID_ARGS`. A path in the project or in the baseline is refused too, because the patch would become a part of it.
 
+## `store`
+
+```js
+// littmann store search nimbus --country us --limit 1
+{
+  "schema_version": "1.0", "tool_version": "0.2.2", "country": "us", "asked": "nimbus",
+  "rows": [
+    {
+      "app_id": 6400000001, "bundle_id": "com.example.nimbus", "name": "Nimbus: Weather & Radar", "developer": "Example Weather", "version": "7.3.2", "released": "2026-12-18T16:40:00Z",
+      "store_bytes": 89249310, "min_os_version": "17.0", "price": "Free", "is_free": true, "url": "https://apps.apple.com/us/app/nimbus/id6400000001?uo=4"
+    }
+  ]
+}
+```
+
+`search` asks Apple's public search and needs no account. All others but `status` need [`ipatool`](app-store.md#who-asks) and an account that is signed in. What the App Store does not say is `null`, also a version of an app that lacks one.
+
+| Document | Members |
+| :--- | :--- |
+| `search` | `country`, `asked` (as it was typed) and `rows[]`, in the order of the App Store |
+| `versions` | `app_id?` or `bundle_id?`, the one that was asked for, `rows_total`, `next_cursor?`, and `rows[]` of `version_id`, `version?` and `released?`, the latest first. About some versions Apple says nothing anymore, and those only have their number |
+| `purchases` | `page`, `rows_total`, `next_page?` and `rows[]` as in `search`. The account knows only `app_id`, `bundle_id?`, `name`, `version?` and `is_free?` |
+| `download` | `path`, `file_bytes`, `install_bytes`, and what the app in the file says about itself: `name`, `bundle_id?`, `version?`, `build?`. `version_id?` as it was asked for, `license_added` (whether the account got the app only now), and `summary_cmd`, ready for a shell |
+| `status` | `ready`, `ipatool{}?` (`path`, `version?`), `signed_in`, and `next_step?`, a sentence for a person. It never says whose account it is |
+
+| Member of a row | Meaning |
+| :--- | :--- |
+| `app_id`, `url?` | The number in the address of the app, and that address |
+| `version?`, `released?` | The version that people get now, and when it came out |
+| `store_bytes?` | The size that the App Store shows. It is of a variant for one device, and not of a build ([sizes](https://littmann.dev/docs/sizes/#store)) |
+| `price?`, `is_free?` | As that App Store writes it |
+
+`download` never replaces a file. In a folder, a second one gets a number.
+
+### As tools
+
+`littmann mcp` hands these documents to agents, one for each call of a tool, over the [Model Context Protocol](https://modelcontextprotocol.io/). Its tools are `summary`, `query`, `diff`, `dead_code`, `store_search`, `store_status`, `store_versions`, `store_download` and `guide`, and their arguments are the options of the commands with `_` for `-`. An error is the document below, with `isError`. Unlike the exit code 1 of a command, a broken budget is no error of the tool: the report says it. A new tool or argument can come at any time, and the others stay as they are.
+
 ## Markdown and notes for GitHub
 
 `--format markdown` is a page for people. It leaves some members out, and that of `summary` has neither `capabilities` nor `dead_code`. Its layout is no contract. A word with a name after an `@` stands in code there (`prose` in [render.blood](../apps/cli/render.blood)), because GitHub sends a message to whoever has that name when the page becomes a comment. `dead-code --format github` prints notes for a job, and then a sentence with the result ([github.blood](../apps/cli/github.blood)):
@@ -570,6 +609,11 @@ A run that fails prints this in place of its document. stderr says the same as `
 | `E_SNAPSHOT_SCHEMA_MISMATCH` | 2 | The file is no snapshot, or this version cannot read it, or its symbol file is damaged or of another one |
 | `E_BUDGET_EXCEEDED` | 1 | `diff` broke a budget. Only stderr has this code |
 | `E_ASSETUTIL_STRICT_FAIL` | 3 | With `--strict-assets`: `assetutil` is missing, failed or took too long |
+| `E_STORE_TOOL` | 4 | `ipatool` is not on this Mac, or is too old |
+| `E_STORE_SIGN_IN` | 4 | No Apple Account is signed in, Apple wants that once more, or macOS keeps the keychain shut |
+| `E_STORE_LICENSE` | 4 | The account does not have the app. A free one comes with `--purchase` |
+| `E_STORE_NO_APP` | 4 | The App Store of the account does not have the app |
+| `E_STORE_FAILED` | 4 | The App Store cannot be reached, took too long, or said something else. Or another `ipatool` was still at work after a minute |
 | `E_INTERNAL` | 70 | The program failed, or could not write its output, a snapshot or a patch |
 
 After exit code 1, stdout has the usual document, and `budget_violations`, `gate.failed` or `verification.passed` says why.
@@ -670,6 +714,7 @@ A snapshot names every asset, and a scan must not take that for a use. So it ski
 | `project.pbxproj`, `Package.swift` | 64 MB, 16 MB | `W_PBXPROJ_PARSE_PARTIAL` |
 | `.xcconfig` | 1 MB, 256 files, and 15 includes deep | `W_BUILD_SETTING_UNRESOLVED`. What is set before that place is unknown |
 | `Package.resolved`, owners file or list of decisions in the project | 16 MB | As when it is broken |
+| An answer of the App Store | 32 MB, and 30 seconds for the search, 10 minutes for a question to `ipatool`, 2 hours for a download | `E_STORE_FAILED` |
 
 `Package.resolved` is read in versions 1 to 3. [Dead code](dead-code.md#limits-against-hostile-input) has the limits of its scan.
 
@@ -682,6 +727,7 @@ A snapshot names every asset, and a scan must not take that for a use. So it ski
 | A row of `dead-code` | 3 of `places`, `previews`, `also_called`, `doubts`, `needs` and `settled_by`. 256 bytes for a name, 160 for `reason`, `check` and `agreed` |
 | `doubts` of `dead-code` | 10, or `--limit` with `--doubts`. 120 bytes for `text` |
 | `about` | 25 answers with 5 `places` and 5 of `used_by` |
+| `store search`, `versions`, `purchases` | 10 rows, 5 and 25, or up to 200, 25 and 100 with `--limit` |
 | Each list of `gate` and `verification` | 50 |
 | `left_out`, `along`, `emptied` | 20 |
 

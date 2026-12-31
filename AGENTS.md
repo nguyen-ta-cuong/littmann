@@ -14,6 +14,7 @@ Read the page for the part you change before you change it. Each one says what h
 | a rule about size, confidence, or what goes to the Trash | [docs/findings.md](docs/findings.md) |
 | `core/dead`, or `core/engine/dead_code.blood` and what is around it | [docs/dead-code.md](docs/dead-code.md) |
 | the window or the Mac app | [docs/mac-app.md](docs/mac-app.md) |
+| the App Store: its screen, `littmann store`, `littmann mcp`, signing in | [docs/app-store.md](docs/app-store.md) |
 | tests, or something whose test you do not know | [docs/testing.md](docs/testing.md) |
 | the website or the user docs | [site/README.md](site/README.md) |
 
@@ -40,11 +41,11 @@ Runs that share a store take turns. To run several at once, give each its own: `
 3. **`core` reads only through the services that it declares.** It has no capabilities, and it also builds as WebAssembly. What touches macOS belongs in `host/macos`.
 4. **Input is hostile,** snapshots and projects included. Check a length or an offset before you use it, add up numbers from a snapshot with `saturating_add`, and give every loop over input an end that says "nobody knows", never "certain". Run the fuzz tests of what you changed: `blood test core/parsers -k fuzz --fuzz 30s`.
 5. **The same input gives the same bytes.** No time, no name of a machine, no order of threads: `BLOOD_THREADS=1` and `BLOOD_THREADS=12` print the same. The SDK of the Xcode that is there is a part of the input.
-6. **`littmann` writes nothing into a project and never goes online.** The app changes a project only after a click, all of a finding or nothing of it, with a way back. It goes online only for its own new version, after a yes.
+6. **`littmann` writes nothing into a project, and only `littmann store` goes online,** to Apple alone, for what somebody has asked. The app changes a project only after a click, all of a finding or nothing of it, with a way back. It goes online for its own new version, after a yes, and to the App Store, once somebody has opened that screen. No code of ours opens a connection there: `curl` and `ipatool` do. Nobody but `ipatool` gets a password.
 7. **What the program prints is a contract.** A new field, code, option or limit belongs in [docs/formats.md](docs/formats.md), `apps/cli/guide.blood` and [`site/docs`](site/docs) in the same change.
 8. **`tests/harness` shares no code with the parsers,** so that a parser cannot agree with its own mistake.
 9. **How Swift, Clang, Xcode or SwiftPM behave is no question of opinion.** Compile a small case and look. The referees in [`tests/judge`](tests/judge) do that for thousands of cases.
-10. **Tests never touch the user's Mac.** They have a home folder and a Trash of their own. Never open the bundled app with somebody's real home folder: `open -n -g build/Littmann.app --env HOME=/tmp/somebody`.
+10. **Tests never touch the user's Mac.** They have a home folder and a Trash of their own, and an App Store that is made up ([`tests/store`](tests/store)). Never run the real `ipatool`: it has somebody's account. Never open the bundled app with somebody's real home folder: `open -n -g build/Littmann.app --env HOME=/tmp/somebody`.
 11. **No real apps in tests, examples or issues.** The made-up ones are Nimbus and Ferry. Docs name a public project only as something to try a change on.
 
 ## Finish

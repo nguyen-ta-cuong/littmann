@@ -28,8 +28,8 @@ An arrow leads from a package to one that it uses. Arrows that follow from other
 | `parsers` | A reader for each format, of apps and of projects |
 | `dead` | Finds the code that nothing uses, and takes it out of the text of files |
 | `engine` | Runs an analysis, judges it by rules, answers queries, compares two builds |
-| `host.macos` | Files on disk, Apple's `assetutil`, and what Xcode keeps in its folders |
-| `littmann` | Options, output and exit codes |
+| `host.macos` | Files on disk, Apple's `assetutil`, what Xcode keeps in its folders, and the programs that ask the App Store |
+| `littmann` | Options, output and exit codes, and the same as tools for agents (`littmann mcp`) |
 | `viewer` | The window: its state, its messages, and how it is drawn |
 | `viewer.mac` | What the window orders: workers, dialogs, the Trash, updates |
 
@@ -63,7 +63,7 @@ The compiler keeps this list complete in two ways:
 
 A signature in `core` that asks for `std.sys.Fs` would still compile, until a program without a file system calls it. So read the `needs` of a change. [tests/wasm](../tests/wasm/main.blood) is such a program. It runs the engine as a WebAssembly module that imports two functions, `fd_write` and `proc_exit`. [Building](#building) has the command.
 
-The manifests of `littmann` and `viewer.mac` leave out `.Net`, so no Blood code in them can open a connection. `caps` says nothing about other languages: the app looks for its own updates in Objective-C ([update.m](../apps/mac/update.m)).
+The manifests of `littmann` and `viewer.mac` leave out `.Net`, so no Blood code in them can open a connection. `caps` says nothing about other languages: the app looks for its own updates in Objective-C ([update.m](../apps/mac/update.m)). And it says nothing about other programs: `curl` and `ipatool` ask the App Store when somebody wants that ([The App Store](app-store.md)).
 
 ## From a path to a report
 
@@ -101,7 +101,7 @@ flowchart LR
     judge --> analysis["ir.Analysis"]
 ```
 
-The other commands take shorter ways. `query` answers from a snapshot alone. `diff` compares two analyses, each from a snapshot or from an app that it analyzes first. `dead-code` reads the project as in step 4, without an app.
+The other commands take shorter ways. `query` answers from a snapshot alone. `diff` compares two analyses, each from a snapshot or from an app that it analyzes first. `dead-code` reads the project as in step 4, without an app. `store` runs no engine at all, but for opening what it has downloaded.
 
 ### Many threads, the same bytes
 
@@ -126,7 +126,7 @@ The installed Xcode counts as input. Its `assetutil` says what is in a catalog, 
 
 The app runs a job in a `race` with a channel that closes when nobody wants the result anymore (`attend` in [workers.blood](../apps/mac/workers.blood)). Whichever ends first cancels the other. The layers for the disk ask before each read whether their task was cancelled (`go_on` in [disk.blood](../host/macos/disk.blood)), and fail if so. In the app, `assetutil` ends with its task as well (`Stoppable` in [stoppable.blood](../host/macos/stoppable.blood)), since the standard library would wait until it is done. A failure like that passes up through the engine as any other does, and `defer` closes files and removes copies on the way. The search for dead code has all of the code in memory and would go on for many seconds, so it asks as well, between its steps (`go_on` in [find.blood](../core/dead/find.blood)). That is all that the core does about it. [The Mac app](mac-app.md#the-life-of-an-analysis) explains the states of a job.
 
-The command stops with its process, and no `defer` runs when a signal ends that. A snapshot takes its place only when it is complete, so an interrupted run leaves the old one ([snapshot.blood](../apps/cli/snapshot.blood)). Copies of asset catalogs stay in `dev.littmann.catalogs` in the temporary folder, until a run that comes an hour later or more removes them (`make_room` in [assetutil.blood](../host/macos/assetutil.blood)).
+The command stops with its process, and no `defer` runs when a signal ends that. Only `store` and `mcp` clean up first, because `ipatool` would go on without them ([The App Store](app-store.md#ending-early)). A snapshot takes its place only when it is complete, so an interrupted run leaves the old one ([snapshot.blood](../apps/cli/snapshot.blood)). Copies of asset catalogs stay in `dev.littmann.catalogs` in the temporary folder, until a run that comes an hour later or more removes them (`make_room` in [assetutil.blood](../host/macos/assetutil.blood)).
 
 ## The central types
 
@@ -207,6 +207,7 @@ Who chose a file decides whether it can stop a run. One that somebody named has 
 | What a patch takes out | [plan.blood](../core/dead/plan.blood), [cut.blood](../core/dead/cut.blood) | [Taking code out](dead-code.md#taking-code-out) | [cut_tests](../core/dead/cut_tests.blood), [dead_code_along_tests](../core/engine/dead_code_along_tests.blood) |
 | A color | [look.blood](../apps/ui/look.blood) | [The look](mac-app.md#the-look) | [look_tests](../apps/ui/look_tests.blood) |
 | A screen or a button | `Msg` and `update` in [state.blood](../apps/ui/state.blood), [draw.blood](../apps/ui/draw.blood), a scene in [bench/ui](../bench/ui/main.blood) | [Seeing a change](mac-app.md#seeing-a-change-without-a-window) | [window_tests](../apps/ui/window_tests.blood) |
+| What the App Store is asked, or a tool for agents | [store.blood](../core/parsers/store.blood) reads, [store.blood](../host/macos/store.blood) asks, [tools.blood](../apps/cli/tools.blood) offers | [The App Store](app-store.md) | [store_tests](../host/macos/store_tests.blood), [store_tests](../apps/mac/store_tests.blood), [tools_tests](../apps/cli/tools_tests.blood) |
 | What the app does outside its window | `Order` in [state.blood](../apps/ui/state.blood), `perform` in [window.blood](../apps/mac/window.blood), `Errand` in [workers.blood](../apps/mac/workers.blood) | [Two packages](mac-app.md#two-packages) | [mac_tests](../apps/mac/mac_tests.blood) |
 
 Whatever users see also belongs in the [user docs](../site/docs), and options and fields belong in [guide.blood](../apps/cli/guide.blood). Tests compare that text with what the commands print.
@@ -229,7 +230,7 @@ Blood is compiled and has no garbage collector. Each value has one owner, and th
 [Contributing](../CONTRIBUTING.md) has the everyday commands. This is what they work with:
 
 - **Compiler.** `toolchain` in [workspace.blood](../workspace.blood) pins its version, because the syntax changes between releases. `blood guide packages` says what happens when another one is installed.
-- **Dependencies.** All are packages of Blood itself: `xml` reads property lists, `ui` draws the window, `verify` checks models in tests. [package.lock](../package.lock) pins each one, and what it needs, by a hash of its content.
+- **Dependencies.** All are packages of Blood itself: `xml` reads property lists, `ui` draws the window, `verify` checks models in tests, `mcp` talks to agents, and `image` reads the pictures of apps. [package.lock](../package.lock) pins each one, and what it needs, by a hash of its content.
 - **Stores.** `blood` keeps what it has worked out in a store. Test runs that share one wait for each other. To run several at once, give each its own: `blood --db /tmp/lane1 test core/ir`.
 - **The app.** [bundle.sh](../apps/mac/bundle.sh) builds `build/Littmann.app`, with the command and the skill for agents in it. The icon takes Xcode 26 or later. The signature is good for this Mac alone unless `SIGN_ID` names an identity ([Releasing](releasing.md)).
 - **Entries.** The root is no package, so a build names its program: `blood build littmann.main -o build/littmann`.

@@ -1,6 +1,6 @@
 # The Mac app
 
-This document is about Littmann for the Mac: the window in `apps/ui` and the process around it in `apps/mac`. Read it before you change what is on screen, what the app does by itself, what it keeps on disk, or how it changes a project. [architecture.md](architecture.md) explains an analysis, and the [user docs](https://littmann.dev/docs/app/) explain how to use the app.
+This document is about Littmann for the Mac: the window in `apps/ui` and the process around it in `apps/mac`. Read it before you change what is on screen, what the app does by itself, what it keeps on disk, or how it changes a project. The screen App Store has [a page of its own](app-store.md). [architecture.md](architecture.md) explains an analysis, and the [user docs](https://littmann.dev/docs/app/) explain how to use the app.
 
 ## Two packages
 
@@ -99,13 +99,17 @@ Everything is in `~/Library/Application Support/Littmann`.
 | :--- | :--- | :--- | :--- |
 | `recent.json`, by [memory.blood](../apps/mac/memory.blood) | Paths of what was open, files given with it, and choices made in the window | The next build of an app gets its project, its owners and its comparison again | The last 20 |
 | `sizes.json`, by [ledger.blood](../apps/mac/ledger.blood) | Path, time, size, bundle id and version of archives and `.ipa` files | The history, also when the file is gone | 1,000 builds, the oldest go first |
+| `store.json`, by [store.blood](../apps/mac/store.blood) | Whose App Store the user looks at, and what versions of apps are called | A name takes a question to Apple, and never changes | 5,000 names, the oldest go first |
+| `store/*.ipa`, by the same | What was downloaded from the App Store. Each file is as old as its version | Opening it again, and the history | Everything, until the user deletes it |
 | `builds/*.json`, by [shelf.blood](../apps/mac/shelf.blood) | A [snapshot](formats.md) of each build that was analyzed, without symbols | Comparing with a build that is gone, or whose LinkMap was overwritten | The latest 50, the last one of every release, and those that an app is compared with |
 
-A file is written as a whole or not at all. Only the main thread writes `recent.json` and `sizes.json`. A change to `recent.json` reads it and writes it back with one new value, so two writers would undo each other.
+A file is written as a whole or not at all. Only the main thread writes `recent.json`, `sizes.json` and `store.json`. A change to `recent.json` reads it and writes it back with one new value, so two writers would undo each other.
 
 A damaged file is like none. Text that is no JSON, a wrong type and an unknown `version` all read as an empty memory. A missing field gets its default, and an unknown one is ignored. So a new field needs a default, and a new `version` makes older copies of the app forget the file. Nothing depends on these files, and a disk that cannot be written to is no error.
 
 Files in `builds` that are no snapshots are left alone.
+
+One empty file is somewhere else, because the command needs it too: `~/Library/Caches/littmann-ipatool.lock` keeps two `ipatool` apart ([The App Store](app-store.md#one-question-at-a-time)).
 
 ## Changing a project
 
@@ -130,7 +134,7 @@ Tests provide the service `Trash` as a folder (`Basket`) or as nothing (`NoTrash
 
 ## New versions
 
-Everything that goes online is in [update.m](../apps/mac/update.m). The [manifest](../apps/mac/package.blood) leaves out the capability `.Net`, so no Blood code in the app can open a connection. The app goes online after a click on "Check for Updates…", once a day if somebody said yes to that (or again after an hour when there was no answer), and to fetch a version after a click on "Update". The request has no cookie, no version and no language of this Mac in it.
+What goes online for this is in [update.m](../apps/mac/update.m). The [manifest](../apps/mac/package.blood) leaves out the capability `.Net`, so no Blood code in the app can open a connection. The app does so after a click on "Check for Updates…", once a day if somebody said yes to that (or again after an hour when there was no answer), and to fetch a version after a click on "Update". The request has no cookie, no version and no language of this Mac in it.
 
 The answer is one small file, `latest.json`. Somebody could take over the website or its name, so this file only says which version to offer. The signature of the running app decides whether that version may replace it. The checks, in their order:
 

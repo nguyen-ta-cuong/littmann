@@ -1,0 +1,220 @@
+/// The tools of `littmann mcp` against the commands that they stand for, and a whole conversation with an agent.
+namespace littmann
+
+/// Options that agents do without: what keeps the terminal quiet is always on, and what only a job in CI asks for.
+priv const LEFT_OUT: [str; 3] = ["--quiet", "--help", "--strict-assets"]
+
+/// The long options of the command `name`, as its help lists them.
+priv fn options_of(name: str) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for l in run("$name --help").out.lines() {
+        // `  -q, --quiet`, `      --top-n <N>  Rows`. What an option is for can go on below it, further to the right.
+        let words = std.text.split_whitespace(l)
+        if words.is_empty() || !words[0].starts_with("-") || l.len() - std.text.trim_start(l).len() > 6 { continue }
+        for w in words[0..std.num.min(2, words.len())] { if w.starts_with("--") { out.push(w.clone()) } }
+    }
+    out
+}
+
+test "every argument of a tool is an option of its command, and none is forgotten" {
+    provide { TestHost } {
+        for o in offers() {
+            let options = options_of(o.command)
+            let here = ["--${f.name.replace("_", "-")}" for f in o.fields if !o.first.contains(f.name)]
+            for x in here { assert "${o.name} $x ${options.contains(x)}" == "${o.name} $x true" }
+            for x in options { assert "${o.name} $x ${here.contains(x) || LEFT_OUT.to_vec().contains(x)}" == "${o.name} $x true" }
+            // What stands without an option does so in the usage, in this order.
+            let usage = run("${o.command} --help").out
+            let at: u64 = 0
+            for name in o.first {
+                let shown = std.text.join([std.text.from_utf8_lossy([if b >= 'a' && b <= 'z' { b - 32 } else { b } for b in std.bytes.of_str(name)])], "")
+                let word = if name == "asked" { "WHAT" } else { shown }
+                let here_at = (try usage.find("$word")).ok() ?? 0
+                assert "${o.name} $name ${here_at > at}" == "${o.name} $name true"
+                at = here_at
+            }
+            for name in o.must { assert o.fields.any({ f => f.name == name }) }
+            // An agent has nothing but these words to go by.
+            assert o.about.len() > 40 && o.about.len() < 500 && o.fields.all({ f => f.about.len() > 8 })
+        }
+    }
+}
+
+/// A value that `f` takes.
+priv fn sample_of(f: Field) -> str {
+    if f.words.len() > 0 { return std.json.encode(f.words[f.words.len() - 1]) }
+    match f.name.clone() {
+        "waits_for" => return "[\"name\",\"build\"]",
+        "category" => return "\"asset_catalog\"",
+        "sort" => return "\"name\"",
+        _ => {},
+    }
+    match f.takes { .Text => "\"a b\"", .Texts => "[\"a b\",\"--c\"]", .Number => "3", .Switch => "true" }
+}
+
+test "a call with every argument is a command line that the program takes" {
+    for o in offers() {
+        let all = "{${std.text.join(["\"${f.name}\":${sample_of(f)}" for f in o.fields], ",")}}"
+        let line = line_of(o, all)?
+        assert "${o.name} ${(try cli.parse_versioned<Cli>("littmann", TOOL_VERSION, line)).is_ok()}" == "${o.name} true"
+    }
+}
+
+/// The command line of the tool `name` for these arguments, in one line, or why there is none.
+priv fn typed(name: str, arguments: str) -> str {
+    let all = offers()
+    let at = all.find_index({ o => o.name == name }) ?? (return "no tool")
+    try { std.text.join(line_of(all[at], arguments)?, "|") } catch { Failure { message, .. } => "refused: $message" }
+}
+
+test "arguments are what they say, and never an option" {
+    assert typed("summary", "{\"artifact\":\"A.ipa\",\"top_n\":3,\"linkmap\":[\"a.txt\",\"b.txt\"],\"include_pods\":true,\"estimate_deflate\":false,\"project\":null}") == "summary|--top-n=3|--linkmap=a.txt|--linkmap=b.txt|--include-pods|--quiet|--|A.ipa"
+    // Numbers in quotes, texts without, and one text for a list are what agents write.
+    assert typed("summary", "{\"top_n\":\"3\",\"packages\":\"a\"}") == "summary|--top-n=3|--packages=a|--quiet|--" && typed("store_versions", "{\"app\":6400000001}") == "store|versions|--quiet|--|6400000001"
+    assert typed("diff", "{\"head\":\"b\",\"base\":\"a\",\"budget_install_delta\":-5}") == "diff|--budget-install-delta=-5|--quiet|--|a|b"
+    assert typed("guide", "{}") == "agent-guide|--" && typed("guide", "{\"command\":\"store\"}") == "agent-guide|--|store"
+    for (name, arguments, why) in [
+        ("query", "{\"snapshot\":\"a\"}", "refused: query needs kind"),
+        ("query", "{\"kind\":\"file\"}", "refused: query needs snapshot"),
+        ("store_download", "{\"app\":\"a.b.c\"}", "refused: store_download needs output"),
+        ("summary", "{\"include_pods\":\"maybe\"}", "refused: include_pods is true or false"),
+        ("summary", "{\"top_n\":[3]}", "refused: top_n is a number"),
+        ("summary", "{\"linkmap\":[{}]}", "refused: linkmap is a list of texts"),
+        ("summary", "[]", "refused: the arguments of summary are no JSON object"),
+    ] { assert typed(name, arguments) == why }
+    assert typed("store_status", "{\"password\":\"x\"}") == "refused: store_status takes no 'password'. It takes: format"
+    // Whatever stands in a text, the program sees a text.
+    let .Summary(a) = cli.parse_versioned<Cli>("littmann", TOOL_VERSION, line_of(offers()[0], "{\"artifact\":\"--save-snapshot=/x\",\"project\":\"-q\\n--include-pods\"}")?)? else { assert false }
+    assert a.artifact == .Some("--save-snapshot=/x") && a.project == .Some("-q\n--include-pods") && a.save_snapshot.is_none() && !a.include_pods && a.out.quiet
+}
+
+test "every tool has a schema that the protocol takes" {
+    let c = catalog()?
+    assert c.tools().len() == offers().len()
+    for t in c.tools() {
+        assert t.input_schema.as_str().contains("\"additionalProperties\":false")
+        if t.annotations is .Some(hints) { assert (hints.open_world_hint == .Some(true)) == t.name.starts_with("store_") && hints.destructive_hint == .Some(false) } else { assert false }
+    }
+    // Only a download, a snapshot and a patch are written.
+    assert [o.name.clone() for o in offers() if o.writes] == ["summary", "dead_code", "store_download"]
+    // What an agent reads before it has done anything has to stay small.
+    let bytes: u64 = 0
+    for t in c.tools() { bytes += t.input_schema.as_str().len() + (t.description ?? "").len() }
+    assert bytes < 16_384
+}
+
+/// An agent whose lines are files in the folder `at`, `in-0`, `in-1` and so on, each of which is read once it is there. An empty one is its end. What it
+/// hears is added to `heard`.
+priv layer Agent(at: str): std.sys.Stdio needs { std.sys.Fs, std.tasks.Tasks } {
+    fn read_in(mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { next_line(at, mut into)? }
+    fn read_in_max(mut into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { next_line(at, mut into)? }
+    fn write_out(bytes: [u8]) fails { std.sys.IoError } { add_to("$at/heard", bytes)? }
+    fn write_out_no_sigpipe(bytes: [u8]) fails { std.sys.IoError } { add_to("$at/heard", bytes)? }
+    fn write_err_bytes(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn add_to(path: str, bytes: [u8]) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all = if std.sys.Fs.exists(path)? { std.sys.Fs.read(path)? } else { [] }
+    all.push_bytes(bytes)
+    std.sys.Fs.write(path, all)?
+}
+
+/// Lets the others go on for a moment.
+priv fn rest() needs { std.tasks.Tasks } { let _ = try std.tasks.sleep(std.time.millis(3)) }
+
+priv fn next_line(at: str, mut into: std.bytes.Bytes) -> u64 needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let n: u64 = 0
+    while std.sys.Fs.exists("$at/read-$n")? { n += 1 }
+    while !(std.sys.Fs.exists("$at/in-$n")?) { rest() }
+    let bytes = std.sys.Fs.read("$at/in-$n")?
+    std.sys.write_text("$at/read-$n", "")?
+    into.push_bytes(bytes)
+    bytes.len()
+}
+
+/// Has the agent write `text` as its line `n`, all of it at once.
+priv fn write_line(at: str, n: u64, text: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$at/next", text)?
+    std.sys.Fs.rename("$at/next", "$at/in-$n")?
+}
+
+/// What the agent has heard, once `mark` is in it, or after a minute without.
+priv fn heard_until(at: str, mark: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    loop {
+        let said = std.sys.Fs.read_text("$at/heard") ?? ""
+        if said.contains(mark) || std.perf.now_ns() - from > 60_000_000_000 { return said }
+        rest()
+    }
+}
+
+priv const HELLO: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"test\",\"version\":\"1\"}}}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n"
+
+priv fn call_line(id: u64, name: str, arguments: str) -> str { "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$arguments}}\n" }
+
+test "an agent finds an app, and calls off a download that it no longer wants" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        open_store(at)?
+        sign_in(at)?
+        for name in ["owned-6400000001", "slow"] { std.sys.write_text("$at/$name", "")? }
+        // The agent cuts its lines wherever it likes.
+        write_line(at, 0, HELLO[0..40])?
+        write_line(at, 1, "${HELLO[40..]}${call_line(2, "store_search", "{\"asked\":\"tides\",\"country\":\"us\"}")}")?
+        write_line(at, 2, call_line(3, "store_download", "{\"app\":6400000001,\"output\":\"$at/out-here\"}"))?
+        std.sys.Fs.make_dir_all("$at/out-here")?
+        let code: u8 = 9
+        scope {
+            let server = fork { serve_at(at) }
+            let first = heard_until(at, "\"id\":2}")
+            // While the download waits in its middle, the agent is answered at once.
+            let half = wait_for_half(at)
+            write_line(at, 3, "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}\n") ?? ()
+            let pinged = heard_until(at, "\"id\":4}")
+            write_line(at, 4, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":3}}\n${call_line(5, "store_status", "{}")}") ?? ()
+            let last = heard_until(at, "\"id\":5}")
+            write_line(at, 5, "") ?? ()
+            code = server.join_ok()
+            assert first.contains("\"serverInfo\":{\"name\":\"littmann\"") && first.contains("Tides Today") && half
+            // One that was called off gets no answer, and has left nothing.
+            assert pinged.contains("\"result\":{},\"id\":4}") && !last.contains("\"id\":3}") && last.contains("\\\"ready\\\":true")
+        }
+        assert code == 0 && std.sys.Fs.list("$at/out-here")?.is_empty()
+    }
+}
+
+/// Serves the agent in the folder `at`, with the made-up App Store that is there too.
+priv fn serve_at(at: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let env = std.sys.EnvMap.from([(host.macos.STORE_PROGRAMS, at.clone()), ("PATH", "/usr/bin:/bin"), ("HOME", "$at/home")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move env), Agent(at), std.sys.Signals.Test } { serve([]) }
+}
+
+/// Waits until half of the download is there.
+priv fn wait_for_half(at: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    while std.perf.now_ns() - from < 60_000_000_000 {
+        for e in std.sys.Fs.list("$at/out-here") ?? [] { if std.sys.Fs.exists("$at/out-here/${e.name}/app.ipa.tmp") ?? false { return true } }
+        rest()
+    }
+    false
+}
+
+test "questions that a script pipes in are all answered" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        std.sys.Fs.write("$at/Sample.ipa", harness.sample_ipa())?
+        write_line(at, 0, "$HELLO${call_line(2, "summary", "{\"artifact\":\"$at/Sample.ipa\",\"top_n\":1}")}no json\n${call_line(3, "summary", "{\"artifact\":\"$at/None.ipa\"}")}${call_line(4, "guide", "{\"command\":\"diff\"}")}")?
+        write_line(at, 1, "")?
+        assert serve_at(at) == 0
+        let said = std.sys.Fs.read_text("$at/heard")?
+        assert said.lines().len() == 5 && said.contains("\\\"bundle_id\\\":\\\"com.acme.sample\\\"") && said.contains("-32700") && said.contains("COMMAND diff")
+        let failed = [l.clone() for l in said.lines() if l.contains("\"id\":3}")]
+        assert failed.len() == 1 && failed[0].contains("\"isError\":true") && failed[0].contains("E_FILE_NOT_FOUND")
+    }
+}

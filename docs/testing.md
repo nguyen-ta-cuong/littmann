@@ -46,7 +46,7 @@ Tests lie beside the code: `zip_tests.blood` belongs to `zip.blood`.
 | `apps/ui` | Clicks and types, and reads the words on screen | A window without a screen |
 | `apps/mac` | Drops files on the app, stops jobs, moves files to the Trash, updates the app | Real files, workers, and windows that stay off the screen |
 
-The tests of the Mac app give it a temporary home folder. The Trash is a folder as well (`Basket` in [sweep_tests.blood](../apps/mac/sweep_tests.blood)), or takes nothing (`NoTrash` in [mac_tests.blood](../apps/mac/mac_tests.blood)). `NoUpdates` ends a test in which the app goes online unasked, and `Shop` is a website in a folder ([update_tests.blood](../apps/mac/update_tests.blood)). So no test touches your files. These tests wait up to a minute for a worker, since a busy Mac can take that long. A test that has to do something in the middle of a job must not count on being fast enough: with `Waiting` in [mac_tests.blood](../apps/mac/mac_tests.blood), the job stays in its middle until the test is ready.
+The tests of the Mac app give it a temporary home folder. The Trash is a folder as well (`Basket` in [sweep_tests.blood](../apps/mac/sweep_tests.blood)), or takes nothing (`NoTrash` in [mac_tests.blood](../apps/mac/mac_tests.blood)). `NoUpdates` ends a test in which the app goes online unasked, and `Shop` is a website in a folder ([update_tests.blood](../apps/mac/update_tests.blood)). The App Store is [made up as well](app-store.md#trying-it-without-an-account): `tests/store` has an `ipatool` and a `curl` that ask nobody. So no test touches your files or your account. These tests wait up to a minute for a worker, since a busy Mac can take that long. A test that has to do something in the middle of a job must not count on being fast enough: with `Waiting` in [mac_tests.blood](../apps/mac/mac_tests.blood), the job stays in its middle until the test is ready.
 
 Dead code has the most tests, and [a table of its own](dead-code.md#tests). [skill_tests.blood](../apps/cli/skill_tests.blood) runs every call of `littmann` in the [skill for agents](../skills/littmann/SKILL.md), so that both agree. Only an agent can show whether agents understand it. Give a fresh one a plain request in the folder of another project, and ask it at the end what was unclear. One that starts in this repository knows Littmann from `AGENTS.md`. What the program can say about itself belongs in [guide.blood](../apps/cli/guide.blood). The skill says the rest: when to use it, where builds come from, what is safe to change, and how to prove it.
 
@@ -102,7 +102,7 @@ blood test core/parsers -k fuzz --list       # the targets
 | `core/parsers` | Archives, binaries, property lists, LinkMaps, symbol files, Xcode projects, package manifests, asset catalogs, lock files, the index of git, code in Swift and C |
 | `core/engine` | Snapshots, scripts, and whole projects from which dead code is taken out |
 | `core/dead` | Names and macros in code, compiled modules, the lines that a removal takes out |
-| `apps/ui` | Two builds with any names and numbers, put beside each other |
+| `apps/ui` | Two builds with any names and numbers, put beside each other, and pictures of apps |
 
 The targets run one after the other. To finish sooner, run single files in stores of their own: [fuzz_tests.blood](../core/parsers/fuzz_tests.blood) is mostly about apps, and [fuzz_project_tests.blood](../core/parsers/fuzz_project_tests.blood) about projects.
 
@@ -152,6 +152,7 @@ The table gives each run by its arguments. `FOLDER` is a clone of a public repos
 | [swift_header.py](../tests/judge/swift_header.py) | Does Objective-C still build when dead Swift has left the header that Xcode writes? | `swiftc` and Clang | `--only chain`, 15 s | 10 to 15 min | `swift_header.blood` |
 | [pictures.py](../tests/judge/pictures.py) | Is a picture in use called unused, because Xcode makes another symbol from its name, or because a call that asks for it is not known? | `actool`, on names made by chance, and the headers of the SDK | `1`, 15 s | `1 --names 1200`, 20 s | `refs.blood`, `forms.blood` |
 | [lookups.py](../tests/judge/lookups.py) | Is a picture or a file in use called unused, because code puts its name together in a way that the search does not see? | `swiftc`, Clang and JavaScriptCore, which run code that chance has written and say which name it comes to | `1 10`, 20 s | `1 500`, 12 min | `refs.blood`, `can_build` in `project.blood` |
+| [store.py](../tests/judge/store.py) | Does the made-up `ipatool` of the tests say what the real one says? | The commands of `ipatool`, built from its sources with Go around a made-up store | | 25 s, and a minute more the first time | `tests/store`, `signin.m`, `WORDS` in `store.blood`, and when a new `ipatool` is out |
 | [judge.py](../tests/judge/judge.py) | Does a project still build without its dead code? | `swiftc` and Clang, on projects made by chance | `swift 1 1 --size 12`, 10 s | `swift 1 120` and `objc 1 120`, 10 to 15 min each | `mark.blood`, `plan.blood`, `cut.blood`, `carry.blood`, `lent.blood` |
 
 Without the name of a module or a header, `asked.py`, `names.py` and `names_objc.py` begin a full run. `names.py` counts some names apart that nobody can know (`KNOWN`), such as those that `Darwin` declares with a macro.
@@ -295,13 +296,15 @@ Measure with all cores, on a Mac that has nothing else to do. With three threads
 
 ## The website and CI
 
-[CI](../.github/workflows/ci.yml) runs `blood check`, `blood lint`, all tests, `tests/wasm/run.sh`, `tests/ci/jobs.py` and `node site/build.mjs` for each pull request. `tests/ci/part.sh core/engine 1 4` prints the files of the first of four parts of a package, which also helps to split it into stores.
+[CI](../.github/workflows/ci.yml) runs `blood check`, `blood lint`, all tests, `tests/wasm/run.sh`, `tests/ci/jobs.py`, `tests/ci/stop.py` and `node site/build.mjs` for each pull request. `tests/ci/part.sh core/engine 1 4` prints the files of the first of four parts of a package, which also helps to split it into stores.
 
 Once a week, [another workflow](../.github/workflows/weekly.yml) lets every fuzz target search for two minutes and try a thousand new cases, and runs the referees for a short time with new seeds. When it finds something, its log has the command that shows it again.
 
 `node site/build.mjs` builds the website and follows every link in the user docs. `node site/check.mjs` uses the result like a visitor, in Chrome and WebKit. [The page about the website](../site/README.md) says what both need.
 
 [tests/ci/jobs.py](../tests/ci/jobs.py) tries the two workflows for GitHub that the skill has for other projects ([skills/littmann/assets](../skills/littmann/assets)). It makes a small app and seven pull requests, runs every step as it stands in the file, and compares exit codes, notes and summaries. The job that opens a pull request with a removal also gets patches as a hostile build could write them, and has to refuse each, with no other programs at hand than the few that it needs. That takes 20 seconds, or 2 minutes with `--build`, which has Xcode build the app too. One of these builds leaves a hook and tools of its own behind, and none of them may see a token.
+
+[tests/ci/stop.py](../tests/ci/stop.py) ends the program in the middle of a made-up download, as Control-C, `kill`, a terminal that closes and an impatient agent do. Nothing may go on without it, and nothing may stay on the disk ([The App Store](app-store.md#ending-early)). That takes five seconds.
 
 ## What to run after a change
 
@@ -317,6 +320,8 @@ Once a week, [another workflow](../.github/workflows/weekly.yml) lets every fuzz
 | `job.blood`, `backlog.blood` | `blood test apps/ui/job_tests.blood apps/ui/backlog_tests.blood` |
 | A screen or a color | `blood test apps/ui`, its picture, and `build/ui frames` when it draws many things |
 | `apps/mac` | `blood test apps/mac`, with little else running |
+| `tests/store`, or what reads `ipatool` | `python3 tests/judge/store.py`, `blood test host/macos apps/cli apps/mac -k store` |
+| What starts `ipatool`, or `littmann mcp` | `tests/ci/stop.py`, `blood test apps/cli` |
 | `prove.py`, a job, `--format github` | `tests/ci/jobs.py --build`, `actionlint -ignore 'unexpected key "cache-mode"' skills/littmann/assets/*.yml` |
 | `apps/ui`, `site` | `node site/build.mjs`, then `node site/check.mjs` |
 | A page such as this one | `python3 tests/ci/links.py` |

@@ -1,0 +1,287 @@
+/// The App Store, asked through real programs that a test has made up: `tests/store` has an `ipatool` and a `curl` that say what the
+/// real ones say. Nothing here goes online, and nobody's account is touched.
+namespace host.macos
+
+/// The files, the programs and the threads of this Mac.
+priv bundle Mac = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks }
+
+/// The made-up programs, which remember everything in the folder `at`.
+priv fn made_up(at: str) -> StorePrograms needs { std.sys.Fs } fails { std.sys.IoError } {
+    let from = std.sys.Fs.resolve("tests/store")?
+    for name in ["ipatool", "curl"] { std.sys.Fs.symlink("$from/$name", "$at/$name")? }
+    StorePrograms.of(at, "", .Some(at.clone()))
+}
+
+/// Somebody is signed in, and has the app Nimbus already when `owns` says so.
+priv fn signed_in(at: str, owns: bool) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text("$at/account", "robin@example.com")?
+    if owns { std.sys.write_text("$at/owned-6400000001", "")? }
+}
+
+/// What the made-up programs were asked.
+priv fn calls(at: str) -> Vec<str> needs { std.sys.Fs } { (std.sys.Fs.read_text("$at/calls.log") ?? "").lines() }
+
+priv const NIMBUS: u64 = 6_400_000_001
+
+priv fn nimbus_ipa() -> Vec<u8> { harness.ipa("Nimbus.app", [("Info.plist", harness.bplist([("CFBundleIdentifier", "com.example.nimbus"), ("CFBundleShortVersionString", "7.3.2"), ("CFBundleVersion", "4087"), ("CFBundleExecutable", "Nimbus")])), ("Nimbus", harness.Macho {}.bytes())], harness.ZipStyle {}) }
+
+test "programs are looked for where the shell does, and then where Homebrew puts them" {
+    provide { std.sys.MemFs } {
+        for folder in ["/a", "/b", "/opt/homebrew/bin", "/home/go/bin", "/own", "/usr/bin"] { std.sys.Fs.make_dir_all(folder)? }
+        let p = StorePrograms.of("/home", "/a:b:./c::/b", .None)
+        // A relative folder is not looked into: it can be that of a project.
+        assert p.folders == ["/a", "/b", "/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/home/.local/bin", "/home/go/bin", "/home/bin"] && p.curl == "/usr/bin/curl"
+        assert p.find("ipatool").is_none() && p.brew().is_none()
+        std.sys.write_text("/home/go/bin/ipatool", "")?
+        assert p.find("ipatool") == .Some("/home/go/bin/ipatool")
+        // A folder of that name is no program.
+        std.sys.Fs.make_dir_all("/a/ipatool")?
+        std.sys.write_text("/opt/homebrew/bin/ipatool", "")?
+        assert p.find("ipatool") == .Some("/opt/homebrew/bin/ipatool")
+        std.sys.write_text("/own/curl", "")?
+        assert StorePrograms.of("/home", "/a", .Some("/own")) == StorePrograms { curl: "/own/curl", folders: ["/own"], lock: "/home/Library/Caches/littmann-ipatool.lock" }
+        assert StorePrograms.of("/home", "", .Some("/b")).curl == "/usr/bin/curl" && StorePrograms.of("/home", "/a", .Some("")).folders.len() == 7
+    }
+}
+
+test "the search needs no account, and nothing of the user goes along" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let p = made_up(at)?
+        let all = p.search(.Words("weather & radar"), "us", 25)?
+        assert all.len() == 1 && all[0].app.app_id == NIMBUS && all[0].app.store_bytes == .Some(89_249_310)
+        assert p.search(.Id(6_400_000_002), "vn", 1)?[0].app.name == "Ferry Timetable" && p.search(.Bundle("com.example.tides"), "us", 1)?[0].app.is_free == .Some(true) && p.search(.Words("nothing like it"), "us", 25)?.is_empty()
+        let said = calls(at)
+        assert said.len() == 4 && said.all({ c => c.starts_with("curl --disable --silent ") && c.contains("--proto =https") && c.contains("--user-agent Littmann ") })
+        assert said[0].ends_with("--url https://itunes.apple.com/search?media=software&entity=software,iPadSoftware&limit=25&term=weather+%26+radar&country=us")
+    }
+}
+
+test "why there is no answer of the search is said in words" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let p = made_up(at)?
+        for (code, why) in [("400", StoreError.Failed { why: "Apple's search knows no App Store for the country 'zz'" }), ("403", .Busy), ("429", .Busy), ("503", .Failed { why: "Apple's search answered with the error 503" }), ("000", .Offline), ("200", .Failed { why: "Apple's search answered something that is no list of apps" })] {
+            std.sys.write_text("$at/code", code)?
+            assert "$code ${(try p.search(.Words("nimbus"), "zz", 5)).err() == .Some(why.clone())}" == "$code true"
+        }
+        std.sys.write_text("$at/offline", "")?
+        assert (try p.search(.Words("nimbus"), "us", 5)).err() == .Some(StoreError.Offline)
+        assert (try StorePrograms { curl: "$at/none" }.search(.Words("nimbus"), "us", 5)).err() is .Some(.Failed { why }) && why.starts_with("none did not run: ")
+    }
+}
+
+test "which ipatool there is, and whether somebody is signed in" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        assert (try StorePrograms.of("/none", "", .Some(at.clone())).tool()).err() == .Some(StoreError.NoTool)
+        let p = made_up(at)?
+        for (version, good) in [("2.6.9", false), ("2.7.0", true), ("2.8.3", true), ("3.0.0", true), ("dev", true)] {
+            std.sys.write_text("$at/version", version)?
+            assert "$version ${(try p.tool()).is_ok()}" == "$version $good"
+        }
+        let tool = p.tool()?
+        assert tool.about() == ir.StoreTool { path: "$at/ipatool", version: .None }
+        assert account_of(tool)?.is_none()
+        signed_in(at, false)?
+        assert account_of(tool)? == .Some("robin@example.com")
+        // The keychain is another matter than nobody being signed in.
+        std.sys.write_text("$at/locked", "")?
+        assert (try account_of(tool)).err() == .Some(StoreError.Locked)
+        std.sys.Fs.remove("$at/locked")?
+        sign_out(tool)?
+        assert account_of(tool)?.is_none()
+    }
+}
+
+test "an old ipatool that somebody has forgotten stands in nobody's way" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        for (name, script) in [("broken", "exit 3"), ("old", "echo ipatool version 2.3.0"), ("new", "echo ipatool version 2.8.3")] {
+            std.sys.Fs.make_dir_all("$at/$name")?
+            std.sys.write_text("$at/$name/ipatool", "#!/bin/sh\n$script\n")?
+            let _ = run_program("/bin/chmod", ["755", "$at/$name/ipatool"], 30)?
+        }
+        assert StorePrograms { folders: ["$at/old", "$at/new"] }.tool()?.about() == ir.StoreTool { path: "$at/new/ipatool", version: .Some("2.8.3") }
+        assert (try StorePrograms { folders: ["$at/old", "$at/none"] }.tool()).err() == .Some(StoreError.OldTool { version: "2.3.0" })
+        // Something that says nothing about itself is asked, and says no by itself.
+        assert StorePrograms { folders: ["$at/broken", "$at/new"] }.tool()?.path == "$at/broken/ipatool"
+    }
+}
+
+/// Holds the file at `lock` for a moment, as somebody does who runs `ipatool`, and says when that begins.
+priv fn hold_for_a_moment(lock: str, begun: std.sync.Channel<()>) needs { std.sys.Fs, std.tasks.Tasks } {
+    std.sys.Fs.with_lock(lock, .Exclusive) {
+        let _ = begun.send(())
+        std.tasks.sleep(std.time.millis(400)) ?? ()
+    } ?? ()
+}
+
+test "only one ipatool is at work at a time, whoever has started it" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let tool = Ipatool { patience: 0, ..made_up(at)?.tool()? }
+        signed_in(at, true)?
+        assert versions_of(tool, .Id(NIMBUS))?.len() == 23
+        let before = calls(at).len()
+        let refused = std.sys.Fs.with_lock(tool.lock, .Exclusive) { ((try versions_of(tool, .Id(NIMBUS))).err(), (try account_of(tool)).ok()) }?
+        // Whose account it is can be asked at any time, because that changes nothing.
+        assert refused.0 == .Some(StoreError.InUse) && refused.1 == .Some(.Some("robin@example.com")) && calls(at).len() == before + 1
+        // Somebody who waits goes on as soon as the other is done, or has died.
+        let holds = std.sync.Channel.new<()>(1)
+        scope {
+            let other = fork { hold_for_a_moment(tool.lock, holds) }
+            let _ = holds.recv() ?? ()
+            let from = std.perf.now_ns()
+            assert (try versions_of(Ipatool { patience: 30, ..tool.clone() }, .Id(NIMBUS))).is_ok()
+            let waited = std.perf.now_ns() - from
+            assert waited >= 200_000_000 && waited < 20_000_000_000
+            other.join_ok()
+        }
+        holds.release()
+        // Where nobody may write, there is nothing to wait for.
+        assert versions_of(Ipatool { lock: "/none/here/ipatool.lock", ..tool.clone() }, .Id(NIMBUS))?.len() == 23
+        // Who wants to be signed out does not wait for somebody's download.
+        std.sys.Fs.with_lock(tool.lock, .Exclusive) { sign_out(tool) ?? () }?
+        assert account_of(tool)?.is_none()
+    }
+}
+
+test "Homebrew upgrades only what it has installed" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let p = made_up(at)?
+        std.sys.write_text("$at/brew", "#!/bin/sh\nprintf 'brew %s\\n' \"$$*\" >> \"$at/calls.log\"\n[ \"$$1\" != list ] || [ -e \"$at/poured\" ]\n")?
+        let _ = run_program("/bin/chmod", ["755", "$at/brew"], 30)?
+        p.install()?
+        std.sys.write_text("$at/poured", "")?
+        p.install()?
+        assert calls(at) == ["brew list --versions ipatool", "brew install ipatool", "brew list --versions ipatool", "brew upgrade ipatool"]
+    }
+}
+
+test "an app comes with its versions, once the account has it" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let tool = made_up(at)?.tool()?
+        assert (try versions_of(tool, .Id(NIMBUS))).err() == .Some(StoreError.SignedOut)
+        signed_in(at, false)?
+        assert (try versions_of(tool, .Id(NIMBUS))).err() == .Some(StoreError.NoLicense) && (try versions_of(tool, .Bundle("com.example.gone"))).err() == .Some(StoreError.NoApp)
+        signed_in(at, true)?
+        let all = versions_of(tool, .Bundle("com.example.nimbus"))?
+        assert all.len() == 23 && all[0] == "870022000" && all[22] == "870000000"
+        assert version_of(tool, .Id(NIMBUS), all[0])? == ir.StoreVersion { version_id: "870022000", version: .Some("7.6.1"), released: .Some("2026-11-23T08:00:00Z") }
+        let (apps, total) = purchases_of(tool, 1, 50)?
+        assert total == 1 && apps[0].bundle_id == .Some("com.example.nimbus")
+        std.sys.write_text("$at/offline", "")?
+        assert (try version_of(tool, .Id(NIMBUS), all[0])).err() == .Some(StoreError.Offline)
+        // What a person typed never becomes an option.
+        assert calls(at).view_of().any({ c => c == "list-versions --bundle-identifier com.example.nimbus --format json --non-interactive" })
+    }
+}
+
+test "a download is an app, and nobody gets one without a word" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let tool = made_up(at)?.tool()?
+        signed_in(at, false)?
+        std.sys.Fs.write("$at/app.ipa", nimbus_ipa())?
+        std.sys.Fs.make_dir_all("$at/Downloads")?
+        let room = arrival_room("$at/Downloads", 1)?
+        assert (try fetch_app(tool, .Id(NIMBUS), .None, false, room)).err() == .Some(StoreError.NoLicense) && std.sys.Fs.list(room)?.is_empty()
+        let f = fetch_app(tool, .Id(NIMBUS), .None, true, room)?
+        assert f.license_added && f.name == "Nimbus" && f.build.text() == "7.3.2 (4087)" && f.file_name() == "Nimbus 7.3.2.ipa" && f.path == "$room/app.ipa"
+        assert f.file_bytes == nimbus_ipa().len() && install_bytes(f.path) == .Some(f.install_bytes) && bytes_below(room) == f.file_bytes
+        // The second time it is there already, and a version has its number.
+        assert !fetch_app(tool, .Id(NIMBUS), .Some("870001000"), true, room)?.license_added
+        assert calls(at)[calls(at).len() - 1] == "download --app-id 6400000001 --output $room/app.ipa --external-version-id 870001000 --purchase --format json --non-interactive"
+        assert (try fetch_app(tool, .Bundle("com.example.ferry"), .None, true, room)).err() == .Some(StoreError.Paid)
+        std.sys.write_text("$at/app.ipa", "no app")?
+        assert (try fetch_app(tool, .Id(NIMBUS), .None, false, room)).err() == .Some(StoreError.Failed { why: "what came from the App Store is no app that can be opened" })
+    }
+}
+
+test "a file is called like its app, whatever that calls itself" {
+    let f = Fetched { path: "/a", name: "Nimbus", build: Build { version: .Some("7.3.2") }, file_bytes: 1, install_bytes: 1, license_added: false }
+    assert f.file_name() == "Nimbus 7.3.2.ipa"
+    assert Fetched { name: "../a:b\n", build: Build { version: .Some("1/2") }, ..f.clone() }.file_name() == "-a-b- 1-2.ipa" && Fetched { name: "..", ..f.clone() }.file_name() == "7.3.2.ipa"
+    assert Fetched { name: "", build: Build {}, ..f.clone() }.file_name() == "App.ipa"
+    let long = Fetched { name: "é地".replace("é", "ééééééééééééééééééééééééééééééé"), ..f }.file_name()
+    assert long.len() <= 60 + 1 + 5 + 4 && long.ends_with(" 7.3.2.ipa")
+}
+
+test "the room for a download is empty, and what somebody has left behind goes after a day" {
+    provide { std.sys.MemFs, std.sys.Process.Test } {
+        std.sys.Fs.make_dir_all("/d/.littmann-get-9-1/app.ipa.parts")?
+        std.sys.Fs.make_dir_all("/d/.littmann-get-9-2")?
+        std.sys.Fs.make_dir_all("/d/.old-things")?
+        std.sys.write_text("/d/.littmann-get-notes.txt", "mine")?
+        let day: i64 = 86_400_000_000_000
+        for (name, ago) in [(".littmann-get-9-1", day + 1_000_000_000), (".littmann-get-9-2", day / 2), (".old-things", 9 * day), (".littmann-get-notes.txt", 9 * day)] {
+            let then = std.time.Timestamp { ns: changed("/d").ns - ago }
+            std.sys.Fs.set_times("/d/$name", .At(then), .At(then))?
+        }
+        let room = arrival_room("/d", 3)?
+        assert room == "/d/.littmann-get-1-3" && std.sys.Fs.list(room)?.is_empty()
+        let left = [e.name.clone() for e in std.sys.Fs.list("/d")?]
+        left.sort()
+        assert left == [".littmann-get-1-3", ".littmann-get-9-2", ".littmann-get-notes.txt", ".old-things"]
+    }
+}
+
+test "the App Store of this Mac is that of its region" {
+    provide { std.sys.MemFs } {
+        assert country_here("/home") == "us"
+        std.sys.Fs.make_dir_all("/home/Library/Preferences")?
+        std.sys.Fs.write("/home/Library/Preferences/.GlobalPreferences.plist", harness.bplist([("AppleLocale", "en_VN"), ("AppleInterfaceStyle", "Dark")]))?
+        assert country_here("/home") == "vn"
+        std.sys.write_text("/home/Library/Preferences/.GlobalPreferences.plist", "no list")?
+        assert country_here("/home") == "us"
+    }
+}
+
+test "several apps are looked up with one question" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let p = made_up(dir.path())?
+        assert [x.app.name.clone() for x in p.search(.Ids([6_400_000_003, 6_400_000_009, NIMBUS]), "us", 50)?] == ["Tides Today", "Nimbus: Weather & Radar"]
+        assert calls(dir.path())[0].ends_with("--url https://itunes.apple.com/lookup?id=6400000003,6400000009,6400000001&country=us")
+    }
+}
+
+test "who types the password reads why it did not work, and nothing about programs" {
+    let said = "{\"level\":\"info\",\"time\":\"\",\"message\":\"preparing authentication\"}\n"
+    for (why, sentence) in [
+        ("Your Apple Account or password was incorrect.", "Your Apple Account or password was incorrect."),
+        ("apple did not complete verification; try a fresh 2FA code: invalid or expired 2FA code", "Apple did not take the code. Sign in once more."),
+        ("get Store authentication bag: Get \\\"https://init.itunes.apple.com/bag.xml?guid=A1\\\": dial tcp: lookup init.itunes.apple.com: no such host", "Apple cannot be reached."),
+        ("failed to save account: User interaction is not allowed.", "macOS did not let ipatool into the keychain, where it has the account."),
+        ("account is disabled", "Apple has disabled this account."),
+    ] { assert sign_in_trouble("$said{\"level\":\"error\",\"error\":\"$why\",\"success\":false}\n") == sentence }
+    assert sign_in_trouble("") == "ipatool did not say why."
+}
+
+test "every reason is one sentence that a person can go on with" {
+    for e in [StoreError.NoTool, .OldTool { version: "2.3.0" }, .SignedOut, .NoLicense, .NoApp, .Paid, .Locked, .Offline, .Busy, .InUse, .TimedOut { seconds: 30 }, .Failed { why: "ipatool failed: no" }] {
+        let text = e.message()
+        assert text.len() > 10 && !text.contains("\n") && !text.ends_with(".") && !text.contains("robin")
+    }
+    assert StoreError.OldTool { version: "2.3.0" }.message().contains("2.3.0")
+}

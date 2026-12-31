@@ -1,0 +1,349 @@
+/// The App Store, asked through two programs: `curl`, which macOS has, for Apple's public search, and `ipatool`
+/// (https://github.com/majd/ipatool) for all that takes an account. No code of ours opens a connection, and nothing here is
+/// started but by a question of the user. The password is never here either: `ipatool` has it, in the keychain.
+namespace host.macos
+
+/// Where these programs are.
+@derive(Eq, Show)
+pub struct StorePrograms {
+    pub curl: str = "/usr/bin/curl",
+    /// Where `ipatool` and `brew` are looked for, the first folder first.
+    pub folders: Vec<str> = [],
+    /// The file that whoever runs `ipatool` holds, and for how many seconds they wait for it.
+    pub lock: str = "",
+    pub patience: u64 = 60,
+}
+
+/// The `ipatool` of this Mac, and what keeps two of them apart: each writes over the cookies and the account of the other, and the app, the
+/// command and the servers of several agents can all want it at once.
+@derive(Eq, Show)
+pub struct Ipatool {
+    pub path: str,
+    pub version: Option<str>,
+    pub lock: str,
+    pub patience: u64,
+}
+
+/// What a report says about it.
+pub fn Ipatool.about(t: Ipatool) -> ir.StoreTool { ir.StoreTool { path: t.path.clone(), version: t.version.clone() } }
+
+/// Names a folder whose `ipatool`, `brew` and `curl` are taken instead of those of this Mac: for an `ipatool` that somebody has
+/// built, and for trying things out with a made-up App Store.
+pub const STORE_PROGRAMS: str = "LITTMANN_STORE_PROGRAMS"
+
+/// Where Homebrew, MacPorts and Go put programs. The Finder starts an app without the `PATH` of a shell.
+priv const PROGRAM_FOLDERS: [str; 6] = ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "~/.local/bin", "~/go/bin", "~/bin"]
+
+/// The programs for somebody with the home folder `home`, whose shell looks for programs in `path`. `own` is what [[STORE_PROGRAMS]] says.
+pub fn StorePrograms.of(home: str, path: str, own: Option<str>) -> StorePrograms needs { std.sys.Fs } {
+    let lock = if home.is_empty() { "" } else { "$home/Library/Caches/littmann-ipatool.lock" }
+    if own is .Some(folder) && !folder.is_empty() { return StorePrograms { curl: if std.sys.Fs.exists("$folder/curl") ?? false { "$folder/curl" } else { "/usr/bin/curl" }, folders: [folder.clone()], lock } }
+    // A relative one would lead to whatever lies in the current folder, which can be a project of a stranger.
+    let folders = [f.clone() for f in path.split(":") if f.starts_with("/")]
+    for f in PROGRAM_FOLDERS { folders.push(f.replace("~", home)) }
+    StorePrograms { folders, lock }
+}
+
+/// Where the programs called `name` are, in the order in which a shell would take them.
+priv fn StorePrograms.all(p: StorePrograms, name: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for f in p.folders { if (std.sys.Fs.exists("$f/$name") ?? false) && !is_folder("$f/$name") && !out.contains("$f/$name") { out.push("$f/$name") } }
+    out
+}
+
+/// The path of the program `name`, if one of the folders has it.
+pub fn StorePrograms.find(p: StorePrograms, name: str) -> Option<str> needs { std.sys.Fs } { p.all(name).get_cloned(0) }
+
+/// Homebrew, which can install `ipatool`.
+pub fn StorePrograms.brew(p: StorePrograms) -> Option<str> needs { std.sys.Fs } { p.find("brew") }
+
+/// The first version of `ipatool` whose answers and questions are the ones that are known here.
+pub const LEAST_IPATOOL: str = "2.7.0"
+
+/// Why the App Store did not do it.
+@derive(Eq, Show)
+pub enum StoreError {
+    /// There is no `ipatool` on this Mac, or one that is too old.
+    NoTool,
+    OldTool { version: str },
+    /// No account is signed in, or Apple wants to see the password or a code again.
+    SignedOut,
+    /// The account does not have the app, and nobody has said that it may get it.
+    NoLicense,
+    NoApp,
+    Paid,
+    /// macOS did not let `ipatool` into the keychain.
+    Locked,
+    Offline,
+    /// Too many questions in a short time.
+    Busy,
+    /// Another `ipatool` is at work, for this app, the command or an agent.
+    InUse,
+    TimedOut { seconds: u64 },
+    Failed { why: str },
+}
+
+/// `e` in one sentence.
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .NoTool => "ipatool is not on this Mac. It is what downloads apps: brew install ipatool",
+        .OldTool { version } => "ipatool $version is too old, and $LEAST_IPATOOL or later is needed: brew upgrade ipatool",
+        .SignedOut => "no Apple Account is signed in, or Apple wants it to sign in again",
+        .NoLicense => "the Apple Account does not have this app yet",
+        .NoApp => "the App Store of this account does not have this app",
+        .Paid => "this app costs something, and somebody has to buy it in the App Store first",
+        .Locked => "macOS did not let ipatool into the keychain, where it has the account",
+        .Offline => "the App Store cannot be reached",
+        .Busy => "the App Store takes no more questions for a minute",
+        .InUse => "another ipatool is still at work, such as a download in the app or for an agent. Try again when that is done",
+        .TimedOut { seconds } => "the App Store did not answer within $seconds seconds",
+        .Failed { why } => why.clone(),
+    }
+}
+
+priv fn error_of(t: parsers.store.Trouble) -> StoreError {
+    match t { .SignedOut => .SignedOut, .NoLicense => .NoLicense, .NoApp => .NoApp, .Paid => .Paid, .Offline => .Offline, .Locked => .Locked, .Odd { why } => .Failed { why: "ipatool failed: $why" } }
+}
+
+/// How long things may take, in seconds: to say which version it is, the search, a question about the account, for which macOS can ask the
+/// user something first, one about an app, of which the first makes `ipatool` fetch parts of its own, a download, and what Homebrew does.
+priv const VERSION_SECONDS: u64 = 30
+priv const SEARCH_SECONDS: u64 = 30
+priv const ACCOUNT_SECONDS: u64 = 120
+priv const QUESTION_SECONDS: u64 = 600
+priv const DOWNLOAD_SECONDS: u64 = 7_200
+priv const INSTALL_SECONDS: u64 = 1_800
+/// An app that ends waits for that.
+priv const FAREWELL_SECONDS: u64 = 20
+
+/// Runs `program`, and answers what it said and how it ended.
+priv fn run_program(program: str, args: [str], seconds: u64) -> std.sys.Output needs { std.sys.Process } fails { StoreError } {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    let out = try { std.sys.Process.run_status(cmd)? } catch {
+        e => fail match e.kind { .TimedOut => StoreError.TimedOut { seconds }, _ => StoreError.Failed { why: "${std.path.file_name(program) ?? program} did not run: ${e.kind.message()}" } },
+    }
+    if out.timed_out { fail .TimedOut { seconds } }
+    out
+}
+
+/// What every call of `curl` begins with. The first option keeps the settings of the user out, which can change where things
+/// go and what is printed. It follows no way to another server, and all that it says about this Mac is what is here.
+priv const CURL: [str; 11] = ["--disable", "--silent", "--globoff", "--proto", "=https", "--max-time", "25", "--user-agent", "Littmann", "--header", "Accept-Language: en"]
+
+/// The apps that Apple's public search has for `ask` in the App Store of `country`, `most` of them at most.
+pub fn StorePrograms.search(p: StorePrograms, ask: parsers.store.Ask, country: str, most: u64) -> Vec<parsers.store.Listing> needs { std.sys.Process } fails { StoreError } {
+    let args = CURL.to_vec()
+    for a in ["--max-filesize", "33554432", "--write-out", "\\n%{http_code}", "--url", parsers.store.address(ask, country, most)] { args.push(a.clone()) }
+    let out = run_program(p.curl, args, SEARCH_SECONDS)?
+    // The last line is the code, and all before it the answer.
+    let end = out.stdout.rfind("\n") ?? (fail .Offline)
+    match out.stdout[end + 1..].trim() {
+        "200" => try { parsers.store.listings(std.bytes.of_str(out.stdout[0..end]))? } catch { parsers.store.Error.NoList => fail .Failed { why: "Apple's search answered something that is no list of apps" } },
+        "400" => fail .Failed { why: "Apple's search knows no App Store for the country '$country'" },
+        "403" | "429" => fail .Busy,
+        "000" | "" => fail .Offline,
+        code => fail .Failed { why: "Apple's search answered with the error $code" },
+    }
+}
+
+/// Fetches the pictures at `urls` to the folder `into`, as `0.jpg`, `1.jpg` and so on. One that does not come is not there.
+pub fn StorePrograms.fetch_icons(p: StorePrograms, urls: [str], into: str) needs { std.sys.Process } {
+    if urls.is_empty() { return }
+    let args = CURL.to_vec()
+    for a in ["--fail", "--parallel", "--max-filesize", "4194304"] { args.push(a.clone()) }
+    for i in 0..urls.len() { args.append_move(["--output", "$into/$i.jpg", "--url", urls[i].clone()]) }
+    // Whatever is not there afterwards did not come, and why does not matter for a picture.
+    match try run_program(p.curl, args, SEARCH_SECONDS) { .Ok(_) | .Err(_) => {} }
+}
+
+/// The first `ipatool` of this Mac that can be used here. An old one that somebody has forgotten does not stand in the way of a later one.
+pub fn StorePrograms.tool(p: StorePrograms) -> Ipatool needs { std.sys.Fs, std.sys.Process } fails { StoreError } {
+    let why = StoreError.NoTool
+    // Whoever runs it finds a place for the file that keeps others away then.
+    if !p.lock.is_empty() { std.sys.Fs.make_dir_all(std.path.parent(p.lock) ?? "/") ?? () }
+    for path in p.all("ipatool") {
+        match try run_program(path, ["--version"], VERSION_SECONDS) {
+            .Ok(out) => {
+                // One that names no version was built by somebody, who knows what they do.
+                let version = parsers.store.tool_version(out.stdout)
+                if version is .Some(v) && parsers.store.is_older(v, LEAST_IPATOOL) { if why is .NoTool { why = .OldTool { version: v.clone() } } } else { return Ipatool { path: path.clone(), version, lock: p.lock.clone(), patience: p.patience } }
+            },
+            .Err(e) => if why is .NoTool { why = e.clone() },
+        }
+    }
+    fail why
+}
+
+/// How often somebody looks whether the other `ipatool` is done.
+priv const LOOKS_A_SECOND: u64 = 10
+
+/// Runs `ipatool` while nobody else does. Whoever runs it holds the file `lock`, and macOS lets go of that when they end, however they do.
+priv fn run_alone(tool: Ipatool, args: [str], seconds: u64) -> std.sys.Output needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StoreError } {
+    if tool.lock.is_empty() { return run_program(tool.path, args, seconds)? }
+    for _ in 0..=std.u64.saturating_mul(tool.patience, LOOKS_A_SECOND) {
+        let kind = try { return std.sys.Fs.with_lock(tool.lock, .ExclusiveNonBlocking) { run_program(tool.path, args, seconds)? }? } catch {
+            std.sys.IoError { kind, .. } => kind,
+            e => fail e,
+        }
+        // Where no such file can be, as for an agent that may write to nothing but its project, everybody looks out for themselves.
+        if kind != .WouldBlock { return run_program(tool.path, args, seconds)? }
+        if (try std.tasks.sleep(std.time.millis(1_000 / LOOKS_A_SECOND.to_i64()))).is_err() { break }
+    }
+    fail .InUse
+}
+
+/// `args` as a question to which `ipatool` answers in JSON, and without asking anything back.
+priv fn question(args: [str]) -> Vec<str> {
+    let out = args.to_vec()
+    for a in ["--format", "json", "--non-interactive"] { out.push(a.clone()) }
+    out
+}
+
+/// What `ipatool` has printed, if it could do it.
+priv fn said(out: std.sys.Output) -> str fails { StoreError } {
+    if out.status is .Code { code: 0 } { return out.stdout.clone() }
+    fail error_of(parsers.store.trouble_in(out.stdout, out.stderr))
+}
+
+/// Asks `ipatool` something, and answers what it has printed.
+priv fn ask_ipatool(tool: Ipatool, args: [str], seconds: u64) -> str needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StoreError } { said(run_alone(tool, question(args), seconds)?)? }
+
+priv fn odd(what: str) -> StoreError { .Failed { why: "ipatool said nothing about $what" } }
+
+/// The address of the account that is signed in, or `.None` when there is none. That only reads, so it waits for nobody.
+pub fn account_of(tool: Ipatool) -> Option<str> needs { std.sys.Process } fails { StoreError } {
+    try { parsers.store.account_in(said(run_program(tool.path, question(["auth", "info"]), ACCOUNT_SECONDS)?)?) } catch { StoreError.SignedOut => .None, e => fail e }
+}
+
+/// Why a sign-in did not work, for the person who types the password: `said` is all that `ipatool` has printed.
+pub fn sign_in_trouble(said: str) -> str {
+    let why = parsers.store.reason_in(said, "")
+    ir.as_sentence(match parsers.store.trouble_in(said, "") {
+        .Offline => "Apple cannot be reached",
+        .Locked => StoreError.Locked.message(),
+        // After three of them it is over.
+        _ if why.contains("2FA code") => "Apple did not take the code. Sign in once more",
+        _ if why.contains("account is disabled") => "Apple has disabled this account",
+        _ if why == parsers.store.NO_REASON => "ipatool did not say why",
+        _ => why,
+    })
+}
+
+/// Has `ipatool` forget the account and its password. That waits for nobody, because a download of somebody else can take an hour.
+pub fn sign_out(tool: Ipatool) -> () needs { std.sys.Process } fails { StoreError } { let _ = said(run_program(tool.path, question(["auth", "revoke"]), FAREWELL_SECONDS)?)? }
+
+/// An app of the App Store, by its number or else by the id of its builds.
+@derive(Eq, Show)
+pub enum StoreRef { Id(u64), Bundle(str) }
+
+/// The number is enough also for an app that nobody finds in the App Store anymore.
+priv fn StoreRef.args(r: StoreRef) -> Vec<str> { match r { .Id(n) => ["--app-id", "$n"], .Bundle(id) => ["--bundle-identifier", id.clone()] } }
+
+priv fn about(command: str, r: StoreRef) -> Vec<str> {
+    let out: Vec<str> = [command.clone()]
+    out.append_move(r.args())
+    out
+}
+
+/// The numbers of all versions of an app, the latest first.
+pub fn versions_of(tool: Ipatool, app: StoreRef) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StoreError } { parsers.store.versions_in(ask_ipatool(tool, about("list-versions", app), QUESTION_SECONDS)?) ?? (fail odd("the versions of this app")) }
+
+/// What the version with the number `id` is. For that, `ipatool` reads the end of the app at Apple.
+pub fn version_of(tool: Ipatool, app: StoreRef, id: str) -> ir.StoreVersion needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StoreError } {
+    let args = about("get-version-metadata", app)
+    args.append_move(["--external-version-id", id.clone()])
+    parsers.store.version_in(ask_ipatool(tool, args, QUESTION_SECONDS)?, id) ?? (fail odd("this version"))
+}
+
+/// The page `page` of the apps that the account has, with `most` on each, and how many those are on all pages.
+pub fn purchases_of(tool: Ipatool, page: u64, most: u64) -> (Vec<ir.StoreApp>, u64) needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StoreError } { parsers.store.purchases_in(ask_ipatool(tool, ["list-purchases", "--page", "$page", "--max-results", "$most"], QUESTION_SECONDS)?) ?? (fail odd("the apps of this account")) }
+
+/// An app that was fetched.
+@derive(Eq, Show)
+pub struct Fetched {
+    /// Where it is, in the folder that was given for it.
+    pub path: str,
+    /// What it calls itself, and which build it is.
+    pub name: str,
+    pub build: Build,
+    pub file_bytes: u64,
+    pub install_bytes: u64,
+    /// Whether the account got it only for this.
+    pub license_added: bool,
+}
+
+/// Fetches an app to the empty folder `into`: its latest version, or the one with the number `version`. An app that the
+/// account does not have yet comes only with `license`, which gets it for free, as the button in the App Store does.
+pub fn fetch_app(tool: Ipatool, app: StoreRef, version: Option<str>, license: bool, into: str) -> Fetched needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { StoreError } {
+    let path = "$into/app.ipa"
+    let args = about("download", app)
+    args.append_move(["--output", path.clone()])
+    if version is .Some(id) { args.append_move(["--external-version-id", id.clone()]) }
+    if license { args.push("--purchase") }
+    let (at, license_added) = parsers.store.download_in(ask_ipatool(tool, args, DOWNLOAD_SECONDS)?) ?? (fail odd("the download"))
+    if at != path { fail .Failed { why: "ipatool has put the app somewhere else, at ${parsers.store.one_line(at, 1_024)}" } }
+    // What counts is what is in there, and not what anybody says about it.
+    let (name, build) = try { look_into_ipa(path)? } catch { _ => fail .Failed { why: "what came from the App Store is no app that can be opened" } }
+    let install = install_bytes(path) ?? (fail .Failed { why: "what came from the App Store is no app that can be opened" })
+    Fetched { file_bytes: bytes_at_rest(path), path, name, build, install_bytes: install, license_added }
+}
+
+priv fn bytes_at_rest(path: str) -> u64 needs { std.sys.Fs } { if (try std.sys.Fs.lstat(path)) is .Ok(stat) { stat.len } else { 0 } }
+
+/// What the file of `f` is best called: `Nimbus 7.3.2.ipa`.
+pub fn Fetched.file_name(f: Fetched) -> str {
+    // The Finder hides what begins with a dot.
+    let name = in_name(f.name, 60)
+    while name.starts_with(".") { name = name[1..].trim() }
+    let parts = [p.clone() for p in [name, in_name(f.build.version ?? "", 40)] if !p.is_empty()]
+    if parts.is_empty() { "App.ipa" } else { "${std.text.join(parts, " ")}.ipa" }
+}
+
+/// `text` as a part of a file name, no longer than `most` bytes. It can be anything, because an app names itself.
+pub fn in_name(text: str, most: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) { out.push_byte(if b < ' ' || b is '/' | ':' | 127 { '-' } else { b }) }
+    let clean = std.text.from_utf8_lossy(out)
+    clean[0..clean.floor_char_boundary(std.num.min(clean.len(), most))].trim()
+}
+
+/// How many bytes are in the files right in the folder `folder` and in its folders. A download that is on its way lies there in
+/// one file or in several.
+pub fn bytes_below(folder: str) -> u64 needs { std.sys.Fs } {
+    let total: u64 = 0
+    for e in entries(folder) {
+        let path = "$folder/${e.name}"
+        if e.kind == .Dir { for x in entries(path) { total = std.u64.saturating_add(total, bytes_at_rest("$path/${x.name}")) } } else { total = std.u64.saturating_add(total, bytes_at_rest(path)) }
+    }
+    total
+}
+
+/// How the names of the folders begin in which apps arrive.
+pub const ARRIVING: str = ".littmann-get-"
+
+/// Such a folder that is older than this is of no download that is still on its way: none takes longer than [[DOWNLOAD_SECONDS]].
+priv const LEFT_NS: i64 = 86_400_000_000_000
+
+/// An empty folder in `folder` for an app to arrive in, from which it can take its place in one step. What a download has left
+/// there that somebody ended is gone then. `turn` tells one from another in one program.
+pub fn arrival_room(folder: str, turn: u64) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let room = "$folder/$ARRIVING${std.sys.Process.pid()}-$turn"
+    std.sys.Fs.make_dir_all(room)?
+    let now = changed(room)
+    for e in entries(folder) { if e.name.starts_with(ARRIVING) && e.kind == .Dir && now.ns - changed("$folder/${e.name}").ns > LEFT_NS { std.sys.Fs.remove_tree("$folder/${e.name}") ?? () } }
+    room
+}
+
+/// Has Homebrew install `ipatool`, or bring it to its latest version.
+pub fn StorePrograms.install(p: StorePrograms) -> () needs { std.sys.Fs, std.sys.Process } fails { StoreError } {
+    let .Some(brew) = p.brew() else { fail .Failed { why: "Homebrew is not on this Mac" } }
+    // It upgrades only what it has installed itself, and an old one can be from somewhere else.
+    let has = run_program(brew, ["list", "--versions", "ipatool"], VERSION_SECONDS)?.status is .Code { code: 0 }
+    let out = run_program(brew, [if has { "upgrade" } else { "install" }, "ipatool"], INSTALL_SECONDS)?
+    if !(out.status is .Code { code: 0 }) { fail .Failed { why: "Homebrew could not do it: ${parsers.store.one_line(last_line(out.stderr), 300)}" } }
+}
+
+/// The country of this Mac, whose App Store is asked when nobody says another one: that of the user's language and region.
+pub fn country_here(home: str) -> str needs { std.sys.Fs } { parsers.store.country_of_locale(read_plist("$home/Library/Preferences/.GlobalPreferences.plist", ["AppleLocale"])[0].clone() ?? "") ?? "us" }

@@ -1,21 +1,21 @@
 ---
 name: littmann
-description: Finds out what makes an iOS app big and what can safely go, with the local `littmann` command, and finds and removes dead code in Swift and Objective-C. Use whenever the size of an iOS app is the question, also when nobody names a tool - the app or its download is too big, a new build grew, two builds are to be compared, unused or duplicate images, files or packages are to be cleaned out of an Xcode project, a pull request or CI job is to fail on growth or on new dead code, or somebody asks what is inside an .ipa, .xcarchive or .app, its Assets.car or its linker map. Use it as well when unused classes, methods or files are to be found or deleted, when a legacy project is to be cleaned up, or when somebody asks whether some code is still used.
+description: Finds out what makes an iOS app big and what can safely go, with the local `littmann` command, and finds and removes dead code in Swift and Objective-C. Also says how large apps are in the App Store. Use whenever the size of an iOS app is the question, also when nobody names a tool - the app or its download is too big, a new build grew, two builds are to be compared, unused or duplicate images, files or packages are to be cleaned out of an Xcode project, a pull request or CI job is to fail on growth or on new dead code, or somebody asks what is inside an .ipa, .xcarchive or .app, its Assets.car or its linker map. Use it as well when unused classes, methods or files are to be found or deleted, when a legacy project is to be cleaned up, or when somebody asks whether some code is still used.
 license: Apache-2.0, see LICENSE
 ---
 
 # Littmann
 
-`littmann` measures a built iOS app and reads the project it was made from. It works offline, and every answer is one bounded document. Add `--format markdown` to what you read yourself, which is a third to a half shorter, and leave it out to compute with the JSON.
+`littmann` measures a built iOS app and reads the project it was made from. It works offline, but for `store`, which asks the App Store. Every answer is one bounded document. Add `--format markdown` to what you read yourself, which is a third to a half shorter, and leave it out to compute with the JSON.
 
-This page is enough for most tasks. `littmann agent-guide` prints the rest of the contract in about 600 lines: every field, filter, flag and exit code. With the name of a subcommand behind it (`littmann agent-guide diff`), it is less than half of that.
+This page is enough for most tasks. `littmann agent-guide` prints the rest of the contract in about 700 lines: every field, filter, flag and exit code. With the name of a subcommand behind it (`littmann agent-guide diff`), it is less than half of that.
 
 Two things have a page of their own:
 
 - **Dead code:** [references/dead-code.md](references/dead-code.md). Read it before you take out any code, also a single method, and before you say that something is not used.
 - **CI:** [references/ci.md](references/ci.md), with a ready job that fails a pull request when it adds dead code, one that takes dead code out and opens a pull request, and the commands for a gate that fails when the app grows.
 
-To make an app smaller, go through **measure, decide, change, prove, report**. To explain a build that grew, measure both builds and go on at [Why a build grew](#why-a-build-grew).
+To make an app smaller, go through **measure, decide, change, prove, report**. To explain a build that grew, measure both builds and go on at [Why a build grew](#why-a-build-grew). For apps of others, or for the version that people have now, see [The App Store](#the-app-store).
 
 ## Measure
 
@@ -100,3 +100,25 @@ Only what both sides have is compared, so give both the same companions when you
 1. **Account for the growth.** Go through the rows until they explain nearly all of the total. For a binary that grew, the modules say which code it is, and need the linker maps of both builds. For a catalog, the assets do.
 2. **Find the cause.** `git log --oneline OLD..NEW -- PATH` leads to the change behind a file, a folder of sources or a package.
 3. **Tell mistakes from features.** New duplicates and new findings are almost always mistakes, and worth fixing before a release. A new feature that costs what it costs is not.
+
+## The App Store
+
+How large an app is in the App Store takes one question and no account. When that is what somebody wants to know, for one app or for ten, download nothing:
+
+```bash
+littmann store search weather radar --limit 10 --format markdown
+```
+
+To look inside an app, or to compare a build with the version that people have now, download it. That takes `ipatool` and an Apple Account that is signed in, and `littmann store status` says what is missing.
+
+```bash
+mkdir -p /tmp/store
+littmann store download com.example.nimbus --output /tmp/store/nimbus.ipa
+littmann diff /tmp/store/nimbus.ipa MyApp.ipa --format markdown
+```
+
+- **Never sign in, and never ask for a password or a code.** Pass on what `next_step` says, and wait until the developer has done it.
+- **Ask before you add `--purchase`.** The app stays among the purchases of that account.
+- Ask one thing after the other, not several at once. A download can be hundreds of megabytes. Delete it when you are done, and neither commit it nor pass it on: the address of the account is in it.
+- Its code is encrypted (`W_FAIRPLAY_ENCRYPTED`). The sizes are right, but nobody can tell its modules, and it has the images for every device. So compare it with an `.ipa` or an archive, and never with `store_bytes`, which is the number in the App Store.
+- `littmann store versions com.example.nimbus` lists earlier ones, and `--version-id` downloads one of them. A snapshot of each shows how an app has grown.

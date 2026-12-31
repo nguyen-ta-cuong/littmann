@@ -6,7 +6,7 @@
 
 <p align="center">
   Shows what makes an iOS app big, and what can safely go.<br>
-  A native Mac app and a command line tool. Nothing about your app leaves your Mac.
+  A native Mac app and a command line tool. What is in your app never leaves your Mac.
 </p>
 
 <p align="center">
@@ -36,7 +36,8 @@ Littmann reads a build of your app and the Xcode project it came from. It measur
 - **Finds dead code** in projects with Swift, Objective-C or both. It needs no build and no index, reads every build configuration, and names the reason whenever something might still be in use.
 - **Compares two builds**, and fails a CI job when one breaks a budget.
 - **Takes things out, and puts them back.** Unused files go to the Trash and out of the Xcode project. Unused code goes with a click, or as a patch for `git apply`. The app can undo both, until you refresh or open something else.
-- **Works for agents.** Short JSON with exact paths, a contract that the program prints itself, and a [skill](skills/littmann) that proves a removal in a copy of the project.
+- **Looks into the App Store.** How large other apps are, what earlier versions of yours weighed, and the one that is out now beside your next one. The size takes no account. A download goes through [ipatool](https://github.com/majd/ipatool), with your Apple Account.
+- **Works for agents.** Short JSON with exact paths, a contract that the program prints itself, the same as tools with `littmann mcp`, and a [skill](skills/littmann) that proves a removal in a copy of the project.
 
 ## Install
 
@@ -54,6 +55,9 @@ littmann summary MyApp.xcarchive --project . --format markdown
 
 # Code that nothing uses
 littmann dead-code . --format markdown
+
+# How large others are in the App Store
+littmann store search weather radar --format markdown
 
 # What changed since a saved build. Exit code 1 when the app grew by more than 1 MB
 littmann summary MyApp-old.xcarchive --save-snapshot base.json --quiet
@@ -96,7 +100,7 @@ In 45 public projects, Littmann calls 2,682 declarations certain. Taken out of c
 
 ## Privacy
 
-Littmann has no account and no analytics. The command never opens a network connection. The app does so for one purpose, a new version of itself, and only when you ask for it or have said yes. [Privacy](https://littmann.dev/docs/privacy/) shows how to check both.
+Littmann has no accounts and no analytics, and what is in your app or your project never goes online. Two things do, each only when you ask for it or have said yes: the app looks for a new version of itself, and it and `littmann store` ask the App Store. That hears what you search for, or the bundle id of the app that you look up. The password of your Apple Account goes to ipatool and to nobody else. [Privacy](https://littmann.dev/docs/privacy/) shows how to check that.
 
 ## Build it yourself
 
