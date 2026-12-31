@@ -388,11 +388,12 @@ priv fn use_reading(text: [u8], names: Names, mut out: Found) {
     if text.len() > 0 && text.len() <= MAX_NAME { use_name(text, text.find_byte(0, text.len(), '.'), names, mut out) }
 }
 
-/// Looks up what `text` has in it that can only be a picture or a file: links of Markdown, and names with an extension.
+/// Looks up what `text` has in it that can only be a picture or a file: links of Markdown, names with an extension, and what a page has where the name of a file belongs.
 priv fn use_names_in(text: [u8], names: Names, mut out: Found) {
     use_links_in(text, false, names, mut out)
     let dot = text.find_byte(0, text.len(), '.')
     if dot < text.len() { use_files_in(text, dot, names, mut out) }
+    if has_one(text, ["<", "url("]) { use_attributes(text, .Text, .Whole, names, mut out) }
 }
 
 /// Looks up the values of settings with a space in them, which are no words: `LAUNCH_LOGO = Launch Logo`, `icon: my photo_$(BRAND)`. In a list of files, all of a line can be a name with something in
@@ -499,6 +500,12 @@ priv fn use_files_in(text: [u8], dot: u64, names: Names, mut out: Found) {
 priv fn use_word(word: [u8], names: Names, mut out: Found) {
     if names.number_of(word, parsers.forms.is_plain(word)) is .Some(n) { out.names.push(n) }
     if parsers.escapes.without_percents(word) is .Some(plain) && names.number_of(plain, parsers.forms.is_plain(plain)) is .Some(n) { out.names.push(n) }
+}
+
+/// The same with the folder in front of it, or without.
+priv fn use_file(path: [u8], names: Names, mut out: Found) {
+    use_word(path, names, mut out)
+    if path.rfind_byte('/') is .Some(slash) { use_word(path[slash + 1..], names, mut out) }
 }
 
 /// Looks up the names of several words of which the one from `from` to `end` is the last, with its extension or without: `cp my photo.png there`, `1,photo(1),x`.
@@ -713,6 +720,7 @@ priv fn use_doubled(data: [u8], at: u64, names: Names, mut out: Found) -> u64 {
 priv fn scan_words(data: [u8], names: Names, mut out: Found) {
     scan_quoted(data, .Words, .File, names, mut out)
     use_made_words(data, .Words, false, names, mut out)
+    if has_one(data, ["<", "url("]) { for sought in [Sought.Whole, .Made] { use_attributes(data, .Words, sought, names, mut out) } }
     use_values(data, names, mut out)
 }
 
@@ -904,7 +912,7 @@ priv fn use_made(text: [u8], within: Within, before: bool, after: bool, names: N
     // It may be a piece of a page, or a command: `<img src='flag_%s.png'>`.
     if text.any({ c => c is ' ' | '<' | '=' }) || has(text, "url(") {
         use_made_words(text, within, true, names, mut out)
-        use_attributes(text, within, names, mut out)
+        use_attributes(text, within, .Open, names, mut out)
     }
 }
 
@@ -951,28 +959,51 @@ priv fn use_text_made(text: [u8], within: Within, before: bool, after: bool, onl
 /// What gets the name of a file in a page. Old pages have it in capitals.
 priv const TAKES_FILE: [str; 8] = ["src", "srcset", "href", "poster", "data", "SRC", "HREF", "DATA"]
 
-/// Notes the names that something puts together where a page has the name of a file, so that they need no extension: `<img src=flag_%@>`, `url(flag_%@)`.
-priv fn use_attributes(page: [u8], within: Within, names: Names, mut out: Found) {
-    let at = page.find_byte(0, page.len(), '=')
-    // Without a tag, it can be a line of a script, `flag.src = name`, or an address, `?src=mail`.
-    let has_tag: bool = page.find_byte(0, page.len(), '<') < page.len()
+/// Where a page has the name of a file.
+@derive(Eq, Copy)
+priv enum Place {
+    /// `flag.src = 'flag.png'`
+    Script,
+    /// `<img src=flag.png>`
+    Tag,
+    /// `url(flag.png)`
+    Style,
+}
+
+/// What somebody looks for there.
+@derive(Eq, Copy)
+priv enum Sought {
+    /// A name that stands there: `<img src=flag>`.
+    Whole,
+    /// One that something puts together: `<img src=flag_%@>`.
+    Made,
+    /// The same when another piece of the page can end the last one: `page = "<img src=flag_"`, and then `page += file`.
+    Open,
+}
+
+/// Looks up what stands where `page` has the name of a file, or notes what something puts together there, so that neither needs an extension.
+priv fn use_attributes(page: [u8], within: Within, sought: Sought, names: Names, mut out: Found) {
+    // Without a tag, it can be a line of a script, `flag.src = name`, or an address, `?src=mail`. A word in there is the name of something else.
+    let place: Place = if page.find_byte(0, page.len(), '<') < page.len() { .Tag } else { .Script }
+    let at = if place == .Script && sought == .Whole { page.len() } else { page.find_byte(0, page.len(), '=') }
     while at < page.len() {
         let end = at
         while end > 0 && page[end - 1] <= ' ' { end -= 1 }
-        if TAKES_FILE[..].any({ x => page[0..end].ends_with(std.bytes.of_str(x)) }) { use_file_at(page, at + 1, within, has_tag, names, mut out) }
+        if TAKES_FILE[..].any({ x => page[0..end].ends_with(std.bytes.of_str(x)) }) { use_file_at(page, at + 1, within, place, sought, names, mut out) }
         at = page.find_byte(at + 1, page.len(), '=')
     }
     at = std.bytes.find(page, 0, page.len(), "url(")
     while at < page.len() {
-        use_file_at(page, at + 4, within, true, names, mut out)
+        use_file_at(page, at + 4, within, .Style, sought, names, mut out)
         at = std.bytes.find(page, at + 4, page.len(), "url(")
     }
 }
 
-/// Notes the name of a file that something puts together at `at` in a page, behind a quote or without one: `flag_%@`. There can be several, each with a size behind it: `flag_%@ 1x, big_flag_%@ 2x`. When it `goes_on`, a name at
-/// the end of the page is one that the next piece of it ends: `page = "<img src=flag_"`, and then `page += file`.
-priv fn use_file_at(page: [u8], at: u64, within: Within, goes_on: bool, names: Names, mut out: Found) {
+/// The same for what stands at `at`, behind a quote or without one: `flag_%@`. There can be several, each with a size behind it: `flag_%@ 1x, big_flag_%@ 2x`.
+priv fn use_file_at(page: [u8], at: u64, within: Within, place: Place, sought: Sought, names: Names, mut out: Found) {
     let i = skip_space(page, at)
+    // A script that writes a page has a backslash in front of its quotes.
+    if i + 1 < page.len() && page[i] == '\\' && page[i + 1] is '"' | '\'' { i += 1 }
     if i < page.len() && page[i] is '"' | '\'' { i += 1 }
     for _ in 0..MAX_FILES {
         let from = skip_space(page, i)
@@ -981,16 +1012,39 @@ priv fn use_file_at(page: [u8], at: u64, within: Within, goes_on: bool, names: N
             let next = hole_end(page, end, within)
             if !spend(mut out, if next > end { next - end } else { price_of(page, end, within) }) { return }
             if next == end { next = past_sign(page, end, true) }
+            if next == end { next = if place == .Style { past_sign_of_style(page, end) } else { past_sign_of_tag(page, end) } }
             if next == end { break }
             end = next
         }
-        use_form(page[from..end], within, false, goes_on && end == page.len(), false, names, mut out)
+        let word = page[from..end]
+        let is_open: bool = sought == .Open && place != .Script && end == page.len()
+        if sought == .Whole {
+            use_file(word, names, mut out)
+            for plain in parsers.escapes.others(word) { use_file(plain, names, mut out) }
+        } else if is_open || next_sign(word, 0) < word.len() {
+            use_form(word, within, false, is_open, false, names, mut out)
+        }
         // `2x`, and the comma in front of the next one.
         end = skip_space(page, end)
         while end < page.len() && (std.text.is_ascii_alnum(page[end]) || page[end] == '.') { end += 1 }
         if end == from || end == page.len() || page[end] != ',' { return }
         i = end + 1
     }
+}
+
+/// The position behind the sign at `at` when it can be in an address of a style, `url(q&a.png)`, or behind its escape: `\ ` and `\(`, or up to six digits and a blank, `\e9 `. Or else it is `at`.
+priv fn past_sign_of_style(page: [u8], at: u64) -> u64 {
+    if page[at] != '\\' { return if page[at] <= ' ' || page[at] is '(' | ')' | '"' | '\'' | '<' | '>' { at } else { at + 1 } }
+    let end = at + 1
+    while end < page.len() && end - at <= 6 && std.text.is_ascii_hexdigit(page[end]) { end += 1 }
+    if end == at + 1 { std.num.min(at + 2, page.len()) } else if end < page.len() && page[end] == ' ' { end + 1 } else { end }
+}
+
+/// The same for an attribute without quotes: `<img src=photo(1).png>`, `<img src=it&apos;s_%@.png>`.
+priv fn past_sign_of_tag(page: [u8], at: u64) -> u64 {
+    if page[at] is '(' | ')' | '+' | '!' { return at + 1 }
+    if page[at] != '&' { return at }
+    if parsers.escapes.reference_at(page, at) is .Some((said, end)) { if said == "'" { end } else { at } } else { at + 1 }
 }
 
 /// So many files are read behind one word of a page. Nobody has a picture in more sizes.
@@ -2604,7 +2658,7 @@ priv fn use_bare(page: [u8], names: Names, mut out: Found) {
     use_links_in(page, true, names, mut out)
     if !has_one(page, OF_PAGES) { return }
     use_made_words(page, .Text, true, names, mut out)
-    use_attributes(page, .Text, names, mut out)
+    use_attributes(page, .Text, .Open, names, mut out)
 }
 
 /// Notes the name that ends in `page` and began in a text in front of it: `flag_` of `"<img src='flag_" + code + "_big.png'>"`. The first two characters of `page` stand for what comes in between. A quote with a letter
@@ -2619,7 +2673,7 @@ priv fn use_end(page: [u8], names: Names, mut out: Found) {
     while word < page.len() && (std.text.is_ascii_alnum(page[word]) || page[word] is '-' | '.') { word += 1 }
     // Each name of a `srcset` has a size behind it: `_big.png 2x, flag_`. In `Thread 0x%x`, that is a number.
     let is_size: bool = word > next + 1 && page[word - 1] is 'x' | 'w' && page[next..word - 1].all({ c => std.text.is_ascii_digit(c) || c == '.' }) && (word == page.len() || page[word] is ',' | '"' | '\'' | '`')
-    if is_size { return use_file_at(page, 0, .Text, false, names, mut out) }
+    if is_size { return use_file_at(page, 0, .Text, .Script, .Made, names, mut out) }
     let quote = page.find_byte3(0, page.len(), '"', '\'', '`')
     if quote < page.len() {
         let (front, behind) = (std.bytes.trim_ascii_end(page[0..quote]), quote + 1)
