@@ -365,10 +365,10 @@ def refused(place):
     cases = {
         'gone.yml': (None, 'cannot read gone.yml: '), 'folder.yml': (None, 'cannot read folder.yml: '), 'picture.yml': (b'\x89PNG\r\n', 'cannot read picture.yml: it is no text\n'),
         'broken.yml': (b'jobs: [\n', 'this is no workflow: '), 'alias.yml': (b'jobs: *gone\n', 'this is no workflow: '), 'object.yml': (b'jobs: !ruby/object:Object {}\n', 'this is no workflow: '),
-        'empty.yml': (b'', 'this is no workflow: it has no jobs\n'), 'list.yml': (b'jobs: [look]\n', 'this is no workflow: it has no jobs\n'), 'nothing.yml': (b'jobs:\n  look:\n', 'this is no workflow: there is nothing in the job look\n'),
+        'empty.yml': (b'', 'this is no workflow: it has no jobs\n'), 'list.yml': (b'jobs: [look]\n', 'this is no workflow: it has no jobs\n'), 'nothing.yml': (b'jobs:\n  look:\n', 'this is no workflow: the job look has no steps\n'),
         'stepless.yml': (b'jobs:\n  "lo\\nok":\n    runs-on: macos-26\n', 'this is no workflow: the job lo ok has no steps\n'), 'idle.yml': (b'jobs:\n  look:\n    steps:\n      - run:\n', 'this is no workflow: a step of the job look has neither `run` nor `uses`\n'),
         'calling.yml': (b'jobs:\n  look:\n    uses: ./.github/workflows/other.yml\n', 'the job look calls another workflow, and this runner cannot do that\n'),
-        'skipped.yml': (b'jobs:\n  look:\n    steps:\n      - run: echo hello\n  tell:\n    needs: look\n    if: failure()\n    uses: ./.github/workflows/other.yml\n', None),
+        'skipped.yml': (b'jobs:\n  look:\n    steps:\n      - run: echo hello\n      - run: false\n        if: failure()\n  tell:\n    needs: look\n    if: failure()\n    uses: ./.github/workflows/other.yml\n', None),
     }
     for name, (data, _) in cases.items():
         if data is not None:
@@ -383,7 +383,7 @@ def refused(place):
         if line is None:
             fits = r.returncode == 0 and '== look: passed' in r.stdout and '== tell: skipped' in r.stdout
         else:
-            fits = r.returncode == 1 and r.stderr.startswith(line) and r.stderr.count('\n') == 1 and '/ruby/' not in r.stderr
+            fits = r.returncode == 1 and r.stderr.startswith(line) and len(r.stderr.splitlines()) == 1 and not r.stderr.endswith(': \n') and '/ruby/' not in r.stderr
         if not fits:
             wrong.append('%s ended with %d and said: %s%s' % (name, r.returncode, r.stdout, r.stderr))
     return wrong

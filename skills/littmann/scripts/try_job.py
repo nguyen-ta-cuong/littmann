@@ -65,8 +65,13 @@ def git(folder, *args):
 
 
 def on_one_line(text):
-    """A path or a name from the file, for a message."""
-    return re.sub(r'[\x00-\x1f\x7f]+', ' ', text)
+    """A path, a name from the file or a message of Ruby, for a message."""
+    return re.sub(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]+', ' ', text)
+
+
+def as_text(value):
+    """What the file has where a text belongs. YAML makes `false` and `5` out of these two, and nothing out of an empty place."""
+    return value if isinstance(value, str) else '' if value is None else json.dumps(value)
 
 
 def workflow_in(text):
@@ -77,14 +82,14 @@ def workflow_in(text):
     if r.returncode:
         # Ruby says first where in its own library it noticed that.
         said = (r.stderr.decode('utf-8', 'replace').strip().splitlines() or ['Ruby cannot read it'])[0]
-        sys.exit('this is no workflow: %s' % re.sub(r"^\S+:\d+:in .*?': (\(<unknown>\): )?| \([\w:]+\)$", '', said))
+        sys.exit('this is no workflow: %s' % on_one_line(re.sub(r"^\S+:\d+:in .*?': (\(<unknown>\): )?| \([\w:]+\)$", '', said)))
     workflow = json.loads(r.stdout)
     jobs = workflow.get('jobs') if isinstance(workflow, dict) else None
     if not jobs or not isinstance(jobs, dict):
         sys.exit('this is no workflow: it has no jobs')
     for name, job in jobs.items():
         if not isinstance(job, dict):
-            sys.exit('this is no workflow: there is nothing in the job %s' % on_one_line(name))
+            sys.exit('this is no workflow: the job %s has no steps' % on_one_line(name))
     return workflow
 
 
@@ -93,16 +98,14 @@ def steps_of(name, job):
     if job.get('uses'):
         sys.exit('the job %s calls another workflow, and this runner cannot do that' % on_one_line(name))
     steps = job.get('steps')
-    if not isinstance(steps, list) or not steps:
+    if not steps or not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
         sys.exit('this is no workflow: the job %s has no steps' % on_one_line(name))
-    if not all(isinstance(s, dict) and (s.get('uses') or s.get('run')) for s in steps):
-        sys.exit('this is no workflow: a step of the job %s has neither `run` nor `uses`' % on_one_line(name))
     return steps
 
 
 def needs_of(job):
     needs = job.get('needs') or []
-    return [needs] if isinstance(needs, str) else needs
+    return needs if isinstance(needs, list) else [as_text(needs)]
 
 
 def token_for(rights):
@@ -166,7 +169,7 @@ class Runner:
             return said == 'always()' or not is_well
         m = re.match(r"^([\w.-]+)\s*(==|!=)\s*'([^']*)'$", str(said))
         if not m:
-            sys.exit('this runner does not understand `if: %s`' % said)
+            sys.exit('this runner does not understand `if: %s`' % on_one_line(as_text(said)))
         return is_well and (self.value('${{ %s }}' % m.group(1)) == m.group(3)) == (m.group(2) == '==')
 
     def carry(self, step, folder):
@@ -202,12 +205,13 @@ class Runner:
         # What a step can leave for those after it: variables, and folders on the PATH.
         given, paths = {}, [self.bin, os.environ['PATH']]
         for n, step in enumerate(steps_of(name, job)):
-            # YAML has numbers and nothing as well, where a text belongs.
-            uses, script = str(step.get('uses') or ''), str(step.get('run') or '')
+            uses, script = as_text(step.get('uses')), as_text(step.get('run'))
             carries = re.match(r'actions/(up|down)load-artifact@', uses)
-            if not script and not carries or not self.is_wanted(step.get('if'), code == 0):
+            if uses and not script and not carries or not self.is_wanted(step.get('if'), code == 0):
                 continue
-            ran.append(step.get('name') or uses or (script.strip() or 'run').splitlines()[0])
+            if not carries and not script.strip():
+                sys.exit('this is no workflow: a step of the job %s has neither `run` nor `uses`' % on_one_line(name))
+            ran.append(as_text(step.get('name')) or uses or script.strip().splitlines()[0])
             if carries:
                 why = self.carry(step, folder)
                 code, said = code or (1 if why else 0), said + why
@@ -240,7 +244,7 @@ class Runner:
             name = next((n for n in jobs if n not in self.done and all(x in self.done for x in needs_of(jobs[n]))), None)
             if name is None:
                 sys.exit('some of these jobs wait for each other, or for one that is not there: %s' % ', '.join(n for n in jobs if n not in self.done))
-            title = jobs[name].get('name', name)
+            title = as_text(jobs[name].get('name')) or name
             if self.is_wanted(jobs[name].get('if'), all(self.done[x]['is_well'] for x in needs_of(jobs[name]))):
                 out.append(Ran(title, *self.work(workflow, name, self.clone(commit), **more)))
             else:
