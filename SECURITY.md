@@ -25,5 +25,5 @@ Something in use that Littmann calls unused is a serious bug, but not a security
 ## How it is protected
 
 - The engine has no access to files or the network. It is written in Blood, whose compiler refuses a package every capability that its manifest does not list. [Architecture](docs/architecture.md) says more.
-- Every parser has fuzz tests. CI runs eight cases of each for every change, and once a week each one searches for three minutes. [Testing](docs/testing.md#fuzzing) says how to run them for longer.
+- Every parser has fuzz tests. CI runs eight cases of each for every change. Once a week, each one searches for two minutes, and tries a thousand cases that are new. [Testing](docs/testing.md#fuzzing) says how to run them for longer.
 - [The Mac app](docs/mac-app.md) describes what is checked before a new version is installed, and every step of taking files and code out of a project.

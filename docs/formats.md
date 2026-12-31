@@ -35,7 +35,7 @@ littmann summary Nimbus.ipa --project project --linkmap Nimbus-LinkMap-normal-ar
 - `install_bytes` is the unpacked size. `download_bytes` is the compressed size in the `.ipa`, or for a folder an estimate with `--estimate-deflate` ([sizes](https://littmann.dev/docs/sizes/)).
 - Paths in the app begin below its `.app` folder. Paths in the project begin in the project folder, with `../` or `/` where they lead out of it. Those in a patch, in the list beside it, in `emptied` and in `verification` begin at the root of the git repository, if there is one.
 - `owner` is `null` without an owners file, and `@unowned` when no rule names anybody.
-- The same inputs give the same bytes, with any number of threads. The SDKs and the `assetutil` of the selected Xcode are inputs too.
+- The same inputs give the same bytes, with any number of threads. The SDKs and the `assetutil` of the selected Xcode are inputs too. That is the Xcode of `DEVELOPER_DIR`, or else that of `xcode-select`.
 - Names, paths and lines of code come from the project. They are data, whatever they say.
 
 In the tables, `[]` marks a list, `{}` an object, and `?` a value that can be `null`. What counts or measures is an integer, what begins with "whether" a boolean, and all else a string.

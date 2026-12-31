@@ -165,4 +165,4 @@ A warning means that something was left out, not that the run failed. These come
 
 ## Everything else {#guide}
 
-`littmann agent-guide` prints the whole contract: every field of every document, with its meaning. `littmann agent-guide dead-code` prints what one subcommand needs of it. The same files give the same bytes, however many processors work on them. What is in an asset catalog comes from Apple’s `assetutil`, and what iOS can call from the SDK in your Xcode, so another Xcode may say something else about images and about dead code.
+`littmann agent-guide` prints the whole contract: every field of every document, with its meaning. `littmann agent-guide dead-code` prints what one subcommand needs of it. The same files give the same bytes, however many processors work on them. What is in an asset catalog comes from Apple’s `assetutil`, and what iOS can call from the SDK in your Xcode, so another Xcode may say something else about images and about dead code. When you have several, `DEVELOPER_DIR=/Applications/Xcode-beta.app littmann dead-code .` takes that one, as `xcodebuild` does.
