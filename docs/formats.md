@@ -679,7 +679,7 @@ A warning never changes the exit code. [findings.blood](../core/ir/findings.bloo
 | `keep` | `name` stays, with everything around it, in it and used by it |
 | `agreed` | `name` may go, and `--take-agreed` takes it out |
 
-A list and a `because` can be missing. Any other member is refused, because a slip such as `kept` would protect nothing. A file that cannot be read stops `dead-code`, and `summary` goes on without `dead_code`.
+A list and a `because` can be missing. Any other member is refused, because a slip such as `kept` would protect nothing. A file that cannot be read stops `dead-code`, and `summary` goes on without `dead_code`. When there is a slip in it, the message of `dead-code` says near which line.
 
 A name can be an id, or be written as the list has it, without its type, without its labels, with the module in front, or as the other language says it. A file goes by the end of its path. `settled` and `keep` mean everything of that name, and `agreed` has to mean one entry. No decision makes anything `high`.
 
