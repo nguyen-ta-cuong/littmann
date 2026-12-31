@@ -187,6 +187,8 @@ pub enum Syntax {
     Quoted,
     /// Code in other languages, and lists of texts. A quote can stand in a comment there, so each of them may begin a string.
     Other,
+    /// The same in Kotlin, Java, Dart and C#, where `{id, uri}` is no object as in JavaScript.
+    Native,
     /// Strings in quotes, and words without any.
     Words,
     /// A text that the app shows. It names its pictures in links, in quotes or with their extension, and every other word in it is only a word.
@@ -208,7 +210,8 @@ pub fn syntax_of(path: str) -> Option<Syntax> {
         // The last two are models and maps of games, which name their pictures.
         "xib" | "storyboard" | "plist" | "stringsdict" | "xml" | "entitlements" | "intentdefinition" | "dae" | "tmx" => .Some(.Xml),
         "json" | "xcstrings" | "geojson" | "gltf" => .Some(.Quoted),
-        "strings" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "kt" | "kts" | "java" | "dart" | "cs" => .Some(.Other),
+        "strings" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => .Some(.Other),
+        "kt" | "kts" | "java" | "dart" | "cs" => .Some(.Native),
         // A page can leave out the quotes around the name of a picture: `src=hero.png` and `url(hero.png)`.
         "html" | "htm" | "xhtml" | "css" | "scss" | "sass" | "less" | "svg" | "vue" | "svelte" | "php" | "mustache" | "hbs" | "ejs" => .Some(.Words),
         // A build looks for every file in an `.xcfilelist`, and CocoaPods for those in a `.podspec`.
@@ -270,9 +273,9 @@ pub fn scan(data: [u8], syntax: Syntax, names: Names) -> Found {
         },
         .Xml => scan_xml(data, names, mut out),
         .Quoted => scan_quoted(data, .Quoted, .File, names, mut out),
-        .Other => {
+        .Other | .Native => {
             scan_quoted(data, .Other, .File, names, mut out)
-            ask_elsewhere(data, mut out)
+            ask_elsewhere(data, syntax == .Other, mut out)
         },
         .Words => {
             scan_quoted(data, .Words, .File, names, mut out)
@@ -284,7 +287,7 @@ pub fn scan(data: [u8], syntax: Syntax, names: Names) -> Found {
             let dot = data.find_byte(0, data.len(), '.')
             if dot < data.len() { use_files_in(data, dot, names, mut out) }
             scan_quoted(data, .Other, .File, names, mut out)
-            ask_elsewhere(data, mut out)
+            ask_elsewhere(data, true, mut out)
         },
         .Archive => if data.len() > 0 && data[0] == '<' { scan_xml(data, names, mut out) } else { parsers.plist.each_text(data, MAX_NAME) { text => use_text(text, names, mut out) } },
     }
@@ -903,21 +906,21 @@ priv fn use_ends(text: [u8], within: Within, before: bool, after: bool, names: N
 }
 
 /// Notes the lookups in code of other languages whose name nobody can read: `UIImage.imageNamed(name)`, and `<Image source={{uri: name}}>` of React Native, which takes a
-/// name without a scheme for an image of the app. Its libraries do the same with films.
-priv fn ask_elsewhere(data: [u8], mut out: Found) {
+/// name without a scheme for an image of the app. Its libraries do the same with films. Whether it `is_script` says that `{width: 24, uri}` is an object there.
+priv fn ask_elsewhere(data: [u8], is_script: bool, mut out: Found) {
     // Constants that somebody asks for a name.
     let constants: Vec<(str, Lookup)> = []
     // Whose words are in there, as far as somebody asks.
     let owners: Map<str, bool> = Map.new()
     ask_by_calls(data, mut owners, mut constants, mut out)
-    ask_by_address(data, .Media, mut constants, mut out)
+    ask_by_address(data, .Media, is_script, mut constants, mut out)
     ask_in_components(data, mut constants, mut out)
     ask_by_constants(data, constants, mut out)
     ask_for_any(data, mut owners, mut out)
 }
 
 /// The same for `{uri: name}`, which asks for something of this kind.
-priv fn ask_by_address(data: [u8], kind: Lookup, mut constants: Vec<(str, Lookup)>, mut out: Found) {
+priv fn ask_by_address(data: [u8], kind: Lookup, is_script: bool, mut constants: Vec<(str, Lookup)>, mut out: Found) {
     let at: u64 = 0
     loop {
         at = std.bytes.find(data, at, data.len(), "uri")
@@ -942,7 +945,7 @@ priv fn ask_by_address(data: [u8], kind: Lookup, mut constants: Vec<(str, Lookup
         }
         if !(data[from - 1] is '{' | ',') { continue }
         // `source={{uri, width: 24}}` is short for `source={{uri: uri, width: 24}}`.
-        if is_short(data, from, end, mut out) { out.blind.push(kind) } else if data[end] == ':' && !is_optional_type(data, skip_space(data, end + 1)) { ask_at(data, skip_space(data, end + 1), kind, false, mut constants, mut out) }
+        if is_short(data, from, end, is_script, mut out) { out.blind.push(kind) } else if data[end] == ':' && !is_optional_type(data, skip_space(data, end + 1)) { ask_at(data, skip_space(data, end + 1), kind, false, mut constants, mut out) }
     }
 }
 
@@ -955,11 +958,12 @@ priv fn is_optional_type(data: [u8], at: u64) -> bool {
 }
 
 /// Whether a word is all that an object says about it which something gets, by what ends at `from` in front of it and what begins at `next` behind it: `{uri}` and `{width: 24, uri, height: 24}` are short for `{uri: uri}`.
-priv fn is_short(data: [u8], from: u64, next: u64, mut out: Found) -> bool {
+priv fn is_short(data: [u8], from: u64, next: u64, is_script: bool, mut out: Found) -> bool {
     if from == 0 || next == data.len() || !(data[from - 1] is '{' | ',') || !(data[next] is '}' | ',') { return false }
     // `{headers: all, uri}}` ends what a tag gets, whatever stands in front of it there, also a bracket in a regular expression.
     if data[from - 1] == ',' && data[next..].starts_with(b"}}") { return true }
-    if is_in_comment(data, from - 1) { return false }
+    // `String[] all = {id, uri, name};` of Java.
+    if data[from - 1] == ',' && !is_script || is_in_comment(data, from - 1) { return false }
     // When it begins too far in front of that, nobody knows.
     let .Some(open) = opening(data, from, mut out) else { return from > MAX_IMPORT }
     data[open] == '{' && gives_value(data, open, mut out)
@@ -2385,7 +2389,7 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
         // Data or a page written into the code, with something in it that only the running app knows.
         let page = as_shown(src, t, false, false)
         use_text(page, names, mut out)
-        ask_elsewhere(page, mut out)
+        ask_elsewhere(page, true, mut out)
         // It can be a piece of that as below, and all of it can be a name. The lines with its quotes are no part of it.
         let end = page.len()
         while end > 0 && page.byte(end - 1) is ' ' | '\t' { end -= 1 }
