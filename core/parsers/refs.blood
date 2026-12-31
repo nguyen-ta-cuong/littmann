@@ -1261,8 +1261,6 @@ priv struct Frame {
     waits: bool = false,
     /// There was such a one, and nobody can read it.
     pending: bool = false,
-    /// It is a list of names, and each of them is a lookup of this kind.
-    each: Option<Lookup> = Option<Lookup>.None,
 }
 
 /// Brackets inside brackets, further than this, are not told apart.
@@ -1300,7 +1298,9 @@ priv fn lookup_of(callee: [u8], label: [u8]) -> Option<Lookup> {
     // `textureWithImageNamed:`, and `UIImage.animatedImageNamed(name, duration: 1)`.
     let said = if label.eq(b"_") { callee } else { label }
     if said.ends_with(b"mageNamed") && !said.ends_with(b"ystemImageNamed") || said.ends_with(b"emplateImageName") || said.eq(b"textureNamed") || said.eq(b"atlasNamed") { return .Some(.Image) }
-    if takes_several(said) { return if said.starts_with(b"CTFont") { .Some(.Data) } else { .Some(.Image) } }
+    // A list of names, `cubeWithImagesNamed: ["left", "right"]`. Few apps have such a call, so nobody looks into the list, and any name can be in it.
+    if said.ends_with(b"magesNamed") && !said.ends_with(b"ystemImagesNamed") || said.ends_with(b"tlasesNamed") { return .Some(.Image) }
+    if said.eq(b"CTFontManagerRegisterFontsWithAssetNames") { return .Some(.Data) }
     if said.ends_with(b"ileNamed") || said.ends_with(b"oundNamed") || said.ends_with(b"GIFNamed") || said.eq(b"sceneNamed") || said.eq(b"audioSourceNamed") { return .Some(.File) }
     match std.text.from_utf8_lossy(label) {
         "imageLiteralResourceName" | "decorative" | "textureWithName" | "newTextureWithName" | "newTexturesWithNames" | "alertLaunchImage" => .Some(.Image),
@@ -1354,9 +1354,6 @@ priv fn lookup_of(callee: [u8], label: [u8]) -> Option<Lookup> {
         _ => .None,
     }
 }
-
-/// Whether what `said` begins is a list of names: `cubeWithImagesNamed: ["left", "right"]`, `preloadTextureAtlasesNamed(names)`.
-priv fn takes_several(said: [u8]) -> bool { said.ends_with(b"magesNamed") && !said.ends_with(b"ystemImagesNamed") || said.ends_with(b"tlasesNamed") || said.eq(b"CTFontManagerRegisterFontsWithAssetNames") }
 
 /// Whether `label` begins the argument with the extension of files that a call lists, whatever they are called.
 priv fn lists_by_ending(label: [u8]) -> bool {
@@ -1418,8 +1415,7 @@ priv fn end_argument(src: [u8], mut s: Scan, mut out: Found) {
     let f = s.frames[last - 1]
     // Without anything behind its label, it is a function that somebody hands on: `names.compactMap(UIImage.init(named:))`.
     let pending = f.pending
-    // A list can end with a comma, or have nothing in it.
-    if f.lookup is .Some(kind) && !(f.each.is_some() && f.empty) && (f.empty || f.open || !f.settled || f.fallback || f.lists_all) {
+    if f.lookup is .Some(kind) && (f.empty || f.open || !f.settled || f.fallback || f.lists_all) {
         if f.waits { pending = true } else if f.implied && f.first {
             // `Text(.init(name))` makes a text of it.
             let place = place_in_call(src, s)
@@ -1427,7 +1423,7 @@ priv fn end_argument(src: [u8], mut s: Scan, mut out: Found) {
             if place is .Some(x) { out.given.push(x) }
         } else { out.blind.push(kind) }
     }
-    s.frames[last - 1] = Frame { callee_from: f.callee_from, callee_to: f.callee_to, square: f.square, first: false, later: f.later, implied: f.implied, pending, lookup: f.each, each: f.each }
+    s.frames[last - 1] = Frame { callee_from: f.callee_from, callee_to: f.callee_to, square: f.square, first: false, later: f.later, implied: f.implied, pending }
 }
 
 /// What the call around the innermost one calls the argument that this is in, `icon` of `Row(icon: .init(name))` and of `Row(icon: [.init(name)])`, or `Row(` when it has no label. In
@@ -1996,17 +1992,9 @@ priv fn read_word(src: [u8], before: parsers.lexer.Token, earlier: parsers.lexer
 priv fn read_mark(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token, earlier: parsers.lexer.Token, first: parsers.lexer.Token, next: parsers.lexer.Token, mut s: Scan, mut out: Found) {
     match t.mark {
         '(' | '[' => {
-            let each: Option<Lookup> = .None
             if s.deeper == 0 && s.frames.len() > 0 {
-                let last = s.frames.len() - 1
-                let f = s.frames[last]
+                let f = s.frames[s.frames.len() - 1]
                 if f.empty { begin_argument(src, mut s) } else if f.lookup.is_some() && (before.mark == '+' && !f.goes_on || before.mark is ':' | '?' && before.to != t.from) { open_up(mut s) }
-                // `cubeWithImagesNamed: ["left", name]` asks for two. What is done to the list afterwards makes other names of them.
-                if f.empty && t.mark == '[' && takes_several(if f.label_to > f.label_from { src[f.label_from..f.label_to] } else { src[f.callee_from..f.callee_to] }) {
-                    each = s.frames[last].lookup
-                    s.frames[last].settled = true
-                    s.frames[last].by_text = true
-                }
             }
             if s.frames.len() == MAX_FRAMES {
                 s.deeper += 1
@@ -2020,7 +2008,7 @@ priv fn read_mark(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
             // In an extension of `Image`, `self.init(name)` and `Self(name)` are calls of that.
             let own: bool = s.in_image && (typed && (is_word(src, first, b"self") || is_word(src, first, b"Self")) || named && !makes && is_word(src, before, b"Self"))
             let callee = if typed && !own && is_type(src[first.from..first.to]) { first } else { before }
-            s.frames.push(Frame { callee_from: if named { callee.from } else { 0 }, callee_to: if named { callee.to } else { 0 }, square, implied: makes && !typed || own, lookup: each, each })
+            s.frames.push(Frame { callee_from: if named { callee.from } else { 0 }, callee_to: if named { callee.to } else { 0 }, square, implied: makes && !typed || own })
         },
         ')' | ']' => {
             if s.deeper > 0 {
