@@ -314,17 +314,24 @@ priv const PLAYERS: [(str, Lookup); 3] = [("react-native-video", .Film), ("lotti
 /// Notes what such a component gets in a file that brings one of these libraries along: `<Video source={film} />`, `<LottieView {...props} />`, `createElement(Video, {source: film})`. The component can
 /// have another name there, and it can go on to other files. So only a file in which each `source` can be read says nothing.
 priv fn ask_in_components(data: [u8], mut out: Found) {
+    let brought = [(library.clone(), kind) for (library, kind) in PLAYERS if brings(data, library)]
+    let is_native: bool = brings(data, "react-native")
+    if brought.is_empty() && !is_native { return }
+    let (tags, taken, own) = (tags_in(data, mut out), taken_in(data), brought_along(data))
     // `<Image src={name} />` of React Native itself is another way to write `{uri: name}`.
-    if brings(data, "react-native") && gets(data, "src", "Image", true) { out.blind.push(.Image) }
-    let brought = [kind for (library, kind) in PLAYERS if brings(data, library)]
+    if is_native {
+        let pictures = places_of([t for t in tags if has(data[t.from..t.to], "Image")])
+        if given(data, "src", mut out).view_of().any({ g => is_within(pictures, g.at) && is_unknown(data, g, own) }) { out.blind.push(.Image) }
+    }
     if brought.is_empty() { return }
-    // Whether other files say what a component gets, or whoever starts it.
-    let is_elsewhere: bool = spreads_in_tag(data) || !gets(data, "source", "", false)
-    let is_any: bool = is_elsewhere || gets(data, "source", "", true)
-    for kind in brought {
-        if is_any { out.blind.push(kind) }
+    let sources = given(data, "source", mut out)
+    let is_open: bool = sources.view_of().any({ g => is_unknown(data, g, own) })
+    for (library, kind) in brought {
+        // Whether other files say what a component gets, or whoever starts it.
+        let is_elsewhere: bool = sources.is_empty() || tags_of(data, tags, library, taken).view_of().any({ t => t.is_spread })
+        if is_elsewhere || is_open { out.blind.push(kind) }
         // What stands there before the film begins.
-        if kind == .Film && (is_elsewhere || gets(data, "poster", "", true)) { out.blind.push(.Image) }
+        if kind == .Film && (is_elsewhere || given(data, "poster", mut out).view_of().any({ g => is_unknown(data, g, own) })) { out.blind.push(.Image) }
     }
 }
 
@@ -349,7 +356,7 @@ priv fn brings(data: [u8], library: str) -> bool {
     }
 }
 
-/// An import with all of its names is no longer than this, and neither is what stands in a tag in front of a picture.
+/// An import with all of its names is no longer than this, and neither is an object in front of one of its names.
 priv const MAX_IMPORT: u64 = 2_048
 
 /// Where `word` stands for the last time in `text`, or 0.
@@ -362,80 +369,240 @@ priv fn last_of(text: [u8], word: [u8]) -> u64 {
     0
 }
 
-/// Whether a tag gets what nobody lists there: `<Video {...props} />`. In front of an object, `{...old, name}`, stands a bracket, a sign, or a word that something follows.
-priv fn spreads_in_tag(data: [u8]) -> bool {
-    let at: u64 = 0
-    loop {
-        at = std.bytes.find(data, at, data.len(), "...")
-        if at == data.len() { return false }
-        let i = at
-        at += 3
-        while i > 0 && data[i - 1] <= ' ' { i -= 1 }
-        if i == 0 || data[i - 1] != '{' { continue }
-        i -= 1
-        while i > 0 && data[i - 1] <= ' ' { i -= 1 }
-        if i == 0 || !(is_of_word(data[i - 1]) || data[i - 1] is '"' | '\'' | '}') { continue }
-        let from = i
-        while from > 0 && i - from < MAX_HOLE && is_of_word(data[from - 1]) { from -= 1 }
-        if !is_among(data[from..i], ["return", "default", "yield", "await", "case", "else", "const", "let", "var"]) { return true }
-    }
-}
-
-/// The name of the tag that `at` is in, `Animated.Image` of `<Animated.Image style={style} src={name} />`, as far as it begins not too far in front of that. The components of a script have a capital in their names.
-priv fn tag_at(data: [u8], at: u64) -> [u8] {
-    let (i, first) = (at, at - std.num.min(at, MAX_IMPORT))
-    while i > first {
-        i -= 1
-        if data[i] == '<' && std.text.is_ascii_upper(data[i + 1]) {
-            let end = i + 1
-            while end < at && (is_of_word(data[end]) || data[end] == '.') { end += 1 }
-            return data[i + 1..end]
+/// What a script calls the things that it takes from libraries and other files, each with where it is from and with its name there: `Photo` of `import { Image as Photo } from 'expo-image'`, and of
+/// `const { Image: Photo } = require('expo-image')`. What stands for all of a library, or for the best of it, has no name there.
+priv fn taken_in(data: [u8]) -> Map<str, (str, str)> {
+    let out: Map<str, (str, str)> = Map.new()
+    for front in ["import", "const", "let", "var"] {
+        let at: u64 = 0
+        loop {
+            at = std.bytes.find(data, at, data.len(), front)
+            if at == data.len() { break }
+            let i = at + front.len()
+            let is_own: bool = is_apart(data, at, i)
+            at = i
+            if !is_own { continue }
+            let names: Vec<(str, str)> = []
+            let (here, there): (str, str) = ("", "")
+            // Whether names stand in braces, and whether one stands behind that which the thing has there: behind `as`, or behind a colon.
+            let (is_listed, is_renamed): (bool, bool) = (false, false)
+            // The quote in front of where they are from.
+            let quote: Option<u64> = .None
+            let last = std.num.min(data.len(), at + MAX_IMPORT)
+            while i < last {
+                let (c, end) = (data[i], parsers.lexer.word_end(data, i))
+                if end > i {
+                    let word = data[i..end]
+                    i = end
+                    let next = skip_space(data, end)
+                    if word.eq(b"from") && next < data.len() && data[next] is '"' | '\'' {
+                        quote = .Some(next)
+                        break
+                    }
+                    if is_among(word, ["import", "const", "let", "var"]) { break }
+                    if word.eq(b"as") {
+                        is_renamed = true
+                        continue
+                    }
+                    here = std.text.from_utf8_lossy(word)
+                    if !is_renamed { there = if is_listed { here.clone() } else { "" } }
+                    is_renamed = false
+                } else if c is '{' | '}' | ',' {
+                    is_listed = is_listed || c == '{'
+                    names.push((here.clone(), there.clone()))
+                    i += 1
+                } else if c == '=' {
+                    let next = skip_space(data, i + 1)
+                    if data[next..].starts_with(b"require(") { quote = .Some(next + 8) }
+                    break
+                } else if data[i..].starts_with(b"//") {
+                    i = data.find_byte(i, last, '\n')
+                } else if c <= ' ' || c is ':' | '*' {
+                    is_renamed = is_renamed || c == ':'
+                    i += 1
+                } else { break }
+            }
+            names.push((here, there))
+            if quote is .Some(q) && whole_text(data, q) is .Some((library, _)) { for (name, original) in names { if !name.is_empty() { out.insert(name.clone(), (std.text.from_utf8_lossy(library), original.clone())) } } }
         }
     }
-    data[0..0]
+    out
 }
 
-/// Whether something gets `what` in `data`, as an attribute or in an object: `source={film}`, `{source: film}`, `{source}`. When `only_open`, it has to be something that nobody can read. With `tag`, only one with
-/// that in its name counts.
-priv fn gets(data: [u8], what: str, tag: str, only_open: bool) -> bool {
+/// A tag of a script, such as `<Animated.Image style={style} src={name} />`: its name, from `from` to `to`, where it ends, and whether it takes in what nobody lists there, `<Video {...props} />`.
+@derive(Copy)
+priv struct Tag {
+    from: u64,
+    to: u64,
+    end: u64,
+    is_spread: bool,
+}
+
+/// The tags of the components in a script, which have a capital or a dot in their names, also those within others. A list of types stands in the same brackets, `useRef<Image>(null)`, and has nothing in it.
+priv fn tags_in(data: [u8], mut out: Found) -> Vec<Tag> {
+    let tags: Vec<Tag> = []
+    let at = data.find_byte(0, data.len(), '<')
+    while at < data.len() {
+        let from = at + 1
+        let to = from
+        while to < data.len() && (is_of_word(data[to]) || data[to] == '.') { to += 1 }
+        if to > from && data[from..to].any({ c => std.text.is_ascii_upper(c) || c == '.' }) {
+            let (end, is_spread, steps) = read_tag(data, to, out.steps)
+            if !spend(mut out, steps) { return tags }
+            tags.push(Tag { from, to, end, is_spread })
+        }
+        at = data.find_byte(to, data.len(), '<')
+    }
+    tags
+}
+
+/// Where the tag ends whose name ends at `at`, whether it takes in what nobody lists there, and how many steps it took to find that out, which may be `most`. Where it cannot be read, what stands behind that place
+/// may belong to it as well.
+priv fn read_tag(data: [u8], at: u64, most: u64) -> (u64, bool, u64) {
+    let last = std.num.min(data.len(), std.u64.saturating_add(at, most))
+    let (i, is_spread, has_values): (u64, bool, bool) = (at, false, false)
+    while i < last {
+        let c = data[i]
+        if c == '>' || data[i..].starts_with(b"/>") { return (i, is_spread, i - at) }
+        if c <= ' ' || is_of_word(c) || c >= 0x80 || c is '-' | ':' | '.' | '$' | '=' {
+            i += 1
+        } else if data[i..].starts_with(b"//") || data[i..].starts_with(b"/*") {
+            i = past_comment(data, i, last)
+        } else if c is '"' | '\'' | '{' {
+            has_values = true
+            is_spread = is_spread || c == '{' && data[skip_space(data, i + 1)..].starts_with(b"...")
+            i = if c == '{' { past_code(data, i, last) } else { std.num.min(data.find_byte(i + 1, last, c) + 1, last) }
+        } else { break }
+    }
+    // It never ends, or the steps are used up before that.
+    if i == last { return (last, true, if last < data.len() { std.u64.MAX } else { i - at }) }
+    // `i <Count; i++` compares two numbers, and `Map<String, Image>` is a type.
+    if !has_values && data[i] != '<' { return (at, false, i - at) }
+    let end = std.num.min(data.len(), i + MAX_IMPORT)
+    (end, is_spread || has(data[i..end], "..."), i - at)
+}
+
+/// Where the comment ends that begins at `at`, or `last`.
+priv fn past_comment(data: [u8], at: u64, last: u64) -> u64 { if data[at..].starts_with(b"//") { data.find_byte(at, last, '\n') } else { std.num.min(std.bytes.find(data, std.num.min(at + 2, last), last, "*/") + 2, last) } }
+
+/// Where the code ends that begins with the brace at `at`, one behind it, or `last`. A brace in a text or in a comment ends nothing. The quote of `<Text>Don't</Text>` has no other one on its line, so it begins no text.
+priv fn past_code(data: [u8], at: u64, last: u64) -> u64 {
+    // What is open: braces, and texts between backticks, which can have code in them again.
+    let open: Vec<u8> = []
+    // Up to there, nobody finds another quote of each kind.
+    let (double, single): (u64, u64) = (0, 0)
+    let i = at
+    while i < last {
+        let c = data[i]
+        let next: u8 = if i + 1 < last { data[i + 1] } else { 0 }
+        let is_text: bool = open.len() > 0 && open[open.len() - 1] == '`'
+        i += 1
+        if is_text {
+            if c == '`' { open.truncate(open.len() - 1) } else if c == '\\' { i += 1 } else if c == '$' && next == '{' {
+                open.push('}')
+                i += 1
+            }
+        } else if c == '{' {
+            open.push('}')
+        } else if c == '`' {
+            open.push('`')
+        } else if c == '}' {
+            open.truncate(open.len() - 1)
+            if open.is_empty() { return i }
+        } else if c == '/' && next is '/' | '*' {
+            i = past_comment(data, i - 1, last)
+        } else if c is '"' | '\'' && i > (if c == '"' { double } else { single }) {
+            let end = i
+            while end < last && !(data[end] is '\n') && data[end] != c { end += if data[end] == '\\' { 2 } else { 1 } }
+            if end < last && data[end] == c { i = end + 1 } else if c == '"' { double = end } else { single = end }
+        }
+    }
+    last
+}
+
+/// Those of `tags` that can be a component of `library`: their first word comes from there, or the script says itself what that is, `const Film = styled(Video)`. A word that only stands in tags is the component of
+/// somebody else. Of hundreds of words, nobody knows the last ones.
+priv fn tags_of(data: [u8], tags: [Tag], library: str, taken: Map<str, (str, str)>) -> Vec<Tag> {
+    let known: Map<str, bool> = Map.new()
+    let out: Vec<Tag> = []
+    for t in tags {
+        let name = std.text.from_utf8_lossy(data[t.from..data.find_byte(t.from, t.to, '.')])
+        if known.lookup_str(name).is_none() {
+            let is_one: bool = if taken.lookup_str(name) is .Some((from, _)) { from == library || from.starts_with("$library/") } else { known.len() >= MAX_CONSTANTS || is_said_here(data, name) }
+            known.insert(name.clone(), is_one)
+        }
+        if known.lookup_str(name) == .Some(true) { out.push(t) }
+    }
+    out
+}
+
+/// Whether a script has the word `name` anywhere but in tags.
+priv fn is_said_here(data: [u8], name: str) -> bool {
     let at: u64 = 0
-    // The files that the script brings along, once somebody asks.
-    let own: Option<Map<str, bool>> = .None
     loop {
-        at = std.bytes.find(data, at, data.len(), what)
+        at = std.bytes.find(data, at, data.len(), name)
         if at == data.len() { return false }
-        let (from, end) = (at, at + what.len())
-        at = end
-        if !is_apart(data, from, end) || !tag.is_empty() && !has(tag_at(data, from), tag) { continue }
-        let sign = skip_space(data, end)
-        if sign == data.len() { return false }
+        if is_apart(data, at, at + name.len()) && !(data[..at].ends_with(b"<") || data[..at].ends_with(b"</")) { return true }
+        at += name.len()
+    }
+}
+
+/// Where `tags` lie, from their names to their ends. One that lies in another is a part of that.
+priv fn places_of(tags: [Tag]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for t in tags {
+        if out.len() > 0 && t.from <= out[out.len() - 1].1 { out[out.len() - 1].1 = std.num.max(out[out.len() - 1].1, t.end) } else { out.push((t.from, t.end)) }
+    }
+    out
+}
+
+/// Whether `at` is in one of `places`, which stand in their order and apart.
+priv fn is_within(places: [(u64, u64)], at: u64) -> bool {
+    let (low, high): (u64, u64) = (0, places.len())
+    while low < high {
+        let middle = (low + high) / 2
+        if places[middle].1 < at { low = middle + 1 } else { high = middle }
+    }
+    low < places.len() && places[low].0 <= at
+}
+
+/// Where something gets a value in a script, as an attribute, `source={film}`, or in an object, `{source: film}`.
+@derive(Copy)
+priv struct Given {
+    /// Where its name stands, and its value. In `{source}`, one is the other, and a text of an attribute, `source="wave"`, is there for everybody to read.
+    at: u64,
+    value: Option<u64>,
+    is_attribute: bool,
+}
+
+/// All places where `what` gets something.
+priv fn given(data: [u8], what: str, mut out: Found) -> Vec<Given> {
+    let all: Vec<Given> = []
+    let next: u64 = 0
+    loop {
+        let at = std.bytes.find(data, next, data.len(), what)
+        next = at + what.len()
+        if at == data.len() { return all }
+        if !is_apart(data, at, next) { continue }
+        let sign = skip_space(data, next)
+        if sign == data.len() { return all }
         let value = skip_space(data, sign + 1)
-        if value == data.len() { return only_open && data[sign] is '=' | ':' }
-        if data[sign] is ',' | '}' {
-            // Short for `{source: source}`.
-            while from > 0 && data[from - 1] <= ' ' { from -= 1 }
-            if from > 0 && data[from - 1] is '{' | ',' { return true }
-            continue
+        if is_short(data, at, next, mut out) { all.push(Given { at, value: .Some(at), is_attribute: false }) } else if data[sign] == ':' { all.push(Given { at, value: .Some(value), is_attribute: false }) } else if data[sign] == '=' && value < data.len() && data[value] is '"' | '\'' | '{' {
+            all.push(Given { at, value: if data[value] == '{' { .Some(skip_space(data, value + 1)) } else { .None }, is_attribute: true })
         }
-        if data[sign] == '=' {
-            if data[value] is '"' | '\'' && !only_open { return true }
-            if data[value] != '{' { continue }
-            value = skip_space(data, value + 1)
-        } else if data[sign] != ':' { continue }
-        if !only_open { return true }
-        if value == data.len() { return true }
-        if data[value] == '{' {
-            // What is in the object says itself what it is, unless it takes in another one.
-            if end_of(data, value) is .Some(close) && !has(data[value..close], "...") { continue } else { return true }
-        }
-        let close = parsers.lexer.word_end(data, value)
-        let next = skip_space(data, close)
-        let is_name: bool = close > value && !std.text.is_ascii_digit(data[value]) && !is_among(data[value..close], NO_NAME) && (next == data.len() || data[next] is '}' | ',' | ')')
-        if is_name {
-            if own.is_none() { own = .Some(brought_along(data)) }
-            if own is .Some(files) && files.lookup_bytes(data[value..close]) != .Some(true) { return true }
-        } else if is_open(data, value) { return true }
     }
+}
+
+/// Whether nobody can read what a component gets there: it is no text, no object that says itself what it is, and no file that the script brings along, as `own` has them.
+priv fn is_unknown(data: [u8], g: Given, own: Map<str, bool>) -> bool {
+    let .Some(value) = g.value else { return false }
+    if value == data.len() { return true }
+    // What is in the object says itself what it is, unless it takes in another one.
+    if data[value] == '{' { return !(end_of(data, value) is .Some(close) && !has(data[value..close], "...")) }
+    let close = parsers.lexer.word_end(data, value)
+    let next = skip_space(data, close)
+    let is_name: bool = close > value && !std.text.is_ascii_digit(data[value]) && !is_among(data[value..close], NO_NAME) && (next == data.len() || data[next] is '}' | ',' | ')')
+    if is_name { own.lookup_bytes(data[value..close]) != .Some(true) } else { is_open(data, value) }
 }
 
 /// The names that a script has for files of its own, `import film from './film.mp4'` and `const film = require('./film.mp4')`, and for texts, `const wave = 'wave_1'`, each with whether it means nothing else there. A function
