@@ -107,7 +107,7 @@ LANGUAGES = {
             off ? <o> : <x>   chosen || <x.>   chosen ?? <x.>   perhaps(<0>) || <o.>   ({ a: <x>, b: <o> })[on ? 'a' : 'b']   [<o>, <x>][on ? 1 : 0]   <u.>.toLowerCase()   <s.>.replace(/ /g, '_')   <p.>.trim()   <q.>.slice(1)   <e.>.split('.')[0]   (<x>)   String(<x>)   clean(<x>)   const name<0> = <x> ==> name<0>
             const { icon: name<0> } = { icon: <x> } ==> name<0>   (() => <x>)()   Object.keys({ <J>: 1 })[0]''',
         'picture': r'''<Image source={{uri: <x>}} />   <Image source={{ uri: <x>, width: 24, height: 24 }} />   <Image source={{width: 24, uri: <x>}} />   <Image source={on ? {uri: <x>} : null} />   [{uri: <x>}].map(one => <Image source={one} />)
-            <Image source={{uri: <z>}} />   [<x>].map(uri => <Image source={{width: 24, uri, height: 24}} />)   <Photo src={<x>} />   Skia.useImage(<x>)''',
+            <Image source={{uri: <z>}} />   [<x>].map(uri => <Image source={{width: 24, uri, height: 24}} />)   [<x>].map(uri => <Image source={useState({ uri, width: 24 })[0]} />)   <Image source={{ width: 24, // It's in points (\n  uri: <x> }} />   <Photo src={<x>} />   Skia.useImage(<x>)''',
         'film': '<Video source={{uri: <x>}} />   <Video source={{ uri: <x>, type: "<Y>" }} muted />   <Video muted source={on ? {uri: <x>} : null} />',
         'wave': '<LottieView source={<x>} />   <LottieView autoPlay source={<x>} style={{width: 3}} />   <LottieView source={{uri: <f>}} />',
         'file': "RNFS.readFile(RNFS.MainBundlePath + '/' + <f.>)   `${RNFS.MainBundlePath}/${<f>}`   new File(Paths.bundle, <f>)   new File(Paths['bundle'], <f>)   FileSystem.bundleDirectory + <f.>   fs.readFile(fs.asset(<f>))   FileSystem.cpAsset(<f>, 'x')",
