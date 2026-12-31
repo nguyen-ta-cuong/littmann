@@ -70,8 +70,8 @@ def on_one_line(text):
 
 
 def as_text(value):
-    """What the file has where a text belongs. YAML makes `false` and `5` out of these two, and nothing out of an empty place."""
-    return value if isinstance(value, str) else '' if value is None else json.dumps(value)
+    """What the file has where a text belongs. YAML makes `false` and `5` out of these two, and nothing out of an empty place. A list is no text."""
+    return value if isinstance(value, str) else '' if value is None or isinstance(value, (dict, list)) else json.dumps(value)
 
 
 def workflow_in(text):
@@ -210,7 +210,7 @@ class Runner:
             if uses and not script and not carries or not self.is_wanted(step.get('if'), code == 0):
                 continue
             if not carries and not script.strip():
-                sys.exit('this is no workflow: a step of the job %s has neither `run` nor `uses`' % on_one_line(name))
+                sys.exit('this is no workflow: a step of the job %s has no text behind `run` or `uses`' % on_one_line(name))
             ran.append(as_text(step.get('name')) or uses or script.strip().splitlines()[0])
             if carries:
                 why = self.carry(step, folder)
