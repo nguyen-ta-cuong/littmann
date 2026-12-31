@@ -8,6 +8,12 @@ priv fn is_of_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
 /// Whether the word from `from` to `end` is one of its own: `sdkBundlePath` and `Paths.bundles` are others.
 priv fn is_apart(data: [u8], from: u64, end: u64) -> bool { !(from > 0 && is_of_word(data[from - 1]) || end < data.len() && is_of_word(data[end])) }
 
+/// What somebody has found out about a file by now, so that nobody reads it for that again.
+priv struct About {
+    /// Whether it has to do with each of these.
+    owners: Map<str, bool> = Map.new(),
+}
+
 /// What asks for an image or a file of the app by a name that comes first: Kotlin and Java as Objective-C calls it, C# as Xamarin and .NET MAUI do, and then react-native-file-access, react-native-blob-util,
 /// react-native-skia and expo-image. A word without a dot in front of it needs something in the same file that says whose it is, `with(NSBundle.mainBundle) { pathForResource(name, "json") }`.
 /// Others have those with a `true` as well, and what a script takes from a library never has a dot.
@@ -19,11 +25,9 @@ priv const ASKERS: [(str, str, Lookup, bool); 16] = [
 ]
 
 /// Notes the calls in `data` that ask for something by a name that nobody can read there, and the constants that some of them ask for it.
-priv fn ask_by_calls(data: [u8], mut constants: Vec<(str, Lookup)>, mut out: Found) {
+priv fn ask_by_calls(data: [u8], mut about: About, mut constants: Vec<(str, Lookup)>, mut out: Found) {
     for (word, owner, kind, is_common) in ASKERS {
         let at: u64 = 0
-        // Few files have the word, so nobody looks for its owner before one does.
-        let is_owned: Option<bool> = .None
         loop {
             at = std.bytes.find(data, at, data.len(), word)
             if at == data.len() { break }
@@ -32,10 +36,7 @@ priv fn ask_by_calls(data: [u8], mut constants: Vec<(str, Lookup)>, mut out: Fou
             if !is_apart(data, from, end) { continue }
             let (is_member, is_reference): (bool, bool) = (from > 0 && data[from - 1] == '.', data[..from].ends_with(b"::"))
             if is_common && is_member { continue }
-            if is_common || !(is_member || is_reference) {
-                is_owned = .Some(is_owned ?? speaks_of(data, owner))
-                if is_owned != .Some(true) { continue }
-            }
+            if (is_common || !(is_member || is_reference)) && !about.speaks_of(data, owner) { continue }
             let bracket = skip_space(data, end)
             let next: u8 = if bracket < data.len() { data[bracket] } else { 0 }
             if next == '(' {
@@ -95,39 +96,48 @@ priv fn is_text_here(data: [u8], name: str) -> bool {
     }
 }
 
-/// Whether the file says somewhere that it has to do with `owner`. For `NSBundle`, code that works within something like `appBundle` does so too, since another file can say what that is.
-priv fn speaks_of(data: [u8], owner: str) -> bool { owner.is_empty() || has(data, owner) || owner == "NSBundle" && is_within_bundle(data) }
+/// Whether the file says somewhere that it has to do with `owner`. For `NSBundle`, code that works within something like `appBundle` does so too, since another file can say what that is. Few files have a word
+/// that needs an owner, so nobody looks for one before that.
+priv fn About.speaks_of(mut a: About, data: [u8], owner: str) -> bool {
+    if a.owners.lookup_str(owner) is .Some(known) { return known }
+    let is_so: bool = owner.is_empty() || has(data, owner) || owner == "NSBundle" && is_within_bundle(data)
+    a.owners.insert(owner.clone(), is_so)
+    is_so
+}
 
-/// Whether Kotlin works within a bundle in `data`: `with(appBundle) { ... }`, `appBundle.run { ... }`, `appBundle?.apply { ... }`.
+/// Whether Kotlin works within a bundle in `data`: `with(appBundle) { ... }`, `appBundle.run { ... }`, `appBundle?.apply { ... }`. Each word is read once, however long it is.
 priv fn is_within_bundle(data: [u8]) -> bool {
     let at: u64 = 0
     loop {
         at = std.bytes.find(data, at, data.len(), "undle")
         if at == data.len() { return false }
         let from = at
-        at += 5
         while from > 0 && is_of_word(data[from - 1]) { from -= 1 }
-        let rest = data[at..std.num.min(data.len(), at + MAX_HOLE)]
+        while at < data.len() && is_of_word(data[at]) { at += 1 }
+        if !data[from..at].ends_with(b"undle") { continue }
+        let rest = data[at..]
         if data[..from].ends_with(b"with(") || [".run {", "?.run {", ".apply {", "?.apply {", ".let {", "?.let {"][..].any({ x => rest.starts_with(std.bytes.of_str(x)) }) { return true }
     }
 }
 
 /// Notes what in `data` can ask for any file of the app, or for all of a kind.
 pub fn ask_for_files(data: [u8], mut out: Found) {
-    if opens_any_file(data) { out.blind.push(.File) }
+    let about = About {}
+    ask_for_any(data, mut about, mut out)
+}
+
+/// The same, with what is known about `data` by now.
+priv fn ask_for_any(data: [u8], mut about: About, mut out: Found) {
+    if opens_any_file(data, mut about) { out.blind.push(.File) }
     for call in LISTERS {
         let at: u64 = 0
-        let is_owned: Option<bool> = .None
         loop {
             at = std.bytes.find(data, at, data.len(), call)
             if at == data.len() { break }
             let (from, end) = (at, at + call.len())
             at = end
             if !is_apart(data, from, end) { continue }
-            if from == 0 || data[from - 1] != '.' {
-                is_owned = .Some(is_owned ?? speaks_of(data, "NSBundle"))
-                if is_owned != .Some(true) { continue }
-            }
+            if (from == 0 || data[from - 1] != '.') && !about.speaks_of(data, "NSBundle") { continue }
             let bracket = skip_space(data, end)
             if bracket == data.len() || data[bracket] != '(' { continue }
             // With an ending that nobody can read, or with none, it lists files of any kind.
@@ -156,10 +166,9 @@ priv const HOME_ADDRESSES: [str; 2] = ["bundle-assets://", "cdvfile://localhost/
 
 /// Whether a path in `data` that begins with the folder of the app can end in any of its files: `NSBundle.mainBundle.resourcePath + "/" + name`, `Path.Combine(NSBundle.MainBundle.BundlePath, name)`,
 /// `${RNFS.MainBundlePath}/${name}`.
-priv fn opens_any_file(data: [u8]) -> bool {
+priv fn opens_any_file(data: [u8], mut about: About) -> bool {
     for (home, needs, owner) in HOMES {
         let at: u64 = 0
-        let is_owned: Option<bool> = .None
         loop {
             at = std.bytes.find(data, at, data.len(), home)
             if at == data.len() { break }
@@ -168,11 +177,7 @@ priv fn opens_any_file(data: [u8]) -> bool {
             if !is_apart(data, from, at) { continue }
             let front = owner_of(data, from)
             let is_behind: bool = !owner.is_empty() && front.ends_with(std.bytes.of_str(owner)) && (owner == "undle" || front.len() == owner.len())
-            if !is_behind {
-                is_owned = .Some(is_owned ?? speaks_of(data, needs))
-                if is_owned != .Some(true) { continue }
-            }
-            if goes_anywhere(data, at) { return true }
+            if (is_behind || about.speaks_of(data, needs)) && goes_anywhere(data, at) { return true }
         }
     }
     for home in HOME_ADDRESSES {
