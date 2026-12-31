@@ -1286,7 +1286,7 @@ priv fn ask_by_address(data: [u8], kind: Lookup, mut constants: Vec<(str, Lookup
             from -= 1
             end += 1
         }
-        while from > 0 && data[from - 1] <= ' ' { from -= 1 }
+        from = skip_back(data, from, mut out)
         while end < data.len() && data[end] <= ' ' { end += 1 }
         if from == 0 || end == data.len() { continue }
         // `source.uri = name`
@@ -1313,24 +1313,23 @@ priv fn is_optional_type(data: [u8], at: u64) -> bool {
 
 /// Whether the word from `at` to `end` is all that an object says about it which something gets: `{uri}` and `{width: 24, uri, height: 24}` are short for `{uri: uri}`.
 priv fn is_short(data: [u8], at: u64, end: u64, mut out: Found) -> bool {
-    let (from, next) = (at, skip_space(data, end))
-    while from > 0 && data[from - 1] <= ' ' { from -= 1 }
+    let (from, next) = (skip_back(data, at, mut out), skip_ahead(data, end, mut out))
     if from == 0 || next == data.len() || !(data[from - 1] is '{' | ',') || !(data[next] is '}' | ',') { return false }
     // When it begins too far in front of that, nobody knows.
     let .Some(open) = opening(data, from, mut out) else { return from > MAX_IMPORT }
     data[open] == '{' && gives_value(data, open, mut out)
 }
 
-/// The bracket around `at` that is still open there, as far as it does not stand too far in front of that: `{` of `{type: 'mp4', uri}`. One in a text opens nothing.
+/// The bracket around `at` that is still open there, as far as it does not stand too far in front of that: `{` of `{type: 'mp4', uri}`. One in a text or in a comment opens nothing.
 priv fn opening(data: [u8], at: u64, mut out: Found) -> Option<u64> {
     if out.is_cut { return .None }
     let (i, first, closed): (u64, u64, u64) = (at, at - std.num.min(at, MAX_IMPORT), 0)
     let found: Option<u64> = .None
     while i > first && found.is_none() {
-        i -= 1
+        i = std.u64.saturating_sub(skip_back(data, i, mut out), 1)
         let c = data[i]
-        if c is '}' | ')' | ']' { closed += 1 } else if c is '{' | '(' | '[' { if closed == 0 { found = .Some(i) } else { closed -= 1 } } else if c is '"' | '\'' | '`' {
-            // The other quote of that text stands on the same line.
+        if c is '}' | ')' | ']' { closed += 1 } else if c is '{' | '(' | '[' { if closed == 0 { found = .Some(i) } else { closed -= 1 } } else if c is '"' | '\'' | '`' && !std.text.is_ascii_alnum(data[i + 1]) {
+            // The other quote of that text stands on the same line. The one of `<Text>Don't</Text>` ends none.
             let from = i
             while from > first && !(data[from - 1] is '\n') && data[from - 1] != c { from -= 1 }
             if from > first && data[from - 1] == c { i = from - 1 }
@@ -1339,20 +1338,31 @@ priv fn opening(data: [u8], at: u64, mut out: Found) -> Option<u64> {
     if spend(mut out, at - i) { found } else { .None }
 }
 
-/// Whether the bracket at `at` begins an object that something gets: `const source = {uri}`, `icon && {uri}`, `return {uri}`, `names.map(uri => ({uri}))`, `createElement(Image, {source})`. In `const {uri} = props` it takes
-/// one apart, as in `({uri}) => 3`, and `f({uri})` can be anything.
+/// Whether the bracket at `at` begins an object that something gets: `const source = {uri}`, `icon && {uri}`, `return {uri}`, `names.map(uri => ({uri}))`, `setSource({uri})`. In `const {uri} = props` it takes one apart, and in
+/// `({uri}) => 3`.
 priv fn gives_value(data: [u8], at: u64, mut out: Found) -> bool {
-    let i = at
-    while i > 0 && data[i - 1] <= ' ' { i -= 1 }
+    let i = skip_back(data, at, mut out)
     if i == 0 { return false }
-    if data[i - 1] == '(' {
-        i -= 1
-        while i > 0 && data[i - 1] <= ' ' { i -= 1 }
-        return data[..i].ends_with(b"=>")
+    if data[i - 1] is '(' | ',' {
+        // One of several in a list or in a call. When that begins too far in front of this, nobody knows.
+        let bracket: Option<u64> = if data[i - 1] == '(' { .Some(i - 1) } else { opening(data, i - 1, mut out) }
+        let .Some(open) = bracket else { return true }
+        return data[open] == '[' || data[open] == '(' && !takes_apart(data, at, open, mut out)
     }
-    // One of several in a list, or in a call that makes a component.
-    if data[i - 1] == ',' { return opening(data, i - 1, mut out) is .Some(open) && (data[open] == '[' || data[..open].ends_with(b"Element")) }
     data[i - 1] is '{' | '=' | ':' | '?' | '&' | '|' | '[' || ["return", "default", "..."][..].any({ w => data[..i].ends_with(std.bytes.of_str(w)) })
+}
+
+/// Whether the object that begins at `at` is what a function gets that somebody writes down there, whose names begin at `open`: a type or a value stands behind it, `({uri}: Props) => 3`, or the code of that function behind all
+/// of them, `({uri}, ref) => 3` and `show({uri}) { }`.
+priv fn takes_apart(data: [u8], at: u64, open: u64, mut out: Found) -> bool {
+    let end = past_code(data, at, std.num.min(data.len(), at + MAX_IMPORT))
+    if !spend(mut out, end - at + MAX_NAME) { return false }
+    let next = skip_ahead(data, end, mut out)
+    if next == data.len() { return false }
+    if data[next] is ':' | '=' { return true }
+    let close = if data[next] == ')' { next + 1 } else { end_of(data, open) ?? data.len() }
+    let code = data[skip_ahead(data, close, mut out)..]
+    code.starts_with(b"{") || code.starts_with(b"=>")
 }
 
 /// Notes the lookups in a page or a script that the app ships, whose files lie beside it: `img.src = name`, `fetch(name)`, `<img src="{{name}}">`, and `url(${name})`.
@@ -1467,6 +1477,49 @@ priv fn skip_space(data: [u8], at: u64) -> u64 {
     let i = at
     while i < data.len() && data[i] <= ' ' { i += 1 }
     i
+}
+
+/// The same past comments: where the brace is that ends `{ uri /* never empty */ }`.
+priv fn skip_ahead(data: [u8], at: u64, mut out: Found) -> u64 {
+    let (i, last): (u64, u64) = (skip_space(data, at), std.num.min(data.len(), at + MAX_IMPORT))
+    while i < last && (data[i..].starts_with(b"//") || data[i..].starts_with(b"/*")) { i = skip_space(data, past_comment(data, i, last)) }
+    spend(mut out, i - at)
+    i
+}
+
+/// The other way round: where that ends which stands in front of `at`, also when it has a comment behind it, as in `{ width: 24, // in points` with `uri` on the next line.
+priv fn skip_back(data: [u8], at: u64, mut out: Found) -> u64 {
+    let (i, first): (u64, u64) = (at, at - std.num.min(at, MAX_IMPORT))
+    while i > first {
+        if data[i - 1] == '\n' {
+            let from = i - 1
+            while from > first && data[from - 1] != '\n' { from -= 1 }
+            i = code_end(data, from, i - 1)
+        } else if data[i - 1] <= ' ' {
+            i -= 1
+        } else if i - first > 3 && data[..i].ends_with(b"*/") {
+            i -= 4
+            while i > first && !data[i..].starts_with(b"/*") { i -= 1 }
+        } else { break }
+    }
+    spend(mut out, at - i)
+    i
+}
+
+/// Where the code ends of a line from `from` to `end`: in front of the comment of `width: 24, // in points`. In a text, two slashes begin none, and neither do they behind a colon, `https://nimbus.app`, behind the
+/// backslash of a regular expression, or where a tag ends right behind another comment, `<Image /* wide *//>`.
+priv fn code_end(data: [u8], from: u64, end: u64) -> u64 {
+    let i = from
+    while i < end {
+        let c = data[i]
+        if c == '/' && data[i..end].starts_with(b"//") && (i == from || !(data[i - 1] is ':' | '\\' | '*')) { return i }
+        i += 1
+        if c is '"' | '\'' | '`' && (i < 2 || !std.text.is_ascii_alnum(data[i - 2])) {
+            let close = data.find_byte(i, end, c)
+            if close < end { i = close + 1 }
+        }
+    }
+    end
 }
 
 /// Where the first argument begins whose bracket ends at `at`, without the name that Kotlin and C# can put in front of it: `imageNamed(name = x)`.
