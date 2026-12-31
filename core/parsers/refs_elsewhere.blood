@@ -8,6 +8,27 @@ priv fn is_of_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
 /// Whether the word from `from` to `end` is one of its own: `sdkBundlePath` and `Paths.bundles` are others.
 priv fn is_apart(data: [u8], from: u64, end: u64) -> bool { !(from > 0 && is_of_word(data[from - 1]) || end < data.len() && is_of_word(data[end])) }
 
+/// Where `word` stands next from `at` on, by itself and in no comment, or the end.
+priv fn next_use(data: [u8], word: str, at: u64) -> u64 {
+    let i = at
+    loop {
+        i = std.bytes.find(data, i, data.len(), word)
+        if i == data.len() || is_apart(data, i, i + word.len()) && !is_in_comment(data, i) { return i }
+        i += word.len()
+    }
+}
+
+/// Whether the word at `at` is in a comment that has the line to itself: `// The bundlePath of old builds.`, or ` * The bundlePath of old builds.` in a longer one. Behind code, two slashes can also stand in a text,
+/// `"https://" + host`, so that counts. Nobody looks for the beginning of a line that is longer than this.
+priv fn is_in_comment(data: [u8], at: u64) -> bool {
+    let (from, first) = (at, at - std.num.min(at, MAX_NAME))
+    while from > first && data[from - 1] != '\n' { from -= 1 }
+    if from > 0 && data[from - 1] != '\n' { return false }
+    let line = data[skip_space(data, from)..at]
+    // `* files() { ... }` is a function of JavaScript.
+    line.starts_with(b"//") || line.starts_with(b"/*") && !has(line, "*/") || line.starts_with(b"* ") && !line.any({ c => c is '(' | '{' | '=' })
+}
+
 /// What somebody has found out about a file by now, so that nobody reads it for that again.
 priv struct About {
     /// Whether it has to do with each of these.
@@ -130,13 +151,10 @@ pub fn ask_for_files(data: [u8], mut out: Found) {
 priv fn ask_for_any(data: [u8], mut about: About, mut out: Found) {
     if opens_any_file(data, mut about) { out.blind.push(.File) }
     for call in LISTERS {
-        let at: u64 = 0
-        loop {
-            at = std.bytes.find(data, at, data.len(), call)
-            if at == data.len() { break }
+        let at = next_use(data, call, 0)
+        while at < data.len() {
             let (from, end) = (at, at + call.len())
-            at = end
-            if !is_apart(data, from, end) { continue }
+            at = next_use(data, call, end)
             if (from == 0 || data[from - 1] != '.') && !about.speaks_of(data, "NSBundle") { continue }
             let bracket = skip_space(data, end)
             if bracket == data.len() || data[bracket] != '(' { continue }
@@ -152,13 +170,14 @@ priv fn ask_for_any(data: [u8], mut about: About, mut out: Found) {
 /// What lists the files of the app with an extension that comes first, in Kotlin and in C#.
 priv const LISTERS: [str; 5] = ["pathsForResourcesOfType", "URLsForResourcesWithExtension", "PathsForResources", "GetPathsForResources", "GetUrlsForResourcesWithExtension"]
 
-/// What the folder of the app is called. Each word means that in a file that has the second text, or behind the third one: `resourcePath` belongs to `NSBundle`, or to something like `appBundle`,
+/// What the folder of the app is called. Each word means that in a file that has the second text, or as a part of the third one: `resourcePath` belongs to `NSBundle`, or to something like `appBundle`,
 /// which another file makes of that. Kotlin writes those words as Objective-C does, and C# with capitals. The others are from react-native-fs, react-native-blob-util and react-native-file-access,
-/// the old and the new expo-file-system, and the plugin of Cordova for files.
-priv const HOMES: [(str, str, str); 17] = [
-    ("bundlePath", "NSBundle", "undle"), ("bundleURL", "NSBundle", "undle"), ("resourcePath", "NSBundle", "undle"), ("resourceURL", "NSBundle", "undle"), ("executablePath", "NSBundle", "undle"), ("executableURL", "NSBundle", "undle"),
-    ("BundlePath", "NSBundle", "undle"), ("BundleUrl", "NSBundle", "undle"), ("ResourcePath", "NSBundle", "undle"), ("ResourceUrl", "NSBundle", "undle"), ("ExecutablePath", "NSBundle", "undle"), ("ExecutableUrl", "NSBundle", "undle"),
-    ("MainBundlePath", "", ""), ("MainBundleDir", "", ""), ("bundleDirectory", "expo-file-system", "FileSystem"), ("bundle", "expo-file-system", "Paths"), ("applicationDirectory", "cordova", "file"),
+/// the old and the new expo-file-system, and the plugin of Cordova for files. Without a second text, the word by itself says nothing: nearly every script has something that is called `bundle`.
+priv const HOMES: [(str, Option<str>, str); 17] = [
+    ("bundlePath", .Some("NSBundle"), "undle"), ("bundleURL", .Some("NSBundle"), "undle"), ("resourcePath", .Some("NSBundle"), "undle"), ("resourceURL", .Some("NSBundle"), "undle"), ("executablePath", .Some("NSBundle"), "undle"),
+    ("executableURL", .Some("NSBundle"), "undle"), ("BundlePath", .Some("NSBundle"), "undle"), ("BundleUrl", .Some("NSBundle"), "undle"), ("ResourcePath", .Some("NSBundle"), "undle"), ("ResourceUrl", .Some("NSBundle"), "undle"),
+    ("ExecutablePath", .Some("NSBundle"), "undle"), ("ExecutableUrl", .Some("NSBundle"), "undle"), ("MainBundlePath", .Some(""), ""), ("MainBundleDir", .Some(""), ""), ("bundleDirectory", .Some("expo-file-system"), "FileSystem"),
+    ("bundle", .None, "Paths"), ("applicationDirectory", .Some("cordova"), "file"),
 ]
 
 /// Addresses that begin with the folder of the app: that of react-native-pdf, and the one that Cordova has.
@@ -168,16 +187,13 @@ priv const HOME_ADDRESSES: [str; 2] = ["bundle-assets://", "cdvfile://localhost/
 /// `${RNFS.MainBundlePath}/${name}`.
 priv fn opens_any_file(data: [u8], mut about: About) -> bool {
     for (home, needs, owner) in HOMES {
-        let at: u64 = 0
-        loop {
-            at = std.bytes.find(data, at, data.len(), home)
-            if at == data.len() { break }
-            let from = at
-            at += home.len()
-            if !is_apart(data, from, at) { continue }
-            let front = owner_of(data, from)
-            let is_behind: bool = !owner.is_empty() && front.ends_with(std.bytes.of_str(owner)) && (owner == "undle" || front.len() == owner.len())
-            if (is_behind || about.speaks_of(data, needs)) && goes_anywhere(data, at) { return true }
+        let at = next_use(data, home, 0)
+        while at < data.len() {
+            let (from, end) = (at, at + home.len())
+            at = next_use(data, home, end)
+            let is_meant: bool = is_called(owner_of(data, from), owner) || is_taken_from(data, end, owner) || needs is .Some(x) && about.speaks_of(data, x)
+            // The path goes on behind the bracket of `Paths['bundle']`.
+            if is_meant && goes_anywhere(data, if is_boxed(data, from) { std.num.min(end + 2, data.len()) } else { end }) { return true }
         }
     }
     for home in HOME_ADDRESSES {
@@ -200,10 +216,30 @@ priv fn opens_any_file(data: [u8], mut about: About) -> bool {
     }
 }
 
-/// The name in front of the dot that stands in front of `at`: `appBundle` of `appBundle!!.resourcePath`, and `bundle` of `bundle().resourcePath`. It is empty when there is no such dot.
+/// Whether `name` is `owner`, or a bundle of any name when that is meant.
+priv fn is_called(name: [u8], owner: str) -> bool { !owner.is_empty() && name.ends_with(std.bytes.of_str(owner)) && (owner == "undle" || name.len() == owner.len()) }
+
+/// Whether the word at `at` stands in quotes and in a bracket: `Paths['bundle']`.
+priv fn is_boxed(data: [u8], at: u64) -> bool { at > 1 && data[at - 1] is '"' | '\'' && data[at - 2] == '[' }
+
+/// Whether a script takes the word that ends at `end` out of `owner`, with or without others beside it: `const { cache, bundle: root } = Paths`.
+priv fn is_taken_from(data: [u8], end: u64, owner: str) -> bool {
+    let (i, last) = (end, std.num.min(data.len(), end + MAX_NAME))
+    while i < last && (is_of_word(data[i]) || data[i] <= ' ' || data[i] is ',' | ':' | '.') { i += 1 }
+    if i == last || data[i] != '}' { return false }
+    let sign = skip_space(data, i + 1)
+    if sign == data.len() || data[sign] != '=' { return false }
+    // `FileSystem.Paths` as well.
+    let from = skip_space(data, sign + 1)
+    let close = from
+    while close < data.len() && (is_of_word(data[close]) || data[close] == '.') { close += 1 }
+    is_called(data[from + (if data[from..close].rfind_byte('.') is .Some(dot) { dot + 1 } else { 0 })..close], owner)
+}
+
+/// The name in front of the word at `at`: `appBundle` of `appBundle!!.resourcePath`, `bundle` of `bundle().resourcePath`, and `Paths` of `Paths['bundle']`. It is empty when that stands by itself.
 priv fn owner_of(data: [u8], at: u64) -> [u8] {
-    if at == 0 || data[at - 1] != '.' { return data[0..0] }
-    let (i, first) = (at - 1, at - std.num.min(at, MAX_HOLE))
+    if !is_boxed(data, at) && (at == 0 || data[at - 1] != '.') { return data[0..0] }
+    let (i, first) = (if is_boxed(data, at) { at - 2 } else { at - 1 }, at - std.num.min(at, MAX_HOLE))
     while i > first && (data[i - 1] <= ' ' || data[i - 1] is '?' | '!') { i -= 1 }
     // What stands in the brackets of a call says nothing.
     let open: u64 = 0
