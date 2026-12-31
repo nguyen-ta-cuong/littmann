@@ -618,17 +618,17 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
             let end = ends[quote]
             let text = data[i + 1..end]
             if whole != .File {
-                let (is_last, is_added): (bool, bool) = (end == data.len(), data.ends_with(std.bytes.of_str(parsers.escapes.UNKNOWN)))
+                let (is_last, is_added): (bool, bool) = (end == data.len(), ends_in(data, parsers.escapes.UNKNOWN))
                 // The quote of `can't open it`, and neither that of `x'map_'` nor that of `return'map_%@.png'` in a script without blanks.
-                let is_apostrophe: bool = c != '`' && i > 0 && data[i - 1] != '_' && in_word(data[i - 1]) && !is_among(word_in_front(data, i), KEYWORDS) && (is_last || text.find_byte(0, text.len(), ' ') < text.len())
+                let is_apostrophe: bool = is_behind_word(data, i) && (is_last || text.find_byte(0, text.len(), ' ') < text.len())
                 if whole is .Line | .Block && is_last && text.len() <= MAX_NAME {
                     // What no quote ends goes on in the next piece of the script: `script = "show('map"`, and then `script += harbor`.
                     if !is_added && !is_apostrophe { use_form(text, .Text, false, true, false, names, mut out) }
                     // Without anything behind it, that is all of the name.
                     if is_added && text.len() > 2 { use_text(text[0..text.len() - 2], depth, names, mut out) }
                 }
-                if is_apostrophe && depth > 0 && !(is_script ?? is_code_like(data)) {
-                    is_script = .Some(false)
+                if is_apostrophe && depth > 0 && is_script.is_none() { is_script = .Some(is_code_like(data)) }
+                if is_apostrophe && is_script == .Some(false) {
                     // In a sentence, it parts no text, and `It's map_%@.png's turn` has no name in it. Only all that stands behind it can be one.
                     if text.find_byte(0, text.len(), ' ') == text.len() { use_form(text, .Text, false, false, false, names, mut out) }
                     use_text(text, depth, names, mut out)
@@ -749,6 +749,9 @@ priv fn scan_words(data: [u8], names: Names, mut out: Found) {
 /// Words of a script behind which a text can stand without a blank.
 priv const KEYWORDS: [str; 12] = ["return", "case", "typeof", "else", "await", "yield", "in", "of", "from", "import", "default", "throw"]
 
+/// Whether the quote at `at` stands right behind a word, where no text begins: `can't`. It can behind a word of a script, `return'map'`, and in the backticks of JavaScript, `` css`…` ``.
+priv fn is_behind_word(data: [u8], at: u64) -> bool { at > 0 && data[at] != '`' && data[at - 1] != '_' && in_word(data[at - 1]) && !is_among(word_in_front(data, at), KEYWORDS) }
+
 /// The word that ends in front of `at`.
 priv fn word_in_front(data: [u8], at: u64) -> [u8] {
     let from = at
@@ -803,11 +806,9 @@ priv fn walk(data: [u8], at: u64) -> (Option<u64>, u64) {
             let next: u8 = if i < last { data[i] } else { 0 }
             if c == '\\' {
                 i += 1
-            } else if c is '$' | '#' && next == '{' || c == '$' && next == '(' {
-                open.push((ending(next), false))
-                i += 1
-            } else if c == '{' && (is_filled || next == '$') {
-                open.push(('}', false))
+            } else if opens_hole(c, next, is_filled) {
+                open.push((ending(if c == '{' { c } else { next }), false))
+                if c != '{' { i += 1 }
             }
         } else if c is '{' | '(' {
             open.push((ending(c), false))
@@ -819,6 +820,9 @@ priv fn walk(data: [u8], at: u64) -> (Option<u64>, u64) {
     }
     (.None, i - at)
 }
+
+/// Whether something begins with `c` and `next` in a text that goes on until its bracket ends, whatever quotes are in there: `${`, `#{`, `$(`, `{$`, and each brace of a text with code in its braces.
+priv fn opens_hole(c: u8, next: u8, is_filled: bool) -> bool { c is '$' | '#' && next == '{' || c == '$' && next == '(' || c == '{' && (is_filled || next == '$') }
 
 /// What ends that which begins with `c`, a quote or a bracket.
 priv fn ending(c: u8) -> u8 { if c == '{' { '}' } else if c == '(' { ')' } else { c } }
@@ -1019,7 +1023,7 @@ priv fn use_attributes(page: [u8], within: Within, sought: Sought, names: Names,
     while at < page.len() {
         let end = at
         while end > 0 && page[end - 1] <= ' ' { end -= 1 }
-        if TAKES_FILE[..].any({ x => page[0..end].ends_with(std.bytes.of_str(x)) }) { use_file_at(page, at + 1, within, place, sought, names, mut out) }
+        if TAKES_FILE[..].any({ x => ends_in(page[0..end], x) }) { use_file_at(page, at + 1, within, place, sought, names, mut out) }
         at = page.find_byte(at + 1, page.len(), '=')
     }
     at = std.bytes.find(page, 0, page.len(), "url(")
@@ -1231,8 +1235,10 @@ priv fn use_part(text: [u8], within: Within, before: bool, after: bool, code: bo
 
 /// Reads the text that begins with the quote at `from`, when the one at `to` does not end it, but begins a text within a hole: `"${codes["de"]}_flag"`.
 priv fn use_whole(data: [u8], from: u64, to: u64, depth: u64, code: bool, mut in_link: bool, names: Names, mut out: Found) {
-    let text = data[from + 1..std.num.min(to, from + MAX_NAME)]
-    if next_sign(text, 0) == text.len() { return }
+    let (text, is_filled) = (data[from + 1..std.num.min(to, from + MAX_NAME)], within_at(data, from) == .Filled)
+    let at = next_sign(text, 0)
+    while at + 1 < text.len() && !opens_hole(text[at], text[at + 1], is_filled) { at = next_sign(text, at + 1) }
+    if at + 1 >= text.len() { return }
     let (whole, steps) = walk(data, from)
     if !spend(mut out, steps) { return }
     if whole is .Some(end) && end - 1 > to {
@@ -1349,7 +1355,7 @@ priv fn gives_value(data: [u8], at: u64, mut out: Found) -> bool {
         let .Some(open) = bracket else { return true }
         return data[open] == '[' || data[open] == '(' && !takes_apart(data, at, open, mut out)
     }
-    data[i - 1] is '{' | '=' | ':' | '?' | '&' | '|' | '[' || ["return", "default", "..."][..].any({ w => data[..i].ends_with(std.bytes.of_str(w)) })
+    data[i - 1] is '{' | '=' | ':' | '?' | '&' | '|' | '[' || ["return", "default", "..."][..].any({ w => ends_in(data[..i], w) })
 }
 
 /// Whether the object that begins at `at` is what a function gets that somebody writes down there, whose names begin at `open`: a type or a value stands behind it, `({uri}: Props) => 3`, or the code of that function behind all
@@ -1514,7 +1520,7 @@ priv fn code_end(data: [u8], from: u64, end: u64) -> u64 {
         let c = data[i]
         if c == '/' && data[i..end].starts_with(b"//") && (i == from || !(data[i - 1] is ':' | '\\' | '*')) { return i }
         i += 1
-        if c is '"' | '\'' | '`' && (i < 2 || !std.text.is_ascii_alnum(data[i - 2])) {
+        if c is '"' | '\'' | '`' && !is_behind_word(data, i - 1) {
             let close = data.find_byte(i, end, c)
             if close < end { i = close + 1 }
         }
@@ -2140,6 +2146,9 @@ priv const HOLDS_PATH: [str; 7] = ["URL", "NSURL", "NSString", "String", "FilePa
 priv const MAX_PATH_STEPS: u64 = 96
 
 priv fn is_among(word: [u8], all: [str]) -> bool { all.any({ x => word.eq(x) }) }
+
+/// Whether `text` ends with `end`.
+priv fn ends_in(text: [u8], end: str) -> bool { text.len() >= end.len() && text[text.len() - end.len()..].eq(end) }
 
 /// Endings of what looks like one file in a path and is a folder with more of them.
 priv const HOLDS_FILES: [str; 8] = [".bundle", ".framework", ".lproj", ".scnassets", ".atlas", ".appex", ".app", ".mlmodelc"]
