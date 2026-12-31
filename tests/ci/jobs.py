@@ -5,7 +5,7 @@ It makes a small app in a repository of its own, for each pull request the merge
 stands there, with the runner of the skill, `try_job.py`. The exit code, the notes and the summary have to be what is written here. `brew` and `gh` are
 stand-ins, and nothing goes online. The job that opens a pull request with a removal gets patches of a hostile build as well, and has to refuse them.
 That takes some seconds. With --build, Xcode builds the app as well, for the job that takes dead code out, which takes two minutes or so. One of these
-builds leaves a hook and tools of its own behind, and none of them may ever see a token.
+builds leaves a hook and tools of its own behind, and none of them may ever see a token. A file that is no workflow has to get one line that says why.
 $LITTMANN is the program, and without that build/littmann.
 """
 import json
@@ -358,12 +358,33 @@ def by_hand(place):
     return [] if said.returncode == 1 and report['verdict'] == 'review' and reasons else ['a change by hand ended with %d, %s: %s' % (said.returncode, report['verdict'], report['reasons'])]
 
 
+def refused(place):
+    """What is no workflow, or none that the runner can do, gets one line that says why, and no traceback."""
+    os.makedirs(os.path.join(place, 'folder.yml'))
+    cases = {
+        'gone.yml': (None, 'cannot read gone.yml: No such file or directory'), 'folder.yml': (None, 'cannot read folder.yml: Is a directory'), 'picture.yml': (b'\x89PNG\r\n', 'cannot read picture.yml: it is no text'),
+        'broken.yml': (b'jobs: [\n', 'this is no workflow: did not find expected node content while parsing a flow node at line 2 column 1'),
+        'empty.yml': (b'', 'this is no workflow: it has no jobs'), 'list.yml': (b'- jobs\n', 'this is no workflow: it has no jobs'), 'jobless.yml': (b'on: push\n', 'this is no workflow: it has no jobs'), 'none.yml': (b'jobs: {}\n', 'this is no workflow: it has no jobs'),
+        'stepless.yml': (b'jobs:\n  look:\n    runs-on: macos-26\n', 'this is no workflow: the job look has no list of steps'), 'words.yml': (b'jobs:\n  look:\n    steps: [build]\n', 'this is no workflow: the job look has no list of steps'),
+        'calling.yml': (b'jobs:\n  look:\n    uses: ./.github/workflows/other.yml\n', 'the job look calls another workflow, and this runner cannot do that'),
+    }
+    wrong = []
+    for name, (data, line) in cases.items():
+        if data is not None:
+            with open(os.path.join(place, name), 'wb') as f:
+                f.write(data)
+        said = subprocess.run([sys.executable, '-B', os.path.join(SKILL, 'scripts', 'try_job.py'), name], cwd=place, env=dict(os.environ, LITTMANN=LITTMANN), capture_output=True, text=True)
+        if (said.returncode, said.stdout, said.stderr) != (1, '', line + '\n'):
+            wrong.append('%s ended with %d and said: %s%s' % (name, said.returncode, said.stdout, said.stderr))
+    return wrong
+
+
 def main():
     if not os.path.isfile(LITTMANN):
         sys.exit('there is no program at %s' % LITTMANN)
     place, wrong, builds = tempfile.mkdtemp(prefix='littmann-ci-'), [], '--build' in sys.argv[1:]
     try:
-        for case in (gate, handed) + ((removal, broken, planted, by_hand) if builds else ()):
+        for case in (refused, gate, handed) + ((removal, broken, planted, by_hand) if builds else ()):
             wrong += case(os.path.join(place, case.__name__))
     finally:
         shutil.rmtree(place, ignore_errors=True)

@@ -69,8 +69,19 @@ def workflow_in(text):
     # Options for a newer Ruby, in RUBYOPT, would end this one.
     r = subprocess.run(['/usr/bin/ruby', '--disable=rubyopt', '-ryaml', '-rjson', '-e', 'puts JSON.dump(YAML.load(STDIN.read))'], input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if r.returncode:
-        sys.exit('this is no workflow: %s' % r.stderr.decode('utf-8', 'replace').strip().splitlines()[0])
-    return json.loads(r.stdout)
+        # Ruby says first where in its own library it noticed that.
+        sys.exit('this is no workflow: %s' % re.sub(r"^.*\(<unknown>\): | \(Psych::\w+\)$", '', r.stderr.decode('utf-8', 'replace').strip().splitlines()[0]))
+    workflow = json.loads(r.stdout)
+    jobs = workflow.get('jobs') if isinstance(workflow, dict) else None
+    if not jobs or not isinstance(jobs, dict):
+        sys.exit('this is no workflow: it has no jobs')
+    for name, job in jobs.items():
+        if isinstance(job, dict) and 'uses' in job:
+            sys.exit('the job %s calls another workflow, and this runner cannot do that' % name)
+        steps = job.get('steps') if isinstance(job, dict) else None
+        if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+            sys.exit('this is no workflow: the job %s has no list of steps' % name)
+    return workflow
 
 
 def needs_of(job):
@@ -241,8 +252,12 @@ def main(argv):
     littmann = shutil.which(os.environ.get('LITTMANN') or 'littmann')
     if not littmann:
         sys.exit('there is no littmann on the PATH')
-    with open(path) as f:
-        workflow = workflow_in(f.read())
+    try:
+        with open(path, encoding='utf-8') as f:
+            text = f.read()
+    except (OSError, UnicodeDecodeError) as e:
+        sys.exit('cannot read %s: %s' % (path, getattr(e, 'strerror', None) or 'it is no text'))
+    workflow = workflow_in(text)
     source = git('.', 'rev-parse', '--show-toplevel')
     place = tempfile.mkdtemp(prefix='littmann-job-')
     try:

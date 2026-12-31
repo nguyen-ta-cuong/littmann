@@ -24,6 +24,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - **esc** on the tabs **Binaries**, **Symbols** and **Code** no longer leaves the folder that is open on the map behind them.
 - **⌘Z** does what **Undo** in the message does, on every tab. On **Changes** and **History** it did nothing, and after code was removed it could bring back files instead.
 - SceneKit takes the name of a picture where it takes a color, as in `material.diffuse.contents = name`. No image is certain beside such a line anymore, unless a word in it speaks of a color or of a picture that is there already.
+- `try_job.py` says in one line what is wrong when it cannot read a file or the file is no workflow. It ended with a traceback.
 - When a storyboard has an AR view, a room capture view, a location button, a Look Around view or an old iAd banner, the last code that uses its framework is no longer certain. Without that code, the app could lose the framework and crash when it loads the storyboard.
 - Another worktree of the repository in a hidden folder such as `.worktrees` no longer counts as a part of the project. Names in its scripts kept dead code off the list, and with more than 50,000 files in there nothing was certain.
 
