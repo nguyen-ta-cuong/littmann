@@ -64,24 +64,40 @@ def git(folder, *args):
     return r.stdout.decode('utf-8', 'replace').strip()
 
 
+def on_one_line(text):
+    """A path or a name from the file, for a message."""
+    return re.sub(r'[\x00-\x1f\x7f]+', ' ', text)
+
+
 def workflow_in(text):
     """A workflow as its file has it. macOS has a reader of YAML in Ruby, and none in Python."""
-    # Options for a newer Ruby, in RUBYOPT, would end this one.
-    r = subprocess.run(['/usr/bin/ruby', '--disable=rubyopt', '-ryaml', '-rjson', '-e', 'puts JSON.dump(YAML.load(STDIN.read))'], input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    # Options for a newer Ruby, in RUBYOPT, would end this one. No file may make objects of Ruby but these, which are ways to write a text.
+    read = 'puts JSON.dump(YAML.safe_load(STDIN.read, permitted_classes: [Date, Symbol, Time], aliases: true))'
+    r = subprocess.run(['/usr/bin/ruby', '--disable=rubyopt', '-rdate', '-ryaml', '-rjson', '-e', read], input=text.encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     if r.returncode:
         # Ruby says first where in its own library it noticed that.
-        sys.exit('this is no workflow: %s' % re.sub(r"^.*\(<unknown>\): | \(Psych::\w+\)$", '', r.stderr.decode('utf-8', 'replace').strip().splitlines()[0]))
+        said = (r.stderr.decode('utf-8', 'replace').strip().splitlines() or ['Ruby cannot read it'])[0]
+        sys.exit('this is no workflow: %s' % re.sub(r"^\S+:\d+:in .*?': (\(<unknown>\): )?| \([\w:]+\)$", '', said))
     workflow = json.loads(r.stdout)
     jobs = workflow.get('jobs') if isinstance(workflow, dict) else None
     if not jobs or not isinstance(jobs, dict):
         sys.exit('this is no workflow: it has no jobs')
     for name, job in jobs.items():
-        if isinstance(job, dict) and 'uses' in job:
-            sys.exit('the job %s calls another workflow, and this runner cannot do that' % name)
-        steps = job.get('steps') if isinstance(job, dict) else None
-        if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
-            sys.exit('this is no workflow: the job %s has no list of steps' % name)
+        if not isinstance(job, dict):
+            sys.exit('this is no workflow: there is nothing in the job %s' % on_one_line(name))
     return workflow
+
+
+def steps_of(name, job):
+    """The steps of a job whose turn has come. One that is skipped may be of a kind that this runner cannot do."""
+    if job.get('uses'):
+        sys.exit('the job %s calls another workflow, and this runner cannot do that' % on_one_line(name))
+    steps = job.get('steps')
+    if not isinstance(steps, list) or not steps:
+        sys.exit('this is no workflow: the job %s has no steps' % on_one_line(name))
+    if not all(isinstance(s, dict) and (s.get('uses') or s.get('run')) for s in steps):
+        sys.exit('this is no workflow: a step of the job %s has neither `run` nor `uses`' % on_one_line(name))
+    return steps
 
 
 def needs_of(job):
@@ -185,11 +201,13 @@ class Runner:
         self.outputs, code, said, summary, ran = {}, 0, '', '', []
         # What a step can leave for those after it: variables, and folders on the PATH.
         given, paths = {}, [self.bin, os.environ['PATH']]
-        for n, step in enumerate(job['steps']):
-            carries = re.match(r'actions/(up|down)load-artifact@', step.get('uses', ''))
-            if 'run' not in step and not carries or not self.is_wanted(step.get('if'), code == 0):
+        for n, step in enumerate(steps_of(name, job)):
+            # YAML has numbers and nothing as well, where a text belongs.
+            uses, script = str(step.get('uses') or ''), str(step.get('run') or '')
+            carries = re.match(r'actions/(up|down)load-artifact@', uses)
+            if not script and not carries or not self.is_wanted(step.get('if'), code == 0):
                 continue
-            ran.append(step.get('name') or step.get('uses') or step['run'].strip().splitlines()[0])
+            ran.append(step.get('name') or uses or (script.strip() or 'run').splitlines()[0])
             if carries:
                 why = self.carry(step, folder)
                 code, said = code or (1 if why else 0), said + why
@@ -202,7 +220,7 @@ class Runner:
             for level in (workflow.get('env'), job.get('env'), given, step.get('env')):
                 env.update({k: self.value(v) for k, v in (level or {}).items()})
             env.update(more)
-            r = run('/bin/bash', '-e', '-c', step['run'], cwd=os.path.join(folder, self.value(step.get('working-directory'))), env=env)
+            r = run('/bin/bash', '-e', '-c', script, cwd=os.path.join(folder, self.value(step.get('working-directory'))), env=env)
             # GitHub goes on to the steps for a failure, and the job has failed whatever these do.
             code = code or r.returncode
             said += r.stdout.decode('utf-8', 'replace')
@@ -256,7 +274,7 @@ def main(argv):
         with open(path, encoding='utf-8') as f:
             text = f.read()
     except (OSError, UnicodeDecodeError) as e:
-        sys.exit('cannot read %s: %s' % (path, getattr(e, 'strerror', None) or 'it is no text'))
+        sys.exit('cannot read %s: %s' % (on_one_line(path), getattr(e, 'strerror', None) or 'it is no text'))
     workflow = workflow_in(text)
     source = git('.', 'rev-parse', '--show-toplevel')
     place = tempfile.mkdtemp(prefix='littmann-job-')
