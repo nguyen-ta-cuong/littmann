@@ -32,7 +32,7 @@ These make code uncertain as well, and Littmann says where they are:
 - **A protocol of iOS or of a library asks for something of that name**, such as `makeBody`. A type can get a protocol in more ways than anybody can list, and then iOS uses what it asks for without a word in your code.
 - **Another file compiles because of it.** In Objective-C, `[cell showOrder:order]` needs some class in sight that declares `showOrder:`, even one that nobody uses.
 - **Others can use it,** because it is in a package or a framework that is not only for this app.
-- **A comment asks for it,** such as “needed for the debugger” or “do not remove”.
+- **A comment asks for it,** such as “needed for the debugger”, “do not remove” or “remove once iOS 17 is gone”. Right above several declarations with no empty line between them, it is about all of them, but each extension needs a comment of its own. A heading such as `// MARK: - Do not remove` is about everything up to the next heading of its level, a comment above an `#if` about everything up to the `#endif`, one above an extension about all that is in it, and one above everything else in a file about the whole file. Above a type that is in use, only “do not remove” and the like are about its members as well.
 - **Only tests use it.** Then the tests have to go first. Until then it has no box in the app, and no patch takes it out.
 
 ## In the app {#app}

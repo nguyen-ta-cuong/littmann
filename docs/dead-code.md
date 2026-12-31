@@ -125,7 +125,7 @@ What is left for `high` is Swift that only Swift can say: structures, enums, pro
 | A macro of Swift can use it | What a macro writes is in no file. [`signs.blood`](../core/dead/signs.blood) works out what it can see and which names it can make. | `build`, or `missing` for a macro that is not here |
 | Code outside of the project can use it | It is `public` in a package or framework that others get, or the repository is a submodule. | `reading` |
 | iOS has the same name | A type in the SDK, or a method that no header declares ([`private.blood`](../core/dead/private.blood)). | `reading` |
-| A comment or a file speaks for it | `Needed for the old server` above it, its name in a file of an unknown kind, or a link to it in the documentation. A name in a `README.md` counts only for what goes by its name. That is `medium` anyway, and is not `clear` then. | `reading` |
+| A comment or a file speaks for it | `Needed for the old server` above it ([which code a comment is about](#which-code-a-comment-is-about)), its name in a file of an unknown kind, or a link to it in the documentation. A name in a `README.md` counts only for what goes by its name. That is `medium` anyway, and is not `clear` then. | `reading` |
 | A saved file can have one | It conforms to `NSCoding`, and a version of the app may have saved an object. | `name` |
 | The linker has other code only because of it | A static library is linked file by file, and a category needs a named neighbor. | `reading` |
 | Only a preview shows it, or only tests use it | Somebody may still work on it, and tests have to go first. | `later`, `tests` |
@@ -137,6 +137,30 @@ Rarer reasons, such as operators, series of numbers and plug-in bundles, are in 
 Two more words are `needs`, when only an entry that has to go along is uncertain, and `answers`, when a person has answered every doubt.
 
 The word comes from the sentence: `waits_for` in `find.blood` compares the text of `check` with constants such as `SAVED_ONE`, `WORKED_ON`, `FETCH_IT` and `A_BUILD_SAYS`. A reason whose sentence has none of them waits for `reading`. So test both for a new reason.
+
+### Which code a comment is about
+
+`PLEAS` in `find.blood` has the phrases with which people ask for code to stay, and `BANS` those that forbid to take it out. `note_on` says which code such a comment is about:
+
+| Where it stands | What it speaks for |
+| :--- | :--- |
+| In the lines of a declaration or above it, also with empty lines or an `#if` between the two | That one |
+| Right above several that follow each other | All of them, up to an empty line or a comment of their own. Documentation is about the first one alone, and so is what says `this method` or names only that one. Each extension needs a comment of its own |
+| In a heading, `// MARK:`, `#pragma mark` or one that somebody has drawn, or right above or below one | All up to the next heading of its level or a higher one, or to the end of the type around it |
+| Above an `#if`, or behind it on its line | All up to the `#endif`. At an `#else`, all in that branch |
+| Above an extension, or behind the bracket that opens an extension or a type | All that is in it |
+| Anywhere in a type, with `these`, `below` or `following` in it | All below it in that type. With `the above`, all above it |
+| Above everything else in a file | The whole file. In a license, only a ban counts, and none about its notice |
+
+The more a comment is about, the less it says about each of them (`asks`):
+
+- `Used by the table view` above an extension or in a heading only says what stands there. The same goes for headings such as `Reminders`, `Debugger` and `Save for later` (`TELLING`), unless they say why something is there: `For the debugger`. These count for the next declaration alone.
+- What stands outside of a type in use reaches its members only with a ban, such as `Do not remove`. The same goes for a comment that stands alone below a heading, and for one in the middle of a file that no target compiles.
+- A mark for a tool, such as `littmann:keep`, is about the next declaration, and above the imports about the whole file.
+
+A comment only takes certainty away: which lines a removal cuts out does not depend on it.
+
+A phrase has to ask for something. `Can be removed when the kiosk is gone` does, and `The banner is removed when somebody taps it` says what the code does (`can_go_later`). Before you add one, look at how the comments of real projects use it.
 
 ### What keeps code
 
