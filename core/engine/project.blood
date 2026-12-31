@@ -81,35 +81,32 @@ priv struct Mentions {
     built: Vec<(str, Vec<str>)>,
     /// Extensions of the files that code asks for whatever their names are.
     endings: Set<str>,
-    /// Lookups whose name comes from a variable: of images, of data sets, of files, and of something that nobody knows here.
-    blind: [u64; 4],
+    /// Lookups whose name comes from a variable, by their place in [[LOOKUPS]].
+    blind: [u64; 8],
     /// Lookups that ask a constant for the name, each with that, its kind, and the file that it is in.
     constants: Vec<(str, parsers.refs.Lookup, u64)>,
     /// Settings that say what an image is called, each with the list that asks for it.
     settings: Vec<(str, u64)>,
     /// The name of the first file with such a lookup.
     blind_in: str,
-    /// Extensions of files whose names are all built, so that any of them may be meant.
-    vague: Set<str>,
+    /// Extensions of files whose names are all built, so that any of them may be meant, each with the name of the first file that does so.
+    vague: Map<str, str>,
 }
 
-/// Where the lookups of `kind` are counted.
-priv fn slot(kind: parsers.refs.Lookup) -> u64 {
-    match kind {
-        .Image => 0,
-        .Data => 1,
-        .File => 2,
-        .Any => 3,
-    }
-}
+/// All kinds of lookups.
+priv const LOOKUPS: [parsers.refs.Lookup; 8] = [.Image, .Data, .File, .Any, .Media, .Film, .Animation, .Stored]
 
 /// How many lookups take their name from a variable.
-priv fn Mentions.blind_total(m: Mentions) -> u64 { m.blind[0] + m.blind[1] + m.blind[2] + m.blind[3] }
+priv fn Mentions.blind_total(m: Mentions) -> u64 {
+    let n: u64 = 0
+    for k in m.blind { n += k }
+    n
+}
 
 /// Notes a lookup in the file at `path` whose name nobody can read.
 priv fn Mentions.miss(mut m: Mentions, kind: parsers.refs.Lookup, path: str) {
     if m.blind_in.is_empty() { m.blind_in = base_name(path) }
-    m.blind[slot(kind)] += 1
+    for i in 0..LOOKUPS.len() { if LOOKUPS[i] == kind { m.blind[i] += 1 } }
 }
 
 /// One import statement.
@@ -424,8 +421,12 @@ priv fn search(path: str, shown: bool, names: parsers.refs.Names) -> Option<Resu
 priv fn mentioned_in(path: str, data: [u8], syntax: parsers.refs.Syntax, names: parsers.refs.Names) -> parsers.refs.Found {
     let out = parsers.refs.scan(data, syntax, names)
     if has_ending(path, [".strings", ".stringsdict", ".xcstrings"]) { out.made.clear() }
+    if has_ending(path, WITH_CODE) { parsers.refs.ask_for_files(data, mut out) }
     out
 }
+
+/// Pages of Cordova and components of Vue, which have the code of an app in them beside much else.
+priv const WITH_CODE: [str; 5] = [".html", ".htm", ".xhtml", ".vue", ".svelte"]
 
 /// Scans the project in the folder that the user calls `root`. It is at `home`, and the root of its repository
 /// is so many folders `above` it, as far as the host knows. The one at `workspace` may say where its other
@@ -516,7 +517,7 @@ priv const NOWHERE: u64 = std.u64.MAX
 
 /// What there is to say before any file was read.
 priv fn silence(names: parsers.refs.Names) -> Mentions {
-    Mentions { used: [NOWHERE for _ in 0..names.len()], listed: [false for _ in 0..names.len()], shapes: [], built: [], endings: Set.new(), blind: [0; 4], constants: [], settings: [], blind_in: "", vague: Set.new() }
+    Mentions { used: [NOWHERE for _ in 0..names.len()], listed: [false for _ in 0..names.len()], shapes: [], built: [], endings: Set.new(), blind: [0; 8], constants: [], settings: [], blind_in: "", vague: Map.new() }
 }
 
 /// What `files` mention, or with `apart` those that are not known to be part of other apps alone.
@@ -582,7 +583,7 @@ priv fn mentions_in(p: Project, found: [Option<Result<parsers.refs.Found, ir.Sou
         out.built.push((pattern, by))
     }
     for i in 0..made.len() { out.shapes.push(shape_of(made.keys_view()[i], [if f < files.len() { files[f].clone() } else { SETTING.clone() } for f in made.values_view()[i]])) }
-    for s in out.shapes { if !s.vague.is_empty() { let _ = out.vague.insert(s.vague.clone()) } }
+    for s in out.shapes { if !s.vague.is_empty() { let _ = out.vague.ensure(s.vague.clone(), s.place.clone()) } }
     out
 }
 
@@ -600,12 +601,12 @@ priv fn is_only_for_tests(b: parsers.build.Build, files: [str], index: u64) -> b
     if by.len() == 0 { !file_ships(b, index) && (is_test_path(files[index]) || is_test_elsewhere(files[index])) } else { by.all({ m => b.targets[m.target].product == .Test }) }
 }
 
-/// Whether the file at `path` is a test in another language: `__tests__/Flag.js`, `Flag.test.tsx`, `flag_spec.rb`, `FlagTest.kt`.
+/// Whether the file at `path` is a test in another language: `__tests__/Flag.js`, `Flag.test.tsx`, `flag_spec.rb`. A name such as `HearingTest.kt` can be that of a screen.
 priv fn is_test_elsewhere(path: str) -> bool {
     if parsers.refs.syntax_of(path) is .Some(.Swift) | .Some(.C) { return false }
     let name = base_name(path)
     let stem = name[0..name.rfind(".") ?? name.len()].clone()
-    path.contains("__tests__/") || has_ending(stem, [".test", ".spec", "_test", "_spec"]) || has_ending(name, ["Test.kt", "Tests.kt", "Test.java", "Tests.java"])
+    path.contains("__tests__/") || has_ending(stem, [".test", ".spec", "_test", "_spec"])
 }
 
 /// Notes what the files mention, and with it which resources are used.
@@ -834,14 +835,28 @@ priv fn look_closer(mut p: Project, packages: [str]) needs { ir.ProjectSource, s
                 let seen: bool = if is_code { has_quoted(all, name, syntax is .Some(.Xml)) } else { has_name(all, name, is_text) }
                 if seen || hides && name.len() <= MAX_HIDDEN_NAME { out.names.push((i, seen)) }
             }
-            let made: Vec<str> = if is_theirs && !is_text { parsers.refs.built_in(all, names) } else { [] }
+            let (made, is_cut): (Vec<str>, bool) = ([], false)
+            if is_theirs && !is_text {
+                let said = parsers.refs.built_in(all, names)
+                made = said.made.clone()
+                is_cut = said.is_cut
+            }
             if syntax is .Some(kind) && !is_test_path(path) && !is_test_elsewhere(path) {
                 let said = mentioned_in(path, all, kind, names)
                 made.append_cloned(said.patterns)
                 made.append_cloned(said.made)
+                is_cut = said.is_cut
                 // The screens of React Native, and code that is shared with Android, lie beside the project and are part of the app. A library asks for what it is told.
-                if kind == .Other && k >= libraries { out.blind = said.blind.clone() }
+                let is_code_of_app: bool = k >= libraries && (kind == .Other || has_ending(path, WITH_CODE))
+                if is_code_of_app { out.blind = said.blind.clone() }
+                // `${name}.json` there can be any of these files, and so can what a call lists.
+                if is_code_of_app && !is_for_others(path, all) {
+                    out.vague = [".${std.text.ascii_lower_str(e)}" for e in said.endings]
+                    for x in said.made { if !is_on_server(x) { out.vague.push(shape_of(x, []).vague.clone()) } }
+                }
             }
+            // Nobody knows what else such a file asks for.
+            if is_cut { out.blind = [.Any] }
             let known: Set<str> = Set.new()
             for x in made {
                 if !names.may_be(x) || !known.insert(x.clone()) { continue }
@@ -855,16 +870,43 @@ priv fn look_closer(mut p: Project, packages: [str]) needs { ir.ProjectSource, s
         // Who has the name in it says more than who may ask for it.
         for (i, seen) in hits[k].names { if p.resources[i].state == .Unused || seen && p.resources[i].state is .Mentioned { seen: false, .. } { p.resources[i].state = .Mentioned { place: base_name(places[k].0), seen } } }
         for (i, x) in hits[k].built { if p.resources[i].state is .Unused | .Mentioned { seen: false, .. } { p.resources[i].state = .Built { pattern: x.clone(), place: base_name(places[k].0) } } }
-        for kind in hits[k].blind { p.said.miss(kind, places[k].0) }
+        p.said.heed(hits[k], places[k].0)
+    }
+    // Whoever asks for any name there can ask for what several apps of the project have.
+    if move std.mem.take(mut p.said_by_all) is .Some(all) {
+        for k in 0..places.len() { all.heed(hits[k], places[k].0) }
+        p.said_by_all = .Some(all)
     }
 }
 
+/// Notes what nobody can read in the file at `path`, which lies around the code of the app.
+priv fn Mentions.heed(mut m: Mentions, c: Closer, path: str) {
+    for kind in c.blind { m.miss(kind, path) }
+    for e in c.vague { if !e.is_empty() { let _ = m.vague.ensure(e.clone(), base_name(path)) } }
+}
+
+/// Whether the file at `path`, which lies beside the project, is in no app for iPhone: Gradle looks there for the code of Android, of a server or of a website, or for tests. Java can be translated for iPhone, as long as it asks
+/// Android for nothing.
+priv fn is_for_others(path: str, data: [u8]) -> bool {
+    let folders = path.split("/")
+    if folders.view_of().any({ f => f is "android" | "androidMain" | "jvmMain" | "jsMain" | "wasmJsMain" }) { return true }
+    // `src/test`, `src/commonTest`, `src/androidUnitTest`.
+    for i in 1..folders.len() { if folders[i - 1] == "src" && (folders[i] == "test" || folders[i].ends_with("Test")) { return true } }
+    path.contains("src/main/") && (path.ends_with(".kt") || has_name(data, b"import android", false) || has_name(data, b"import androidx", false))
+}
+
+/// Whether `pattern` is an address of a server, whose files are none of the app: `https://a.test/words/*.json`. In `*//*/words/*.json`, the name of the server stands between slashes, and in `*//*.json` there is none.
+priv fn is_on_server(pattern: str) -> bool {
+    ["http://", "https://", "ws://", "wss://", "ftp://"][..].any({ s => pattern.contains(s) }) || ["//", "*//"][..].any({ s => pattern.starts_with(s) && pattern[s.len()..].contains("/") })
+}
+
 /// What a file says that lies around the code of the app: the numbers of the resources that it may ask for, each with whether it has the name in it, of those that a name can be
-/// which it builds, each with how that looks, and lookups that nobody can read.
+/// which it builds, each with how that looks, lookups that nobody can read, and extensions of files of which any may be meant.
 priv struct Closer {
     names: Vec<(u64, bool)> = [],
     built: Vec<(u64, str)> = [],
     blind: Vec<parsers.refs.Lookup> = [],
+    vague: Vec<str> = [],
 }
 
 /// What a name built by some code has to look like, in the forms it is compared in.
@@ -879,6 +921,8 @@ priv struct Shape {
     tail: str,
     /// Without folders and without the extension.
     bare: str,
+    /// The same with the scale at its end, `sun@*`, which can also be a name of its own: `sun@home`.
+    named: str,
     /// The same when nobody knows the extension: `flag_*` of `flag_*.*`. With any of them, code can ask for the image `flag_de`.
     stem: str,
     /// The extension, when nothing else of the name is known.
@@ -896,7 +940,8 @@ priv fn shape_of(pattern: str, files: [str]) -> Shape {
     // `*l.send` of a script and `Nimbus-*.app` end in nothing that a picture or a file of the app has.
     let ending = if parsers.refs.ends_like_file(tail) || extension(tail).contains("*") { extension(tail) } else { "" }
     // `*.*` ends in anything, and so does `name.*`.
-    let bare = parsers.refs.without_scale(if ending.contains("*") { tail.clone() } else { tail[0..tail.len() - ending.len()].clone() })
+    let named = if ending.contains("*") { tail.clone() } else { tail[0..tail.len() - ending.len()].clone() }
+    let bare = parsers.refs.without_scale(named)
     let known = says_something(bare)
     let stem = if ending.contains("*") && !ending.contains(" ") { parsers.refs.without_scale(tail[0..tail.len() - ending.len()].clone()) } else { "" }
     Shape {
@@ -906,6 +951,7 @@ priv fn shape_of(pattern: str, files: [str]) -> Shape {
         whole,
         tail: if known { tail } else { "" },
         bare: if known { bare } else { "" },
+        named: if known { named } else { "" },
         stem: if says_something(stem) { stem } else { "" },
         vague: if known || !says_something(ending) { "" } else { ending },
     }
@@ -920,7 +966,7 @@ priv fn can_build(s: Shape, texts: [str]) -> bool {
     }
     // An image in a folder of a catalog can have an extension behind its name as well: `Icons/home.png`.
     let folder = s.whole[0..s.whole.len() - s.tail.len()].clone()
-    let forms: Vec<str> = [s.whole.clone(), s.tail.clone(), s.bare.clone(), "$folder${s.bare}"]
+    let forms: Vec<str> = [s.whole.clone(), s.tail.clone(), s.bare.clone(), "$folder${s.bare}", s.named.clone(), "$folder${s.named}"]
     if !s.stem.is_empty() { forms.append_move([s.stem.clone(), "$folder${s.stem}"]) }
     texts.any({ t => forms.view_of().any({ f => !f.is_empty() && parsers.refs.can_be(f, t) }) })
 }

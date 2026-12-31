@@ -1,0 +1,453 @@
+/// How code in other languages gets at the images and the files of an app: Kotlin and C# through the classes of iOS, and JavaScript through libraries for React Native,
+/// Expo and Cordova.
+namespace parsers.refs
+
+/// Whether `c` is a part of a word of code.
+priv fn is_of_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
+
+/// Whether the word from `from` to `end` is one of its own: `sdkBundlePath` and `Paths.bundles` are others.
+priv fn is_apart(data: [u8], from: u64, end: u64) -> bool { !(from > 0 && is_of_word(data[from - 1]) || end < data.len() && is_of_word(data[end])) }
+
+/// What asks for an image or a file of the app by a name that comes first: Kotlin and Java as Objective-C calls it, C# as Xamarin and .NET MAUI do, and then react-native-file-access, react-native-blob-util,
+/// react-native-skia and expo-image. A word without a dot in front of it needs something in the same file that says whose it is, `with(NSBundle.mainBundle) { pathForResource(name, "json") }`.
+/// Others have those with a `true` as well, and what a script takes from a library never has a dot.
+priv const ASKERS: [(str, str, Lookup, bool); 16] = [
+    ("imageNamed", "UIImage", .Image, false), ("FromBundle", "UIImage", .Image, false), ("FromFile", "UIImage", .Image, false), ("NSDataAsset", "", .Data, false), ("pathForResource", "NSBundle", .File, false),
+    ("PathForResource", "NSBundle", .File, false), ("URLForResource", "NSBundle", .File, false), ("GetUrlForResource", "NSBundle", .File, false), ("soundNamed", "UNNotificationSound", .File, false),
+    ("OpenAppPackageFileAsync", "", .File, false), ("cpAsset", "", .File, false), ("fs.asset", "", .File, false), ("asset", "blob-util", .File, true), ("asset", "fetch-blob", .File, true),
+    ("useImage", "react-native-skia", .Image, true), ("useImage", "expo-image", .Image, true),
+]
+
+/// Notes the calls in `data` that ask for something by a name that nobody can read there, and the constants that some of them ask for it.
+priv fn ask_by_calls(data: [u8], mut constants: Vec<(str, Lookup)>, mut out: Found) {
+    for (word, owner, kind, is_common) in ASKERS {
+        let at: u64 = 0
+        // Few files have the word, so nobody looks for its owner before one does.
+        let is_owned: Option<bool> = .None
+        loop {
+            at = std.bytes.find(data, at, data.len(), word)
+            if at == data.len() { break }
+            let (from, end) = (at, at + word.len())
+            at = end
+            if !is_apart(data, from, end) { continue }
+            let (is_member, is_reference): (bool, bool) = (from > 0 && data[from - 1] == '.', data[..from].ends_with(b"::"))
+            if is_common && is_member { continue }
+            if is_common || !(is_member || is_reference) {
+                is_owned = .Some(is_owned ?? speaks_of(data, owner))
+                if is_owned != .Some(true) { continue }
+            }
+            let bracket = skip_space(data, end)
+            let next: u8 = if bracket < data.len() { data[bracket] } else { 0 }
+            if next == '(' {
+                // In Kotlin and in C#, an argument can have a label, and then another one can stand in front of the name: `pathForResource(ofType = "json", name = file)`.
+                let (first, value) = (skip_space(data, bracket + 1), skip_label(data, bracket + 1))
+                if value > first && !data[first..parsers.lexer.word_end(data, first)].ends_with(b"ame") { out.blind.push(kind) } else { ask_at(data, value, kind, mut constants, mut out) }
+            } else if is_reference || is_member && next is ')' | ',' {
+                // Kotlin hands a function on as `UIImage::imageNamed`, and C# as `UIImage.FromBundle`.
+                out.blind.push(kind)
+            }
+        }
+    }
+}
+
+/// Notes a lookup whose name stands at `at`, when nobody can read it there. Of a constant, `{uri: LOGO}`, that is not known yet.
+priv fn ask_at(data: [u8], at: u64, kind: Lookup, mut constants: Vec<(str, Lookup)>, mut out: Found) {
+    if is_open(data, at) {
+        out.blind.push(kind)
+        return
+    }
+    let end = parsers.lexer.word_end(data, std.num.min(at, data.len()))
+    // Types have small letters in their names: `fun load(uri: Uri)`.
+    if end > at + 1 && std.text.is_ascii_upper(data[at]) && data[at..end].all({ c => std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == '_' }) { constants.push((std.text.from_utf8_lossy(data[at..end]), kind)) }
+}
+
+/// So many constants of one file are looked up in it. A person asks for a handful.
+priv const MAX_CONSTANTS: u64 = 64
+
+/// Notes the lookups that ask one of `constants` for the name, unless this file says which text that is. One of another file can be anything, `const LOGO = config.logo`.
+priv fn ask_by_constants(data: [u8], constants: [(str, Lookup)], mut out: Found) {
+    let known: Map<str, bool> = Map.new()
+    for (name, kind) in constants {
+        if known.lookup_str(name).is_none() { known.insert(name.clone(), known.len() < MAX_CONSTANTS && is_text_here(data, name)) }
+        if known.lookup_str(name) != .Some(true) { out.blind.push(kind) }
+    }
+}
+
+/// Whether `name` gets a text wherever `data` gives it a value: `const LOGO = 'app-logo'`, `const val LOGO: String = "app-logo"`.
+priv fn is_text_here(data: [u8], name: str) -> bool {
+    let (at, found): (u64, bool) = (0, false)
+    loop {
+        at = std.bytes.find(data, at, data.len(), name)
+        if at == data.len() { return found }
+        let (from, end) = (at, at + name.len())
+        at = end
+        if !is_apart(data, from, end) { continue }
+        let sign = skip_space(data, end)
+        // Its type.
+        if sign < data.len() && data[sign] == ':' {
+            let type = parsers.lexer.word_end(data, skip_space(data, sign + 1))
+            if type > sign + 1 { sign = skip_space(data, type) }
+        }
+        if sign + 1 >= data.len() || data[sign] != '=' || data[sign + 1] is '=' | '>' { continue }
+        let .Some((_, close)) = whole_text(data, skip_space(data, sign + 1)) else { return false }
+        if adds_behind(data, close - 1) { return false }
+        found = true
+    }
+}
+
+/// Whether the file says somewhere that it has to do with `owner`. For `NSBundle`, code that works within something like `appBundle` does so too, since another file can say what that is.
+priv fn speaks_of(data: [u8], owner: str) -> bool { owner.is_empty() || has(data, owner) || owner == "NSBundle" && is_within_bundle(data) }
+
+/// Whether Kotlin works within a bundle in `data`: `with(appBundle) { ... }`, `appBundle.run { ... }`, `appBundle?.apply { ... }`.
+priv fn is_within_bundle(data: [u8]) -> bool {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(data, at, data.len(), "undle")
+        if at == data.len() { return false }
+        let from = at
+        at += 5
+        while from > 0 && is_of_word(data[from - 1]) { from -= 1 }
+        let rest = data[at..std.num.min(data.len(), at + MAX_HOLE)]
+        if data[..from].ends_with(b"with(") || [".run {", "?.run {", ".apply {", "?.apply {", ".let {", "?.let {"][..].any({ x => rest.starts_with(std.bytes.of_str(x)) }) { return true }
+    }
+}
+
+/// Notes what in `data` can ask for any file of the app, or for all of a kind.
+pub fn ask_for_files(data: [u8], mut out: Found) {
+    if opens_any_file(data) { out.blind.push(.File) }
+    for call in LISTERS {
+        let at: u64 = 0
+        let is_owned: Option<bool> = .None
+        loop {
+            at = std.bytes.find(data, at, data.len(), call)
+            if at == data.len() { break }
+            let (from, end) = (at, at + call.len())
+            at = end
+            if !is_apart(data, from, end) { continue }
+            if from == 0 || data[from - 1] != '.' {
+                is_owned = .Some(is_owned ?? speaks_of(data, "NSBundle"))
+                if is_owned != .Some(true) { continue }
+            }
+            let bracket = skip_space(data, end)
+            if bracket == data.len() || data[bracket] != '(' { continue }
+            // With an ending that nobody can read, or with none, it lists files of any kind.
+            let (first, value) = (skip_space(data, bracket + 1), skip_label(data, bracket + 1))
+            let label = data[first..parsers.lexer.word_end(data, first)]
+            let is_ending: bool = value == first || label.starts_with(b"ext") || label.eq(b"fileExtension")
+            if whole_text(data, value) is .Some((ending, _)) && is_ending { out.endings.push(ending_in(ending)) } else { out.blind.push(.File) }
+        }
+    }
+}
+
+/// What lists the files of the app with an extension that comes first, in Kotlin and in C#.
+priv const LISTERS: [str; 5] = ["pathsForResourcesOfType", "URLsForResourcesWithExtension", "PathsForResources", "GetPathsForResources", "GetUrlsForResourcesWithExtension"]
+
+/// What the folder of the app is called. Each word means that in a file that has the second text, or behind the third one: `resourcePath` belongs to `NSBundle`, or to something like `appBundle`,
+/// which another file makes of that. Kotlin writes those words as Objective-C does, and C# with capitals. The others are from react-native-fs, react-native-blob-util and react-native-file-access,
+/// the old and the new expo-file-system, and the plugin of Cordova for files.
+priv const HOMES: [(str, str, str); 17] = [
+    ("bundlePath", "NSBundle", "undle"), ("bundleURL", "NSBundle", "undle"), ("resourcePath", "NSBundle", "undle"), ("resourceURL", "NSBundle", "undle"), ("executablePath", "NSBundle", "undle"), ("executableURL", "NSBundle", "undle"),
+    ("BundlePath", "NSBundle", "undle"), ("BundleUrl", "NSBundle", "undle"), ("ResourcePath", "NSBundle", "undle"), ("ResourceUrl", "NSBundle", "undle"), ("ExecutablePath", "NSBundle", "undle"), ("ExecutableUrl", "NSBundle", "undle"),
+    ("MainBundlePath", "", ""), ("MainBundleDir", "", ""), ("bundleDirectory", "expo-file-system", "FileSystem"), ("bundle", "expo-file-system", "Paths"), ("applicationDirectory", "cordova", "file"),
+]
+
+/// Addresses that begin with the folder of the app: that of react-native-pdf, and the one that Cordova has.
+priv const HOME_ADDRESSES: [str; 2] = ["bundle-assets://", "cdvfile://localhost/bundle/"]
+
+/// Whether a path in `data` that begins with the folder of the app can end in any of its files: `NSBundle.mainBundle.resourcePath + "/" + name`, `Path.Combine(NSBundle.MainBundle.BundlePath, name)`,
+/// `${RNFS.MainBundlePath}/${name}`.
+priv fn opens_any_file(data: [u8]) -> bool {
+    for (home, needs, owner) in HOMES {
+        let at: u64 = 0
+        let is_owned: Option<bool> = .None
+        loop {
+            at = std.bytes.find(data, at, data.len(), home)
+            if at == data.len() { break }
+            let from = at
+            at += home.len()
+            if !is_apart(data, from, at) { continue }
+            let front = owner_of(data, from)
+            let is_behind: bool = !owner.is_empty() && front.ends_with(std.bytes.of_str(owner)) && (owner == "undle" || front.len() == owner.len())
+            if !is_behind {
+                is_owned = .Some(is_owned ?? speaks_of(data, needs))
+                if is_owned != .Some(true) { continue }
+            }
+            if goes_anywhere(data, at) { return true }
+        }
+    }
+    for home in HOME_ADDRESSES {
+        let at: u64 = 0
+        loop {
+            at = std.bytes.find(data, at, data.len(), home)
+            if at == data.len() { break }
+            at += home.len()
+            if goes_anywhere(data, at) { return true }
+        }
+    }
+    // Kotlin can also call what C has for it.
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(data, at, data.len(), "CFBundleCopy")
+        if at == data.len() { return has(data, "_NSGetExecutablePath") }
+        let end = parsers.lexer.word_end(data, at)
+        if asks_as_c(data[at..end]) || is_home_of_files(data[at..end]) { return true }
+        at = end
+    }
+}
+
+/// The name in front of the dot that stands in front of `at`: `appBundle` of `appBundle!!.resourcePath`, and `bundle` of `bundle().resourcePath`. It is empty when there is no such dot.
+priv fn owner_of(data: [u8], at: u64) -> [u8] {
+    if at == 0 || data[at - 1] != '.' { return data[0..0] }
+    let (i, first) = (at - 1, at - std.num.min(at, MAX_HOLE))
+    while i > first && (data[i - 1] <= ' ' || data[i - 1] is '?' | '!') { i -= 1 }
+    // What stands in the brackets of a call says nothing.
+    let open: u64 = 0
+    while i > first && (open > 0 || data[i - 1] is ')' | ']') {
+        i -= 1
+        if data[i] is ')' | ']' { open += 1 } else if data[i] is '(' | '[' { open -= 1 }
+        if open == 0 { break }
+    }
+    let end = i
+    while i > first && is_of_word(data[i - 1]) { i -= 1 }
+    data[i..end]
+}
+
+/// Whether the path that begins with the folder of the app, whose name ends at `at`, leads to a file that nobody can read there. In `root + "/intro.json"`, `Path.Combine(root, "intro.json")` and
+/// `${root}/intro.json`, it is written down.
+priv fn goes_anywhere(data: [u8], at: u64) -> bool {
+    // Whether the path ends in a file by now, and whether a call puts it together from what it gets.
+    let (i, is_whole, is_combined): (u64, bool, bool) = (at, false, false)
+    let is_address: bool = data[at - 1] == '/'
+    if is_address || at < data.len() && data[at] == '}' {
+        // It goes on in the text that has the folder in it, up to the quote.
+        let from = if is_address { at } else { at + 1 }
+        let end = from
+        while end < data.len() && end - from < MAX_NAME && in_name(data[end]) { end += 1 }
+        if end == data.len() || !(data[end] is '"' | '\'' | '`') || next_sign(data[from..end], 0) < end - from { return true }
+        is_whole = is_whole_path(data[from..end])
+        i = end + 1
+    }
+    for _ in 0..MAX_PATH_STEPS {
+        i = skip_space(data, i)
+        // `resourcePath!!` of Kotlin and `MainBundlePath!` of TypeScript.
+        while i < data.len() && data[i] == '!' && !data[i..].starts_with(b"!=") { i = skip_space(data, i + 1) }
+        if i == data.len() { return !is_whole }
+        match data[i] {
+            '+' | ',' => {
+                // `readFile(root + "/intro.json", "utf8")`
+                if data[i] == ',' && is_whole && !is_combined { return false }
+                is_combined = data[i] == ','
+                let .Some((text, end)) = whole_text(data, skip_space(data, i + 1)) else { return true }
+                is_whole = is_whole_path(text)
+                i = end
+            },
+            // `bundlePath == path` compares it.
+            '=' | '!' => return !is_whole && !(i + 1 < data.len() && data[i + 1] == '='),
+            '.' | '?' => {
+                let from = if data[i..].starts_with(b"?.") { i + 2 } else { i + 1 }
+                let member = std.text.ascii_lower_str(std.text.from_utf8_lossy(data[from..parsers.lexer.word_end(data, from)]))
+                return !QUIET_ELSEWHERE[..].any({ x => x == member })
+            },
+            _ => return !is_whole,
+        }
+    }
+    true
+}
+
+/// What somebody asks the folder of the app for who wants no file, in small letters: `NSBundle.MainBundle.BundlePath.EndsWith(".appex")`.
+priv const QUIET_ELSEWHERE: [str; 9] = ["endswith", "startswith", "hassuffix", "hasprefix", "contains", "includes", "lastpathcomponent", "pathextension", "length"]
+
+/// The text in quotes at `at`, and where it ends with its quote, when nothing comes into it later and nothing is done to it.
+priv fn whole_text(data: [u8], at: u64) -> Option<([u8], u64)> {
+    if at >= data.len() || !(data[at] is '"' | '\'' | '`') { return .None }
+    let last = std.num.min(data.len(), at + MAX_NAME)
+    let end = data.find_byte(at + 1, last, data[at])
+    if end == last { return .None }
+    let text = data[at + 1..end]
+    if without_holes(text, within_at(data, at)).len() < text.len() || is_changed_behind(data, end) { .None } else { .Some((text, end + 1)) }
+}
+
+/// Libraries for React Native with a component that looks for something in the app when its `source` is a name.
+priv const PLAYERS: [(str, Lookup); 3] = [("react-native-video", .Film), ("lottie-react-native", .Animation), ("expo-image", .Image)]
+
+/// Notes what such a component gets in a file that brings one of these libraries along: `<Video source={film} />`, `<LottieView {...props} />`, `createElement(Video, {source: film})`. The component can
+/// have another name there, and it can go on to other files. So only a file in which each `source` can be read says nothing.
+priv fn ask_in_components(data: [u8], mut out: Found) {
+    // `<Image src={name} />` of React Native itself is another way to write `{uri: name}`.
+    if brings(data, "react-native") && gets(data, "src", "Image", true) { out.blind.push(.Image) }
+    let brought = [kind for (library, kind) in PLAYERS if brings(data, library)]
+    if brought.is_empty() { return }
+    // Whether other files say what a component gets, or whoever starts it.
+    let is_elsewhere: bool = spreads_in_tag(data) || !gets(data, "source", "", false)
+    let is_any: bool = is_elsewhere || gets(data, "source", "", true)
+    for kind in brought {
+        if is_any { out.blind.push(kind) }
+        // What stands there before the film begins.
+        if kind == .Film && (is_elsewhere || gets(data, "poster", "", true)) { out.blind.push(.Image) }
+    }
+}
+
+/// Whether a script gets something from `library` that can show a picture: `import Video from 'react-native-video'`, `require('react-native-video')`. A type cannot, and neither can what takes the place of the library
+/// in a test.
+priv fn brings(data: [u8], library: str) -> bool {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(data, at, data.len(), library)
+        if at == data.len() { return false }
+        let (from, end) = (at, at + library.len())
+        at = end
+        if from == 0 || end == data.len() || !(data[from - 1] is '"' | '\'' | '`') || !(data[end] == data[from - 1] || data[end] == '/') { continue }
+        let front = from - 1
+        while front > 0 && data[front - 1] <= ' ' { front -= 1 }
+        let before = data[front - std.num.min(front, MAX_IMPORT)..front]
+        if before.ends_with(b"require(") || before.ends_with(b"import(") { return true }
+        if !(before.ends_with(b"from") || before.ends_with(b"import")) { continue }
+        // Where the statement begins.
+        let begin = std.num.max(last_of(before, b"import "), last_of(before, b"export "))
+        if !before[begin..].starts_with(b"import type ") && !before[begin..].starts_with(b"export type ") { return true }
+    }
+}
+
+/// An import with all of its names is no longer than this, and neither is what stands in a tag in front of a picture.
+priv const MAX_IMPORT: u64 = 2_048
+
+/// Where `word` stands for the last time in `text`, or 0.
+priv fn last_of(text: [u8], word: [u8]) -> u64 {
+    let i = text.len()
+    while i > 0 {
+        i -= 1
+        if text[i..].starts_with(word) { return i }
+    }
+    0
+}
+
+/// Whether a tag gets what nobody lists there: `<Video {...props} />`. In front of an object, `{...old, name}`, stands a bracket, a sign, or a word that something follows.
+priv fn spreads_in_tag(data: [u8]) -> bool {
+    let at: u64 = 0
+    loop {
+        at = std.bytes.find(data, at, data.len(), "...")
+        if at == data.len() { return false }
+        let i = at
+        at += 3
+        while i > 0 && data[i - 1] <= ' ' { i -= 1 }
+        if i == 0 || data[i - 1] != '{' { continue }
+        i -= 1
+        while i > 0 && data[i - 1] <= ' ' { i -= 1 }
+        if i == 0 || !(is_of_word(data[i - 1]) || data[i - 1] is '"' | '\'' | '}') { continue }
+        let from = i
+        while from > 0 && i - from < MAX_HOLE && is_of_word(data[from - 1]) { from -= 1 }
+        if !is_among(data[from..i], ["return", "default", "yield", "await", "case", "else", "const", "let", "var"]) { return true }
+    }
+}
+
+/// The name of the tag that `at` is in, `Animated.Image` of `<Animated.Image style={style} src={name} />`, as far as it begins not too far in front of that. The components of a script have a capital in their names.
+priv fn tag_at(data: [u8], at: u64) -> [u8] {
+    let (i, first) = (at, at - std.num.min(at, MAX_IMPORT))
+    while i > first {
+        i -= 1
+        if data[i] == '<' && std.text.is_ascii_upper(data[i + 1]) {
+            let end = i + 1
+            while end < at && (is_of_word(data[end]) || data[end] == '.') { end += 1 }
+            return data[i + 1..end]
+        }
+    }
+    data[0..0]
+}
+
+/// Whether something gets `what` in `data`, as an attribute or in an object: `source={film}`, `{source: film}`, `{source}`. When `only_open`, it has to be something that nobody can read. With `tag`, only one with
+/// that in its name counts.
+priv fn gets(data: [u8], what: str, tag: str, only_open: bool) -> bool {
+    let at: u64 = 0
+    // The files that the script brings along, once somebody asks.
+    let own: Option<Map<str, bool>> = .None
+    loop {
+        at = std.bytes.find(data, at, data.len(), what)
+        if at == data.len() { return false }
+        let (from, end) = (at, at + what.len())
+        at = end
+        if !is_apart(data, from, end) || !tag.is_empty() && !has(tag_at(data, from), tag) { continue }
+        let sign = skip_space(data, end)
+        if sign == data.len() { return false }
+        let value = skip_space(data, sign + 1)
+        if value == data.len() { return only_open && data[sign] is '=' | ':' }
+        if data[sign] is ',' | '}' {
+            // Short for `{source: source}`.
+            while from > 0 && data[from - 1] <= ' ' { from -= 1 }
+            if from > 0 && data[from - 1] is '{' | ',' { return true }
+            continue
+        }
+        if data[sign] == '=' {
+            if data[value] is '"' | '\'' && !only_open { return true }
+            if data[value] != '{' { continue }
+            value = skip_space(data, value + 1)
+        } else if data[sign] != ':' { continue }
+        if !only_open { return true }
+        if value == data.len() { return true }
+        if data[value] == '{' {
+            // What is in the object says itself what it is, unless it takes in another one.
+            if end_of(data, value) is .Some(close) && !has(data[value..close], "...") { continue } else { return true }
+        }
+        let close = parsers.lexer.word_end(data, value)
+        let next = skip_space(data, close)
+        let is_name: bool = close > value && !std.text.is_ascii_digit(data[value]) && !is_among(data[value..close], NO_NAME) && (next == data.len() || data[next] is '}' | ',' | ')')
+        if is_name {
+            if own.is_none() { own = .Some(brought_along(data)) }
+            if own is .Some(files) && files.lookup_bytes(data[value..close]) != .Some(true) { return true }
+        } else if is_open(data, value) { return true }
+    }
+}
+
+/// The names that a script has for files of its own, `import film from './film.mp4'` and `const film = require('./film.mp4')`, and for texts, `const wave = 'wave_1'`, each with whether it means nothing else there. A function
+/// can have a parameter that is called the same.
+priv fn brought_along(data: [u8]) -> Map<str, bool> {
+    let out: Map<str, bool> = Map.new()
+    // The statements, from the first letter to the last quote.
+    let own: Vec<(u64, u64)> = []
+    for front in ["import ", "const "] {
+        let at: u64 = 0
+        loop {
+            at = std.bytes.find(data, at, data.len(), front)
+            if at == data.len() { break }
+            let begin = at
+            at += front.len()
+            let from = skip_space(data, at)
+            if data[from..].starts_with(b"* as ") { from += 5 }
+            let end = parsers.lexer.word_end(data, from)
+            let i = skip_space(data, end)
+            let is_text: bool = data[i..].starts_with(b"= ") && !data[i..].starts_with(b"= require(")
+            let value = if data[i..].starts_with(b"from") { skip_space(data, i + 4) } else if is_text { i + 2 } else if data[i..].starts_with(b"= require(") { i + 10 } else { continue }
+            if whole_text(data, value) is .Some((text, close)) && end > from && (if is_text { !adds_behind(data, close - 1) } else { ends_like_file(std.text.from_utf8_lossy(text)) }) {
+                out.insert(std.text.from_utf8_lossy(data[from..end]), true)
+                own.push((begin, close))
+            }
+        }
+    }
+    if out.is_empty() { return out }
+    own.sort_by { a, b => a.0.cmp(b.0) }
+    let (i, next): (u64, u64) = (0, 0)
+    while i < data.len() {
+        if next < own.len() && i >= own[next].0 {
+            i = std.num.max(i, own[next].1)
+            next += 1
+            continue
+        }
+        if !is_of_word(data[i]) {
+            i += 1
+            continue
+        }
+        let end = parsers.lexer.word_end(data, i)
+        if out.lookup_bytes(data[i..end]).is_some() && !is_given_there(data, i, end) { out.insert(std.text.from_utf8_lossy(data[i..end]), false) }
+        i = end
+    }
+    out
+}
+
+/// Whether the word from `from` to `end` is all that an attribute gets: `source={film}`.
+priv fn is_given_there(data: [u8], from: u64, end: u64) -> bool {
+    let (i, close) = (from, skip_space(data, end))
+    while i > 0 && data[i - 1] <= ' ' { i -= 1 }
+    if i == 0 || data[i - 1] != '{' || close == data.len() || data[close] != '}' { return false }
+    i -= 1
+    while i > 0 && data[i - 1] <= ' ' { i -= 1 }
+    i > 0 && data[i - 1] == '='
+}

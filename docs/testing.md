@@ -150,8 +150,8 @@ The table gives each run by its arguments. `FOLDER` is a clone of a public repos
 | [names_objc.py](../tests/judge/names_objc.py) | The same in Objective-C | Clang's list of all names in a header | `UIKit/UIKit.h`, 5 s | 1 min | `strangers_objc.blood` |
 | [closed.py](../tests/judge/closed.py) | Is something called missing in real sources that build by themselves? | `swiftc`, which first throws out what does not build | | `FOLDER...`, 1 to 2 min for each | The files of `names.py`, `uses.blood`, `duties.blood` |
 | [swift_header.py](../tests/judge/swift_header.py) | Does Objective-C still build when dead Swift has left the header that Xcode writes? | `swiftc` and Clang | `--only chain`, 15 s | 10 to 15 min | `swift_header.blood` |
-| [pictures.py](../tests/judge/pictures.py) | Is a picture in use called unused, because Xcode makes another symbol from its name, or because a call that asks for it is not known? | `actool`, on names made by chance, and the headers of the SDK | `1`, 15 s | `1 --names 1200`, 20 s | `refs.blood`, `forms.blood` |
-| [lookups.py](../tests/judge/lookups.py) | Is a picture or a file in use called unused, because code puts its name together in a way that the search does not see? | `swiftc`, Clang and JavaScriptCore, which run code that chance has written and say which name it comes to | `1 10`, 20 s | `1 500`, 12 min | `refs.blood`, `can_build` in `project.blood` |
+| [pictures.py](../tests/judge/pictures.py) | Is a picture or a file in use called unused, because Xcode makes another symbol from its name, or because a call that asks for it is not known? | `actool`, on names made by chance, and the headers of the SDK | `1`, 15 s | `1 --names 1200`, 20 s | `refs.blood`, `forms.blood` |
+| [lookups.py](../tests/judge/lookups.py) | Is a picture or a file in use called unused, because code puts its name together in a way that the search does not see? | `swiftc`, Clang and JavaScriptCore, which run code that chance has written and say which name it comes to | `1 10`, 20 s | `1 500`, 12 min | `refs.blood`, `refs_elsewhere.blood`, `can_build` in `project.blood` |
 | [store.py](../tests/judge/store.py) | Does the made-up `ipatool` of the tests say what the real one says? | The commands of `ipatool`, built from its sources with Go around a made-up store | | 25 s, and a minute more the first time | `tests/store`, `signin.m`, `WORDS` in `store.blood`, and when a new `ipatool` is out |
 | [judge.py](../tests/judge/judge.py) | Does a project still build without its dead code? | `swiftc` and Clang, on projects made by chance | `swift 1 1 --size 12`, 10 s | `swift 1 120` and `objc 1 120`, 10 to 15 min each | `mark.blood`, `plan.blood`, `cut.blood`, `carry.blood`, `lent.blood` |
 
@@ -313,7 +313,7 @@ Once a week, [another workflow](../.github/workflows/weekly.yml) lets every fuzz
 | You changed | Run |
 | :--- | :--- |
 | A parser | `blood test core/parsers -k fuzz --fuzz 30s`, and its referee when [the table](#referees) names one |
-| A rule, or the search for names | `blood test core/engine`, `pictures.py` and `lookups.py` for `refs.blood`, then [real projects](#real-projects) |
+| A rule, or the search for names | `blood test core/engine`, `pictures.py` and `lookups.py` for `refs.blood` and `refs_elsewhere.blood`, then [real projects](#real-projects) |
 | `core/dead` | `blood test core/engine`, `blood test core/dead -k fuzz --fuzz 30s`, the referee of the file, then real projects |
 | What a snapshot holds, `query`, `diff` | `blood test core/engine -k fuzz --fuzz 30s`, `blood test apps/cli` |
 | Code on several threads, or the order of a list | [The same bytes](#the-same-bytes-everywhere) with 1 and 12 threads, and `tests/wasm/run.sh` |
