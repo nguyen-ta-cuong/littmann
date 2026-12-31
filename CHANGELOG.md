@@ -21,6 +21,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 ### Fixed
 
 - **⌘⌫ moves a file to the Trash only on the map.** On the tabs **Binaries** and **Symbols**, it moved the file of the finding that was open on the map behind them, which nobody could see there.
+- "Nothing changed its size" stays between the sidebars. In a window of less than 1,120 points, it lay over the left one.
 - **esc** on the tabs **Binaries**, **Symbols** and **Code** no longer leaves the folder that is open on the map behind them.
 - **⌘Z** does what **Undo** in the message does, on every tab. On **Changes** and **History** it did nothing, and after code was removed it could bring back files instead.
 - SceneKit takes the name of a picture where it takes a color, as in `material.diffuse.contents = name`. No image is certain beside such a line anymore, unless a word in it speaks of a color or of a picture that is there already.
