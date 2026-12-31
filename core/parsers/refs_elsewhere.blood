@@ -56,6 +56,8 @@ priv fn ask_by_calls(data: [u8], mut about: About, mut constants: Vec<(str, Look
             at = end
             if !is_apart(data, from, end) { continue }
             let (is_member, is_reference): (bool, bool) = (from > 0 && data[from - 1] == '.', data[..from].ends_with(b"::"))
+            // Somebody says here what the call is.
+            if data[..from].ends_with(b"fun ") || data[..from].ends_with(b"function ") { continue }
             if is_common && is_member { continue }
             if (is_common || !(is_member || is_reference)) && !about.speaks_of(data, owner) { continue }
             let bracket = skip_space(data, end)
@@ -63,7 +65,7 @@ priv fn ask_by_calls(data: [u8], mut about: About, mut constants: Vec<(str, Look
             if next == '(' {
                 // In Kotlin and in C#, an argument can have a label, and then another one can stand in front of the name: `pathForResource(ofType = "json", name = file)`.
                 let (first, value) = (skip_space(data, bracket + 1), skip_label(data, bracket + 1))
-                if value > first && !data[first..parsers.lexer.word_end(data, first)].ends_with(b"ame") { out.blind.push(kind) } else { ask_at(data, value, kind, mut constants, mut out) }
+                if value > first && !data[first..parsers.lexer.word_end(data, first)].ends_with(b"ame") { out.blind.push(kind) } else { ask_at(data, value, kind, true, mut constants, mut out) }
             } else if is_reference || is_member && next is ')' | ',' {
                 // Kotlin hands a function on as `UIImage::imageNamed`, and C# as `UIImage.FromBundle`.
                 out.blind.push(kind)
@@ -72,15 +74,13 @@ priv fn ask_by_calls(data: [u8], mut about: About, mut constants: Vec<(str, Look
     }
 }
 
-/// Notes a lookup whose name stands at `at`, when nobody can read it there. Of a constant, `{uri: LOGO}`, that is not known yet.
-priv fn ask_at(data: [u8], at: u64, kind: Lookup, mut constants: Vec<(str, Lookup)>, mut out: Found) {
-    if is_open(data, at) {
-        out.blind.push(kind)
-        return
-    }
-    let end = parsers.lexer.word_end(data, std.num.min(at, data.len()))
-    // Types have small letters in their names: `fun load(uri: Uri)`.
-    if end > at + 1 && std.text.is_ascii_upper(data[at]) && data[at..end].all({ c => std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == '_' }) { constants.push((std.text.from_utf8_lossy(data[at..end]), kind)) }
+/// Notes a lookup whose name stands at `at`, when nobody can read it there. Of a constant, `{uri: LOGO}`, that is not known yet. What a call gets is never a type, so there any other word with a capital can be one as well,
+/// or a property of C#: `FromBundle(FileName)`.
+priv fn ask_at(data: [u8], at: u64, kind: Lookup, is_call: bool, mut constants: Vec<(str, Lookup)>, mut out: Found) {
+    let from = std.num.min(at, data.len())
+    let end = parsers.lexer.word_end(data, from)
+    let word = data[from..end]
+    if is_open(data, at) { out.blind.push(kind) } else if is_in_capitals(word) || is_call && is_type(word) && !is_among(word, NO_NAME) && ends_there(data, end) { constants.push((std.text.from_utf8_lossy(word), kind)) }
 }
 
 /// So many constants of one file are looked up in it. A person asks for a handful.
@@ -95,7 +95,8 @@ priv fn ask_by_constants(data: [u8], constants: [(str, Lookup)], mut out: Found)
     }
 }
 
-/// Whether `name` gets a text wherever `data` gives it a value: `const LOGO = 'app-logo'`, `const val LOGO: String = "app-logo"`.
+/// Whether `data` says once and for all which text `name` is: `const LOGO = 'app-logo'`, `const val LOGO: String = "app-logo"`, `static readonly string Logo = "app-logo";`. Whatever else gives it a value can be anything,
+/// and so can what another file may change: `var LOGO: String? = loadLogo()`, and the property `string Logo { get; set; }` of C#.
 priv fn is_text_here(data: [u8], name: str) -> bool {
     let (at, found): (u64, bool) = (0, false)
     loop {
@@ -105,16 +106,25 @@ priv fn is_text_here(data: [u8], name: str) -> bool {
         at = end
         if !is_apart(data, from, end) { continue }
         let sign = skip_space(data, end)
-        // Its type.
+        // Its type stands on the same line, `Array<String>?`.
         if sign < data.len() && data[sign] == ':' {
-            let type = parsers.lexer.word_end(data, skip_space(data, sign + 1))
-            if type > sign + 1 { sign = skip_space(data, type) }
+            let last = std.num.min(data.len(), sign + MAX_HOLE)
+            while sign < last && !(data[sign] is '=' | ',' | ';' | ')' | '}' | '\n') { sign += 1 }
         }
         if sign + 1 >= data.len() || data[sign] != '=' || data[sign + 1] is '=' | '>' { continue }
         let .Some((_, close)) = whole_text(data, skip_space(data, sign + 1)) else { return false }
-        if adds_behind(data, close - 1) { return false }
+        // In `class Card(val LOGO: String = "app-logo")`, somebody can give it another one.
+        let next = skip_space(data, close)
+        if adds_behind(data, close - 1) || next < data.len() && data[next] is ')' | ',' || !is_declared_for_good(data, from) { return false }
         found = true
     }
+}
+
+/// Whether the word at `at` is declared as something that keeps its value: with `const`, `val`, `readonly` or `final` in the same statement in front of it.
+priv fn is_declared_for_good(data: [u8], at: u64) -> bool {
+    let from = at
+    while from > 0 && at - from < MAX_HOLE && (is_of_word(data[from - 1]) || data[from - 1] is ' ' | '\t') { from -= 1 }
+    std.text.from_utf8_lossy(data[from..at]).split(" ").view_of().any({ w => is_among(std.bytes.of_str(w.trim()), ["const", "val", "readonly", "final"]) })
 }
 
 /// Whether the file says somewhere that it has to do with `owner`. For `NSBundle`, code that works within something like `appBundle` does so too, since another file can say what that is. Few files have a word
@@ -607,8 +617,12 @@ priv fn is_unknown(data: [u8], g: Given, own: Map<str, bool>) -> bool {
     if data[value] == '{' { return !(end_of(data, value) is .Some(close) && !has(data[value..close], "...")) }
     let close = parsers.lexer.word_end(data, value)
     let next = skip_space(data, close)
-    let is_name: bool = close > value && !std.text.is_ascii_digit(data[value]) && !is_among(data[value..close], NO_NAME) && (next == data.len() || data[next] is '}' | ',' | ')')
-    if is_name { own.lookup_bytes(data[value..close]) != .Some(true) } else { is_open(data, value) }
+    // In TypeScript, a type says what can come there: `{ source: VideoSource; muted: boolean }`, with a semicolon behind it or another line.
+    let is_type: bool = !g.is_attribute && next < data.len() && !(data[next] is '}' | ',' | ')') && (data[next] == ';' || data.find_byte(close, next, '\n') < next)
+    let is_name: bool = close > value && !std.text.is_ascii_digit(data[value]) && !is_among(data[value..close], NO_NAME) && !is_type
+    if is_name && ends_there(data, close) { return own.lookup_bytes(data[value..close]) != .Some(true) }
+    // `Film || other`
+    is_open(data, value) || g.is_attribute && is_name && std.text.is_ascii_upper(data[value])
 }
 
 /// The names that a script has for files of its own, `import film from './film.mp4'` and `const film = require('./film.mp4')`, and for texts, `const wave = 'wave_1'`, each with whether it means nothing else there. A function
@@ -656,11 +670,11 @@ priv fn brought_along(data: [u8]) -> Map<str, bool> {
     out
 }
 
-/// Whether the word from `from` to `end` is all that an attribute gets: `source={film}`.
+/// Whether the word from `from` to `end` is all that an attribute gets: `source={film}`, `source={film as VideoSource}`.
 priv fn is_given_there(data: [u8], from: u64, end: u64) -> bool {
     let (i, close) = (from, skip_space(data, end))
     while i > 0 && data[i - 1] <= ' ' { i -= 1 }
-    if i == 0 || data[i - 1] != '{' || close == data.len() || data[close] != '}' { return false }
+    if i == 0 || data[i - 1] != '{' || close == data.len() || !(data[close] is '}' | '!' || data[close..].starts_with(b"as ")) { return false }
     i -= 1
     while i > 0 && data[i - 1] <= ' ' { i -= 1 }
     i > 0 && data[i - 1] == '='
