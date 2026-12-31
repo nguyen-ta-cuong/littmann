@@ -98,14 +98,14 @@ def steps_of(name, job):
     if job.get('uses'):
         sys.exit('the job %s calls another workflow, and this runner cannot do that' % on_one_line(name))
     steps = job.get('steps')
-    if not steps or not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+    if not steps or not isinstance(steps, list):
         sys.exit('this is no workflow: the job %s has no steps' % on_one_line(name))
-    return steps
+    return [s if isinstance(s, dict) else {} for s in steps]
 
 
 def needs_of(job):
-    needs = job.get('needs') or []
-    return needs if isinstance(needs, list) else [as_text(needs)]
+    needs = job.get('needs')
+    return [] if needs is None else [as_text(n) for n in (needs if isinstance(needs, list) else [needs])]
 
 
 def token_for(rights):
@@ -243,7 +243,7 @@ class Runner:
         while len(out) < len(jobs):
             name = next((n for n in jobs if n not in self.done and all(x in self.done for x in needs_of(jobs[n]))), None)
             if name is None:
-                sys.exit('some of these jobs wait for each other, or for one that is not there: %s' % ', '.join(n for n in jobs if n not in self.done))
+                sys.exit('some of these jobs wait for each other, or for one that is not there: %s' % on_one_line(', '.join(n for n in jobs if n not in self.done)))
             title = as_text(jobs[name].get('name')) or name
             if self.is_wanted(jobs[name].get('if'), all(self.done[x]['is_well'] for x in needs_of(jobs[name]))):
                 out.append(Ran(title, *self.work(workflow, name, self.clone(commit), **more)))
