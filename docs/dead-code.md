@@ -146,7 +146,7 @@ The word comes from the sentence: `waits_for` in `find.blood` compares the text 
 | :--- | :--- |
 | In the lines of a declaration or above it, also with empty lines or an `#if` between the two | That one |
 | Right above several that follow each other | All of them, up to an empty line, a comment of their own, or the end of the branch of an `#if` that the list begins in. Documentation is about the first one alone, and so is what says `this method` or names only that one. A name of one word counts when it is written as code, `close()`. Each extension needs a comment of its own |
-| In a heading, `// MARK:`, `#pragma mark` or one that somebody has drawn, or right above or below one | All up to the next heading of its level or a higher one, or to the end of the type or the branch around it. One that stands alone below it, with empty lines around it, counts only when it is a ban |
+| In a heading, `// MARK:`, `#pragma mark` or one that somebody has drawn, or right above or below one | All up to the next heading of its level or a higher one, or to the end of the type or the branch around it. Right above a declaration, a comment is about that, also below a heading. One that stands alone there, with empty lines around it, counts only when it is a ban |
 | Above an `#if`, or behind it on its line | All up to the `#endif`. At an `#else`, all in that branch |
 | Above an extension, or behind the bracket that opens an extension or a type | All that is in it |
 | Anywhere in a type or outside of all, with `these`, `below` or `following` in it | All below it there. With `the texts above`, all above it, but not with `on iOS 17 and above` or `see the note above` |
@@ -161,7 +161,7 @@ The more a comment is about, the less it says about each of them (`asks`):
 
 A comment only takes certainty away: which lines a removal cuts out does not depend on it.
 
-A phrase has to ask for something. `Can be removed when the kiosk is gone` does, and so does `Once the kiosk is gone, this can be removed`. `The banner is removed when somebody taps it` says what the code does (`can_go_later`), and `Themes that came with the app can't be deleted` is about themes (`forbids`). With `cannot`, that sentence counts right above a declaration, as it always did, and not from further away. Before you add one, look at how the comments of real projects use it: `not to be removed` looks like a ban, and nearly always stands in the license of OpenSSL.
+A phrase has to ask for something. `Can be removed when the kiosk is gone` does, and so does `Once the kiosk is gone, this can be removed`. `The banner is removed when somebody taps it` says what the code does (`can_go_later`), and `Users can't delete these rows` is about users (`forbids`). `Themes that cannot be deleted` counts right above a declaration, as it always did, and not from further away. Before you add one, look at how the comments of real projects use it: `not to be removed` looks like a ban, and nearly always stands in the license of OpenSSL.
 
 ### What keeps code
 

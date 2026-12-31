@@ -2180,8 +2180,10 @@ priv const BANS: [str; 4] = ["do not remove", "do not delete", "not be removed",
 /// What a comment stands above that speaks for a declaration. One about several says less about each of them, and one that stands further away less again.
 @derive(Eq, Copy)
 priv enum Above {
-    /// This one, or all of its file. The comment can also be in its lines.
+    /// This one. The comment can also be in its lines.
     Itself,
+    /// All of its file.
+    File,
     /// Several that follow each other, of which this is not the first, or an `#if` that it is in.
     Several,
     /// All that is in the extension around it, or in the type, when the comment stands behind the bracket of that.
@@ -2205,9 +2207,9 @@ priv fn asks(low: str, above: Above) -> bool {
         .Within => TELLING[..3],
         .Several => TELLING[3..4],
         .Section => if says_why(low) { TELLING[..0] } else { TELLING[..] },
-        .Itself | .Outer => TELLING[..0],
+        .Itself | .File | .Outer => TELLING[..0],
     }
-    PLEAS[..].any({ p => low.contains(p) && !telling.any({ t => p.starts_with(t) }) }) || forbids(low, above is .Itself | .Within) || can_go_later(low, above)
+    PLEAS[..].any({ p => low.contains(p) && !telling.any({ t => p.starts_with(t) }) }) || forbids(low, above is .Itself | .File | .Within) || can_go_later(low, above)
 }
 
 /// Whether the line `low` is about a notice, `This notice may not be removed`. In `Do not remove until further notice` and `Notice: do not remove` it is another word.
@@ -2362,14 +2364,13 @@ priv fn forbids(low: str, is_near: bool) -> bool {
         if is_done { if at > 1 && said[at - 1] == "be" { at -= 1 } else { continue } }
         if at > 1 && said[at - 1] == "ever" { at -= 1 }
         if at == 0 { continue }
-        // `Never remove it` and `Must not remove` say what nobody may do, and `Can't remove this yet` what nobody could so far, where the sign makes two words. `Does not remove this` is about what the code does.
+        // `Never remove it` and `Must not remove` say what nobody may do. `Does not remove this` is about what the code does.
         let (ban, front) = (said[at - 1].clone(), if at > 1 { said[at - 2].clone() } else { "" })
         let is_order: bool = ban is "never" | "not" && front is "do" | "must" | "should" | "may" | "shall" || ban == "never" && (!is_done || front is "" | "." | ",")
-        if !(is_order || ban == "cannot" || ban is "not" | "t" && front == "can") { continue }
-        if is_done {
-            if is_order || is_about_code(said, at - 1) || ban == "cannot" && begins_clause(said, at - 1) { return true }
-            continue
-        }
+        if is_done { if is_order { return true } else { continue } }
+        // `We can't remove this yet`, where the sign makes two words. `Users can't delete these rows` is about them.
+        let can: u64 = if ban == "cannot" { at - 1 } else if at > 1 && front == "can" && ban is "not" | "t" { at - 2 } else { NOWHERE_ELSE }
+        if !(is_order || can != NOWHERE_ELSE && (begins_clause(said, can) || said[can - 1] is "we" | "i")) { continue }
         // `Never remove or rename this`
         let last = if said_at(said, i + 1) is "or" | "and" | "nor" { i + 2 } else { i }
         let next = said_at(said, last + 1)
@@ -2477,10 +2478,9 @@ priv struct Page {
     /// Where its lines end, and where the first thing in it stands.
     ends: Vec<u64> = [],
     begins: u64 = 0,
-    /// What it says at its top about why it is there, where that ends, and where the last license in it does ([[Head]]).
+    /// What it says at its top about why it is there, but not under which law, and where that ends.
     head: str = "",
     head_end: u64 = 0,
-    law: u64 = 0,
     /// Comments about several things: for what stands beside them, for all in the extensions there, and for all in the types there.
     beside: Broad = Broad {},
     extensions: Broad = Broad {},
@@ -2573,21 +2573,27 @@ priv struct Title {
 /// Takes in the heading in `t`. It goes up to the next one in the same place that has its level or a higher one ([[heading_level]]).
 priv fn take_heading(src: [u8], page: Page, t: Title, mut all: Headings) {
     let (top, end) = (t.top, t.end)
-    let (level, from, to): (u64, u64, u64) = (0, top, top)
+    // The level of each heading in there, and where it begins. One without words draws a line above the next one, `#pragma mark -`, and is a part of that.
+    let marks: Vec<(u64, u64)> = []
+    let (to, line): (u64, Option<(u64, u64)>) = (top, .None)
     let at = top
     while at < end {
         let next = line_end(src, at)
-        let mine = heading_level(src[at..next])
-        if mine > 0 {
-            if level == 0 { from = at }
-            level = if level == 0 { mine } else { std.num.min(level, mine) }
+        let level = heading_level(src[at..next])
+        if level > 0 {
+            let mine = if line is .Some((above, from)) { (std.num.min(above, level), from) } else { (level, at) }
+            if words_of(src[at..next]).view_of().all({ w => w is "MARK" | "pragma" | "mark" }) { line = .Some(mine) } else {
+                marks.push(mine)
+                line = .None
+            }
             to = next
         }
         at = next
     }
-    if level == 0 {
+    if line is .Some(mine) { marks.push(mine) }
+    if marks.is_empty() {
         // One that somebody has drawn is a part of those. An order for a tool can stand below it, and a license can be drawn as well.
-        let under = end
+        let (under, from) = (end, top)
         loop {
             to = comments_above(src, under, false)
             from = drawn_above(src, to)
@@ -2597,17 +2603,25 @@ priv fn take_heading(src: [u8], page: Page, t: Title, mut all: Headings) {
             under = above
         }
         if from <= page.begins || is_law(src[from..to]) { return }
-        level = 3
+        marks.push((3, from))
     }
     // What stands right above a heading or right below it is about all of that as well, unless it stands right above something. One that stands alone further below can be about the next declaration,
     // but not when it forbids something.
     if end == src.len() || is_blank(src[end..line_end(src, end)]) { to = end }
-    let first = comments_above(src, from, true)
-    let said = plea_in(src, if first > page.begins { first } else { from }, to, .Section)
+    let first = comments_above(src, marks[0].1, true)
+    let (said, level): (str, u64) = ("", marks[marks.len() - 1].0)
+    for i in 0..marks.len() {
+        if !said.is_empty() { break }
+        said = plea_in(src, if i == 0 && first > page.begins { first } else { marks[i].1 }, if i + 1 < marks.len() { marks[i + 1].1 } else { to }, .Section)
+        if !said.is_empty() { level = marks[i].0 }
+    }
     if said.is_empty() { said = plea_in(src, end, t.under, .Outer) }
+    // The highest of them ends what is open.
+    let highest = level
+    for m in marks { highest = std.num.min(highest, m.0) }
     let open = all.open.get_cloned(t.scope.0) ?? []
-    for x in open { if x.0 >= level { all.done.push((x.1, top, x.3.clone())) } }
-    open.retain { x => x.0 < level }
+    for x in open { if x.0 >= highest { all.done.push((x.1, top, x.3.clone())) } }
+    open.retain { x => x.0 < highest }
     if !said.is_empty() { open.push((level, end, t.scope.1, said)) }
     all.open.insert(t.scope.0, open)
 }
@@ -2649,18 +2663,9 @@ priv fn is_about_next(src: [u8], text: [u8], below: u64) -> bool {
     !line.is_empty() && !(line[0] is '/' | '#') && !has_word(line, "import")
 }
 
-/// What the top of a file says.
-priv struct Head {
-    /// Why the file is there, but not under which law.
-    said: str = "",
-    /// Where it ends, and where the last license in it does.
-    end: u64 = 0,
-    law: u64 = 0,
-}
-
-/// What stands above everything else in the file `src`. An `#if` around all of it can come first.
-priv fn head_of(src: [u8], language: parsers.lexer.Language) -> Head {
-    let (said, is_over, law): (str, bool, u64) = ("", false, 0)
+/// What the file `src` says above everything else about why it is there, but not under which law, and where that ends. An `#if` around all of it can come first.
+priv fn head_of(src: [u8], language: parsers.lexer.Language) -> (str, u64) {
+    let (said, is_over): (str, bool) = ("", false)
     // Where the conditions begin that have not ended.
     let open: Vec<u64> = []
     let at = text_start(src)
@@ -2683,15 +2688,14 @@ priv fn head_of(src: [u8], language: parsers.lexer.Language) -> Head {
             for l in std.text.from_utf8_lossy(src[from..end]).split("\n") {
                 let low = spoken(l)
                 let is_law: bool = is_license || is_legal(low)
-                if is_law { law = below }
                 // In a license, only a ban can be about the file, and none about its own words.
                 if is_law && ["header", "copyright", "licen"][..].any({ w => low.contains(w) }) { continue }
                 // In brackets, most files say what they are, `RemindersView.swift` or `A view used in the list of crossings`, as headings do.
-                said = plea_of(l, if is_law { .Outer } else if is_block && !KEEPERS[..].any({ w => low.contains(w) }) { .Section } else { .Itself })
+                said = plea_of(l, if is_law { .Outer } else if is_block && !KEEPERS[..].any({ w => low.contains(w) }) { .Section } else { .File })
                 if !said.is_empty() { break }
             }
             // `/* Old */ // Do not remove`
-            if said.is_empty() && is_block && end + 2 < below { said = plea_in(src, end + 2, below, .Itself) }
+            if said.is_empty() && is_block && end + 2 < below { said = plea_in(src, end + 2, below, .File) }
             // Within a condition that ends before the file does, it is about what comes next there.
             if !said.is_empty() && open.len() > 0 && !is_around_all(src, open[open.len() - 1], language) {
                 said = ""
@@ -2700,12 +2704,12 @@ priv fn head_of(src: [u8], language: parsers.lexer.Language) -> Head {
         }
         at = below
     }
-    Head { said, end: at, law }
+    (said, at)
 }
 
 priv fn page_of(src: [u8], o: parsers.outline.Outline, wanted: [u64], language: parsers.lexer.Language) -> Page {
-    let head = head_of(src, language)
-    let page = Page { head: head.said.clone(), head_end: head.end, law: head.law, begins: text_start(src) }
+    let (head, head_end) = head_of(src, language)
+    let page = Page { head, head_end, begins: text_start(src) }
     for k in wanted { if o.parts[k].kind == .Property && o.parts[k].traits.shared && o.parts[k].outer != parsers.outline.TOP && !page.numbers.contains(o.parts[k].outer) { page.numbers.insert(o.parts[k].outer, numbers_in(src, o, o.parts[k].outer)) } }
     while page.begins < src.len() && src[page.begins] is ' ' | '\t' | '\r' | '\n' { page.begins += 1 }
     // Where the comment in brackets ends that a line is in, whether it is a license, and whether one ends at all further below.
@@ -2735,7 +2739,8 @@ priv fn page_of(src: [u8], o: parsers.outline.Outline, wanted: [u64], language: 
         if line.starts_with(b"//") || is_open && !is_license {
             let text = std.text.from_utf8_lossy(if is_open { src[at..std.num.min(next, closes - 2)] } else { line })
             let low = std.text.ascii_lower_str(text)
-            let is_front: bool = is_wide(low)
+            // A heading is about what stands below it anyway, up to the next one.
+            let is_front: bool = ["below", "these ", "following"][..].any({ w => low.contains(w) }) || level == 0 && !is_drawn(line) && is_wide(low)
             let is_back: bool = ["the above", "all above", "everything above", "above is ", "above are ", "above has ", "above have ", "above must "][..].any({ w => low.contains(w) }) || low.contains("above") && points_up(low) && forbids(spoken(text), true)
             if is_front || is_back {
                 let inside = innermost_at(o, at)
@@ -2931,14 +2936,15 @@ priv fn plea_next_to(src: [u8], page: Page, at: u64, above: Above) -> str {
     if end < at { while line_before(src, lines) is .Some(start) && std.bytes.trim_ascii(src[start..lines]).starts_with(b"//") { lines = start } }
     let top = std.num.min(top_of_comments(src, end), lines)
     // What a file begins with is about all of it, and most of the time a license. Right above an extension, it is about that as well.
-    let from = if top > page.begins { top } else if lines > page.begins && lines < end { lines } else if end == at && above == .Within { std.num.max(top, page.law) } else { page.head_end }
+    let from = if top > page.begins { top } else if lines > page.begins && lines < end { lines } else { page.head_end }
+    if above == .Within { from = std.num.min(from, comment_above(src, at)) }
     // One that somebody has drawn on several lines is a heading as well.
     let kind = if above is .Several | .Within && drawn_above(src, end) < end { Above.Section } else { above }
     if from < end { plea_in(src, from, end, kind) } else { "" }
 }
 
 /// One number for the place `at` and for what a comment stands above.
-priv fn place_key(at: u64, above: Above) -> u64 { at * 5 + (match above { .Itself => 0, .Several => 1, .Within => 2, .Section => 3, .Outer => 4 }) }
+priv fn place_key(at: u64, above: Above) -> u64 { at * 6 + (match above { .Itself => 0, .File => 1, .Several => 2, .Within => 3, .Section => 4, .Outer => 5 }) }
 
 /// [[plea_next_to]], and what it has found before.
 priv fn Page.next_to(mut page: Page, src: [u8], at: u64, above: Above) -> str {
@@ -3071,7 +3077,7 @@ priv fn note_on(src: [u8], mut page: Page, o: parsers.outline.Outline, k: u64, s
 
 /// The same for all of the file `src`, which no target compiles. One that forbids something can stand anywhere in there.
 priv fn note_on_file(src: [u8], language: parsers.lexer.Language) -> str {
-    let said = head_of(src, language).said
+    let (said, _) = head_of(src, language)
     if said.is_empty() { plea_in(src, 0, src.len(), .Outer) } else { said }
 }
 
