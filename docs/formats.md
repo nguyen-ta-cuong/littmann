@@ -710,7 +710,7 @@ A snapshot names every asset, and a scan must not take that for a use. So it ski
 | LinkMap | 4,000,000 object files | `E_FILE_NOT_FOUND` |
 | Project, with what is read along | 1,000,000 files and folders | `W_PROJECT_PARTIAL` |
 | File that is searched for names | 256 MB | `W_PROJECT_PARTIAL` |
-| Texts within texts in such a file, as in a page that is a text of code | 1,000,000 steps, and 64 more for each byte of the file | It counts as a lookup by variable in `W_PROJECT_DYNAMIC_REFS`, and no unused image or file is `high` |
+| Texts within texts in such a file, as in a page that is a text of code, and tags within tags of a script | 1,000,000 steps, and 64 more for each byte of the file | It counts as a lookup by variable in `W_PROJECT_DYNAMIC_REFS`, and no unused image or file is `high` |
 | `.gitignore` | 1 MB | `W_PROJECT_PARTIAL` |
 | `project.pbxproj`, `Package.swift` | 64 MB, 16 MB | `W_PBXPROJ_PARSE_PARTIAL` |
 | `.xcconfig` | 1 MB, 256 files, and 15 includes deep | `W_BUILD_SETTING_UNRESOLVED`. What is set before that place is unknown |
