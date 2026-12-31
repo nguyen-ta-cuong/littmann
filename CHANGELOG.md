@@ -14,6 +14,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 ### Fixed
 
 - **⌘⌫ moves a file to the Trash only on the map.** On the tabs **Binaries** and **Symbols**, it moved the file of the finding that was open on the map behind them, which nobody could see there.
+- "Nothing changed its size" stays between the sidebars. In a window of 900 to 1,119 points, it lay over the left one, and in the smallest ones its beginning was cut off.
 - **esc** on the tabs **Binaries**, **Symbols** and **Code** no longer leaves the folder that is open on the map behind them.
 - **⌘Z** does what **Undo** in the message does, on every tab. On **Changes** and **History** it did nothing, and after code was removed it could bring back files instead.
 - A project without an app stays on its code when somebody presses **⌘1** to **⌘5**. There are no tabs then, and the keys led to a screen that asks for an app and does not say the way back.
