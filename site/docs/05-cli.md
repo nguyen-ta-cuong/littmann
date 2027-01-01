@@ -153,6 +153,8 @@ Starts a build for the simulator a few times and writes down which of its functi
 | `--called NAME` | What this way to start is called, such as `signed out`, in 60 bytes at most. Only recordings of one name are compared |
 | `--env KEY=VALUE`, `--launch-arg ARG` | For the app. Repeat them for more |
 
+**A token for the app** does not belong behind `--env` or `--launch-arg`. Everybody on a Mac can read the command lines of what runs there, and many jobs write theirs into a log. Put it into the environment of the command instead, with `SIMCTL_CHILD_` in front, which is how Apple hands variables to an app in a simulator: what is `SIMCTL_CHILD_TOKEN` there is `TOKEN` in the app. The recording and the report have nothing of all that.
+
 The build has to be a Release build for the simulator, signed to run locally, as Xcode does by itself. A simulator that was off is off again at the end, and the app stays in it with its data. Control-C stops all of it.
 
 ## `launch` {#launch}
