@@ -146,7 +146,10 @@ priv fn read_runs(p: Project, rest: [str]) -> Vec<(str, str)> needs { ir.Project
         let low = std.text.ascii_lower_str(f)
         if !is_run(f) || only_looks(f) { continue }
         if (try ir.ProjectSource.size(f)).ok() is .Some(size) && size > MAX_RUN_BYTES { continue }
-        let text = project_text(f) ?? continue
+        let data = std.bytes.Bytes.new()
+        if (try ir.ProjectSource.read(f, MAX_RUN_BYTES, mut data)).is_err() { continue }
+        // Whoever wrote one years ago can have an `é` in it that is no UTF-8. With a zero as well, it is a program.
+        let text = (try data.to_str()).ok() ?? if data.view_of().find_byte(0, data.len(), 0) < data.len() { continue } else { std.text.from_utf8_lossy(data) }
         // `Makefile` and `Fastfile` are run, and `CODEOWNERS` and `LICENSE` are not.
         if !base_name(f).contains(".") && !low.ends_with("file") && !text.starts_with("#!") { continue }
         out.push((f.clone(), text))
@@ -259,12 +262,49 @@ priv fn told_by_scripts(p: Project, runs: [(str, str)]) -> Told {
         }
         let mine: Vec<(str, str)> = []
         for name in sources_named_in(text) { for i in by_name.get_cloned(base_name(name)) ?? [] { if "/${p.tree.files[i]}".ends_with("/$name") { mine.push((p.tree.files[i].clone(), by.clone())) } } }
-        if mine.len() <= MAX_WRITTEN { out.written.append_move(mine) }
+        let known: Set<str> = Set.new()
+        if mine.len() <= MAX_WRITTEN {
+            for (path, _) in mine { let _ = known.insert(path.clone()) }
+            out.written.append_move(mine)
+        }
+        for path in written_from_elsewhere(p, text, by_name) { if known.insert(path.clone()) { out.written.push((path.clone(), by.clone())) } }
     }
     out.written.sort()
     out.written.dedup()
     out
 }
+
+/// The sources of `p` that the script `text` writes by a path that begins somewhere else: `gen.py > "$ROOT/App/Keys.swift"`, `File.write("../App/Keys.swift", keys)`, or `ios/App/Keys.swift` from the folder around the project. Only the end of it says which one
+/// that is. The next run brings back what was in there, and that needs all that it used. Whoever only reads or changes a source needs nothing but the file, and a patch leaves that there.
+priv fn written_from_elsewhere(p: Project, text: str, by_name: Map<str, Vec<u64>>) -> Vec<str> {
+    if ![".swift", ".m", ".h"][..].any({ e => text.contains(e) }) { return [] }
+    let (out, seen): (Vec<str>, Set<str>) = ([], Set.new())
+    // What goes into a folder for a while, `"$(mktemp -d)/Keys.swift"`, is for no app, and the `-o` of `grep` writes nothing.
+    let said = std.text.join([l.clone() for l in lines_that_write(text, variables_in(text)).lines() if !l.contains("mktemp") && !l.contains("grep ")], "\n")
+    for sign in ["\"", "'", "`", ">", "(", ")", ",", ";", "="] { said = said.replace(sign, " ") }
+    for word in std.text.split_whitespace(said) {
+        // `curl https://a.test/Keys.swift -o ../App/Keys.swift` writes one of these two.
+        if !is_code(word) || word.len() > MAX_PATH || word.contains("://") || is_for_a_while(word) { continue }
+        // What stands behind the last part that only the script knows.
+        let parts = word.replace("//", "/").split("/")
+        let from: u64 = 0
+        for i in 0..parts.len() { if parts[i].is_empty() || parts[i] is "." | ".." || ["$$", "{", "}", "*", "\\"][..].any({ s => parts[i].contains(s) }) { from = i + 1 } }
+        if from >= parts.len() { continue }
+        let end = std.text.join(parts.view_of()[from..].to_vec(), "/")
+        if !seen.insert(end.clone()) { continue }
+        if seen.len() > MAX_WRITTEN { return [] }
+        let here = by_name.get_cloned(base_name(end)) ?? []
+        for i in here {
+            let f = p.tree.files[i]
+            // Of a name without a folder, nobody knows which of several files it is.
+            if if end.contains("/") { "/$f".ends_with("/$end") || end.ends_with("/$f") } else { here.len() == 1 } { out.push(f.clone()) }
+        }
+    }
+    if out.len() <= MAX_WRITTEN { out } else { [] }
+}
+
+/// The longest path that is looked at in a script.
+priv const MAX_PATH: u64 = 1_024
 
 /// The sources of `p` that something other than its own projects can put into a target: `others`, and those that one of the scripts `runs` or a build phase says by their names. `cp Templates/Keys-Template.swift "$OUTPUT"`
 /// makes a part of the app of one that no target has.
@@ -284,8 +324,9 @@ priv fn taken_elsewhere(p: Project, runs: [(str, str)], others: [str]) -> Vec<st
         while (try text.find_from(".swift", from)).ok() is .Some(at) {
             from = at + ".swift".len()
             let begin = at
-            while begin > 0 && !(text.byte(begin - 1) is '/' | ' ' | '\t' | '\n' | '"' | '\'' | '=' | '(' | ',' | ':' | '}') { begin -= 1 }
-            let _ = said.insert(text[begin..from].clone())
+            while begin > 0 && at - begin < MAX_PATH && !(text.byte(begin - 1) is '/' | ' ' | '\t' | '\n' | '"' | '\'' | '=' | '(' | ',' | ':' | '}') { begin -= 1 }
+            // Without an end, `a.swifta.swift...` would be a longer name each time. And where it ends can be in the middle of a letter.
+            if at - begin < MAX_PATH { let _ = said.insert(text[begin..from].clone()) }
         }
     }
     if said.len() > 0 { for f in p.tree.files.view_of()[0..p.tree.own()] { if f.ends_with(".swift") && said.contains(base_name(f)) { out.push(f.clone()) } } }

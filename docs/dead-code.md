@@ -169,7 +169,7 @@ A phrase has to ask for something. `Can be removed when the kiosk is gone` does,
 
 `// littmann:keep` or `// periphery:ignore` above a declaration makes it a root. So do SwiftLint's `unused_declaration` when it is disabled there, and a name under `keep` in `.littmann-dead-code.json` (`kept_in` and `wanted_ones` in `graph.blood`). All that it uses stays with it.
 
-A source that a tool writes is in use as a whole, since the next run can write something else (`closed_by` in `graph.blood`). Its first lines, its name or a script say so.
+A source that a tool writes is in use as a whole, since the next run can write something else (`closed_by` in `graph.blood`). Its first lines, its name or a script say so. Nobody knows where a script begins, or what each of its variables is, so of a path that it writes, only the end has to be that of the source: `../App/Keys.swift`, `$ROOT/App/Keys.swift` and `ios/App/Keys.swift` all mean `App/Keys.swift`, and `$OUT/Keys.swift` does when no other source is called like that (`written_from_elsewhere`). When a path that begins elsewhere only reads or changes the source, as in `sed -i … ../App/Keys.swift`, the script needs no more than the file, and a patch leaves that there with nothing in it (`why_it_stays`). Whether a command writes is a guess from its words (`WRITES`), so `swiftlint lint --output r.txt ../App/Keys.swift` counts as one that does. With its path from the root of the project, a script keeps all of a source, whatever it does.
 
 ## Code that is not here
 
