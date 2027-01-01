@@ -64,6 +64,8 @@ priv fn ask_by_calls(data: [u8], mut owners: Map<str, bool>, mut constants: Vec<
             if next == '(' {
                 // In Kotlin and in C#, an argument can have a label, and then another one can stand in front of the name: `pathForResource(ofType = "json", name = file)`.
                 let (first, value) = (skip_space(data, bracket + 1), skip_label(data, bracket + 1))
+                // `useImage({ uri: name })` says by itself what it asks for.
+                if is_common && value < data.len() && data[value] == '{' { continue }
                 if value > first && !data[first..parsers.lexer.word_end(data, first)].ends_with(b"ame") { out.blind.push(kind) } else { ask_at(data, value, kind, true, mut constants, mut out) }
             } else if is_reference || is_member && next is ')' | ',' || is_common && data[bracket..].starts_with(b"as ") {
                 // Kotlin hands a function on as `UIImage::imageNamed`, and C# as `UIImage.FromBundle`. And a script can give it another name, `import { useImage as useLogo }`.
@@ -326,11 +328,14 @@ priv fn whole_text(data: [u8], at: u64) -> Option<([u8], u64)> {
 /// Libraries for React Native with a component that looks for something in the app when its `source` is a name.
 priv const PLAYERS: [(str, Lookup); 3] = [("react-native-video", .Film), ("lottie-react-native", .Animation), ("expo-image", .Image)]
 
+/// What these call their components. Anything else in braces is a type, a hook such as `useImage`, or a word such as `ResizeMode`.
+priv const COMPONENTS: [str; 6] = ["default", "Video", "VideoView", "LottieView", "Image", "ImageBackground"]
+
 /// Notes what such a component gets in a file that brings one of these libraries along: `<Video source={film} />`, `<LottieView {...props} />`, `createElement(Video, {source: film})`. The component can
 /// have another name there, and it can go on to other files. So a file says nothing only when it has a `source` for it and each of them can be read.
 priv fn ask_in_components(data: [u8], mut constants: Vec<(str, Lookup)>, mut out: Found) {
-    let brought = [(library.clone(), kind) for (library, kind) in PLAYERS if brings(data, library)]
-    let is_native: bool = brings(data, "react-native")
+    let brought = [(library.clone(), kind) for (library, kind) in PLAYERS if brings(data, library, COMPONENTS[..])]
+    let is_native: bool = brings(data, "react-native", COMPONENTS[..0])
     if brought.is_empty() && !is_native { return }
     let (tags, taken, own) = (tags_in(data, mut out), taken_in(data), brought_along(data))
     // `<Image src={name} />` of React Native itself is another way to write `{uri: name}`.
@@ -361,8 +366,8 @@ priv fn ask_in_components(data: [u8], mut constants: Vec<(str, Lookup)>, mut out
 }
 
 /// Whether a script gets something from `library` that can show a picture: `import Video from 'react-native-video'`, `require('react-native-video')`. A type cannot, and neither can what takes the place of the library
-/// in a test.
-priv fn brings(data: [u8], library: str) -> bool {
+/// in a test. Of what stands in braces, only one of `names` can, or anything when there are none.
+priv fn brings(data: [u8], library: str, names: [str]) -> bool {
     let at: u64 = 0
     loop {
         at = std.bytes.find(data, at, data.len(), library)
@@ -376,16 +381,17 @@ priv fn brings(data: [u8], library: str) -> bool {
         if before.ends_with(b"require(") || before.ends_with(b"import(") { return true }
         if !(before.ends_with(b"from") || before.ends_with(b"import")) { continue }
         // Where the statement begins.
-        if !brings_no_component(before[std.num.max(last_of(before, b"import"), last_of(before, b"export"))..]) { return true }
+        if !brings_no_component(before[std.num.max(last_of(before, b"import"), last_of(before, b"export"))..], names) { return true }
     }
 }
 
-/// Whether the statement `text`, up to where it says from where, is only about types, `import type { VideoRef } from` and `import { type VideoRef, type OnLoadData } from`, or about the hook that [[ASKERS]] has.
-priv fn brings_no_component(text: [u8]) -> bool {
+/// Whether the statement `text`, up to where it says from where, is only about types, `import type { VideoRef } from` and `import { type VideoRef, type OnLoadData } from`, or takes none of `names`. What
+/// it hands on, `export { useImage } from`, another script can use.
+priv fn brings_no_component(text: [u8], names: [str]) -> bool {
     let rest = text[std.num.min(skip_space(text, b"import".len()), text.len())..]
     if rest.starts_with(b"type ") { return true }
     if !rest.starts_with(b"{") { return false }
-    std.text.from_utf8_lossy(rest[1..rest.find_byte(0, rest.len(), '}')]).split(",").view_of().all({ x => x.trim().is_empty() || x.trim().starts_with("type ") || (x.trim() == "useImage" || x.trim().starts_with("useImage as ")) && text.starts_with(b"import") })
+    std.text.from_utf8_lossy(rest[1..rest.find_byte(0, rest.len(), '}')]).split(",").view_of().all({ x => x.trim().is_empty() || x.trim().starts_with("type ") || !names.is_empty() && text.starts_with(b"import") && !names.any({ n => next_use(std.bytes.of_str(x), n, 0) < x.len() }) })
 }
 
 /// An import with all of its names is no longer than this, and neither is an object in front of one of its names.
@@ -672,10 +678,23 @@ priv fn is_unknown(data: [u8], g: Given, own: Map<str, bool>) -> bool {
 /// Whether both answers of the choice at `at` stand there, each as a text or as a file of the script: `dark ? require('./night.png') : require('./day.png')`. In `film || (dark ? 'a' : 'b')`, it is a part of something else.
 priv fn is_known_choice(data: [u8], at: u64) -> bool {
     let (i, last) = (at, std.num.min(data.len(), at + MAX_NAME))
-    // `theme?.isDark` and `isDark ?? false` choose nothing.
-    while i + 1 < last && !(data[i] is ',' | ';' | '{' | '}' | '[' || data[i] == '?' && !(data[i + 1] is '.' | '?')) { i = std.num.min(last, if data[i] == '(' { end_of(data, i) ?? last } else if data[i] == '?' { i + 2 } else { i + 1 }) }
-    let answers = [skip_space(data, i + 1), skip_space(data, data.find_byte(i, last, ':') + 1)]
-    i < last && data[i] == '?' && answers[..].all({ x => x < last && whole_text(data, if data[x..].starts_with(b"require(") { x + 8 } else { x }) is .Some((_, end)) && !adds_behind(data, end - 1) })
+    // `theme?.isDark` and `isDark ?? false` choose nothing, and neither does a sign in a text.
+    while i + 1 < last && !(data[i] is ',' | ';' | '{' | '}' | '[' || data[i] == '?' && !(data[i + 1] is '.' | '?')) {
+        i = std.num.min(last, if data[i] == '(' { end_of(data, i) ?? last } else if data[i] is '"' | '\'' | '`' { text_end(data, i + 1, last, data[i]) + 1 } else if data[i] == '?' { i + 2 } else { i + 1 })
+    }
+    if i >= last || data[i] != '?' { return false }
+    let colon = skip_space(data, answer_end(data, skip_space(data, i + 1)) ?? (return false))
+    if colon >= data.len() || data[colon] != ':' { return false }
+    answer_end(data, skip_space(data, colon + 1)) is .Some(end) && ends_there(data, end)
+}
+
+/// Where the answer ends that begins at `at`, when it is a whole text or a file of the script: `'day'`, `require('./day.png')`.
+priv fn answer_end(data: [u8], at: u64) -> Option<u64> {
+    let is_file: bool = at < data.len() && data[at..].starts_with(b"require(")
+    let .Some((_, end)) = whole_text(data, if is_file { at + b"require(".len() } else { at }) else { return .None }
+    if !is_file { return .Some(end) }
+    let close = skip_space(data, end)
+    if close < data.len() && data[close] == ')' { .Some(close + 1) } else { .None }
 }
 
 /// The names that a script has for files of its own, `import film from './film.mp4'` and `const film = require('./film.mp4')`, and for texts, `const wave = 'wave_1'`, each with whether it means nothing else there. A function
