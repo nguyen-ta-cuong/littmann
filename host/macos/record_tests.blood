@@ -1,0 +1,668 @@
+/// The way of a recording, with a Mac that only exists in files, and an app that lives as long as somebody looks at it. Time is virtual, so nobody waits.
+namespace host.macos
+
+/// What an app does. Somebody looks at it ten times a second, and the first time is look 1.
+@derive(Copy)
+priv struct Life {
+    /// The look at which the recorder in it has begun, at which it has launched, and at which it is active.
+    begins: u64 = 2,
+    launched: u64 = 3,
+    active: u64 = 5,
+    /// The look at which it is gone, if it ends by itself.
+    ends: u64 = 1_000_000,
+    /// What goes wrong in the recorder, and from which look on.
+    trouble: u64 = 0,
+    troubled: u64 = 1,
+    /// How many functions run between two looks.
+    pace: u64 = 7,
+}
+
+@derive(Eq, Copy)
+priv enum Taken { Never, Early, Late }
+
+/// A Mac with two simulators, one that is off and one that `state` describes.
+priv struct FakeMac {
+    state: str = "Shutdown",
+    /// Whether somebody else starts that one: at once after it was listed, or in the very moment in which the recorder does.
+    taken: Taken = Taken.Never,
+    /// Whether Nimbus was in it before.
+    has_app: bool = true,
+    /// Whether the one that is off is an iPad, which somebody has given a name of their own.
+    has_pad: bool = false,
+    /// Whether each command takes a second.
+    is_slow: bool = false,
+    life: Life = Life {},
+    /// The word of a command that never comes back. It has done what it was asked for, unless that was to end something.
+    hangs: str = "-",
+    /// The word of a command that does not work, and what is said then.
+    breaks: str = "",
+    complaint: str = "it is broken",
+    /// How many seconds it still takes until the one that is off is off.
+    goes_off: u64 = 0,
+}
+
+/// The file of a recorder with room for one image and 100,000 hits, of which `hits` are there.
+priv fn hits_file(hits: u64, launched: u64, active: u64, trouble: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(parsers.hits.MAGIC)
+    for n in [hits, 100_000] { b.push_u64_le(n) }
+    for n in [1u32, 1] { b.push_u32_le(n) }
+    for n in [launched, active, trouble, 1] { b.push_u64_le(n) }
+    let path = "/Users/x/Library/Developer/CoreSimulator/Devices/U/data/Containers/Bundle/Application/A/Nimbus.app/Nimbus"
+    for n in [0x1_0000_0000u64, 0x1_0000_4000, 4_000_000] { b.push_u64_le(n) }
+    for n in [90_000u32, 3, path.len().to_u32(), 0] { b.push_u32_le(n) }
+    b.push_str(path)
+    while b.len() < parsers.hits.HEAD_BYTES + parsers.hits.IMAGE_BYTES { b.push_byte(0) }
+    for i in 0..hits {
+        for n in [0u32, 1] { b.push_u32_le(n) }
+        b.push_u64_le(i * 16)
+    }
+    b.into_vec()
+}
+
+/// Adds `line` to the file `name` of the Mac.
+priv fn note_down(name: str, line: str) needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("/mac") ?? ()
+    std.sys.write_text("/mac/$name", "${std.sys.Fs.read_text("/mac/$name") ?? ""}$line\n") ?? ()
+}
+
+priv fn noted(name: str) -> Vec<str> needs { std.sys.Fs } { (std.sys.Fs.read_text("/mac/$name") ?? "").trim().lines() }
+
+/// What `cmd` does on `mac`. `/mac/calls` has a line for each command, and `/mac/app` the file of the app that runs.
+priv fn run_on(mac: FakeMac, cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Nothing may run without an end.
+    if cmd.timeout_ns == 0 { fail std.sys.io(.Invalid, "no limit") }
+    if cmd.program == "/usr/bin/open" {
+        note_down("calls", "open ${std.text.join(cmd.args, " ")}")
+        return if mac.breaks == "open" { exits(1, mac.complaint) } else { prints("") }
+    }
+    let at: u64 = if cmd.program == "/usr/bin/env" { cmd.args.find_index({ a => a == "/usr/bin/xcrun" }) ?? 0 } else { 0 }
+    if at == 0 && cmd.program != "/usr/bin/xcrun" { fail std.sys.io(.NotFound, cmd.program) }
+    let variables = [cmd.args[i].clone() for i in 0..at]
+    let words = [cmd.args[i].clone() for i in (if at == 0 { 0 } else { at + 1 })..cmd.args.len()]
+    let what = if words[0] == "simctl" { words[1].clone() } else { words[2].clone() }
+    note_down("calls", std.text.join(if words[0] == "simctl" { words[1..].to_vec() } else { ["clang"] }, " "))
+    if what == mac.breaks { return exits(4, mac.complaint) }
+    if what == "clang" {
+        assert words[0..3] == ["--sdk", "iphonesimulator", "clang"] && (std.sys.Fs.read_text(words[9]) ?? "") == RECORDER
+        std.sys.write_text(words[8], "library")?
+    }
+    if what == "list" {
+        let is_first = calls_of(noted("calls"), "list") == 1
+        return prints(list_json([("iOS-26-5", std.text.join([if mac.has_pad { model_json("iPad-Pro", "OFF", "Robin's", "Shutdown") } else { device_json("OFF", "iPhone Air", "Shutdown", "") }, device_json("U", "iPhone 17", if mac.taken == .Early && !is_first { "Booted" } else { mac.state }, "")], ", "))]))
+    }
+    if what == "get_app_container" && !mac.has_app { return exits(2, "An error was encountered processing the command (domain=NSPOSIXErrorDomain, code=2):\nThe operation couldn’t be completed. No such file or directory\nNo such file or directory") }
+    if what == "boot" && calls_of(noted("calls"), "boot") <= mac.goes_off { return exits(149, "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nUnable to boot device in current state: Shutting Down") }
+    // An older Xcode says it like this. The one of today says nothing, as if it had started the simulator.
+    if what == "boot" && mac.taken == .Late { return exits(149, "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nUnable to boot device in current state: Booted") }
+    if what == "launch" {
+        let file = ""
+        for v in variables { if v.starts_with("SIMCTL_CHILD_LITTMANN_HITS=") { file = v["SIMCTL_CHILD_LITTMANN_HITS=".len()..].clone() } }
+        for v in variables { note_down("variables", v) }
+        // The folder of the recorder, as it was while the app ran.
+        note_down("folders", std.path.parent(file) ?? "")
+        std.sys.write_text("/mac/app", file)?
+        return prints("note: 17\ncom.example.nimbus: 4242\nstarted in 23\n")
+    }
+    if what == "terminate" {
+        if !(std.sys.Fs.exists("/mac/app")?) { return exits(3, "found nothing to terminate") }
+        std.sys.Fs.remove("/mac/app")?
+    }
+    prints("")
+}
+
+/// Somebody looks for the `look`th time whether the app of `mac` is there, and with that its time goes on.
+priv fn look_at_app(mac: FakeMac, look: u64, pid: u64, sig: i32) -> () needs { std.sys.Fs } fails { std.os.Errno } {
+    if pid != 4242 || sig != 0 { fail std.os.Errno { code: std.os.EINVAL } }
+    if !(std.sys.Fs.exists("/mac/app") ?? false) { fail std.os.Errno { code: std.os.ESRCH } }
+    let life = mac.life
+    // Not each time: all that a test ever reads and writes has to fit into the memory of the virtual machine.
+    if look >= life.begins && (look <= 40 || look % 50 == 0 || look == life.launched || look == life.active) {
+        let (launched, active) = (if look >= life.launched { life.launched * life.pace } else { 0 }, if look >= life.active { life.active * life.pace } else { 0 })
+        std.sys.Fs.write(std.sys.Fs.read_text("/mac/app") ?? "", hits_file(std.num.min(look, life.ends) * life.pace, launched, active, if look >= life.troubled { life.trouble } else { 0 })) ?? ()
+    }
+    if look >= life.ends {
+        std.sys.Fs.remove("/mac/app") ?? ()
+        fail std.os.Errno { code: std.os.ESRCH }
+    }
+}
+
+/// Half of the time that `cmd` takes on `mac`. When nobody wants it anymore it ends, as [[Stoppable]] has it, but for what runs in a `defer`: those are three, and
+/// the virtual machine does not know it by itself. The tests with real programs look whether it is so.
+priv fn half_of(mac: FakeMac, cmd: std.sys.Command) -> () needs { std.tasks.Tasks } fails { std.sys.IoError } {
+    if !mac.is_slow { return }
+    let is_over = (try std.tasks.sleep(std.time.millis(500))).is_err()
+    let goes_on = cmd.args.contains("launch") || cmd.args.contains("terminate") || cmd.args.contains("shutdown")
+    if is_over && !goes_on { fail std.sys.io_of(std.os.EINTR, cmd.program) }
+}
+
+priv layer OnFakeMac(mac: FakeMac): std.sys.Process needs { std.sys.Fs, std.tasks.Tasks } {
+    let looks: std.sync.Atomic<u64> = std.sync.Atomic.new(0)
+
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        if cmd.args.contains("launch") { looks.store(0, .SeqCst) }
+        half_of(mac, cmd)?
+        if cmd.args.contains(mac.hangs) {
+            if mac.hangs == "terminate" || mac.hangs == "shutdown" { note_down("calls", std.text.join(cmd.args.slice(1, cmd.args.len()), " ")) } else { let _ = run_on(mac, cmd)? }
+            let _ = try std.tasks.sleep(std.time.millis((cmd.timeout_ns / 1_000_000).to_i64()))
+            fail std.sys.io(.TimedOut, cmd.program)
+        }
+        let out = run_on(mac, cmd)?
+        half_of(mac, cmd)?
+        out
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(pid: u64, sig: i32) fails { std.os.Errno } {
+        if pid == 4242 && sig == std.sys.SIGKILL { std.sys.Fs.remove("/mac/app") ?? () } else { look_at_app(mac, looks.fetch_add(1, .SeqCst) + 1, pid, sig)? }
+    }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// Writes each step into a file.
+priv layer Steps: Progress needs { std.sys.Fs } {
+    fn say(step: RecordStep) { note_down("steps", "$step".replace("RecordStep.", "")) }
+}
+
+/// How many of `calls` begin with `word`.
+priv fn calls_of(calls: [str], word: str) -> u64 { ([c.clone() for c in calls if c.starts_with(word)]).len() }
+
+priv fn nimbus_app(id: Option<str>) -> ir.LaunchApp { ir.LaunchApp { name: "Nimbus.app", bundle_id: id.clone(), version: .Some("7.4.0"), build: .Some("4120"), platform: .Simulator } }
+
+/// Whether `mac` is as it was before a recording for which `calls` were made.
+priv fn is_as_before(mac: FakeMac, calls: [str]) -> bool needs { std.sys.Fs } {
+    // The app does not run anymore, and the folder is gone.
+    assert !(std.sys.Fs.exists("/mac/app") ?? true) && (std.sys.Fs.list("/scratch/$LAUNCHES") ?? []).is_empty()
+    for folder in noted("folders") { assert folder.starts_with("/scratch/$LAUNCHES/") && !(std.sys.Fs.exists(folder) ?? true) }
+    assert calls_of(calls, "launch") == calls_of(calls, "terminate")
+    // The simulator is off again when this has started it, also when that did not work, and goes on when somebody else has.
+    let is_off_again = calls.len() > 0 && calls[calls.len() - 1] == "shutdown U"
+    assert calls_of(calls, "shutdown") == (if is_off_again { 1 } else { 0 })
+    if mac.state != "Shutdown" || mac.taken != .Never { !is_off_again } else { is_off_again || calls_of(calls, "boot U") == 0 }
+}
+
+/// What came of recording Nimbus with `j` on `mac`: how much ran in each launch, or why there is nothing, and how many tenths of a second it took. After each, nothing may be left.
+priv fn recorded_on(mac: FakeMac, j: RecordJob) -> (Result<Vec<str>, str>, u64) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    std.sys.Fs.make_dir_all("/scratch") ?? ()
+    std.sys.Fs.make_dir_all("/work/Nimbus.app") ?? ()
+    let before = std.sys.Clock.now()
+    let came = provide { OnFakeMac(mac), Steps } { try watch_launches(j, nimbus_app(.Some("com.example.nimbus")), "/scratch") }
+    let took = (std.sys.Clock.now() - before) / 100_000_000
+    assert is_as_before(mac, noted("calls"))
+    let said: Result<Vec<str>, str> = match came {
+        .Ok(x) => .Ok(["${h.hits.len()} ${h.launched ?? 0} ${h.active ?? 0}" for h in x.1]),
+        .Err(e) => .Err(e.message()),
+    }
+    (said, took)
+}
+
+priv fn job_for(launches: u64, seconds: u64) -> RecordJob { RecordJob { app: "/work/Nimbus.app", simulator: .Some("iPhone 17"), launches, seconds } }
+
+/// The same for one launch that goes on for two seconds.
+priv fn after(life: Life) -> (str, u64) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    match recorded_on(FakeMac { life }, job_for(1, 2)) {
+        (.Ok(runs), took) => (runs[0].clone(), took),
+        (.Err(e), took) => (e.clone(), took),
+    }
+}
+
+test "a recording goes one step after the other, and puts everything back" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // The app is active at the fifth look, and goes on for two seconds after that, twice.
+        assert recorded_on(FakeMac {}, job_for(2, 2)) == (.Ok(["175 20 34", "175 20 34"]), 2 * (4 + 20))
+        let launch = "launch --terminate-running-process U com.example.nimbus"
+        assert noted("calls") == ["list -j", "clang", "list -j", "boot U", "bootstatus U -b", "get_app_container U com.example.nimbus", "install U /work/Nimbus.app", launch.clone(), "terminate U com.example.nimbus", launch, "terminate U com.example.nimbus", "shutdown U"]
+        assert noted("steps") == ["Booting", "Installing", "Launching { launch: 1, of: 2 }", "Launching { launch: 2, of: 2 }"]
+    }
+}
+
+test "the first start of an app that was never in the simulator does not count, unless it is the only one" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert recorded_on(FakeMac { has_app: false }, job_for(2, 1)) == (.Ok(["105 20 34", "105 20 34"]), 3 * (4 + 10))
+        assert noted("steps")[2..] == ["Launching { launch: 1, of: 3 }", "Launching { launch: 2, of: 3 }", "Launching { launch: 3, of: 3 }"]
+        assert calls_of(noted("calls"), "launch") == 3 && noted("folders").len() == 3
+    }
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert recorded_on(FakeMac { has_app: false }, job_for(1, 1)).0 is .Ok(runs) && runs.len() == 1 && calls_of(noted("calls"), "launch") == 1 && calls_of(noted("calls"), "get_app_container") == 0
+    }
+    // Why there is no recording is the same for that start.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert recorded_on(FakeMac { has_app: false, life: Life { ends: 1 } }, job_for(2, 1)).0 is .Err(e) && e.ends_with(" (launch 1 of 3)") }
+}
+
+test "a simulator that runs goes on, and one that somebody has just started is waited for" {
+    for (state, first) in [("Booted", "install U /work/Nimbus.app"), ("Booting", "bootstatus U -b")] {
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+            assert recorded_on(FakeMac { state: state.clone() }, RecordJob { simulator: .None, ..job_for(1, 0) }) == (.Ok(["35 20 34"]), 4)
+            let calls = noted("calls")
+            assert calls_of(calls, "list") == 1 && calls[2] == first && calls[calls.len() - 1] == "terminate U com.example.nimbus"
+        }
+    }
+}
+
+test "a simulator that somebody else starts in the same moment goes on" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert recorded_on(FakeMac { taken: .Late }, job_for(1, 0)) == (.Ok(["35 20 34"]), 4)
+        assert noted("calls")[2..5] == ["list -j", "boot U", "bootstatus U -b"] && calls_of(noted("calls"), "shutdown") == 0
+    }
+    // It has begun to start before, and is not started once more.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert recorded_on(FakeMac { taken: .Early }, job_for(1, 0)) == (.Ok(["35 20 34"]), 4)
+        assert noted("calls")[2..4] == ["list -j", "bootstatus U -b"] && calls_of(noted("calls"), "boot U") == 0 && calls_of(noted("calls"), "shutdown") == 0
+    }
+    // The one of today has something to say when that was done in another way.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert recorded_on(FakeMac { taken: .Late, breaks: "boot", complaint: "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nThe device is already booted with different options." }, job_for(1, 0)).0.is_ok()
+        assert calls_of(noted("calls"), "boot U") == 1 && calls_of(noted("calls"), "shutdown") == 0
+    }
+    // It was not started for another reason, and the second try works. Then it was this one.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert recorded_on(FakeMac { breaks: "boot" }, job_for(1, 0)).0.is_ok() && calls_of(noted("calls"), "shutdown U") == 1
+    }
+}
+
+/// How a recording with so many launches ends on `given` when each command there takes a second and somebody stops it after so many tenths of a second, and what `simctl` was asked for.
+priv fn stopped_after(given: FakeMac, launches: u64, tenths: u64) -> (str, Vec<str>) needs { std.sys.Fs, std.tasks.Tasks } {
+    let mac = FakeMac { is_slow: true, life: Life { pace: 1 }, ..given.clone() }
+    std.sys.Fs.make_dir_all("/work/Nimbus.app") ?? ()
+    let _ = race {
+        record_on(mac, launches),
+        (try std.tasks.sleep(std.time.millis((tenths * 100).to_i64()))).is_ok(),
+    }
+    let calls = noted("calls")
+    assert is_as_before(mac, calls)
+    (noted("end")[0].clone(), calls)
+}
+
+priv fn record_on(mac: FakeMac, launches: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let came = provide { OnFakeMac(mac), Steps } { try watch_launches(job_for(launches, 1), nimbus_app(.Some("com.example.nimbus")), "/scratch") }
+    note_down("end", if came is .Err(e) { e.message() } else { "it is done" })
+    true
+}
+
+/// Stops such a recording at `count` moments, half a second after each other. The memory of the virtual machine is enough for a few of them.
+priv fn stop_at(state: str, launches: u64, first: u64, count: u64) {
+    for n in 0..count { provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert stopped_after(FakeMac { state: state.clone() }, launches, first + 5 * n).0 == "it was stopped" } }
+}
+
+// List, compile, list again, boot, wait, install and start take a second each, and then it goes on for 1.4 seconds.
+test "a recording that is stopped before the simulator starts leaves nothing behind" { stop_at("Shutdown", 1, 2, 5) }
+
+test "a recording that is stopped while the simulator starts leaves nothing behind" { stop_at("Shutdown", 1, 27, 5) }
+
+test "a recording that is stopped while the app is installed or starts leaves nothing behind" { stop_at("Shutdown", 1, 52, 5) }
+
+test "a recording that is stopped while the app runs leaves nothing behind" { stop_at("Shutdown", 1, 77, 2) }
+
+test "a recording that is stopped in a simulator of somebody else leaves nothing behind" {
+    stop_at("Booted", 1, 2, 3)
+    stop_at("Booted", 1, 22, 3)
+}
+
+test "a simulator that somebody else has just started goes on when the recording is stopped before it has seen that" {
+    // That is in both halves of the second in which it looks once more.
+    for tenths in [22u64, 27] { provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert stopped_after(FakeMac { taken: .Early }, 1, tenths) == ("it was stopped", ["list -j", "clang", "list -j"][0..noted("calls").len()].to_vec()) } }
+}
+
+/// What `simctl` and `open` were asked for when somebody has the simulator shown after so many tenths of a second of such a recording, of which nothing may be left but the simulator.
+priv fn seen_after(given: FakeMac, tenths: u64) -> Vec<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let mac = FakeMac { is_slow: true, life: Life { pace: 1 }, ..given.clone() }
+    for folder in ["/work/Nimbus.app", "/Xcode.app/Contents/Applications/DeviceHub.app"] { std.sys.Fs.make_dir_all(folder) ?? () }
+    scope {
+        let recording = fork { record_on(mac, 1) }
+        std.tasks.sleep(std.time.millis((tenths * 100).to_i64())) ?? ()
+        // By then it runs, whoever has started it.
+        assert (provide { OnFakeMac(FakeMac { state: "Booted" }) } { try show_simulator("/Xcode.app/Contents/Developer/Platforms", "U", "/scratch") }).is_ok()
+        let _ = recording.join_ok()
+    }
+    assert !(std.sys.Fs.exists("/mac/app") ?? true) && (std.sys.Fs.list("/scratch/$LAUNCHES") ?? []).is_empty()
+    noted("calls")
+}
+
+test "a simulator that a recording has started goes on once somebody looks at it, also when there is no recording in the end" {
+    // While it starts, and while the app runs in it. In the last one, the app ends at once.
+    for (mac, tenths, end) in [(FakeMac {}, 35u64, "it is done"), (FakeMac {}, 75, "it is done"), (FakeMac { breaks: "install" }, 45, "cannot install Nimbus.app in iPhone 17: it is broken")] {
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+            let calls = seen_after(mac, tenths)
+            assert calls_of(calls, "boot U") == 1 && calls_of(calls, "open") == 1 && calls_of(calls, "shutdown") == 0 && noted("end") == [end.clone()]
+        }
+    }
+    // One that they look at somewhere else says nothing about this one.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let folder = folder_for_launches("/scratch")?
+        keep_on("/scratch", "OFF")
+        assert std.sys.Fs.exists("$folder/${SEEN}OFF")? && !std.sys.Fs.exists("$folder/${SEEN}U")?
+    }
+}
+
+test "an app does not start once more when somebody stops while it ends" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        // With two launches, somebody also asks whether the app was there before. The first launch is over after 9.4 seconds, and ends for another second.
+        let (end, calls) = stopped_after(FakeMac {}, 2, 99)
+        assert end == "it was stopped" && calls_of(calls, "launch") == 1
+    }
+    // Before that it is the same, and a second later it is the next one.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert calls_of(stopped_after(FakeMac {}, 2, 92).1, "launch") == 1 }
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert calls_of(stopped_after(FakeMac {}, 2, 106).1, "launch") == 2 }
+}
+
+/// Asks of each life what comes of it, and how many tenths of a second that takes.
+priv fn check_lives(cases: [(Life, str, u64)]) {
+    for (life, expected, took) in cases { provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert after(life) == (expected.clone(), took) } }
+}
+
+// In two tests, because all that a test ever reads and writes has to fit into the memory of the virtual machine.
+test "an app that ends before it is active has no recording, and the sentence says how far it was" {
+    let unsigned = "An app without a signature has no app group and no keychain, and some end because of that: let Xcode sign the build to run locally. The crash report in the app Console says more"
+    check_lives([
+        // It ends before the recorder is in it, after one function, before it has launched, and before it is active.
+        (Life { ends: 1 }, "Nimbus.app ended before any of its code ran. A library that it needs can be missing, or its iOS is newer than that of the simulator", 0u64),
+        (Life { begins: 1, ends: 1, pace: 1 }, "Nimbus.app ended before it had launched, after 1 function. $unsigned", 0),
+        (Life { launched: 9, active: 12, ends: 8 }, "Nimbus.app ended before it had launched, after 56 functions. $unsigned", 7),
+        (Life { launched: 3, active: 12, ends: 8 }, "Nimbus.app ended after it had launched and before it was active, after 56 functions. $unsigned", 7),
+    ])
+}
+
+test "an app that was active has a recording when it lives as long as somebody wants to watch" {
+    check_lives([
+        (Life { ends: 25 }, "Nimbus.app was active and ended within the next 2 seconds, after 175 functions. Its crash report in the app Console says why", 24u64), (Life { ends: 26 }, "175 20 34", 24),
+        (Life { trouble: 5 }, "the recorder cannot watch Nimbus.app: error 5 of the kernel", 1),
+    ])
+}
+
+test "what goes wrong in the recorder counts also once the app is active, and is why the app ends then" {
+    for (ends, took) in [(1_000_000u64, 24u64), (20, 19)] {
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert after(Life { trouble: 5, troubled: 20, ends }) == ("the recorder cannot watch Nimbus.app: error 5 of the kernel", took) }
+    }
+}
+
+// One test for each, with a recorder that begins late: every look at its file takes 64 KB, and the virtual machine has 64 MB.
+test "an app has 60 seconds until it is active" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert after(Life { begins: 550, launched: 580, active: 601, pace: 1 }) == ("601 579 600", 620) }
+}
+
+test "after ten seconds somebody hears that an app is not active yet, and when it is" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert recorded_on(FakeMac { life: Life { begins: 98, launched: 99, active: 104, pace: 1 } }, job_for(2, 1)).0.is_ok()
+        assert noted("steps")[2..] == ["Launching { launch: 1, of: 2 }", "Waiting { launch: 1, of: 2 }", "Launching { launch: 1, of: 2 }", "Launching { launch: 2, of: 2 }", "Waiting { launch: 2, of: 2 }", "Launching { launch: 2, of: 2 }"]
+    }
+    // Look 101 comes ten seconds after the first.
+    for (active, waits) in [(101u64, 0u64), (102, 1)] {
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+            assert recorded_on(FakeMac { life: Life { begins: 98, launched: 99, active, pace: 1 } }, job_for(1, 1)).0.is_ok() && noted("steps").count({ s => s.starts_with("Waiting") }) == waits
+        }
+    }
+}
+
+test "an app that is not active after 60 seconds is given up, and may have a question on its screen" {
+    let covered = "A question of iOS that lies over the app keeps it from that, such as the one about notifications: answer it in the simulator, and record again"
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert after(Life { begins: 550, launched: 580, active: 602, pace: 1 }) == ("Nimbus.app was not active after 60 seconds and 600 functions. $covered", 600) }
+}
+
+/// What comes of an app that is active at the look `active`, and may take `wait` seconds until then: the first sentence of the reason, or nothing.
+priv fn waited(wait: u64, active: u64) -> (str, u64) needs { std.sys.Clock, std.sys.Fs, std.tasks.Tasks } {
+    let looks = wait * 10
+    match recorded_on(FakeMac { life: Life { begins: looks - 3, launched: looks - 2, active, pace: 1 } }, RecordJob { wait, ..job_for(1, 1) }) {
+        (.Ok(_), took) => ("", took),
+        (.Err(e), took) => (e.split(". ")[0].clone(), took),
+    }
+}
+
+test "somebody can give an app less time until it is active" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert waited(5, 51) == ("", 60) }
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert waited(5, 52) == ("Nimbus.app was not active after 5 seconds and 50 functions", 50) }
+}
+
+// Every look costs memory here, and there is none for ten minutes of them.
+test "somebody can give an app more time until it is active" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert waited(62, 621) == ("", 630) }
+}
+
+test "whoever has to answer something is told in which simulator, and in which launch it was" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        std.sys.Fs.make_dir_all("/scratch")?
+        std.sys.Fs.make_dir_all("/work/Nimbus.app")?
+        let mac = FakeMac { life: Life { begins: 48, launched: 49, active: 100, pace: 1 } }
+        let came = provide { OnFakeMac(mac), Steps } { try watch_launches(RecordJob { wait: 5, ..job_for(2, 1) }, nimbus_app(.Some("com.example.nimbus")), "/scratch") }
+        assert came is .Err(.NotActive { reason, udid }) && udid == "U" && reason.ends_with(", and record again (launch 1 of 2)")
+    }
+}
+
+test "a recorder that does not begin is given up as well" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert after(Life { begins: 700 }) == ("Nimbus.app runs, and nothing was heard of the recorder in it for 60 seconds", 600) }
+}
+
+test "a step that does not work ends the recording, and says which one it was" {
+    let cases = [
+        ("list", "cannot ask for the simulators: it is broken"), ("clang", "cannot compile the recorder: it is broken"), ("bootstatus", "cannot start iPhone 17: it is broken"),
+        ("install", "cannot install Nimbus.app in iPhone 17: it is broken"), ("launch", "cannot start Nimbus.app: it is broken (launch 1 of 2)"),
+    ]
+    for (step, reason) in cases {
+        for state in ["Shutdown", "Booted"] {
+            // One that runs does not have to start.
+            if step == "bootstatus" && state == "Booted" { continue }
+            provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert recorded_on(FakeMac { state: state.clone(), breaks: step.clone() }, job_for(2, 1)) == (.Err(reason.clone()), 0) }
+        }
+    }
+    // Of several launches, the sentence says which one it was.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let (said, _) = recorded_on(FakeMac { life: Life { ends: 1 } }, job_for(3, 1))
+        assert said is .Err(e) && e.ends_with(" (launch 1 of 3)")
+    }
+}
+
+test "a step that never comes back is given up in time, and everything is put back all the same" {
+    // How many seconds it takes with one that hangs, and what is said then.
+    let cases = [
+        ("list", 60u64, "cannot ask for the simulators"), ("clang", 120, "cannot compile the recorder"), ("bootstatus", 600, "cannot start iPhone 17"),
+        ("install", 300, "cannot install Nimbus.app in iPhone 17"), ("launch", 120, "cannot start Nimbus.app"),
+        // These do not keep anybody from a recording. An app that the simulator does not end is ended by the system.
+        ("boot", 600, ""), ("terminate", 60, ""), ("shutdown", 60, ""),
+    ]
+    for (step, seconds, reason) in cases {
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+            let (came, took) = recorded_on(FakeMac { hangs: step.clone() }, job_for(1, 0))
+            let expected: Result<Vec<str>, str> = if reason.is_empty() { .Ok(["35 20 34"]) } else { .Err("$reason: it took longer than $seconds seconds") }
+            assert came == expected && took == 10 * seconds + (if reason.is_empty() { 4 } else { 0 })
+        }
+    }
+}
+
+test "the app gets the recorder, its own variables and its arguments" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let j = RecordJob { env: [("STAGE", "a b=c"), ("LITTMANN_APP", "/elsewhere"), ("DYLD_INSERT_LIBRARIES", "/own.dylib")], arguments: ["-screen", "two words"], ..job_for(1, 0) }
+        assert recorded_on(FakeMac {}, j).0.is_ok()
+        assert noted("calls").contains("launch --terminate-running-process U com.example.nimbus -screen two words")
+        let folder = noted("folders")[0]
+        // Of two with one name, the last one counts, and that is ours.
+        assert noted("variables") == [
+            "SIMCTL_CHILD_STAGE=a b=c", "SIMCTL_CHILD_LITTMANN_APP=/elsewhere", "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES=/own.dylib",
+            "SIMCTL_CHILD_DYLD_INSERT_LIBRARIES=$folder/recorder.dylib:/own.dylib", "SIMCTL_CHILD_LITTMANN_HITS=$folder/launch-1.hits", "SIMCTL_CHILD_LITTMANN_APP=.",
+        ]
+    }
+}
+
+/// Why nothing is done for `j` and an app with this id, or nothing.
+priv fn refused_at_once(j: RecordJob, id: Option<str>) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    let came = provide { OnFakeMac(FakeMac {}), Steps } { try watch_launches(j, nimbus_app(id), "/scratch") }
+    // Nobody was asked for anything.
+    assert noted("calls").is_empty() && !(std.sys.Fs.exists("/scratch") ?? true)
+    match came {
+        .Ok(_) => "",
+        .Err(e) => e.message(),
+    }
+}
+
+test "what cannot become a word of a command is refused before anything happens" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for id in [Option<str>.None, .Some(""), .Some("-x"), .Some("com.example nimbus"), .Some("com.example.nimbus\n"), .Some("com/example"), .Some("com.exämple")] { assert refused_at_once(job_for(1, 1), id).starts_with("Nimbus.app has no bundle id that iOS would take") }
+        for name in ["", "A=B", "="] { assert refused_at_once(RecordJob { env: [(name.clone(), "x")], ..job_for(1, 1) }, .Some("a.b")) == "'$name' is no name of a variable" }
+        for n in [0u64, 101] { assert refused_at_once(job_for(n, 1), .Some("a.b")) == "a recording has 1 to 100 launches" }
+    }
+}
+
+test "what a killed run has left goes with the next one, and nothing else does" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let room = "${real_path(dir.path())}/$LAUNCHES"
+        std.sys.Fs.make_dir_all("$room/launch-1-old/deep")?
+        std.sys.write_text("$room/launch-1-old/deep/launch-1.hits", "x")?
+        std.sys.Fs.make_dir_all("$room/launch-2-new")?
+        std.sys.Fs.make_dir_all("$room/notes")?
+        for name in ["launch-1-old", "notes"] { std.sys.Fs.set_times("$room/$name", .At(std.time.Timestamp { ns: 1_000 }), .At(std.time.Timestamp { ns: 1_000 }))? }
+        let made = folder_for_launches(dir.path())?
+        assert made.starts_with("$room/launch-") && std.sys.Fs.stat_os(std.path.OsPath.from_str(made))?.mode & 0x3f == 0
+        let left = ["$room/${e.name}" for e in std.sys.Fs.list(room)?]
+        let expected: Vec<str> = [made.clone(), "$room/launch-2-new", "$room/notes"]
+        expected.sort()
+        assert left == expected
+        // Two at the same time are not in the way of each other.
+        assert folder_for_launches(dir.path())? != made
+    }
+}
+
+test "a file of the recorder that says nothing is no launch" {
+    provide { std.sys.MemFs } {
+        assert (try read_hits("Nimbus.app", "/none")) is .Err(e) && e.message() == "cannot read what ran in Nimbus.app: No such file or directory"
+        for bad in ["", "lmhits", "this is a file of somebody else, and long enough for the head of one"] {
+            std.sys.write_text("/bad", bad)?
+            assert (try read_hits("Nimbus.app", "/bad")) is .Err(e) && e.message() == "cannot tell what ran in Nimbus.app: the recorder has not begun"
+        }
+        // It was cut short.
+        std.sys.Fs.write("/short", hits_file(9, 0, 0, 0).slice(0, 1_200))?
+        assert (try read_hits("Nimbus.app", "/short")) is .Err(e) && e.message() == "cannot tell what ran in Nimbus.app: what the recorder wrote does not add up"
+        // An app can write into its own file, and claim terabytes.
+        for at in [28u64, 29, 30, 31] {
+            let huge = hits_file(3, 0, 0, 0)
+            huge[at] = 255
+            std.sys.Fs.write("/huge", huge)?
+            assert (try read_hits("Nimbus.app", "/huge")) is .Err(e) && e.message() == "cannot tell what ran in Nimbus.app: what the recorder wrote does not add up"
+        }
+        std.sys.Fs.write("/a", hits_file(3, 1, 2, 0))?
+        assert read_hits("Nimbus.app", "/a")?.hits == [parsers.hits.Hit { image: 0, offset: 0 }, parsers.hits.Hit { image: 0, offset: 16 }, parsers.hits.Hit { image: 0, offset: 32 }]
+        // What it has written is not to be trusted when something went wrong, however late that was.
+        std.sys.Fs.write("/late", hits_file(3, 1, 2, 5))?
+        assert (try read_hits("Nimbus.app", "/late")) is .Err(e) && e.message() == "the recorder cannot watch Nimbus.app: error 5 of the kernel"
+        // It has begun and has seen no binary, or one that does not say where its functions begin: the byte of the head with their number, and those of the image.
+        for at in [[24u64, 24, 24, 24], [64 + 24, 64 + 25, 64 + 26, 64 + 27]] {
+            let empty = hits_file(0, 0, 0, 0)
+            for i in at { empty[i] = 0 }
+            std.sys.Fs.write("/b", empty)?
+            assert (try read_hits("Nimbus.app", "/b")) is .Err(e) && e.message() == "Nimbus.app has no code that can be watched"
+        }
+    }
+}
+
+test "a folder that no library can be loaded from is refused at once" {
+    provide { std.sys.MemFs } {
+        assert (try folder_for_launches("/a:b")) is .Err(e) && e.message().starts_with("cannot record with /a:b as the folder for temporary files")
+        assert folder_for_launches("/a b")?.starts_with("/a b/$LAUNCHES/launch-")
+    }
+}
+
+/// What comes of `j` when no simulator should be asked for anything.
+priv fn run_for_nothing(j: RecordJob) -> Option<RecordError> needs { std.sys.Fs, std.tasks.Tasks } {
+    let came = provide { OnFakeMac(FakeMac {}), Steps } { try j.run("/scratch", "0.0.0") }
+    assert noted("calls").is_empty()
+    if came is .Err(e) { .Some(e.clone()) } else { .None }
+}
+
+test "what is not there or is no app stops a recording before it begins" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/work/Nimbus.app")?
+        std.sys.write_text("/work/notes.txt", "x")?
+        assert run_for_nothing(RecordJob { app: "/work/Gone.app" }) == .Some(.Missing { input: .Artifact, path: "/work/Gone.app" })
+        assert run_for_nothing(RecordJob { app: "/work/Nimbus.app", linkmaps: ["/work/notes.txt", "/work/gone.txt"] }) == .Some(.Missing { input: .LinkMap, path: "/work/gone.txt" })
+        assert run_for_nothing(RecordJob { app: "/work/notes.txt" }) is .Some(.Unfit { .. })
+        // A folder with nothing in it is no app that could be started.
+        assert run_for_nothing(RecordJob { app: "/work/Nimbus.app" }).is_some()
+        assert noted("steps") == ["Preparing", "Preparing", "Preparing", "Preparing"]
+        // Whoever asks for names first hears the same, and nobody is told that anything begins.
+        assert (try RecordJob { app: "/work/Gone.app" }.nameless()) is .Err(e) && e == RecordError.Missing { input: .Artifact, path: "/work/Gone.app" }
+        assert (try RecordJob { app: "/work/Nimbus.app", linkmaps: ["/work/gone.txt"] }.nameless()) is .Err(e) && e == RecordError.Missing { input: .LinkMap, path: "/work/gone.txt" }
+        for (name, data) in [("Nimbus", harness.Macho { platform: harness.IOS }.bytes()), ("Info.plist", harness.bplist([("CFBundleExecutable", "Nimbus")]))] { std.sys.Fs.write("/work/Nimbus.app/$name", data)? }
+        assert (try RecordJob { app: "/work/Nimbus.app" }.nameless()) is .Err(e) && e == RecordError.Unfit { reason: "Nimbus.app is built for devices, and the simulator needs a build of its own" }
+        std.sys.Fs.write("/work/Nimbus.app/Nimbus", harness.Macho { platform: harness.IOS_SIMULATOR }.bytes())?
+        assert RecordJob { app: "/work/Nimbus.app/" }.nameless()? == .Some("there is none") && noted("steps").len() == 4
+    }
+}
+
+test "a launch is not looked into without all that was named" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/work/Nimbus.app")?
+        let app = LaunchJob { artifact: "/work/Nimbus.app" }
+        let cases = [
+            (LaunchJob { artifact: "/work/Gone.app" }, Input.Artifact, "/work/Gone.app"), (LaunchJob { linkmaps: ["/a.txt"], ..app.clone() }, Input.LinkMap, "/a.txt"),
+            (LaunchJob { owners: .Some("/b.json"), ..app.clone() }, Input.Owners, "/b.json"), (LaunchJob { recordings: ["/c.json"], ..app.clone() }, Input.Recording, "/c.json"),
+            (LaunchJob { follows: .Some("/d.order"), ..app.clone() }, Input.OrderFile, "/d.order"), (LaunchJob { project: .Some("/ios"), ..app.clone() }, Input.Project, "/ios"),
+        ]
+        for (j, input, path) in cases { assert (try j.run()) is .Err(e) && e == JobError.Missing { input, path: path.clone() } }
+        std.sys.write_text("/work/a.txt", "")?
+        assert (try LaunchJob { project: .Some("/work/a.txt"), ..app.clone() }.run()) is .Err(e) && e == JobError.NotAFolder { path: "/work/a.txt" }
+        let notes = LaunchJob { artifact: "/work/notes.txt" }
+        assert (try notes.run()) is .Err(e) && e is .Unfit { .. }
+    }
+}
+
+/// What becomes of showing the simulator `udid` on `mac`, whose Xcode has the app for that at `app`: nothing, or why it is not shown.
+priv fn shown_on(mac: FakeMac, udid: str, app: str) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    std.sys.Fs.make_dir_all("/Xcode.app/Contents/$app") ?? ()
+    match (provide { OnFakeMac(mac) } { try show_with("/Xcode.app/Contents/Developer/Platforms", udid, "/scratch", std.time.millis(1)) }) { .Ok(_) => "", .Err(e) => e.message() }
+}
+
+test "a simulator that is off starts before it is shown, and one that runs is only shown" {
+    let hub = "Applications/DeviceHub.app"
+    let shows = "open -a /Xcode.app/Contents/$hub devices://device/open?id=U"
+    let cases: Vec<(str, Vec<str>)> = [("Shutdown", ["list -j", "boot U", shows.clone()]), ("Booting", ["list -j", shows.clone()]), ("Booted", ["list -j", shows.clone()])]
+    for (state, calls) in cases {
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert shown_on(FakeMac { state: state.clone() }, "U", hub) == "" && noted("calls") == calls }
+    }
+    // Somebody else starts it in the same moment.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert shown_on(FakeMac { taken: .Late }, "U", hub) == "" && noted("calls") == ["list -j", "boot U", shows.clone()] }
+    // A recording in it has just come to its end, and has turned it off.
+    for (seconds, calls) in [(3u64, 4u64), (59, 60)] { provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert shown_on(FakeMac { goes_off: seconds }, "U", hub) == "" && calls_of(noted("calls"), "boot U") == calls && calls_of(noted("calls"), "open") == 1 } }
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert shown_on(FakeMac { goes_off: 99 }, "U", hub) == "cannot start iPhone 17: Unable to boot device in current state: Shutting Down" && calls_of(noted("calls"), "open") == 0 }
+    // An older Xcode has another app, which takes no address.
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert shown_on(FakeMac { state: "Booted" }, "U", "Developer/Applications/Simulator.app") == "" && noted("calls") == ["list -j", "open -a /Xcode.app/Contents/Developer/Applications/Simulator.app --args -CurrentDeviceUDID U"]
+    }
+}
+
+test "why a simulator is not shown is said, and nothing starts that nobody would see" {
+    let hub = "Applications/DeviceHub.app"
+    for (mac, udid, app, why, last) in [
+        (FakeMac {}, "U", "Applications/Instruments.app", "this Xcode has no app that shows a simulator", ""), (FakeMac {}, "all", hub.clone(), "this Xcode has no app that shows a simulator", ""),
+        (FakeMac {}, "GONE", hub.clone(), "this simulator is not there anymore", "list -j"), (FakeMac { breaks: "list" }, "U", hub.clone(), "cannot ask for the simulators: it is broken", "list -j"),
+        (FakeMac { breaks: "boot" }, "U", hub.clone(), "cannot start iPhone 17: it is broken", "boot U"), (FakeMac { breaks: "open" }, "U", hub.clone(), "cannot show iPhone 17: it is broken", "open -a /Xcode.app/Contents/$hub devices://device/open?id=U"),
+        // This is how the real one says it.
+        (FakeMac { breaks: "open", complaint: "The application /X.app cannot be opened for an unexpected reason, error=Error Domain=NSCocoaErrorDomain Code=260 \"There is no such file.\" UserInfo={NSURL=file:///X.app}" }, "U", hub.clone(), "cannot show iPhone 17: The application /X.app cannot be opened for an unexpected reason", "devices://device/open?id=U"),
+    ] {
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+            let said = shown_on(mac, udid, app)
+            assert said == why && std.text.join(noted("calls"), "\n").ends_with(last) && noted("calls").is_empty() == last.is_empty()
+        }
+    }
+}
+
+test "a recording says with which model and which iOS it was made" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        std.sys.Fs.make_dir_all("/work/Nimbus.app")?
+        for (name, data) in [("Nimbus", harness.Macho { platform: harness.IOS_SIMULATOR }.bytes()), ("Info.plist", harness.bplist([("CFBundleExecutable", "Nimbus"), ("CFBundleIdentifier", "com.example.nimbus")]))] { std.sys.Fs.write("/work/Nimbus.app/$name", data)? }
+        for (name, model) in [("iPhone 17", "iPhone 17"), ("Robin's", "iPad Pro")] {
+            let done = provide { OnFakeMac(FakeMac { has_pad: true }), Progress.Silent } { RecordJob { simulator: .Some(name.clone()), ..job_for(1, 0) }.run("/scratch", "0.0.0")? }
+            assert done.recording.device == model && done.recording.ios == "26.5.1" && done.simulator.name == name
+        }
+    }
+}
+
+test "the one that the sentence offers first is of the kind that the app is for" {
+    for (kinds, first) in [([1u64, 2], "iPhone 17 (iOS 26.5.1), Robin's (iOS 26.5.1)"), ([2, 2], "Robin's (iOS 26.5.1), iPhone 17 (iOS 26.5.1)")] {
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+            std.sys.Fs.make_dir_all("/work/Nimbus.app")?
+            std.sys.Fs.write("/work/Nimbus.app/Info.plist", harness.bplist_with([], "UIDeviceFamily", kinds))?
+            let came = provide { OnFakeMac(FakeMac { has_pad: true }), Progress.Silent } { try watch_launches(RecordJob { simulator: .None, ..job_for(1, 1) }, nimbus_app(.Some("com.example.nimbus")), "/scratch") }
+            assert came is .Err(e) && e.message() == "no simulator runs. Start one, or name one of these: $first"
+        }
+    }
+}

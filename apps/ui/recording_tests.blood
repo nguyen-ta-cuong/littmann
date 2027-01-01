@@ -1,0 +1,479 @@
+/// What always has to hold for the tab Launch, proven for the machine that the app runs, by walking through every order of events: two apps,
+/// one of which is analyzed again, a user who clicks whatever is there, two recordings, each of a build that is there or of one that Xcode makes
+/// first, and workers that answer whenever they like.
+namespace viewer
+
+priv const TAKES: u64 = 2
+priv const LOOKS: u64 = 4
+/// How many apps the user opens, and how often one of them is analyzed again.
+priv const SHOWN_APPS: u64 = 2
+priv const RENEWALS: u64 = 1
+
+/// What a worker tells after its first step.
+@derive(Eq, Hash, Copy)
+priv enum Told {
+    Nothing,
+    /// Xcode has been at the build for a minute.
+    Minute,
+    /// The app runs.
+    Launched,
+}
+
+/// What an answer is about: which app, after how many analyses, and with which of its recordings.
+@derive(Eq, Hash, Copy)
+priv struct Sighting { app: u64, round: u64, with: u64 }
+
+/// Where a question is.
+@derive(Eq, Hash, Copy)
+priv enum Post {
+    Unasked,
+    /// Its answer is on the way.
+    Out { about: Sighting },
+    Told,
+}
+
+/// Where the worker of a recording is.
+@derive(Eq, Hash, Copy)
+priv enum Shift {
+    Absent,
+    Working,
+    Answering { end: Ending },
+    Over,
+}
+
+@derive(Eq, Hash, Copy)
+priv struct Crew {
+    shift: Shift = Shift.Absent,
+    /// The app that it records, and whether that runs in the simulator now.
+    app: u64 = 0,
+    runs: bool = false,
+    /// Whether it has Xcode make the build first, and whether Xcode is at that now.
+    builds: bool = false,
+    xcode: bool = false,
+    /// It was told to stop.
+    told: bool = false,
+    /// The step that it has told, and whether the window has heard that.
+    said: Told = Told.Nothing,
+    heard: bool = false,
+}
+
+/// The window, its workers and the simulator. A recording fails with its own number and that of its app.
+@derive(Eq, Hash)
+priv struct Studio {
+    recorder: Recorder<Sighting, u64>,
+    /// The app on screen, how many analyses there were, and how many of them were of the same app again.
+    app: u64 = 1,
+    round: u64 = 1,
+    renewed: u64 = 0,
+    posts: [Post; 4] = [Post.Unasked; 4],
+    crews: [Crew; 2] = [Crew {}; 2],
+    /// The recording that the host keeps of each app, or 0.
+    kept: [u64; 2] = [0; 2],
+    /// Whether the last click that began a recording was for a new build.
+    wants_build: bool = false,
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Cue {
+    Open,
+    Refresh,
+    Look,
+    Record,
+    Build,
+    Stop,
+    Dismiss,
+    /// The host answers this question, with what it found out or with why it could not.
+    Tell { turn: u64 },
+    Refuse { turn: u64 },
+    /// Xcode is done with the build.
+    Made { job: u64 },
+    Launch { job: u64 },
+    End { job: u64 },
+    /// The worker tells a step, and the window hears it, which can be after everything else.
+    Say { job: u64 },
+    Hear { job: u64 },
+    Finish { job: u64 },
+    Fail { job: u64 },
+    /// The worker sees that it was told to stop.
+    Notice { job: u64 },
+    Deliver { job: u64 },
+}
+
+/// The app as it is, or with one thing wrong.
+@derive(Eq, Copy)
+priv enum Lapse {
+    None,
+    /// The machine takes any answer for that to its last question.
+    TakesAnyAnswer,
+    /// It takes the step of any worker for that of the one it waits for.
+    TakesAnyStep,
+    /// Nobody says that another app is on screen.
+    HidesApp,
+    /// Nobody says that the app was analyzed again.
+    HidesFiles,
+    /// The host loses the order to stop.
+    LosesStop,
+    /// The host answers for a worker that has not stopped yet.
+    AnswersForIt,
+    /// A worker answers while the app still runs in the simulator.
+    LeavesItRunning,
+    /// A worker that was told to stop does not look.
+    LooksAway,
+    /// The host keeps what somebody has stopped.
+    KeepsStopped,
+    /// The host looks at the launch before it has the recording.
+    LooksTooEarly,
+    /// The host records the build that is there, although somebody wants a new one.
+    TakesOldBuild,
+    /// The app starts while Xcode is still at its build.
+    StartsTooEarly,
+    /// A worker answers while Xcode goes on with the build.
+    LeavesXcode,
+}
+
+@derive(Copy)
+priv struct StudioModel { lapse: Lapse = Lapse.None }
+
+/// `w` after the machine moved on by `event` and the host did what it was asked. `with` is the recording that a question finds.
+priv fn cued(w: Studio, move event: RecorderEvent<Sighting, u64>, lapse: Lapse, with: u64) -> Studio {
+    let next = w.clone()
+    if event is .Record { builds } && !w.recorder.is_busy() { next.wants_build = builds }
+    for order in next.recorder.on(move event) {
+        match order {
+            .Look { turn } => next.posts[turn - 1] = .Out { about: Sighting { app: next.app, round: next.round, with } },
+            .Start { job } => {
+                let builds = next.wants_build && lapse != .TakesOldBuild
+                next.crews[job - 1] = Crew { shift: .Working, app: next.app, builds, xcode: builds }
+            },
+            .Stop { job } => {
+                if lapse != .LosesStop { next.crews[job - 1].told = true }
+                if lapse == .AnswersForIt { return cued(next, .Answer { job, end: .Stopped }, lapse, with) }
+            },
+        }
+    }
+    // Which click that was counts for as long as somebody waits for the recording. Two states that differ in nothing else are one.
+    if !(next.recorder.phase is .Recording { .. }) { next.wants_build = false }
+    next
+}
+
+priv fn found_with(w: Studio) -> u64 { w.kept[w.app - 1] }
+
+/// `w` after the worker of `job` ended Xcode and the app in the simulator, and sent its answer.
+priv fn wrapped_up(w: Studio, job: u64, end: Ending, lapse: Lapse) -> Studio {
+    let next = w.clone()
+    if lapse != .LeavesItRunning { next.crews[job - 1].runs = false }
+    if lapse != .LeavesXcode { next.crews[job - 1].xcode = false }
+    next.crews[job - 1].shift = .Answering { end }
+    next
+}
+
+priv fn failure_of(app: u64, job: u64) -> u64 { app * 10 + job }
+
+/// The step that `c`, the worker of `job`, has told.
+priv fn heard_step(c: Crew, job: u64) -> RecordStep { if c.said == .Minute { .Building { minutes: 1 } } else { .Launching { launch: 1, of: job } } }
+
+impl verify.Model<Studio, Cue> for StudioModel {
+    fn init(_m: Self, mut out: Vec<Studio>) { out.push(Studio { recorder: Recorder.new<Sighting, u64>() }) }
+
+    fn actions(m: Self, w: Studio, mut out: Vec<Cue>) {
+        // Each of these can lead to one more question.
+        if w.app < SHOWN_APPS { out.push(.Open) }
+        if w.renewed < RENEWALS { out.push(.Refresh) }
+        if w.recorder.turns < LOOKS - TAKES { out.push(.Look) }
+        // The user can click on what is not there anymore: the click was on its way.
+        if w.recorder.jobs < TAKES {
+            out.push(.Record)
+            out.push(.Build)
+        }
+        out.push(.Stop)
+        out.push(.Dismiss)
+        for turn in 1..LOOKS + 1 {
+            if w.posts[turn - 1] is .Out { .. } {
+                out.push(.Tell { turn })
+                out.push(.Refuse { turn })
+            }
+        }
+        for job in 1..TAKES + 1 {
+            let c = w.crews[job - 1]
+            if c.said != .Nothing && !c.heard { out.push(.Hear { job }) }
+            if c.shift is .Answering { .. } { out.push(.Deliver { job }) }
+            if c.shift != .Working { continue }
+            if c.said == .Nothing { out.push(.Say { job }) }
+            if c.xcode { out.push(.Made { job }) }
+            if c.runs { out.push(.End { job }) } else if !c.xcode || m.lapse == .StartsTooEarly {
+                out.push(.Launch { job })
+                out.push(.Finish { job })
+            }
+            out.push(.Fail { job })
+            if c.told && m.lapse != .LooksAway { out.push(.Notice { job }) }
+        }
+    }
+
+    fn step(m: Self, w: Studio, a: Cue) -> Option<Studio> {
+        let next = w.clone()
+        .Some(match a {
+            .Open => {
+                next.app += 1
+                next.round += 1
+                if m.lapse == .HidesApp { next } else { cued(next, .Leave, m.lapse, found_with(next)) }
+            },
+            .Refresh => {
+                next.round += 1
+                next.renewed += 1
+                if m.lapse == .HidesFiles { next } else { cued(next, .Renew, m.lapse, found_with(next)) }
+            },
+            .Look => cued(w, .Look, m.lapse, found_with(w)),
+            .Record => cued(w, .Record { builds: false }, m.lapse, found_with(w)),
+            .Build => cued(w, .Record { builds: true }, m.lapse, found_with(w)),
+            .Stop => cued(w, .Stop, m.lapse, found_with(w)),
+            .Dismiss => cued(w, .Dismiss, m.lapse, found_with(w)),
+            .Tell { turn } | .Refuse { turn } => {
+                let .Out { about } = w.posts[turn - 1] else { return .None }
+                next.posts[turn - 1] = .Told
+                // The flawed machine does not see which question an answer is to.
+                let to = if m.lapse == .TakesAnyAnswer { w.recorder.due ?? turn } else { turn }
+                cued(next, .Told { turn: to, known: if a is .Tell { .. } { .Here { sheet: about } } else { .Not { error: 0 } } }, m.lapse, found_with(w))
+            },
+            .Made { job } => {
+                next.crews[job - 1].xcode = false
+                next
+            },
+            .Launch { job } => {
+                next.crews[job - 1].runs = true
+                next
+            },
+            .End { job } => {
+                next.crews[job - 1].runs = false
+                next
+            },
+            .Say { job } => {
+                next.crews[job - 1].said = if w.crews[job - 1].xcode { .Minute } else { .Launched }
+                next
+            },
+            .Hear { job } => {
+                next.crews[job - 1].heard = true
+                if w.crews[job - 1].shift == .Over { next.crews[job - 1] = Crew { said: .Nothing, heard: false, ..next.crews[job - 1] } }
+                cued(next, .Step { job: if m.lapse == .TakesAnyStep { w.recorder.jobs } else { job }, step: heard_step(w.crews[job - 1], job) }, m.lapse, found_with(w))
+            },
+            .Finish { job } => wrapped_up(w, job, .Done, m.lapse),
+            .Fail { job } => wrapped_up(w, job, .Failed, m.lapse),
+            .Notice { job } => wrapped_up(w, job, .Stopped, m.lapse),
+            .Deliver { job } => {
+                let c = w.crews[job - 1]
+                let .Answering { end } = c.shift else { return .None }
+                // Of a worker that is done, only a step can still come that the window has not heard yet.
+                next.crews[job - 1] = Crew { shift: .Over, runs: c.runs, xcode: c.xcode, said: if c.heard { .Nothing } else { c.said } }
+                let before = found_with(w)
+                if end == .Done && (!c.told || m.lapse == .KeepsStopped) { next.kept[c.app - 1] = job }
+                cued(next, .Answer { job, end: match end { .Done => .Done, .Failed => .Failed { error: failure_of(c.app, job) }, .Stopped => .Stopped } }, m.lapse, if m.lapse == .LooksTooEarly { before } else { found_with(next) })
+            },
+        })
+    }
+
+    fn check(_m: Self, w: Studio, mut broken: Vec<verify.FailureId>) {
+        let fails: Vec<str> = []
+        let r = w.recorder
+        // What is on screen is about this app with these files, and has its last recording in it, or that is on its way.
+        if r.known is .Here { sheet } {
+            if sheet.app != w.app || sheet.round != w.round { fails.push("stale") }
+            if r.due.is_none() && sheet.with != found_with(w) { fails.push("outdated") }
+        }
+        // So is the failure that somebody reads: the one of the last recording, of this app.
+        if r.phase is .Failed { job, error } && (job != r.jobs || error != failure_of(w.app, job)) { fails.push("stale") }
+        let working: u64 = 0
+        for job in 1..TAKES + 1 {
+            let c = w.crews[job - 1]
+            if c.shift == .Working || c.runs || c.xcode { working += 1 }
+            // A worker that has answered leaves nothing behind.
+            if c.shift == .Over && (c.runs || c.xcode) { fails.push("leak") }
+            // No app runs whose build is not done.
+            if c.runs && c.xcode { fails.push("unbuilt") }
+            let wanted = r.phase is .Recording { job: current, .. } && current == job
+            // Nobody works on for nothing: whoever is not wanted was told.
+            if c.shift == .Working && !wanted && !c.told { fails.push("orphan") }
+            if !wanted { continue }
+            // It is of the app on screen, of the build that somebody wanted, and at the step that was heard last.
+            if c.app != w.app { fails.push("foreign") }
+            if c.builds != w.wants_build { fails.push("outworn") }
+            let first: RecordStep = if w.wants_build { .Building { minutes: 0 } } else { .Preparing }
+            if r.phase is .Recording { step, .. } && step != (if c.heard { heard_step(c, job) } else { first }) { fails.push("step") }
+        }
+        // One simulator has room for one recording.
+        if working > 1 { fails.push("crowd") }
+        // The machine never waits for an answer that cannot come.
+        if r.phase is .Recording { .. } | .Stopping { .. } && w.crews[r.jobs - 1].shift is .Absent | .Over { fails.push("silence") }
+        if r.due is .Some(turn) && !(w.posts[turn - 1] is .Out { .. }) { fails.push("silence") }
+        if r.phase is .Counting { turn } && r.due != .Some(turn) { fails.push("silence") }
+        for f in fails { broken.push(verify.FailureId.invariant(f, verify.FailureKind.Custom(f.clone()))) }
+    }
+}
+
+impl verify.Named<Cue> for StudioModel {
+    fn action_name(_m: Self, a: Cue) -> str {
+        match a {
+            .Open => "open", .Refresh => "refresh", .Look => "look", .Record => "record", .Build => "build", .Stop => "stop", .Dismiss => "dismiss",
+            .Tell { turn } => "tell $turn", .Refuse { turn } => "refuse $turn", .Made { job } => "made $job", .Launch { job } => "launch $job", .End { job } => "end $job", .Say { job } => "say $job", .Hear { job } => "hear $job",
+            .Finish { job } => "finish $job", .Fail { job } => "fail $job", .Notice { job } => "notice $job", .Deliver { job } => "deliver $job",
+        }
+    }
+}
+
+@derive(Eq, Hash, Copy)
+priv enum Goal { Stopping, Free, Counting, Counted, Recording, Settled }
+
+/// What is bound to happen in the end when it stays possible: a worker sees that it was told to stop, one that keeps working ends, and
+/// answers arrive.
+@derive(Eq, Hash, Copy)
+priv enum Habit { Notices { job: u64 }, Ends { job: u64 }, Arrives { job: u64 }, Tells { turn: u64 } }
+
+impl verify.Temporal<Studio, Cue, Goal, Habit> for StudioModel {
+    fn holds(_m: Self, goal: Goal, w: Studio) -> bool {
+        match goal {
+            .Stopping => w.recorder.phase is .Stopping { .. },
+            .Free => !(w.recorder.phase is .Stopping { .. }),
+            .Counting => w.recorder.phase is .Counting { .. },
+            .Counted => !(w.recorder.phase is .Counting { .. }),
+            .Recording => w.recorder.phase is .Recording { .. },
+            .Settled => !w.recorder.is_busy(),
+        }
+    }
+    fn law(_m: Self, a: Cue) -> Option<Habit> {
+        match a {
+            .Notice { job } => .Some(.Notices { job }),
+            .Fail { job } => .Some(.Ends { job }),
+            .Deliver { job } => .Some(.Arrives { job }),
+            .Tell { turn } => .Some(.Tells { turn }),
+            _ => .None,
+        }
+    }
+    fn law_bit(_m: Self, habit: Habit) -> u8 { (match habit { .Notices { job } => job, .Ends { job } => 4 + job, .Arrives { job } => 8 + job, .Tells { turn } => 16 + turn }).to_u8() }
+    fn properties(_m: Self, mut props: Vec<verify.Property<Goal>>, mut fair: Vec<verify.Fairness<Habit>>) {
+        // Stopping comes to an end, and so does the wait for what the launches come to.
+        props.push(.LeadsTo { trigger: .Stopping, response: .Free })
+        props.push(.LeadsTo { trigger: .Counting, response: .Counted })
+        for job in 1..TAKES + 1 {
+            fair.push(.Weak { law: .Notices { job } })
+            fair.push(.Weak { law: .Arrives { job } })
+        }
+        for turn in 1..LOOKS + 1 { fair.push(.Weak { law: .Tells { turn } }) }
+    }
+}
+
+test "every order of events keeps the rules of the tab Launch, and stopping always ends" {
+    let spec = verify.spec<StudioModel, Studio, Cue>(StudioModel {})
+    let space = spec.explore(.{ name: "recorder" })
+    // All there are. A change that makes the model see less would prove less.
+    assert space.states_len() == 87_636
+    spec.liveness(space, .{ name: "recorder" })
+    // A recording that nobody stops ends as well, once workers are bound to.
+    let ends: Vec<verify.Fairness<Habit>> = []
+    for job in 1..TAKES + 1 {
+        ends.push(.Weak { law: .Ends { job } })
+        ends.push(.Weak { law: .Arrives { job } })
+    }
+    for turn in 1..LOOKS + 1 { ends.push(.Weak { law: .Tells { turn } }) }
+    let settles: Vec<verify.Property<Goal>> = [.LeadsTo { trigger: .Recording, response: .Settled }]
+    spec.liveness_of(space, settles, ends, .{ name: "recorder" })
+}
+
+/// What is wrong with a flawed app: the name of the rule that catches it.
+priv fn caught_taking(lapse: Lapse) -> str {
+    let spec = verify.spec<StudioModel, Studio, Cue>(StudioModel { lapse })
+    let found = spec.try_explore(.{ name: "recorder" })
+    if found.verdict is .Violated { id, .. } { return id.op.clone() }
+    if spec.try_liveness(found.space, .{ name: "recorder" }) is .Violated { id, .. } { return id.op.clone() }
+    "nothing"
+}
+
+test "each rule about recordings can fail: an app with one thing wrong is caught by it" {
+    let all: Vec<(Lapse, str)> = [
+        (.None, "nothing"), (.TakesAnyAnswer, "stale"), (.TakesAnyStep, "step"), (.HidesApp, "foreign"), (.HidesFiles, "stale"), (.LosesStop, "orphan"), (.AnswersForIt, "crowd"), (.LeavesItRunning, "leak"),
+        // A worker that never looks can only be waited for in vain.
+        (.LooksAway, "~>"), (.KeepsStopped, "outdated"), (.LooksTooEarly, "outdated"), (.TakesOldBuild, "outworn"), (.StartsTooEarly, "unbuilt"), (.LeavesXcode, "leak"),
+    ]
+    let caught = [caught_taking(x.0) for x in all]
+    let want = [x.1.clone() for x in all]
+    assert caught == want
+}
+
+/// Where the machine is, with the orders that led there.
+priv fn taken(r: Recorder<str, str>, orders: [RecorderOrder]) -> str {
+    let out = match r.phase {
+        .Idle => "Idle",
+        .Recording { job, step } => "Recording($job, ${match step { .Building { minutes } => "building for $minutes", .Preparing => "preparing", .Booting => "booting", .Installing => "installing", .Launching { launch, of } => "$launch of $of", .Waiting { launch, of } => "waiting for $launch of $of", .Reading => "reading" }})",
+        .Stopping { job } => "Stopping($job)",
+        .Counting { turn } => "Counting($turn)",
+        .Failed { job, error } => "Failed($job, $error)",
+    }
+    out.push(match r.known { .Nothing => "", .Here { sheet } => " with $sheet", .Not { error } => " without: $error" })
+    for o in orders { out.push(match o { .Look { turn } => " look $turn", .Start { job } => " start $job", .Stop { job } => " stop $job" }) }
+    out
+}
+
+test "a recording goes its way, and what comes too late changes nothing" {
+    let r = Recorder.new<str, str>()
+    assert taken(r, r.on(.Look)) == "Idle look 1"
+    // The answer to that is on its way already.
+    assert taken(r, r.on(.Look)) == "Idle"
+    assert taken(r, r.on(.Told { turn: 1, known: .Here { sheet: "headers" } })) == "Idle with headers"
+    assert taken(r, r.on(.Told { turn: 1, known: .Here { sheet: "twice" } })) == "Idle with headers"
+    // There is nothing to stop, and nothing to dismiss.
+    assert taken(r, r.on(.Stop)) == "Idle with headers" && taken(r, r.on(.Dismiss)) == "Idle with headers"
+    assert taken(r, r.on(.Record { builds: false })) == "Recording(1, preparing) with headers start 1"
+    assert taken(r, r.on(.Record { builds: false })) == "Recording(1, preparing) with headers"
+    assert taken(r, r.on(.Step { job: 1, step: .Launching { launch: 2, of: 3 } })) == "Recording(1, 2 of 3) with headers"
+    assert taken(r, r.on(.Step { job: 7, step: .Booting })) == "Recording(1, 2 of 3) with headers"
+    // The same app with one more file: the recording is about it all the same.
+    assert taken(r, r.on(.Renew)) == "Recording(1, 2 of 3)" && taken(r, r.on(.Look)) == "Recording(1, 2 of 3) look 2"
+    // What was asked before the recording was there is asked again.
+    assert taken(r, r.on(.Answer { job: 1, end: .Done })) == "Counting(3) look 3"
+    assert taken(r, r.on(.Told { turn: 2, known: .Here { sheet: "old" } })) == "Counting(3)"
+    assert taken(r, r.on(.Record { builds: false })) == "Counting(3)" && taken(r, r.on(.Stop)) == "Counting(3)" && r.is_busy()
+    assert taken(r, r.on(.Told { turn: 3, known: .Here { sheet: "pages" } })) == "Idle with pages"
+    // Whoever stops gets no recording, not even one that was in time, and until its worker has answered nothing else starts.
+    assert taken(r, r.on(.Record { builds: false })) == "Recording(2, preparing) with pages start 2"
+    assert r.is_busy() && taken(r, r.on(.Stop)) == "Stopping(2) with pages stop 2" && r.is_busy()
+    assert taken(r, r.on(.Record { builds: false })) == "Stopping(2) with pages" && taken(r, r.on(.Stop)) == "Stopping(2) with pages" && taken(r, r.on(.Step { job: 2, step: .Reading })) == "Stopping(2) with pages"
+    assert taken(r, r.on(.Answer { job: 2, end: .Done })) == "Idle with pages"
+    assert taken(r, r.on(.Answer { job: 2, end: .Failed { error: "late" } })) == "Idle with pages"
+    assert taken(r, r.on(.Record { builds: false })) == "Recording(3, preparing) with pages start 3"
+    // A worker that answers a second time is not the one that works now.
+    assert taken(r, r.on(.Answer { job: 2, end: .Done })) == "Recording(3, preparing) with pages"
+    assert taken(r, r.on(.Answer { job: 3, end: .Failed { error: "it ended" } })) == "Failed(3, it ended) with pages" && !r.is_busy()
+    assert taken(r, r.on(.Record { builds: false })) == "Recording(4, preparing) with pages start 4"
+    // Another app stops it, and gets nothing of it.
+    assert taken(r, r.on(.Leave)) == "Stopping(4) stop 4"
+    assert taken(r, r.on(.Look)) == "Stopping(4) look 4" && taken(r, r.on(.Told { turn: 4, known: .Not { error: "no code" } })) == "Stopping(4) without: no code"
+    assert taken(r, r.on(.Leave)) == "Stopping(4)" && taken(r, r.on(.Answer { job: 4, end: .Stopped })) == "Idle"
+    // A failure is about the app that it was read for, and goes with it.
+    let _ = r.on(.Record { builds: false })
+    assert taken(r, r.on(.Answer { job: 5, end: .Failed { error: "no simulator" } })) == "Failed(5, no simulator)" && taken(r, r.on(.Dismiss)) == "Idle"
+    for event in [RecorderEvent<str, str>.Leave, .Renew] {
+        let other = Recorder.new<str, str>()
+        let _ = other.on(.Record { builds: false })
+        assert taken(other, other.on(.Answer { job: 1, end: .Failed { error: "no simulator" } })) == "Failed(1, no simulator)" && taken(other, other.on(event.clone())) == "Idle"
+    }
+    let _ = r.on(.Record { builds: false })
+    let _ = r.on(.Answer { job: 6, end: .Done })
+    assert taken(r, r.on(.Leave)) == "Idle" && taken(r, r.on(.Told { turn: 5, known: .Here { sheet: "the other app" } })) == "Idle" && !r.is_busy()
+}
+
+test "a build that Xcode makes is the first step of a recording, and can be stopped like every other" {
+    let r = Recorder.new<str, str>()
+    assert taken(r, r.on(.Record { builds: true })) == "Recording(1, building for 0) start 1"
+    // The click came twice, once on each of the two buttons.
+    assert taken(r, r.on(.Record { builds: true })) == "Recording(1, building for 0)" && taken(r, r.on(.Record { builds: false })) == "Recording(1, building for 0)"
+    assert taken(r, r.on(.Step { job: 1, step: .Building { minutes: 3 } })) == "Recording(1, building for 3)"
+    assert taken(r, r.on(.Step { job: 1, step: .Preparing })) == "Recording(1, preparing)" && taken(r, r.on(.Step { job: 1, step: .Launching { launch: 1, of: 3 } })) == "Recording(1, 1 of 3)"
+    assert taken(r, r.on(.Answer { job: 1, end: .Done })) == "Counting(1) look 1" && taken(r, r.on(.Told { turn: 1, known: .Here { sheet: "pages" } })) == "Idle with pages"
+    assert taken(r, r.on(.Record { builds: true })) == "Recording(2, building for 0) with pages start 2"
+    assert taken(r, r.on(.Stop)) == "Stopping(2) with pages stop 2" && r.is_busy() && taken(r, r.on(.Step { job: 2, step: .Building { minutes: 1 } })) == "Stopping(2) with pages"
+    // Until Xcode has ended, no other recording begins, whichever kind it is.
+    assert taken(r, r.on(.Record { builds: false })) == "Stopping(2) with pages" && taken(r, r.on(.Record { builds: true })) == "Stopping(2) with pages"
+    assert taken(r, r.on(.Answer { job: 2, end: .Failed { error: "Xcode was ended" } })) == "Idle with pages"
+    // What Xcode could not make is a failure like any other, after which there may be a recording of the build that was there.
+    let _ = r.on(.Record { builds: true })
+    assert taken(r, r.on(.Answer { job: 3, end: .Failed { error: "no such module" } })) == "Failed(3, no such module) with pages"
+    assert taken(r, r.on(.Record { builds: false })) == "Recording(4, preparing) with pages start 4"
+    assert taken(r, r.on(.Leave)) == "Stopping(4) stop 4"
+}

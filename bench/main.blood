@@ -12,10 +12,11 @@ namespace bench
 priv const FIXTURE_BYTES: u64 = 500_000_000
 priv const RUNS: u64 = 40
 
-/// The targets: how long the sizes of an `.ipa` take, how fast a LinkMap is read in MB/s, how long a project takes, all of it
-/// together with a snapshot, how much memory that needs, and how long a query takes.
+/// The targets: how long the sizes of an `.ipa` take, how fast a LinkMap is read in MB/s, how long it takes to say what a launch runs, how long a project
+/// takes, all of it together with a snapshot, how much memory that needs, and how long a query takes.
 priv const FAST_PATH_NS: u64 = 30_000_000
 priv const LINKMAP_MBPS: u64 = 400
+priv const LAUNCH_NS: u64 = 500_000_000
 priv const PROJECT_NS: u64 = 1_200_000_000
 priv const ANALYSIS_NS: u64 = 1_500_000_000
 priv const MEMORY_BYTES: u64 = 650_000_000
@@ -24,6 +25,9 @@ priv const QUERY_NS: u64 = 50_000_000
 
 /// Length of the LinkMap.
 priv const LINKMAP_BYTES: u64 = 200_000_000
+
+/// How many functions a launch runs. The largest app that was tried runs 3,900.
+priv const LAUNCH_FUNCTIONS: u64 = 4_000
 
 /// What the snapshot that is queried holds.
 priv const QUERY_FILES: u64 = 20_000
@@ -89,6 +93,53 @@ priv fn linkmap(bytes: u64, symbols: u64) -> Vec<u8> {
         i += 1
     }
     b.into_vec()
+}
+
+/// A recording of [[LAUNCH_FUNCTIONS]] functions out of all that `m` has, in an order of its own. `text` is that of the LinkMap. One of eight is another one for each `turn`.
+priv fn recording(m: parsers.linkmap.LinkMap, text: [u8], turn: u64) -> ir.Recording {
+    let all: u64 = 0
+    for part in m.live { all += part.len() }
+    // The last ones lie behind the section with the code, which ends before this LinkMap does.
+    all = all * 4 / 5
+    let functions: Vec<ir.RecordedFunction> = []
+    let is_taken: Set<u64> = Set.new()
+    for i in 0..LAUNCH_FUNCTIONS {
+        let at = (i * 7_919 + (if i % 8 == 0 { turn * 13 } else { 0 })) * 104_729 % all
+        while !is_taken.insert(at) { at = (at + 1) % all }
+        let p: u64 = 0
+        while at >= m.live[p].len() {
+            at -= m.live[p].len()
+            p += 1
+        }
+        let r = m.live[p].view_of()
+        let name = text[r.name_at[at]..r.name_at[at] + r.name_len[at].to_u64()]
+        functions.push(ir.RecordedFunction { binary: 0, object: std.path.file_name(m.objects[r.object[at].to_u64()]) ?? "", name: std.text.from_utf8_lossy(name), bytes: r.bytes[at] })
+    }
+    ir.Recording {
+        schema_version: ir.SCHEMA_VERSION, tool_version: ir.TOOL_VERSION, called: "", bundle_id: .None, version: .None, build: .None, ios: "26.5",
+        launches: [ir.RecordedLaunch { main: 100, launched: 1_000, active: 3_000, ran: [i for i in 0..LAUNCH_FUNCTIONS] } for _ in 0..3],
+        binaries: [ir.RecordedBinary { path: "Large", functions: all, left_alone: 0, named: true }], functions,
+    }
+}
+
+/// Finds out five times what a launch runs of the code that the LinkMap in `text` is about, and what of it is new since another one, and answers the middle time. That is all of it: the LinkMap is read
+/// each time.
+priv fn launch_time(text: [u8]) -> u64 needs { std.tasks.Tasks } fails { parsers.linkmap.Error } {
+    let m = parsers.linkmap.parse(text)?
+    let (now, before) = (recording(m, text, 1), recording(m, text, 0))
+    let times: Vec<u64> = []
+    for _ in 0..5 {
+        let start = std.perf.now_ns()
+        let .Some(code) = launch.code_of("Large", parsers.linkmap.parse(text)?, std.u64.MAX) else { fail parsers.linkmap.Error.NotALinkMap }
+        let q = launch.ask([now.clone()], .None)
+        q.compare(0, before)
+        let read = code
+        q.look(mut read, text)
+        let a = launch.Question.answer(move q, [move read], ["Large"])
+        times.push(std.perf.now_ns() - start)
+        assert a.recordings[0].found == LAUNCH_FUNCTIONS && a.marks[2].since is .Some(s) && s.added > 0 && s.added < LAUNCH_FUNCTIONS
+    }
+    median(mut times)
 }
 
 /// Writes a project of 5,200 files into the folder `root`: Swift and Objective-C that looks things
@@ -252,9 +303,11 @@ priv fn measure(path: str, root: str) -> bool needs { std.sys.Fs, std.sys.Stdio,
     let text = linkmap(LINKMAP_BYTES, std.u64.MAX)
     let speed = linkmap_speed(text)?
     std.sys.Stdio.eprintln("LinkMap: $speed MB/s for ${text.len() / 1_000_000} MB (target at least $LINKMAP_MBPS)")
+    let started = launch_time(text)?
+    std.sys.Stdio.eprintln("launch: median ${ms(started)} for $LAUNCH_FUNCTIONS functions in that LinkMap (target under ${ms(LAUNCH_NS)})")
     let scan = project_time(root)?
     std.sys.Stdio.eprintln("project: median ${ms(scan)} for 5,200 files (target under ${ms(PROJECT_NS)})")
-    fast < FAST_PATH_NS && speed >= LINKMAP_MBPS && scan < PROJECT_NS
+    fast < FAST_PATH_NS && speed >= LINKMAP_MBPS && started < LAUNCH_NS && scan < PROJECT_NS
 }
 
 /// Exits 1 when a target is missed.

@@ -51,10 +51,33 @@ priv const LC_SEGMENT_64: u32 = 0x19
 priv const LC_UUID: u32 = 0x1b
 priv const LC_VERSION_MIN_MACOSX: u32 = 0x24
 priv const LC_VERSION_MIN_IPHONEOS: u32 = 0x25
+priv const LC_FUNCTION_STARTS: u32 = 0x26
 priv const LC_ENCRYPTION_INFO_64: u32 = 0x2c
 priv const LC_VERSION_MIN_TVOS: u32 = 0x2f
 priv const LC_VERSION_MIN_WATCHOS: u32 = 0x30
 priv const LC_BUILD_VERSION: u32 = 0x32
+
+/// The libraries that a binary cannot start without. One that waits for its first use is none of them. Old linkers wrote `LC_LAZY_LOAD_DYLIB`, 0x20, for that, and the one of Xcode 27.3 writes
+/// `LC_LAZY_LOAD_DYLIB_INFO`, 0x3a, for iOS 27 and names the library nowhere else.
+priv const LC_LOAD_DYLIB: u32 = 0x0c
+priv const LC_LOAD_WEAK_DYLIB: u32 = 0x8000_0018
+priv const LC_REEXPORT_DYLIB: u32 = 0x8000_001f
+priv const LC_LOAD_UPWARD_DYLIB: u32 = 0x8000_0023
+
+/// Where the pointers of a binary are that have to be put right, in the old way and in the new one.
+priv const LC_DYLD_INFO: u32 = 0x22
+priv const LC_DYLD_INFO_ONLY: u32 = 0x8000_0022
+priv const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034
+
+/// In place of the time in the command of a library, this says that flags stand behind its versions, and one of these that the library waits until somebody uses it.
+priv const DYLIB_USE_MARKER: u32 = 0x1a74_1800
+priv const DYLIB_USE_DELAYED_INIT: u32 = 0x08
+
+/// The types of sections with initializers, and what linkers call these: 4 bytes for each, and for iOS 13.3 and older a pointer.
+priv const S_INIT_FUNC_OFFSETS: u32 = 0x16
+priv const S_MOD_INIT_FUNC_POINTERS: u32 = 0x09
+priv const INIT_OFFSETS: str = "__init_offsets"
+priv const MOD_INIT_FUNC: str = "__mod_init_func"
 
 /// One architecture's place in the file.
 @derive(Eq, Show, Copy)
@@ -165,16 +188,21 @@ priv fn add_section(mut image: ir.Image, name: str, bytes: u64) {
     image.sections.push(ir.SectionSize { name: name.clone(), bytes })
 }
 
-/// Reads one `LC_SEGMENT_64` and answers whether it is well formed.
-priv fn read_segment(c: [u8], slice_bytes: u64, mut image: ir.Image) -> bool {
-    if c.len() < SEGMENT_LEN { return false }
-    let name = trimmed(c[8..24])
-    let vm_bytes = std.bytes.load_u64_le(c, 32)
+/// How many sections the `LC_SEGMENT_64` in `c` has, or `.None` unless it is well formed.
+priv fn count_sections(c: [u8], slice_bytes: u64) -> Option<u64> {
+    if c.len() < SEGMENT_LEN { return .None }
     let at = std.bytes.load_u64_le(c, 40)
     let bytes = std.bytes.load_u64_le(c, 48)
     let count = std.bytes.load_u32_le(c, 64).to_u64()
-    if bytes > slice_bytes || at > slice_bytes - bytes { return false }
-    if count > (c.len() - SEGMENT_LEN) / SECTION_LEN { return false }
+    if bytes > slice_bytes || at > slice_bytes - bytes || count > (c.len() - SEGMENT_LEN) / SECTION_LEN { .None } else { .Some(count) }
+}
+
+/// Reads one `LC_SEGMENT_64` and answers whether it is well formed.
+priv fn read_segment(c: [u8], slice_bytes: u64, mut image: ir.Image) -> bool {
+    let .Some(count) = count_sections(c, slice_bytes) else { return false }
+    let name = trimmed(c[8..24])
+    let vm_bytes = std.bytes.load_u64_le(c, 32)
+    let bytes = std.bytes.load_u64_le(c, 48)
     image.file_bytes = std.u64.saturating_add(image.file_bytes, bytes)
     if !name.eq("__PAGEZERO") { image.vm_bytes = std.u64.saturating_add(image.vm_bytes, vm_bytes) }
     if name.eq("__TEXT") { image.text_bytes = std.u64.saturating_add(image.text_bytes, bytes) }
@@ -200,10 +228,33 @@ priv fn uuid_text(raw: [u8]) -> str {
     std.text.from_utf8_lossy(out)
 }
 
-/// Reads the load commands of a 64-bit slice of `slice_bytes` bytes that starts with `head`.
-priv fn parse_image(head: [u8], slice_bytes: u64, arch: ir.Arch) -> ir.Image fails { Error } {
+/// Hands each load command of the 64-bit slice of `slice_bytes` bytes that starts with `head` to `take`, which answers whether it is well formed.
+priv fn each_command(head: [u8], slice_bytes: u64, take: (u32, [u8]) -> bool) fails { Error } {
     let end = commands_end(head)
     if end == 0 || end > slice_bytes || end > head.len() { fail .Truncated }
+    let at = HEADER_LEN
+    for index in 0..std.bytes.load_u32_le(head, 16) {
+        if end - at < 8 { fail .BadCommand { index } }
+        let size = std.bytes.load_u32_le(head, at + 4).to_u64()
+        if size < 8 || size % 4 != 0 || size > end - at { fail .BadCommand { index } }
+        if !take(std.bytes.load_u32_le(head, at), head[at..at + size]) { fail .BadCommand { index } }
+        at += size
+    }
+}
+
+/// The platform that the load command `c` of the kind `cmd` names, or `.None` when it names none.
+priv fn platform_in(cmd: u32, c: [u8], arch: ir.Arch) -> Option<ir.Platform> {
+    match cmd {
+        LC_BUILD_VERSION => .Some(platform_of(std.bytes.load_u32_le(c, 8))),
+        // These predate simulator platforms, which were told apart by their Intel CPU.
+        LC_VERSION_MIN_IPHONEOS | LC_VERSION_MIN_TVOS | LC_VERSION_MIN_WATCHOS => .Some(if arch.is_intel() { .Simulator } else { .Device }),
+        LC_VERSION_MIN_MACOSX => .Some(.Mac),
+        _ => .None,
+    }
+}
+
+/// Reads the load commands of a 64-bit slice of `slice_bytes` bytes that starts with `head`.
+priv fn parse_image(head: [u8], slice_bytes: u64, arch: ir.Arch) -> ir.Image fails { Error } {
     let image = ir.Image {
         platform: .Unknown,
         encrypted: false,
@@ -215,36 +266,26 @@ priv fn parse_image(head: [u8], slice_bytes: u64, arch: ir.Arch) -> ir.Image fai
         local_symbols: 0,
         sections: [],
     }
-    let at = HEADER_LEN
-    for index in 0..std.bytes.load_u32_le(head, 16) {
-        if end - at < 8 { fail .BadCommand { index } }
-        let cmd = std.bytes.load_u32_le(head, at)
-        let size = std.bytes.load_u32_le(head, at + 4).to_u64()
-        if size < 8 || size % 4 != 0 || size > end - at { fail .BadCommand { index } }
-        let c = head[at..at + size]
-        if cmd == LC_SEGMENT_64 {
-            if !read_segment(c, slice_bytes, mut image) { fail .BadCommand { index } }
-        } else if cmd == LC_DYSYMTAB {
-            if size < 80 { fail .BadCommand { index } }
-            image.local_symbols = std.bytes.load_u32_le(c, 12).to_u64()
-        } else if cmd == LC_UUID {
-            if size < 24 { fail .BadCommand { index } }
-            image.uuid = .Some(uuid_text(c[8..24]))
-        } else if cmd == LC_ENCRYPTION_INFO_64 {
-            if size < 20 { fail .BadCommand { index } }
-            image.encrypted = std.bytes.load_u32_le(c, 16) != 0
-        } else if cmd == LC_BUILD_VERSION {
-            if size < 24 { fail .BadCommand { index } }
-            if image.platform == .Unknown { image.platform = platform_of(std.bytes.load_u32_le(c, 8)) }
-        } else if cmd == LC_VERSION_MIN_IPHONEOS || cmd == LC_VERSION_MIN_TVOS || cmd == LC_VERSION_MIN_WATCHOS {
-            // These predate simulator platforms, which were told apart by their Intel CPU.
-            if image.platform == .Unknown { image.platform = if arch.is_intel() { .Simulator } else { .Device } }
-        } else if cmd == LC_VERSION_MIN_MACOSX {
-            if image.platform == .Unknown { image.platform = .Mac }
-        }
-        at += size
-    }
+    each_command(head, slice_bytes) { cmd, c =>
+        if cmd == LC_SEGMENT_64 { return read_segment(c, slice_bytes, mut image) }
+        if c.len() < least_bytes(cmd) { return false }
+        if cmd == LC_DYSYMTAB { image.local_symbols = std.bytes.load_u32_le(c, 12).to_u64() }
+        if cmd == LC_UUID { image.uuid = .Some(uuid_text(c[8..24])) }
+        if cmd == LC_ENCRYPTION_INFO_64 { image.encrypted = std.bytes.load_u32_le(c, 16) != 0 }
+        if image.platform == .Unknown && platform_in(cmd, c, arch) is .Some(p) { image.platform = p }
+        true
+    }?
     image
+}
+
+/// How many bytes a load command of the kind `cmd` has at least, as far as it is read here.
+priv fn least_bytes(cmd: u32) -> u64 {
+    match cmd {
+        LC_DYSYMTAB => 80,
+        LC_UUID | LC_BUILD_VERSION => 24,
+        LC_ENCRYPTION_INFO_64 => 20,
+        _ => 8,
+    }
 }
 
 /// The first bytes of each slice, long enough to hold its load commands. `head` is the start of
@@ -265,12 +306,18 @@ priv fn read_heads(m: parsers.bundle.Member, move head: Vec<u8>, parts: [Part]) 
     if short { m.windows(wants)? } else { heads }
 }
 
-/// What the Mach-O file `m` holds, or `.None` when it is not one.
-pub fn inspect(m: parsers.bundle.Member) -> Option<ir.Binary> needs { ir.ArtifactSource } fails { Error, parsers.zip.Error, ir.SourceError } {
+/// The slices of the Mach-O file `m`, each with its first bytes ([[read_heads]]), or `.None` when it is not one.
+priv fn open_slices(m: parsers.bundle.Member) -> Option<(Vec<Part>, Vec<Vec<u8>>)> needs { ir.ArtifactSource } fails { Error, parsers.zip.Error, ir.SourceError } {
     let first = m.windows([parsers.zip.Window { at: 0, len: FIRST_READ }])?
     let head = std.mem.take(mut first[0])
     let .Some(parts) = parts_of(head, m.install_bytes)? else { return .None }
     let heads = read_heads(m, move head, parts)?
+    .Some((parts, heads))
+}
+
+/// What the Mach-O file `m` holds, or `.None` when it is not one.
+pub fn inspect(m: parsers.bundle.Member) -> Option<ir.Binary> needs { ir.ArtifactSource } fails { Error, parsers.zip.Error, ir.SourceError } {
+    let .Some((parts, heads)) = open_slices(m)? else { return .None }
     let slices: Vec<ir.Slice> = []
     for i in 0..parts.len() {
         let p = parts[i]
@@ -374,4 +421,129 @@ pub fn names_in(data: [u8]) -> Option<Vec<Names>> {
         .Err(_) => return .Some([UNREAD]),
     }
     .Some([(try names_of(data[p.at..p.at + p.bytes], p.at)).ok() ?? UNREAD for p in parts])
+}
+
+/// What one slice of a binary asks of the system before the first line of the app runs.
+@derive(Eq, Show)
+pub struct Start {
+    pub arch: ir.Arch,
+    pub platform: ir.Platform,
+    /// What it is linked with and has to be loaded first, as the linker wrote it: `@rpath/Kit.framework/Kit`. What waits until somebody uses it is not here.
+    pub libraries: Vec<str>,
+    /// Its static initializers and its `+load` methods.
+    pub initializers: u64,
+    pub load_methods: u64,
+    /// Whether all of its pointers have to be put right at the start, as in what is linked for iOS 13.3 or older.
+    pub old_fixups: bool,
+}
+
+/// Adds the library in the load command `c` to `libraries`, unless it waits until somebody uses it. Answers whether the command is well formed.
+priv fn read_library(c: [u8], mut libraries: Vec<str>) -> bool {
+    if c.len() < 24 { return false }
+    let from = std.bytes.load_u32_le(c, 8).to_u64()
+    if from < 24 || from >= c.len() { return false }
+    let is_delayed: bool = from == 28 && std.bytes.load_u32_le(c, 12) == DYLIB_USE_MARKER && std.bytes.load_u32_le(c, 24) & DYLIB_USE_DELAYED_INIT != 0
+    if !is_delayed { libraries.push(std.text.from_utf8_lossy(trimmed(c[from..]))) }
+    true
+}
+
+/// Adds to `out` what the sections of the `LC_SEGMENT_64` in `c` list for the start. Answers whether that is well formed.
+priv fn read_starters(c: [u8], slice_bytes: u64, mut out: Start) -> bool {
+    let .Some(count) = count_sections(c, slice_bytes) else { return false }
+    for i in 0..count {
+        let s = c[SEGMENT_LEN + i * SECTION_LEN..SEGMENT_LEN + (i + 1) * SECTION_LEN]
+        let name = trimmed(s[0..16])
+        let size = std.num.min(std.bytes.load_u64_le(s, 40), slice_bytes)
+        // The system looks for initializers by the type of a section, whatever that is called, and the runtime of Objective-C for its lists by their names.
+        let kind = std.bytes.load_u32_le(s, 64) & 0xff
+        if kind == S_INIT_FUNC_OFFSETS || name.eq(INIT_OFFSETS) {
+            out.initializers = std.u64.saturating_add(out.initializers, size / 4)
+        } else if kind == S_MOD_INIT_FUNC_POINTERS || name.eq(MOD_INIT_FUNC) {
+            out.initializers = std.u64.saturating_add(out.initializers, size / 8)
+        } else if name.eq("__objc_nlclslist") || name.eq("__objc_nlcatlist") {
+            out.load_methods = std.u64.saturating_add(out.load_methods, size / 8)
+        }
+    }
+    true
+}
+
+priv fn parse_start(head: [u8], slice_bytes: u64, arch: ir.Arch) -> Start fails { Error } {
+    let out = Start { arch, platform: .Unknown, libraries: [], initializers: 0, load_methods: 0, old_fixups: false }
+    let (has_info, has_chains): (bool, bool) = (false, false)
+    each_command(head, slice_bytes) { cmd, c =>
+        if cmd == LC_SEGMENT_64 { return read_starters(c, slice_bytes, mut out) }
+        if c.len() < least_bytes(cmd) { return false }
+        if cmd == LC_LOAD_DYLIB || cmd == LC_LOAD_WEAK_DYLIB || cmd == LC_REEXPORT_DYLIB || cmd == LC_LOAD_UPWARD_DYLIB { return read_library(c, mut out.libraries) }
+        has_info = has_info || cmd == LC_DYLD_INFO || cmd == LC_DYLD_INFO_ONLY
+        has_chains = has_chains || cmd == LC_DYLD_CHAINED_FIXUPS
+        if out.platform == .Unknown && platform_in(cmd, c, arch) is .Some(p) { out.platform = p }
+        true
+    }?
+    out.old_fixups = has_info && !has_chains
+    out
+}
+
+/// How each 64-bit slice of the Mach-O file `m` starts, or `.None` when it is not one.
+pub fn starts(m: parsers.bundle.Member) -> Option<Vec<Start>> needs { ir.ArtifactSource } fails { Error, parsers.zip.Error, ir.SourceError } {
+    let .Some((parts, heads)) = open_slices(m)? else { return .None }
+    let out: Vec<Start> = []
+    for i in 0..parts.len() {
+        if heads[i].len() < 4 { fail .Truncated }
+        match std.bytes.load_u32_le(heads[i], 0) {
+            MAGIC_64 => out.push(parse_start(heads[i], parts[i].bytes, arch_of(parts[i].cpu, parts[i].subtype))?),
+            MAGIC_32 => {},
+            _ => fail .BadSlices,
+        }
+    }
+    .Some(out)
+}
+
+/// The numbers in `data`, each of which says how far a function lies behind the one before, and the first one how far behind `base`: seven bits in each byte, the lowest first, and a 0 behind the last. Answers
+/// where those begin that are in the `bytes` bytes from `text` on, counted from there.
+priv fn begins(data: [u8], base: u64, text: u64, bytes: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let (at, step, shift): (u64, u64, u32) = (base, 0, 0)
+    for b in data {
+        if shift < 64 { step = step | (b & 0x7f).to_u64() << shift }
+        if b & 0x80 != 0 {
+            shift = std.u32.saturating_add(shift, 7)
+            continue
+        }
+        if step == 0 { break }
+        at = std.u64.saturating_add(at, step)
+        if at >= text && at - text < bytes { out.push(at - text) }
+        step = 0
+        shift = 0
+    }
+    out
+}
+
+/// Where the functions in the section `__text` of the slice for `arch` of the Mach-O file `m` begin, counted from its first byte and in their order. `.None` when the file does not say it. Every linker writes that
+/// list, for whoever reads crash reports, and neither `strip` nor a signature changes it.
+pub fn function_starts(m: parsers.bundle.Member, arch: str) -> Option<Vec<u64>> needs { ir.ArtifactSource } fails { Error, parsers.zip.Error, ir.SourceError } {
+    let .Some((parts, heads)) = open_slices(m)? else { return .None }
+    let .Some(i) = parts.find_index({ p => arch_of(p.cpu, p.subtype).name() == arch }) else { return .None }
+    if heads[i].len() < 4 || std.bytes.load_u32_le(heads[i], 0) != MAGIC_64 { return .None }
+    let slice_bytes = parts[i].bytes
+    let (base, text, bytes, list_at, list_bytes): (u64, u64, u64, u64, u64) = (0, 0, 0, 0, 0)
+    each_command(heads[i], slice_bytes) { cmd, c =>
+        if cmd == LC_FUNCTION_STARTS && c.len() >= 16 {
+            list_at = std.bytes.load_u32_le(c, 8).to_u64()
+            list_bytes = std.bytes.load_u32_le(c, 12).to_u64()
+        }
+        if cmd != LC_SEGMENT_64 { return true }
+        let .Some(count) = count_sections(c, slice_bytes) else { return false }
+        if !trimmed(c[8..24]).eq("__TEXT") { return true }
+        base = std.bytes.load_u64_le(c, 24)
+        for k in 0..count {
+            let s = c[SEGMENT_LEN + k * SECTION_LEN..SEGMENT_LEN + (k + 1) * SECTION_LEN]
+            if trimmed(s[0..16]).eq(ir.CODE) {
+                text = std.bytes.load_u64_le(s, 32)
+                bytes = std.bytes.load_u64_le(s, 40)
+            }
+        }
+        true
+    }?
+    if list_bytes == 0 || list_bytes > slice_bytes || list_at > slice_bytes - list_bytes { return .None }
+    .Some(begins(m.windows([parsers.zip.Window { at: parts[i].at + list_at, len: list_bytes }])?[0], base, text, bytes))
 }

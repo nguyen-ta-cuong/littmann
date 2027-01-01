@@ -1,0 +1,124 @@
+/// Order files. What a line means is what the linker of Xcode 27.3 (`ld-27200`) has done with it: small programs were linked with each of these, and their LinkMaps say which function moved.
+namespace parsers.orderfile
+
+/// The lines that count in `data`, each as `object|name`, or `name` alone.
+priv fn said(data: [u8]) -> str fails { Error } { std.text.join([if l.object is .Some(o) { "$o|${l.name}" } else { l.name.clone() } for l in read(data)?], " ; ") }
+
+priv fn plain(name: str) -> ir.OrderLine { ir.OrderLine { object: .None, name: name.clone() } }
+priv fn of(object: str, name: str) -> ir.OrderLine { ir.OrderLine { object: .Some(object.clone()), name: name.clone() } }
+
+test "a line has a name, with or without the object file that has it" {
+    for (text, expected) in [
+        ("_main\n_start\n", "_main ; _start"), ("_main\n_start", "_main ; _start"), ("_main\r\n_start\r\n", "_main ; _start"), ("", ""), ("\n\n _main\t \n   \n\x0b_start\x0c\n", "_main ; _start"),
+        ("Store.o:_same", "Store.o|_same"), ("libKit.a(Store.o):_same", "libKit.a(Store.o)|_same"), ("Kit(Store.o):_same", "Kit(Store.o)|_same"), ("Store.o : _same", "Store.o|_same"),
+        // Methods have colons of their own, and so do the blocks in them.
+        ("-[Shop open:with:]", "-[Shop open:with:]"), ("Store.o:-[Shop open:with:]", "Store.o|-[Shop open:with:]"), ("___22-[Shop open:with:]_block_invoke", "___22-[Shop open:with:]_block_invoke"), ("Store.o:___22-[Shop open:with:]_block_invoke", "Store.o|___22-[Shop open:with:]_block_invoke"),
+        // It is enough that `.o` is somewhere in front of the first colon. In all else, that colon is a part of the name.
+        ("Store.obj:_same", "Store.obj|_same"), ("Store.swift.o:_same", "Store.swift.o|_same"), ("My Store.o:_same", "My Store.o|_same"), ("libKit.a(Store):_same", "libKit.a(Store):_same"), ("Shop:Store.o:_same", "Shop:Store.o:_same"), ("Store.o:Shop.o:_same", "Store.o|Shop.o:_same"),
+        ("\"Store\".o:_same", "\"Store\".o|_same"), ("a:b.o:_same", "a:b.o:_same"), ("_a.old:b", "_a.old|b"), ("Store.O:_same", "Store.O:_same"), ("_é", "_é"), ("_a b", "_a b"), ("_main;", "_main;"), ("_main*", "_main*"), ("//_main", "//_main"),
+        // Nothing but a line feed ends a line, and a mark for the order of bytes is a part of what it stands in front of.
+        ("_main\r_start\n", "_main\r_start"), ("\u{FEFF}_main\n_start", "\u{FEFF}_main ; _start"),
+        // Nothing is left of these.
+        ("Store.o:", ""), ("Store.o:  # _same", ""), (":_same", ":_same"),
+    ] { assert "$text -> ${said(text)?}" == "$text -> $expected" }
+}
+
+test "a comment goes to the end of its line, wherever it begins" {
+    assert said("# littmann:order 1\n# _old\n_main # the first one\n_start#_old\n  # x\nStore.o:_same #:\n")? == "_main ; _start ; Store.o|_same"
+}
+
+test "a line for another processor does not count for a phone" {
+    assert said("arm64:_main\narm64 : _start\narm64:Store.o:_same\narm64: Kit(Store.o): _same\narm64:-[Shop open:with:]\n")? == "_main ; _start ; Store.o|_same ; Kit(Store.o)|_same ; -[Shop open:with:]"
+    for p in ["arm64e", "arm64_32", "armv7", "armv7s", "armv7k", "armv6", "x86_64", "x86_64h", "i386", "ppc", "arm64.x1", "arm64e.v1", "armv8m.main", "thumbv7"] { assert "$p ${said("$p:_main\n$p:Store.o:_same\n$p :_x\n_start\n")?}" == "$p _start" }
+    // The linker knows these by no such name, or only once.
+    for p in ["arm", "arm64v8", "ARM64", "ppc64", "any", "arm64:arm64", "arm64:x86_64"] { assert "$p ${said("$p:_main\n")?}" == "$p ${std.text.strip_prefix(p, "arm64:") ?? p}:_main" }
+    assert said("arm64.o:_main\narm64:\nx86_64:\n")? == "arm64.o|_main"
+}
+
+test "a text in quotes is no function" {
+    assert said("\"Hello, world\\n\"\n\"_main\"\n\"Color #1\"\narm64:\"_start\"\n\"Cannot open Store.o: %s\"\nStore.o:\"_same\"\n_start\n")? == "_start"
+    // A quote that nobody closes ends with its line.
+    assert said("\"_main\n_start\n\"\n")? == "_start"
+}
+
+test "the first place of a name counts, and the last one of a name in its object file" {
+    assert said("_main\n_start\n_main\n_stop\n_start\n")? == "_main ; _start ; _stop"
+    assert said("Store.o:_same\n_main\nStore.o:_same\n_stop\n")? == "_main ; Store.o|_same ; _stop"
+    // All of these say one thing.
+    assert said("Store.o:_same\narm64:Store.o:_same\n_main\nStore.o : _same # x\n")? == "_main ; Store.o|_same"
+    // These say three. The one with the object file decides about that function, wherever it stands.
+    assert said("_same\nShop.o:_same\n_main\nStore.o:_same\n_same\n")? == "_same ; Shop.o|_same ; _main ; Store.o|_same"
+}
+
+test "what is no text, or too long, is refused" {
+    assert (try read(b"_main\n\x00\n")).err() == .Some(Error.NotText) && (try read(b"\xcf\xfa\xed\xfe\x00")).err() == .Some(Error.NotText)
+    let long = Vec.filled<u8>(67_108_864, ' ')
+    assert read(long)?.is_empty()
+    long.push('_')
+    assert (try read(long)).err() == .Some(Error.TooLarge)
+    assert Error.TooLarge.message() == "it is larger than 64 MB" && Error.NotText.message() == "it is not text"
+}
+
+test "what was written is read as it was" {
+    let lines = [plain("_main"), of("Store.o", "_same"), of("libKit.a(Store.o)", "_same"), of("Kit(Store.o)", "-[Shop open:with:]"), plain("-[Shop(Extra) open:with:]"), plain("_$$s6Nimbus12WeatherStoreC5startyyF"), of("My Store.o", "l_get"), plain("_é")]
+    let written = text(lines, "Nimbus.app")
+    assert written == "# littmann:order 1\n# Nimbus.app\n_main\nStore.o:_same\nlibKit.a(Store.o):_same\nKit(Store.o):-[Shop open:with:]\n-[Shop(Extra) open:with:]\n_$$s6Nimbus12WeatherStoreC5startyyF\nMy Store.o:l_get\n_é\n"
+    assert read(written)? == lines
+    assert read(text([], ""))?.is_empty()
+}
+
+test "a line that would mean something else is left out" {
+    // The names come from a recording, which can be from anybody.
+    let bad = [
+        plain(""), plain("_a\n_b"), plain("_a\r\n_b"), plain("_a#b"), plain("#"), plain(" _a"), plain("_a "), plain("_a\t"), plain("_a\x00"), plain("_a\x07b"), plain("\"_a\""), plain("arm64:_a"), plain("x86_64:_a"), plain("Store.o:_a"),
+        of("", "_a"), of("Store.o", ""), of("Store", "_a"), of("libKit.a(Store)", "_a"), of("a:Store.o", "_a"), of("x86_64:Store.o", "_a"), of("arm64:Store.o", "_a"), of("Store.o\n_b\nStore.o", "_a"), of("St#re.o", "_a"), of(" Store.o", "_a"), of("Store.o ", "_a"), of("Store.o", "\"_a\""), of("\"Store.o", "_a\""), of("Store.o", "_a\n"), of("Store.o", " _a"),
+    ]
+    for l in bad {
+        assert "${l.object ?? ""} ${l.name} ${can_say(l)}" == "${l.object ?? ""} ${l.name} false"
+        assert text([plain("_main"), l.clone(), plain("_start")], "x") == "# littmann:order 1\n# x\n_main\n_start\n"
+    }
+    for l in [plain("_a"), plain("_a:b"), plain("_a b"), of("Store.o", "Shop.o:_a"), of("Store.o", "arm64:_a"), of("arm64.o", "_a"), of("\"Store\".o", "_a")] { assert can_say(l) && read(text([l.clone()], "x"))? == [l.clone()] }
+}
+
+test "what the file is about stays in its line" {
+    // It is the name of a file of the app, and a file can be called anything.
+    for about in ["Nimbus.app\n_evil", "Nimbus.app\r\n_evil", "\n\n_evil\n", "a\x0b\x00\x1fb"] {
+        let written = text([plain("_main")], about)
+        assert read(written)? == [plain("_main")] && written.lines().len() == 3 && written.starts_with("# littmann:order 1\n# ")
+    }
+}
+
+/// A line made of the pieces that mean something to the linker, as text or as names.
+priv fn pieces(mut t: std.Tape, count: u64) -> str {
+    let all: [str; 24] = ["_main", "_same", "-[Shop open:with:]", "Store.o", "libKit.a(Store.o)", "Kit(Shop.o)", ":", ":", "arm64", "x86_64", " ", "\t", "#", "\"", "\r", ".o", "_é", "l_x", "$$", "[", "]", ".", "_", "\x0c"]
+    std.text.join([all[t.pick(all.len())].clone() for _ in 0..t.pick(count) + 1], "")
+}
+
+test "fuzz: whatever an order file says, writing it again says the same" (seed: u64, mut t: std.Tape) {
+    let data = std.text.join([pieces(mut t, 6) for _ in 0..t.pick(12)], "\n")
+    let lines = read(data)?
+    for l in lines {
+        assert !l.name.is_empty() && !l.name.contains("\n") && !l.name.contains("#") && l.name.trim() == l.name && !l.name.starts_with("\"")
+        if l.object is .Some(o) { assert o.contains(".o") && !o.contains(":") && o.trim() == o }
+        // Each once.
+        assert [x.name.clone() for x in lines if x == l].len() == 1
+    }
+    let sayable = [l.clone() for l in lines if can_say(l)]
+    assert read(text(lines, pieces(mut t, 3)))? == sayable
+}
+
+test "fuzz: lines with any names are written as they are, or not at all" (seed: u64, mut t: std.Tape) {
+    let lines: Vec<ir.OrderLine> = []
+    for _ in 0..t.pick(10) {
+        let l = ir.OrderLine { object: if t.bool() { .Some(pieces(mut t, 4)) } else { .None }, name: if t.pick(8) == 0 { "${pieces(mut t, 2)}\n${pieces(mut t, 2)}" } else { pieces(mut t, 4) } }
+        if !lines.contains(l) { lines.push(l) }
+    }
+    assert read(text(lines, "x"))? == [l.clone() for l in lines if can_say(l)]
+}
+
+test "fuzz: arbitrary bytes are read or refused" (seed: u64, mut t: std.Tape) {
+    match try read(t.bytes(300)) {
+        .Ok(lines) => for l in lines { assert !l.name.is_empty() },
+        .Err(e) => { assert e == .NotText },
+    }
+}

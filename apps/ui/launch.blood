@@ -1,0 +1,1075 @@
+/// How the app on screen starts, as somebody looks at it: what runs, what of that is new, which pages of its code iOS reads for it, which of
+/// them an order file would spare, and what is missing to find out. The host does the work, and [[Recorder]] decides when.
+namespace viewer
+
+/// When less than this share of a recording is still in the build, it is time for a new one. The warning of the engine begins there too.
+pub const WORN_PCT: u64 = 90
+
+/// Of a binary with fewer functions than this in an order file, nobody can say whether the linker followed it or not.
+pub const FEW_NAMED: u64 = 10
+
+/// What the panel beside the pages lists.
+@derive(Eq, Show, Copy)
+pub enum LaunchSide {
+    Modules,
+    /// The files with functions that did not run in the earlier recording.
+    New,
+    BeforeMain,
+    Notes,
+}
+
+/// A simulator of this Mac.
+@derive(Eq, Show)
+pub struct Simulator {
+    pub udid: str,
+    /// `iPhone 17`
+    pub name: str,
+    /// The version of its iOS: `26.5`.
+    pub ios: str,
+    pub is_running: bool = false,
+}
+
+/// A Release build of the app for the simulator, which is what a recording starts.
+@derive(Eq, Show)
+pub struct SimulatorBuild {
+    /// Its `.app`.
+    pub app: str,
+    /// The LinkMaps of this very build. Without them, nobody knows what the functions are called that run.
+    pub linkmaps: Vec<str> = [],
+    /// `7.4.0 (4120)`, and when it was made: `Today at 21:04`.
+    pub version: str = "",
+    pub when: str = "",
+    /// Whether its version comes before that of the app on screen, or after it. The number alone does not count, and where one of them says no version, nobody knows.
+    pub beside: std.Ordering = std.Ordering.Equal,
+}
+
+/// A Release build of the app for the simulator that Xcode could make.
+@derive(Eq, Show)
+pub struct BuildPlan {
+    /// The file name of the workspace or the project, `Nimbus.xcworkspace`, and the scheme.
+    pub project: str,
+    pub scheme: str,
+    /// The very command that runs, as one line for a terminal.
+    pub command: str,
+}
+
+/// What this Mac has for a recording of the app on screen.
+@derive(Eq, Show)
+pub struct RecordingKit {
+    /// The simulators with iOS that can be used, those that run first.
+    pub simulators: Vec<Simulator> = [],
+    /// The newest build for the simulator that Xcode has made.
+    pub build: Option<SimulatorBuild> = Option<SimulatorBuild>.None,
+    /// What Xcode is asked for when somebody wants a new one, when the host knows the project and the scheme.
+    pub plan: Option<BuildPlan> = Option<BuildPlan>.None,
+    /// The command that makes a new one, as one line for a terminal. People copy it when there is no plan.
+    pub command: str = "",
+    /// Why there is no simulator, in a sentence, as far as the host knows.
+    pub why: str = "",
+}
+
+/// An order file that was saved for the app on screen.
+@derive(Eq, Show)
+pub struct SavedOrder {
+    pub path: str,
+    /// What the build setting has to say to name it: `$(SRCROOT)/Nimbus.order`, or its path when it is not with the project.
+    pub setting: str,
+}
+
+/// What a recording is made of: a build that is there, or one that Xcode makes first.
+@derive(Eq, Show)
+pub enum Origin { Ready(SimulatorBuild), Planned(BuildPlan) }
+
+/// What the host found out about the launch.
+@derive(std.Json)
+pub struct Sheet {
+    pub scan: ir.LaunchScan,
+    /// When the recording in it was made, `Today at 21:04`, and when the one was that it is compared with.
+    pub when: str = "",
+    pub earlier: str = "",
+    /// The version of the build for the simulator that the code, the modules and the pages are of, because the app on screen has no LinkMap for what ran. Or nothing, when all of it is about the app.
+    pub stand_in: str = "",
+    /// Whether the recording was made for what is on screen since that is open. Another one would come to the same.
+    pub just_made: bool = false,
+    /// Whether it was made before the build on screen was.
+    pub is_older: bool = false,
+    /// The file of a recording that the app keeps itself, or nothing for one that the user has given.
+    pub file: str = "",
+    /// For each of the new functions until the end of the recording ([[ir.LaunchSince.new_functions]]), its name as people read it. Behind these come those of [[new_names]] that are only new until an earlier mark.
+    pub names: Vec<str> = [],
+}
+
+/// The names of all functions that are new until any mark, as the linker has them, in the order of [[Sheet.names]]: first those until the end of the recording. What ran after the app was active in the earlier recording and runs
+/// before that now is only new until then, and in one app that was tried that was one in five. Each of these comes once behind the others.
+pub fn new_names(scan: ir.LaunchScan) -> Vec<str> {
+    let out: Vec<str> = []
+    let known: Set<str> = Set.new()
+    for mark in [ir.LaunchMark.End, .Active, .Launched] {
+        for m in scan.marks {
+            if m.mark != mark { continue }
+            if m.since is .Some(s) { for f in s.new_functions { if known.insert(f.name.clone()) || mark == .End { out.push(f.name.clone()) } } }
+        }
+    }
+    out
+}
+
+/// A file with functions that are new in the launch.
+@derive(Eq, Show)
+pub struct NewFile {
+    /// `Banner`, and below that its module, whose that is, and its binary, as far as they say something.
+    pub name: str,
+    pub about: str,
+    pub added: u64,
+    /// What these functions are called, in the order in which they run, each in as many lines as it needs. A launch names only so many of the new ones, and this file has `later` more that run after all of these.
+    pub functions: Vec<Vec<str>> = [],
+    pub later: u64 = 0,
+    /// Whether somebody has opened it to see them.
+    pub is_open: bool = false,
+}
+
+/// A row of the list of these files: one of them by its position, and below one that is open its functions, and how many more there are.
+@derive(Eq, Show, Copy)
+priv enum NewRow {
+    File { at: u64 },
+    Function { at: u64, nth: u64 },
+    Later { at: u64 },
+}
+
+/// What is said about one page of code.
+@derive(Eq, Show, Copy)
+pub enum Square {
+    /// Nothing on it runs, so iOS does not read it.
+    Unread,
+    /// It is read. As many pages as there are of these would be read with an order file too.
+    Stays,
+    /// It is read for nothing: with an order file, there would be one less.
+    Goes,
+}
+
+/// The pages of one binary, now and with an order file.
+@derive(Eq, Show)
+pub struct Block {
+    pub name: str,
+    pub now: Vec<Square>,
+    pub ordered: Vec<Square>,
+    /// How many of `now` are read, how many of these can go, and how many of `ordered` are read.
+    pub read: u64,
+    pub goes: u64,
+    pub read_ordered: u64,
+}
+
+/// A line about the time before `main`.
+@derive(Eq, Show)
+pub enum StartLine {
+    /// What the lines below it are, and how much that is together.
+    Title { text: str, much: str },
+    Row { name: str, much: str },
+}
+
+/// The page that the pointer is on.
+@derive(Eq, Show, Copy)
+pub struct PointedPage {
+    pub binary: u64,
+    /// Whether it is on the side with the order file.
+    pub ordered: bool,
+    pub page: u64,
+    /// Where the pointer is among the pages in sight, and how much room these have. In another one the page is somewhere else.
+    pub x: f32,
+    pub y: f32,
+    pub room: (f32, f32),
+}
+
+pub struct Launch {
+    pub recorder: Recorder<Sheet, str>,
+    /// Whether nobody will find out how the app starts, however often somebody asks.
+    pub for_good: bool = false,
+    /// Whether the first answer is still about to come at any moment, so that no word about it is needed.
+    pub soon: bool = false,
+    /// The app that all of this is about, by its path.
+    pub about: Option<str> = Option<str>.None,
+    /// Until when pages count.
+    pub mark: ir.LaunchMark = ir.LaunchMark.Active,
+    pub side: LaunchSide = LaunchSide.Modules,
+    /// What a recording can be made with, once that is known. And what the user chose: another build, and a simulator by its UDID.
+    pub kit: Option<RecordingKit> = Option<RecordingKit>.None,
+    pub chosen: Option<SimulatorBuild> = Option<SimulatorBuild>.None,
+    pub simulator: str = "",
+    /// Whether the host is looking for simulators and builds.
+    pub seeking: bool = false,
+    /// Whether the user wants another recording than the one on screen, and has not begun with it.
+    pub preparing: bool = false,
+    /// What the last recording was made of, and the simulator for it.
+    pub taking: Option<(Origin, Simulator)>,
+    /// The file with what Xcode said, when it could not make the build for the last recording.
+    pub log: str = "",
+    /// How far the command for Xcode is scrolled, in points.
+    pub command_at: f32 = 0.0,
+    pub saved: Option<SavedOrder> = Option<SavedOrder>.None,
+    /// The squares of every binary until the mark, the one with the most pages first, and how often they changed.
+    pub blocks: Vec<Block> = [],
+    pub paints: u64 = 0,
+    /// How many functions of each module are new until the mark, as long as that is about the same recording as its other numbers. And the files
+    /// that everything new is from, the one with the most first.
+    pub fresh: Vec<u64> = [],
+    pub news: Vec<NewFile> = [],
+    /// What is said about the time before `main`, and the notes of the engine that are said nowhere else.
+    pub before: Vec<StartLine> = [],
+    pub notes: Vec<str> = [],
+    pub pointed: Option<PointedPage> = Option<PointedPage>.None,
+    /// How far the pages are scrolled, in points.
+    pub scrolled: f32 = 0.0,
+}
+
+/// How many of the functions that run until the mark are new, as far as they stand beside the modules.
+pub fn Launch.new_here(l: Launch) -> u64 {
+    let out: u64 = 0
+    for n in l.fresh { out = std.u64.saturating_add(out, n) }
+    out
+}
+
+pub fn Launch.new() -> Launch { Launch { recorder: Recorder.new<Sheet, str>(), taking: .None } }
+
+/// What the tab is about at the moment.
+@derive(Eq, Show, Copy)
+pub enum LaunchScreen {
+    /// A snapshot is open, which has no code in it.
+    NoCode,
+    /// The first answer is on its way.
+    Waiting,
+    /// The host could not find out anything.
+    Unknown,
+    /// Without a LinkMap, nobody knows which function is on which page, and there is no build for the simulator that could show it instead.
+    NoLinkMap,
+    /// There is no recording, or the user wants another one.
+    Setup,
+    /// The app runs in the simulator, or what it ran is being counted.
+    Recording,
+    Failed,
+    /// There is a recording, and nothing of it is in this build.
+    Strange,
+    Pages,
+}
+
+/// What is known about the launch of the app on screen.
+pub fn State.sheet(s: State) -> Option<view Sheet> from { s } {
+    let known: view Known<Sheet, str> = s.launch.recorder.known
+    match known { .Here { sheet } => .Some(sheet), _ => .None }
+}
+
+/// The launch until the mark on screen, when there is a recording.
+pub fn State.mark_scan(s: State) -> Option<view ir.MarkScan> from { s } {
+    let .Some(sheet) = s.sheet() else { return .None }
+    let i = sheet.scan.marks.view_of().find_index({ m => m.mark == s.launch.mark }) ?? (return .None)
+    .Some(sheet.scan.marks[i])
+}
+
+/// Whether the app on screen has no LinkMap, so that nobody can say where in it a function is, and neither whether the linker followed an order file.
+priv fn lacks_map(s: State) -> bool { s.report() is .Some(r) && r.symbols.is_none() }
+
+/// Whether nothing can be recorded here for want of a build: there is none, and nobody knows what Xcode would have to be asked for.
+priv fn has_no_way(s: State) -> bool { s.launch.kit is .Some(kit) && s.build_to_record().is_none() && kit.plan.is_none() && kit.command.is_empty() }
+
+/// Whether there is an app on screen, and not a snapshot of one.
+priv fn has_code(s: State) -> bool { s.report() is .Some(r) && r.analysis.artifact.is_some() && s.inputs.artifact is .Some(path) && ir.ArtifactKind.of_path(path).is_some() }
+
+pub fn State.launch_screen(s: State) -> LaunchScreen {
+    if !has_code(s) { return .NoCode }
+    let r = s.launch.recorder
+    if r.phase is .Recording { .. } | .Counting { .. } { return .Recording }
+    if r.phase is .Failed { .. } { return .Failed }
+    let .Some(sheet) = s.sheet() else { return if r.known is .Not { .. } { .Unknown } else { .Waiting } }
+    // A recording is of a build for the simulator, whose LinkMaps say where everything is. So whoever has none for the app gets the same offer.
+    if sheet.scan.marks.is_empty() && lacks_map(s) && has_no_way(s) { return .NoLinkMap }
+    if s.launch.preparing || sheet.scan.marks.is_empty() { return .Setup }
+    if sheet.scan.marks.view_of().all({ m => m.totals.pages == 0 }) { .Strange } else { .Pages }
+}
+
+/// The build that a recording would start: the one that the user chose, or else the newest that Xcode has.
+pub fn State.build_to_record(s: State) -> Option<SimulatorBuild> { if s.launch.chosen.is_some() { s.launch.chosen.clone() } else if s.launch.kit is .Some(kit) { kit.build.clone() } else { .None } }
+
+/// The simulator that it would start in: the one that the user chose, or else the first one, which runs already if any does.
+pub fn State.simulator_to_use(s: State) -> Option<Simulator> {
+    let .Some(kit) = s.launch.kit else { return .None }
+    kit.simulators.get_cloned(kit.simulators.view_of().find_index({ x => x.udid == s.launch.simulator }) ?? 0)
+}
+
+/// The build that Xcode would make for it, when the host knows the project and the scheme.
+pub fn State.build_plan(s: State) -> Option<BuildPlan> { if s.launch.kit is .Some(kit) { kit.plan.clone() } else { .None } }
+
+/// Whether there is a build whose functions have names.
+priv fn has_build(s: State) -> bool { s.build_to_record() is .Some(b) && b.linkmaps.len() > 0 }
+
+/// Whether Xcode has to make a build before a recording says something about the app on screen: the last one is of an earlier version. Whoever has chosen a build wants that one.
+pub fn State.is_behind(s: State) -> bool { s.launch.chosen.is_none() && s.build_plan().is_some() && s.build_to_record() is .Some(b) && b.beside == .Less }
+
+/// Whether everything is there for a recording of that build, and whether it is for one of a build that Xcode makes first.
+pub fn State.can_record(s: State) -> bool { is_free(s) && has_build(s) }
+pub fn State.can_build(s: State) -> bool { is_free(s) && s.build_plan().is_some() }
+
+/// Whether an app is on screen that nobody records yet, and a simulator is there for it.
+priv fn is_free(s: State) -> bool { has_code(s) && !s.launch.recorder.is_busy() && s.simulator_to_use().is_some() }
+
+/// How many of the pages that are read until this mark can go.
+pub fn gain_of(m: ir.MarkScan) -> u64 { std.u64.saturating_sub(m.totals.pages, m.totals.pages_in_order) }
+
+/// Whether that is so little that nobody has to make an order file for it.
+pub fn is_little(m: ir.MarkScan) -> bool { gain_of(m) < ir.LITTLE_GAIN }
+
+/// What goes on after `1,252 functions`.
+pub fn until_text(mark: ir.LaunchMark, functions: u64) -> str {
+    "${if functions == 1 { "runs" } else { "run" }} until ${match mark { .Launched => "the app has launched", .Active => "the app is active", .End => "the recording ends" }}"
+}
+
+/// How many of these pages can go, and whether that is much. Where a large part of the launch has no LinkMap here, nobody can say that it is little.
+pub fn gain_text(scan: ir.LaunchScan, m: ir.MarkScan) -> str {
+    let n = gain_of(m)
+    if m.totals.pages == 0 { return "" }
+    if n == 0 { return if m.totals.pages == 1 { "An order file would not spare it." } else { "An order file would spare none of them." } }
+    // Nearly all of them can go in every app, so nothing here may sound as if these were a small part.
+    "${engine.grouped(n)} of them can go with an order file${if is_little(m) && !is_part(scan, m.recording) { ", which is little to win" } else { "" }}."
+}
+
+/// The recording at the position `i` in the middle of a sentence. One without a name has the number that it has in the list of all ways to start.
+priv fn way_text(scan: ir.LaunchScan, i: u64) -> str { if scan.recordings.get_view(i) is .Some(r) && !r.called.is_empty() { "the start '${r.called}'" } else { "recording ${engine.grouped(std.u64.saturating_add(i, 1))}" } }
+
+/// The position of the recording that `x` compares with an earlier one: the first of those that are called like it.
+priv fn compared_way(scan: ir.LaunchScan, m: ir.MarkScan, x: ir.LaunchSince) -> u64 { scan.recordings.view_of().find_index({ r => r.called == x.called }) ?? m.recording }
+
+/// `when` in the middle of a sentence, and whether it names the day by a word: `today at 21:04`, but `Dec 12 at 10:12`. macOS writes it in the language of
+/// the user, and after such a word, the first number is an hour.
+priv fn within(when: str) -> (str, bool) {
+    let at: u64 = 0
+    while at < when.len() && !std.text.is_ascii_digit(when.byte(at)) { at += 1 }
+    while at < when.len() && std.text.is_ascii_digit(when.byte(at)) { at += 1 }
+    let is_word = at < when.len() && when.byte(at) == ':'
+    for (day, word) in [("Today", "today"), ("Yesterday", "yesterday")] { if when.starts_with(day) { return ("$word${when[day.len()..]}", true) } }
+    (when.clone(), is_word)
+}
+
+/// What is new since the earlier recording until the mark of `m`, and what goes on behind that when there is room: when that one was made, as `earlier` has it. Nothing,
+/// without one. Of the new functions, `here` are among those that the large number counts.
+pub fn new_text(scan: ir.LaunchScan, m: ir.MarkScan, earlier: str, here: u64) -> (str, str) {
+    let .Some(x) = m.since else { return ("", "") }
+    let (when, is_word) = within(earlier)
+    // Two builds with one number, as from a Mac whose CI counts, are told apart by the time alone.
+    let build = ir.version_text(x.version, x.build)
+    let numbered = !build.is_empty() && build != ir.version_text(scan.app.version, scan.app.build)
+    let since = if numbered { build } else if when.is_empty() { "the earlier recording" } else { "the recording of $when" }
+    let more = if !numbered || when.is_empty() { "" } else { ", recorded ${if is_word { "" } else { "on " }}$when" }
+    let way = compared_way(scan, m, x)
+    let place = if way == m.recording { "" } else { " in ${way_text(scan, way)}" }
+    // Whoever has taken something out of the launch wants to see that it is gone. Beside something new, that stands below the list of it.
+    if x.added == 0 && x.gone > 0 { return ("Nothing is new$place since $since, and ${counted(x.gone, "function")} no longer ${if x.gone == 1 { "runs" } else { "run" }} by then", "") }
+    if x.added == 0 { return ("Nothing is new$place since $since", more) }
+    // What this build does not have is none of the functions that stand above this, and neither is what another start runs.
+    let what = if here != x.added { counted(x.added, "function") } else if m.totals.ran == 1 { "It" } else { "${engine.grouped(x.added)} of them" }
+    ("$what ${if x.added == 1 { "is" } else { "are" }} new$place since $since", more)
+}
+
+/// How many pages the functions of `m` are on. After a sentence about those that are new or gone, nobody would know who "they" are, and after one about another way to start this one is called by its name.
+pub fn read_text(scan: ir.LaunchScan, m: ir.MarkScan) -> str {
+    let who = if m.since is .Some(x) && compared_way(scan, m, x) != m.recording { capital(way_text(scan, m.recording)) } else { "The launch" }
+    "$who reads ${counted(m.totals.pages, "page")} of code."
+}
+
+/// How many functions of each module of `m` are new, or nothing when that is about another recording than all else there.
+priv fn fresh_in(scan: ir.LaunchScan, m: ir.MarkScan) -> Vec<u64> {
+    let .Some(x) = m.since else { return [] }
+    if x.added == 0 || compared_way(scan, m, x) != m.recording { return [] }
+    let added: Map<str, u64> = Map.new()
+    for n in x.modules { added.insert("${n.binary}\n${n.name}", n.added) }
+    [added.lookup("${n.binary}\n${n.name}") ?? 0 for n in m.modules]
+}
+
+/// What people call the source of an object file: `Banner` for `Banner.o`, and `Store` for `libKit.a(Store.o)`.
+pub fn source_name(object: str) -> str {
+    let from = if object.ends_with(")") { (object.find("(") ?? (return object.clone())) + 1 } else { 0 }
+    let name = object[from..object.len() - (if from > 0 { 1 } else { 0 })].clone()
+    let stem = if name.ends_with(".o") { name[0..name.len() - 2].clone() } else { name }
+    if stem.is_empty() { object.clone() } else { stem }
+}
+
+/// How many letters of a function have room in a line below its file, and how many lines it gets. Of the names in a large app, one in ten has more than 87 letters, and hardly any has more than three lines hold.
+priv const NAME_COLUMNS: u64 = 50
+priv const NAME_LINES: u64 = 3
+
+/// Where the line of `text` ends that begins at `from` and has room until `end`: at the last space. A word that is longer than a line of `columns` letters goes on in the next one where one of its parts begins, if there is one.
+priv fn line_end(text: str, from: u64, end: u64, columns: u64) -> u64 {
+    if end >= text.len() { return text.len() }
+    let space = end
+    while space > from && text.byte(space) != ' ' { space -= 1 }
+    if space > from {
+        let next = space + 1
+        while next < text.len() && text.byte(next) != ' ' { next += 1 }
+        if next - space - 1 <= columns { return space }
+    }
+    let at = end
+    while at > from {
+        let (last, first) = (text.byte(at - 1), text.byte(at))
+        if first == ' ' || ((last == '.' || last == '(' || last == ':' || last == ',' || last == '<') && first != ')' && first != '>' && first != '.') { return at }
+        at -= 1
+    }
+    end
+}
+
+/// `text`, the name of a function, in at most [[NAME_LINES]] lines of at most `columns` letters. What goes on after that is cut.
+priv fn in_columns(text: str, columns: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = text.floor_char_boundary(std.num.min(std.u64.saturating_add(from, columns), text.len()))
+        // A letter that is wider than the line has one of its own all the same.
+        while end <= from || !text.is_char_boundary(end) { end += 1 }
+        if end < text.len() && out.len() + 1 == NAME_LINES {
+            out.push("${text[from..std.num.max(text.floor_char_boundary(end - 1), from)].trim()}…")
+            break
+        }
+        let at = line_end(text, from, end, columns)
+        let line = text[from..at].trim()
+        if !line.is_empty() { out.push(line) }
+        from = at
+    }
+    out
+}
+
+/// What a function is called for whoever reads it: `known` has the names that somebody could make readable. In front of the name of a C function, the compiler puts an underscore that nobody has written.
+priv fn plain_name(name: str, known: Map<str, str>) -> str {
+    if known.lookup(name) is .Some(said) && said != name { return said }
+    if name.starts_with("_") && !name.starts_with("_$$") && name.len() > 1 { name[1..].clone() } else { name.clone() }
+}
+
+/// What the new functions of `sheet` are called for people, by the names that they have for the linker.
+priv fn known_names(sheet: Sheet) -> Map<str, str> {
+    let (out, raw): (Map<str, str>, Vec<str>) = (Map.new(), new_names(sheet.scan))
+    // With one too many or too few, nobody knows which name is whose.
+    if sheet.names.len() != raw.len() { return out }
+    for i in 0..raw.len() { out.insert(raw[i].clone(), sheet.names[i].clone()) }
+    out
+}
+
+/// The files that everything new until the mark of `m` is from, with what is new in each. Of what is in a binary without a LinkMap, nobody knows whether this build has it. `known` has what functions are called for people.
+priv fn new_files(scan: ir.LaunchScan, m: ir.MarkScan, known: Map<str, str>) -> Vec<NewFile> {
+    let .Some(x) = m.since else { return [] }
+    let owners: Map<str, str> = Map.new()
+    for n in x.modules { if n.owner is .Some(owner) { owners.insert("${n.binary}\n${n.name}", owner.clone()) } }
+    let out: Vec<NewFile> = []
+    let at: Map<str, u64> = Map.new()
+    for f in x.files {
+        let about: Vec<str> = []
+        if f.module is .Some(module) {
+            // The name of the file has said which one it is.
+            about.push(if f.whole_module { "whole module" } else { module.clone() })
+            // Several teams can have files in one module.
+            if owner_from(owners, f.binary, module, f.owner) is .Some(owner) { about.push(owner) }
+            let home = home_of(m, module, f.binary)
+            if !home.is_empty() { about.push(home) }
+        } else {
+            about.push("in ${binary_name(f.binary)}")
+            about.push(if scan.unmapped.any({ x => x.binary == f.binary && !x.has_linkmap }) { "no LinkMap" } else { "not in this build" })
+        }
+        at.insert("${f.binary}\n${f.module ?? ""}\n${f.object}", out.len())
+        out.push(NewFile { name: source_name(f.object), about: std.text.join(about, "  ·  "), added: f.added })
+    }
+    if x.new_functions.is_empty() { return out }
+    for f in x.new_functions { if at.lookup("${f.binary}\n${f.module ?? ""}\n${f.object}") is .Some(i) { out[i].functions.push(in_columns(plain_name(f.name, known), NAME_COLUMNS)) } }
+    for f in mut out { f.later = std.u64.saturating_sub(f.added, f.functions.len()) }
+    out
+}
+
+/// Whether there is something to see in `f` when somebody opens it.
+priv fn can_open(f: NewFile) -> bool { f.functions.len() > 0 || f.later > 0 }
+
+/// The height of a line with a function in the list of what is new, with the room between two of them, and that of the line that says how many more there are. And the room below the last line of a file.
+priv const NAME_LINE: f32 = 14.0
+priv const NAME_GAP: f32 = 5.0
+priv const BELOW_NAMES: f32 = 8.0
+
+/// The rows of the list of what is new, each with where it begins in points from the first one, and how high all of them are together.
+priv fn new_rows(news: [NewFile]) -> (Vec<(NewRow, f32)>, f32) {
+    let (out, top): (Vec<(NewRow, f32)>, f32) = ([], 0.0)
+    for at in 0..news.len() {
+        let f = news[at]
+        out.push((.File { at }, top))
+        top += List.NewFiles.row()
+        if !f.is_open || !can_open(f) { continue }
+        for nth in 0..f.functions.len() {
+            out.push((.Function { at, nth }, top))
+            top += f.functions[nth].len().to_f32() * NAME_LINE + NAME_GAP
+        }
+        if f.later > 0 {
+            out.push((.Later { at }, top))
+            top += NAME_LINE + NAME_GAP
+        }
+        top += BELOW_NAMES
+    }
+    (out, top)
+}
+
+/// What people call the binary at `path`: `Kit.framework`, `Share.appex`, or the name of its file.
+pub fn binary_name(path: str) -> str {
+    let folder = std.path.file_name(std.path.parent(path) ?? "") ?? ""
+    if folder.contains(".") { folder } else { std.path.file_name(path) ?? path.clone() }
+}
+
+/// In which binary `module` is, or nothing where that goes without saying: there is only one, or it is called as the module.
+pub fn home_of(m: ir.MarkScan, module: str, binary: str) -> str {
+    if m.binaries.len() < 2 || (std.path.file_name(binary) ?? "") == module { "" } else { "in ${binary_name(binary)}" }
+}
+
+/// `Kit.framework`, `Kit.framework and Look.framework`, or `Kit.framework, Look.framework and 3 more`.
+pub fn some_names(all: [str]) -> str {
+    match all.len() {
+        0 => "",
+        1 => all[0].clone(),
+        2 => "${all[0]} and ${all[1]}",
+        n => "${all[0]}, ${all[1]} and ${engine.grouped(n - 2)} more",
+    }
+}
+
+priv fn read_in(used: [u32]) -> u64 {
+    let out: u64 = 0
+    for x in used { if x > 0 { out += 1 } }
+    out
+}
+
+/// The squares of pages of which `used` bytes each run, where `goes` of those that are read can go. The fullest ones stay: they are the
+/// most like those that an order file makes.
+priv fn squares_of(used: [u32], goes: u64) -> Vec<Square> {
+    let out: Vec<Square> = [if x > 0 { .Stays } else { .Unread } for x in used]
+    if goes == 0 { return out }
+    let read = [i for i in 0..used.len() if used[i] > 0]
+    read.sort_by { a, b => used[a].cmp(used[b]).then(b.cmp(a)) }
+    for i in read.view_of()[0..std.num.min(goes, read.len())] { out[i] = .Goes }
+    out
+}
+
+/// The pages of every binary until the mark of `m`. All that can go together are as many as the totals say: when an order costs one binary
+/// a page more, another one has to save it first.
+pub fn blocks_of(m: ir.MarkScan) -> Vec<Block> {
+    let out: Vec<Block> = []
+    let costs: u64 = 0
+    for i in 0..std.num.min(m.binaries.len(), m.maps.len()) {
+        let map = m.maps[i]
+        let (read, ordered) = (read_in(map.used), read_in(map.used_in_order))
+        costs += std.u64.saturating_sub(ordered, read)
+        out.push(Block { name: binary_name(m.binaries[i].path), now: [], ordered: squares_of(map.used_in_order, 0), read, goes: std.u64.saturating_sub(read, ordered), read_ordered: ordered })
+    }
+    for i in 0..out.len() {
+        let less = std.num.min(out[i].goes, costs)
+        costs -= less
+        out[i].goes -= less
+        out[i].now = squares_of(m.maps[i].used, out[i].goes)
+    }
+    out
+}
+
+/// What is known about the time before `main`: by a recording until the mark of `m`, and by the headers.
+pub fn start_lines(scan: ir.LaunchScan, m: Option<view ir.MarkScan>) -> Vec<StartLine> {
+    let out: Vec<StartLine> = []
+    // Of a recording that has nothing in this build, nobody knows what ran first, and neither of one that does not say where `main` begins.
+    if m is .Some(x) && x.totals.ran > 0 && x.phases.find_index({ p => p.phase == .BeforeMain }) is .Some(first) {
+        out.push(.Title { text: "What runs before main", much: counted(x.phases[first].functions, "function") })
+        let early = [i for i in 0..x.modules.len() if x.modules[i].before_main > 0]
+        early.sort_by { a, b => x.modules[b].before_main.cmp(x.modules[a].before_main).then(a.cmp(b)) }
+        for i in early { out.push(.Row { name: x.modules[i].name.clone(), much: engine.grouped(x.modules[i].before_main) }) }
+    }
+    let b = scan.before_main
+    out.push(.Title { text: "What iOS calls first", much: "" })
+    for (name, n) in [("Static initializers", b.initializers), ("+load methods", b.load_methods)] { out.push(.Row { name: name.clone(), much: engine.grouped(n) }) }
+    if b.own_libraries.is_empty() { out.push(.Row { name: "Frameworks of its own", much: engine.grouped(b.own_libraries_total) }) } else {
+        out.push(.Title { text: "Frameworks that load first", much: engine.grouped(b.own_libraries_total) })
+        for path in b.own_libraries { out.push(.Row { name: binary_name(path), much: "" }) }
+        if b.own_libraries_total > b.own_libraries.len() { out.push(.Row { name: "and ${engine.grouped(b.own_libraries_total - b.own_libraries.len())} more", much: "" }) }
+    }
+    if b.old_fixups.len() > 0 {
+        out.push(.Title { text: "Linked for iOS 13.3 or older", much: engine.grouped(b.old_fixups.len()) })
+        for path in b.old_fixups { out.push(.Row { name: binary_name(path), much: "all pointers fixed at launch" }) }
+    }
+    out
+}
+
+/// The same in a sentence: `Before its first line, 12 static initializers and 3 +load methods run, and 3 frameworks of its own load.`
+pub fn headers_text(b: ir.BeforeMain) -> str {
+    "Before its first line, ${counted(b.initializers, "static initializer")} and ${counted(b.load_methods, "+load method")} run, and ${if b.own_libraries_total == 0 { "no framework of its own loads" } else if b.own_libraries_total == 1 { "1 framework of its own loads" } else { "${engine.grouped(b.own_libraries_total)} frameworks of its own load" }}."
+}
+
+/// What of the recording at `i` nobody can look up: what is `nameless` in it, or else what is in binaries of this build whose LinkMap is missing here. No LinkMap that somebody adds gives a function the name that
+/// nobody has written down, and one that is here already is not missing.
+priv fn lost_in(scan: ir.LaunchScan, i: u64, nameless: bool) -> Vec<ir.Unmapped> { [x.clone() for x in scan.unmapped if x.recording == i && (x.has_linkmap || x.is_nameless()) == nameless] }
+
+/// How many functions these are together.
+priv fn functions_in(all: [ir.Unmapped]) -> u64 {
+    let out: u64 = 0
+    for x in all { out = std.u64.saturating_add(out, x.functions) }
+    out
+}
+
+/// How many functions of the recording at `i` are in binaries of this build that have no LinkMap here. No number counts them, and nobody knows whether they are still there.
+pub fn uncounted(scan: ir.LaunchScan, i: u64) -> u64 { functions_in(lost_in(scan, i, false)) }
+
+/// The same as a sentence, with the binaries whose LinkMaps are missing, or nothing.
+pub fn uncounted_text(scan: ir.LaunchScan, i: u64) -> str { lost_text(scan, i, lost_in(scan, i, false)) { several => if several { "which have no LinkMap." } else { "which has no LinkMap." } } }
+
+/// The same for functions whose names nobody knows. As in a framework that came without a LinkMap, there may be nothing to do about it.
+pub fn nameless_text(scan: ir.LaunchScan, i: u64) -> str { lost_text(scan, i, lost_in(scan, i, true)) { _ => "which had no LinkMap when that was recorded." } }
+
+@inline
+priv fn lost_text(scan: ir.LaunchScan, i: u64, lost: [ir.Unmapped], why: |bool| -> str) -> str {
+    let n = functions_in(lost)
+    let .Some(r) = scan.recordings.get_view(i) else { return "" }
+    if n == 0 { return "" }
+    "${engine.grouped(n)} of ${counted(r.functions, "recorded function")} ${if n == 1 { "is" } else { "are" }} not counted here: ${if n == 1 { "it is" } else { "they are" }} in ${some_names([binary_name(x.binary) for x in lost])}, ${why(lost.len() > 1)}"
+}
+
+
+/// Whether nobody can look up more of the recording at `i` than an answer about all of the launch can do without.
+priv fn is_part(scan: ir.LaunchScan, i: u64) -> bool { scan.recordings.get_view(i) is .Some(r) && r.is_part() }
+
+/// Whether that is most of it. Otherwise, a recording of which nothing is here is of something else: two apps can have a framework in common.
+priv fn is_mostly_lost(scan: ir.LaunchScan, i: u64) -> bool { scan.recordings.get_view(i) is .Some(r) && r.unmapped > r.functions / 2 }
+
+/// Whether the recording that `m` is about says little about the build on screen: little of it is still there, or it is of another version.
+pub fn is_worn(scan: ir.LaunchScan, m: ir.MarkScan) -> bool { !worn_text(scan, m.recording, false).is_empty() }
+
+/// Why the recording at `i` says little about the build on screen, or nothing. Where another one is of `no_use`, there is no word about that.
+pub fn worn_text(scan: ir.LaunchScan, i: u64, no_use: bool) -> str {
+    let .Some(r) = scan.recordings.get_view(i) else { return "" }
+    let (then, now) = (ir.version_text(r.version, r.build), ir.version_text(scan.app.version, scan.app.build))
+    let is_other = ir.is_other_version(r, scan.app)
+    if r.is_worn() { return "Only ${engine.grouped(r.found_pct)}% of what was recorded${if is_other { " with $then" } else { "" }} is ${if no_use { "in this build." } else { "still in this build. It is time to record again." }}" }
+    if is_other { "This was recorded with $then. What $now does differently is not in it." } else { "" }
+}
+
+/// With what the earlier recording of `m` was made when an app can run other code there, or nothing. The engine says when that is so.
+pub fn system_text(scan: ir.LaunchScan, m: ir.MarkScan) -> str {
+    let .Some(x) = m.since else { return "" }
+    let .Some(r) = scan.recordings.get_view(compared_way(scan, m, x)) else { return "" }
+    let (now, then) = (system_name(r.device, r.ios), system_name(x.device, x.ios))
+    if now.is_empty() || then.is_empty() || now == then || x.added == 0 && x.gone == 0 || !scan.warnings.any({ w => w.code == ir.W_RECORDING_OTHER_SYSTEM }) { return "" }
+    "The earlier recording is of $then, and this one of $now. Some of what ${if x.added > 0 { "is new" } else { "no longer runs" }} can come from that."
+}
+
+/// Of which binaries the comparison of `m` with an earlier recording says nothing, or nothing.
+pub fn unknown_news(m: ir.MarkScan) -> str {
+    let .Some(x) = m.since else { return "" }
+    if x.not_compared.is_empty() { return "" }
+    "Nobody knows what is new in ${some_names([binary_name(path) for path in x.not_compared])}, which had no LinkMap when one of the two was recorded."
+}
+
+/// A simulator as people say it: `an iPhone 17 Pro with iOS 26.5`, as far as somebody has written that down.
+priv fn system_name(device: str, ios: str) -> str {
+    let what = if device.is_empty() { "" } else { "an $device" }
+    if ios.is_empty() { what } else if what.is_empty() { "iOS $ios" } else { "$what with iOS $ios" }
+}
+
+/// What people call the thing on screen that has no LinkMap, or not all of them.
+priv fn thing_on_screen(s: State) -> str { if s.inputs.artifact is .Some(path) && ir.ArtifactKind.of_path(path) == .Some(.Xcarchive) { "archive" } else { "app" } }
+
+/// What is said about the LinkMap that the app on screen does not have, or nothing when it has one: in a few words, and in a sentence with what comes of that.
+priv fn map_words(s: State) -> Option<(str, str)> {
+    if !lacks_map(s) { return .None }
+    let .Some(r) = s.report() else { return .None }
+    let what = thing_on_screen(s)
+    // Whoever has brought an order file asks something that only a LinkMap can answer.
+    let asked = if s.sheet() is .Some(x) && x.scan.follows is .Some(f) { "nobody can say whether it follows ${std.path.file_name(f.path) ?? f.path}, and " } else { "" }
+    let so = "${asked}the tab will show the build for the simulator."
+    let (found, given) = (s.found.linkmaps.len(), s.names(.LinkMap).len())
+    if found > 0 {
+        let maps = if found == 1 { "the LinkMap" } else { "the LinkMaps" }
+        return .Some(("Xcode has $maps", "Xcode has $maps of this $what. Without ${if found == 1 { "it" } else { "them" }}, $so"))
+    }
+    if given > 0 {
+        let fact = if given == 1 { "The LinkMap does not fit" } else { "The LinkMaps do not fit" }
+        return .Some((fact.clone(), "$fact this $what, so $so"))
+    }
+    // The snapshot from when it was there still knows the modules.
+    if r.analysis.modules.len() > 0 { return .Some(("The LinkMap is gone", "The LinkMap of this $what is gone, so $so")) }
+    .Some(("This $what has no LinkMap", "This $what has no LinkMap, so $so"))
+}
+
+/// Whose the pages are when a build for the simulator stands in for the app on screen, and what makes them those of the app. The build is called `stand_in`, which goes without saying when it has the numbers of the app.
+/// Whoever has given some of the LinkMaps already reads which ones are still missing, and not the same words once more.
+priv fn stand_in_text(s: State, scan: ir.LaunchScan, stand_in: str) -> str {
+    let which = if stand_in == ir.version_text(scan.app.version, scan.app.build) { "" } else { ", $stand_in" }
+    let missing = still_unmapped(s, scan)
+    let maps = if missing.is_empty() { "the LinkMaps of this ${thing_on_screen(s)}" } else { "the LinkMap${if missing.len() == 1 { "" } else { "s" }} of ${some_names(missing)}" }
+    "These are the pages of the build for the simulator$which. With $maps, they are those that people download."
+}
+
+/// The binaries with something that runs whose LinkMap the app on screen does not have, as long as it has one of another. `scan` is about the build that stands in for it, which has all of them.
+priv fn still_unmapped(s: State, scan: ir.LaunchScan) -> Vec<str> {
+    let mapped = mapped_here(s)
+    if mapped.is_empty() || scan.marks.is_empty() { return [] }
+    [binary_name(b.path) for b in scan.marks[scan.marks.len() - 1].binaries if b.ran > 0 && !mapped.contains(b.path)]
+}
+
+/// The binaries of the app on screen that have a LinkMap here, by their paths.
+priv fn mapped_here(s: State) -> Vec<str> { if s.report() is .Some(r) && r.symbols is .Some(x) { x.table.directory.binaries.clone() } else { [] } }
+
+/// That a LinkMap which somebody has given is not of the app on screen, or nothing. The notes say why.
+priv fn unfit_text(s: State, scan: ir.LaunchScan) -> str {
+    let n = [w.code.clone() for w in scan.warnings if w.code == ir.W_LINKMAP_UNMATCHED || w.code == ir.W_LINKMAP_ARCH_MISMATCH].len()
+    if n == 0 { "" } else { "${if n == 1 { "One LinkMap does" } else { "${engine.grouped(n)} LinkMaps do" }} not fit this ${thing_on_screen(s)}." }
+}
+
+/// What leads to the LinkMap that is missing: the word on the button, and what it does. The one that Xcode has is a click away.
+priv fn map_act(s: State) -> (str, Msg) { match s.found.linkmaps.len() { 0 => (ADD_LINKMAP.clone(), .Pick(.LinkMap)), 1 => ("Use LinkMap", .Accept(.LinkMap)), _ => ("Use LinkMaps", .Accept(.LinkMap)) } }
+
+/// What somebody would do next about the pages on screen. That is the red button there, and there is one at most.
+@derive(Eq, Show, Copy)
+priv enum NextStep {
+    /// Get the LinkMap that is missing.
+    Map,
+    Record,
+    Save,
+    /// Have the linker use the order file that is there already.
+    Follow,
+    Nothing,
+}
+
+/// Whether another recording would say something else than the one at `i`. It would not right after that one, not on a Mac where nothing can be recorded, and not when it is the same build once more.
+priv fn is_worth_another(s: State, sheet: view Sheet, i: u64) -> bool { !sheet.just_made && stuck_text(s).is_empty() && !is_same_again(s, sheet.scan, i) }
+
+/// Whether the build that is there is of the version of the recording at `i`, while the app on screen is of another one. Where a LinkMap is missing here, a new recording of it still helps: the build stands in for the app then.
+priv fn is_same_again(s: State, scan: ir.LaunchScan, i: u64) -> bool {
+    if s.is_behind() || uncounted(scan, i) > 0 { return false }
+    s.build_to_record() is .Some(b) && b.beside != .Equal && scan.recordings.get_view(i) is .Some(r) && b.version == ir.version_text(r.version, r.build)
+}
+
+/// The next step for the launch until the mark of `m`. Nobody is sent to record again who would hear the same after that, and not because a LinkMap is missing.
+priv fn next_step(s: State, m: ir.MarkScan) -> NextStep {
+    let .Some(sheet) = s.sheet() else { return .Nothing }
+    let (worn, lost) = (is_worn(sheet.scan, m), uncounted(sheet.scan, m.recording) > 0)
+    if worn && is_worth_another(s, sheet, m.recording) { return .Record }
+    // With what to do about a file that was saved, there is enough to do.
+    if s.launch.saved.is_some() { return .Nothing }
+    if if sheet.stand_in.is_empty() { lost } else { s.found.linkmaps.len() > 0 } { return .Map }
+    // An order from a recording that has little to do with this build is worth little too, and so is one without all that runs in some binary.
+    if worn || lost || is_little(m) || sheet.scan.order.is_empty() { .Nothing } else if is_unused(s, sheet, m) { .Follow } else { .Save }
+}
+
+/// Whether the linker has left the order file alone that is there, where most of what can go until the mark of `m` is. Another file would lie there just as well, unless this one is old.
+priv fn is_unused(s: State, sheet: view Sheet, m: ir.MarkScan) -> bool {
+    let .Some(f) = sheet.scan.follows else { return false }
+    if f.found_pct < WORN_PCT || !followed_text(s, sheet).1 { return false }
+    let there: u64 = 0
+    for b in m.binaries { if f.binaries.view_of().any({ x => x.path == b.path && !x.followed }) { there = std.u64.saturating_add(there, std.u64.saturating_sub(b.pages, b.pages_in_order)) } }
+    there > gain_of(m) / 2
+}
+
+/// What `who` does with the order file that is asked about, and whether the argument for `xcodebuild` helps when something is wrong with that. When only a `part` of it has LinkMaps, what the file names can be in the
+/// rest as well, and nobody knows how old it is.
+pub fn follow_text(f: ir.Followed, who: str, part: bool) -> (str, bool) {
+    let name = std.path.file_name(f.path) ?? f.path.clone()
+    // No argument makes a file fit again that is too old.
+    if f.found == 0 && !part { return ("Nothing that $name names is in $who. It is time for a new file.", false) }
+    let off = [b.path.clone() for b in f.binaries if !b.followed && b.found >= FEW_NAMED]
+    let on = f.binaries.view_of().any({ b => b.followed })
+    if off.len() > 0 {
+        // What lies in no folder is the app itself. Its target has settings of its own.
+        let in_app = off.any({ path => !path.contains("/") })
+        if !on || in_app { return ("${capital(who)} ${if on { "follows $name, but not in the app itself" } else { "does not follow $name" }}. ORDER_FILE has to name it, for Release and in the target of the app.", true) }
+        return ("${capital(who)} follows $name, but not in ${some_names([binary_name(path) for path in off])}. A setting of the project does not reach a package. One behind xcodebuild does.", true)
+    }
+    if !on { return ("$name names too little of $who to say whether the linker followed it.", false) }
+    if f.found_pct < WORN_PCT && !part { return ("${capital(who)} follows $name, of which only ${engine.grouped(f.found_pct)}% is still in it. It is time for a new file.", false) }
+    ("${capital(who)} follows $name.", false)
+}
+
+/// The same for the build that this is known of, or nothing when nobody asks. That is the app on screen, as far as it has LinkMaps for what the file names. Otherwise it is the build that stands in for it, and without one
+/// nobody can say.
+priv fn followed_text(s: State, sheet: view Sheet) -> (str, bool) {
+    let .Some(f) = sheet.scan.follows else { return ("", false) }
+    let (mapped, other) = (mapped_here(s), !sheet.stand_in.is_empty())
+    // What never had a LinkMap has no name that a file could have from here.
+    let part = if sheet.scan.unmapped.is_empty() { sheet.scan.warnings.any({ w => w.code == ir.W_LINKMAP_MISSING }) } else { sheet.scan.unmapped.view_of().any({ u => !u.has_linkmap && !u.is_nameless() }) }
+    // No build stands in for an app that has the LinkMaps of nearly all that runs.
+    if mapped.len() > 0 && (!other || f.binaries.view_of().all({ b => b.found == 0 || mapped.contains(b.path) })) { return follow_text(f, "this build", part || other) }
+    if other { follow_text(f, "the build for the simulator", part) } else { ("", false) }
+}
+
+/// Which of its notes the tab says nowhere else. Above the pages stands what the linker did with an order file, and for the recording that `m` is about, why it is time for another one and in what an earlier one was made.
+priv fn notes_of(scan: ir.LaunchScan, m: Option<view ir.MarkScan>) -> Vec<str> {
+    let (worn, other): (str, bool) = ("", false)
+    if m is .Some(x) {
+        // A note about a recording begins with the name of its file.
+        if is_worn(scan, x) && scan.recordings.get_view(x.recording) is .Some(r) { worn = std.path.file_name(r.path) ?? r.path.clone() }
+        other = !system_text(scan, x).is_empty()
+    }
+    [as_note(w.message) for w in scan.warnings if !(w.code == ir.W_ORDER_NOT_FOLLOWED || other && w.code == ir.W_RECORDING_OTHER_SYSTEM || worn.len() > 0 && w.message.starts_with(worn) && (w.code == ir.W_RECORDING_OTHER_BUILD || w.code == ir.W_RECORDING_OTHER_VERSION))]
+}
+
+/// Works out what the tab draws, after something new is known or another mark counts.
+priv fn lay_pages(mut s: State) {
+    let (blocks, before, notes): (Vec<Block>, Vec<StartLine>, Vec<str>) = ([], [], [])
+    let (fresh, news): (Vec<u64>, Vec<NewFile>) = ([], [])
+    if s.sheet() is .Some(sheet) {
+        before = start_lines(sheet.scan, s.mark_scan())
+        notes = notes_of(sheet.scan, s.mark_scan())
+        if s.mark_scan() is .Some(m) {
+            blocks = blocks_of(m)
+            fresh = fresh_in(sheet.scan, m)
+            news = new_files(sheet.scan, m, known_names(sheet))
+        }
+    }
+    s.launch.blocks = blocks
+    s.launch.fresh = fresh
+    s.launch.news = news
+    s.launch.before = before
+    s.launch.notes = notes
+    s.launch.paints += 1
+    s.launch.pointed = .None
+    for list in [List.Modules, .NewFiles, .BeforeMain, .LaunchNotes, .Steps] { s.scrolled[place_of(list)] = 0.0 }
+}
+
+/// Moves the recorder on, and passes its orders to the host.
+priv fn move_recorder(mut s: State, move event: RecorderEvent<Sheet, str>) {
+    for order in s.launch.recorder.on(move event) {
+        match order {
+            .Look { turn } => s.orders.push(.LookAtLaunch { turn }),
+            .Start { job } => if s.launch.taking.clone() is .Some((origin, simulator)) {
+                s.orders.push(match origin { .Ready(build) => .Record { job, build: build.clone(), udid: simulator.udid.clone() }, .Planned(plan) => .BuildAndRecord { job, command: plan.command.clone(), udid: simulator.udid.clone() } })
+            },
+            .Stop { job } => s.orders.push(.StopRecording { job }),
+        }
+    }
+}
+
+/// Has the host look for simulators and builds, unless it is at that or there is no app to look for. There may be a newer build by now.
+priv fn look_for_builds(mut s: State) {
+    if s.launch.seeking || !has_code(s) { return }
+    s.launch.seeking = true
+    s.orders.push(.LookForBuilds)
+}
+
+/// Has the host look at the launch of the app on screen, and for what a recording takes.
+priv fn look_again(mut s: State) {
+    if !has_code(s) { return }
+    // Nobody tells when this one takes long, so what it waits for is said at once.
+    s.launch.soon = false
+    move_recorder(mut s, .Look)
+    look_for_builds(mut s)
+}
+
+/// The same, once somebody wants to see it for the first time. Whoever comes back and still has no recording may have made a build meanwhile.
+priv fn look_at_launch(mut s: State) {
+    if s.tab != .Launch { return }
+    if s.launch.recorder.known is .Nothing && s.launch.recorder.due.is_none() { look_again(mut s) } else if s.launch_screen() is .Setup | .NoLinkMap | .Failed { look_for_builds(mut s) }
+}
+
+/// Starts over with what is known, after the files that say how the app starts have changed.
+priv fn know_anew(mut s: State) {
+    move_recorder(mut s, .Renew)
+    s.launch.preparing = false
+    s.launch.scrolled = 0.0
+    // Somebody asks about these files now, and no longer what to do with the one that was saved.
+    s.launch.saved = .None
+    lay_pages(mut s)
+    look_at_launch(mut s)
+}
+
+/// Forgets what was known about the app before. A recording goes on when the same app is only analyzed again, and stops for another one.
+priv fn restart_launch(mut s: State) {
+    let same = s.launch.about.is_some() && s.launch.about == s.inputs.artifact
+    move_recorder(mut s, if same { .Renew } else { .Leave })
+    s.launch.about = s.inputs.artifact.clone()
+    s.launch.preparing = false
+    s.launch.scrolled = 0.0
+    // Somebody has read what to do with the file. From now on it counts whether the build follows it.
+    s.launch.saved = .None
+    lay_pages(mut s)
+    if same { return show_simulator(mut s) }
+    s.launch.taking = .None
+    s.launch.side = .Modules
+    s.launch.kit = .None
+    // The answer about the other app is none about this one.
+    s.launch.seeking = false
+    s.launch.chosen = .None
+}
+
+/// Forgets the app itself, when it is neither on screen nor on its way there.
+priv fn leave_launch(mut s: State) {
+    if s.launch.about.is_none() || s.jobs.app.phase is .Analyzing { .. } | .Ready { .. } { return }
+    move_recorder(mut s, .Leave)
+    s.launch.about = .None
+    lay_pages(mut s)
+}
+
+/// Whose the module `name` in the binary at `binary` is, when the rules about modules have `said` nobody: the analysis may know it.
+priv fn owner_from(owners: Map<str, str>, binary: str, name: str, said: Option<str>) -> Option<str> {
+    if said is .Some(o) && o != parsers.owners.UNOWNED { return said.clone() }
+    let known = owners.lookup("$binary\n$name")
+    if known.is_some() { known } else { said.clone() }
+}
+
+/// Gives the modules of `scan` the owners that they have in the rest of the window. `modules` are those of the analysis, which also reads the project, and so it knows whose the sources of a module are.
+/// That is all that a `CODEOWNERS` says.
+priv fn own_modules(mut scan: ir.LaunchScan, modules: [ir.Module]) {
+    let owners: Map<str, str> = Map.new()
+    for m in modules { if m.owner is .Some(owner) { owners.insert("${m.binary}\n${m.name}", owner.clone()) } }
+    for m in mut scan.marks {
+        for x in mut m.modules { x.owner = owner_from(owners, x.binary, x.name, x.owner) }
+        if m.since is .Some(s) {
+            let added = s.modules.clone()
+            for x in mut added { x.owner = owner_from(owners, x.binary, x.name, x.owner) }
+            m.since = .Some(ir.LaunchSince { modules: added, ..s.clone() })
+        }
+    }
+}
+
+/// How long the tab stays empty before it says what it waits for. Most answers are quicker, and a word that is gone at once only makes people
+/// nervous.
+priv const SOON_MS: i64 = 400
+
+/// Takes in what the host found out, or why it could not.
+priv fn have_launch(mut s: State, turn: u64, move known: Known<Sheet, str>, mut cmds: ui.Cmds<Msg>) {
+    if s.launch.recorder.due != .Some(turn) { return }
+    let is_new = s.launch.recorder.phase is .Counting { .. }
+    move_recorder(mut s, .Told { turn, known })
+    if is_new {
+        s.launch.preparing = false
+        s.launch.scrolled = 0.0
+        // The file that was saved before has another order in it.
+        s.launch.saved = .None
+    }
+    lay_pages(mut s)
+    // Whoever went to another tab meanwhile hears of it there.
+    if !is_new || s.tab == .Launch { return }
+    let word = "Recorded the launch"
+    if s.mark_scan() is .Some(m) && m.totals.ran > 0 {
+        word.push(": ${counted(m.totals.ran, "function")} ${until_text(m.mark, m.totals.ran)}")
+        if s.launch.new_here() > 0 { word.push(", ${engine.grouped(s.launch.new_here())} of them new") }
+    }
+    s.say(word, mut cmds)
+}
+
+/// Scrolls the list of simulators to the one that is chosen, which can be far down.
+priv fn show_simulator(mut s: State) {
+    let .Some(kit) = s.launch.kit else { return }
+    let at = kit.simulators.view_of().find_index({ x => x.udid == s.launch.simulator }) ?? 0
+    s.scrolled[place_of(.Simulators)] = std.u64.saturating_sub(at, 1).to_f64() * List.Simulators.row().to_f64()
+}
+
+/// Takes in what this Mac has for a recording.
+priv fn have_kit(mut s: State, move kit: RecordingKit) {
+    let is_new = s.launch.kit.is_none()
+    // Of a build that somebody chose, nobody knows what its functions are called. The one that Xcode has made meanwhile is what they were asked for.
+    if s.launch.chosen is .Some(b) && b.linkmaps.is_empty() && kit.build is .Some(x) && x.linkmaps.len() > 0 { s.launch.chosen = .None }
+    s.launch.kit = .Some(kit)
+    s.launch.seeking = false
+    if is_new { show_simulator(mut s) }
+}
+
+/// Starts a recording with what is chosen: of the build that is there, or with `builds` of one that Xcode makes first.
+priv fn start_recording(mut s: State, builds: bool) {
+    if !(if builds { s.can_build() } else { s.can_record() }) {
+        // What there was for the last one is gone. The words about that take the place of those about the failure.
+        if s.launch.recorder.phase is .Failed { .. } { prepare_again(mut s) }
+        return
+    }
+    let .Some(simulator) = s.simulator_to_use() else { return }
+    // The next recording is in the same one, also when another one runs by then.
+    s.launch.simulator = simulator.udid.clone()
+    if builds {
+        if s.build_plan() is .Some(plan) { s.launch.taking = .Some((.Planned(plan), simulator)) }
+    } else {
+        if s.build_to_record() is .Some(build) { s.launch.taking = .Some((.Ready(build), simulator)) }
+    }
+    s.launch.log = ""
+    move_recorder(mut s, .Record { builds })
+}
+
+/// The simulator that somebody wants to see: the one with the recording while that goes on, or else the one that is chosen for the next.
+priv fn simulator_to_show(s: State) -> Option<Simulator> { if s.launch.recorder.phase is .Recording { .. } && s.launch.taking is .Some((_, x)) { .Some(x.clone()) } else { s.simulator_to_use() } }
+
+/// Has the host show it. Whoever signs in there wants the next recording to be in the same one, also when another one runs by then.
+priv fn see_simulator(mut s: State) {
+    let .Some(x) = simulator_to_show(s) else { return }
+    s.launch.simulator = x.udid.clone()
+    s.orders.push(.ShowSimulator { udid: x.udid })
+}
+
+/// Opens the file at `at` in the list of what is new, or closes it. What it has comes into sight in a list of `room` points, as far as that has room for it.
+priv fn open_new(mut s: State, at: u64, room: f32) {
+    if at >= s.launch.news.len() || !can_open(s.launch.news[at]) { return }
+    s.launch.news[at].is_open = !s.launch.news[at].is_open
+    let (rows, high) = new_rows(s.launch.news)
+    let (top, end): (f32, f32) = (0.0, high)
+    for (row, y) in rows {
+        let .File { at: i } = row else { continue }
+        if i == at { top = y }
+        if i == at + 1 { end = y }
+    }
+    let list = place_of(.NewFiles)
+    let from = if s.launch.news[at].is_open { std.num.min(std.num.max(s.scrolled[list], (end - room).to_f64()), std.num.max(s.scrolled[list], top.to_f64())) } else { s.scrolled[list] }
+    s.scrolled[list] = std.num.clamp(from, 0.0, std.num.max(high - room, 0.0).to_f64())
+}
+
+/// Whether Xcode makes the build for the last recording, or did.
+priv fn is_planned(s: State) -> bool { s.launch.taking is .Some((origin, _)) && origin is .Planned(_) }
+
+/// Leaves the failure of a recording for what the next one is made with, also when there are pages of an older one.
+priv fn prepare_again(mut s: State) {
+    move_recorder(mut s, .Dismiss)
+    s.launch.preparing = true
+}
+
+/// Takes the build that the user has chosen for the next recording, and shows it.
+priv fn use_build(mut s: State, move build: SimulatorBuild) {
+    s.launch.chosen = .Some(build)
+    if s.launch.recorder.phase is .Failed { .. } { prepare_again(mut s) }
+}
+
+/// Takes in how a recording ended, and with `log` where to read why Xcode could not make the build for it.
+priv fn have_recorded(mut s: State, job: u64, move end: RecordEnd<str>, log: str, mut cmds: ui.Cmds<Msg>) {
+    let (was_at_it, was_busy) = (s.launch.recorder.phase is .Recording { .. }, s.launch.recorder.is_busy())
+    move_recorder(mut s, .Answer { job, end })
+    // Xcode may have made the build all the same, before the recording failed or was stopped.
+    if was_busy && !s.launch.recorder.is_busy() && is_planned(s) { look_at_launch(mut s) }
+    if !was_at_it { return }
+    s.launch.log = log.clone()
+    if s.launch.recorder.phase is .Counting { .. } {
+        // It takes the place of those that somebody has given. Nobody wants to see an old one after that.
+        s.inputs.recordings.clear()
+        // And so does a build that Xcode has just made, of a build that somebody chose before.
+        if is_planned(s) { s.launch.chosen = .None }
+    }
+    if s.launch.recorder.phase is .Failed { .. } && s.tab != .Launch { s.say(NOT_RECORDED, mut cmds) }
+}
+
+/// What went wrong, in a few words. It is the same when that was Xcode's part, since the reason says so.
+priv const NOT_RECORDED: str = "The launch was not recorded"
+
+/// Shows the launch until another mark.
+priv fn count_until(mut s: State, mark: ir.LaunchMark) {
+    if s.launch.mark == mark { return }
+    s.launch.mark = mark
+    lay_pages(mut s)
+}
+
+/// Chooses the simulator above or below the chosen one, and answers where in the list it is.
+priv fn step_simulator(mut s: State, down: bool) -> Option<u64> {
+    let .Some(kit) = s.launch.kit else { return .None }
+    if kit.simulators.is_empty() { return .None }
+    let now = kit.simulators.view_of().find_index({ x => x.udid == s.launch.simulator }) ?? 0
+    let next = if down { std.num.min(now + 1, kit.simulators.len() - 1) } else { std.u64.saturating_sub(now, 1) }
+    s.launch.simulator = kit.simulators[next].udid.clone()
+    .Some(next)
+}
+
+/// Hands the host the order file to save.
+priv fn save_order(mut s: State) {
+    let .Some(sheet) = s.sheet() else { return }
+    if sheet.scan.order.is_empty() { return }
+    let app = sheet.scan.app.name.clone()
+    let name = app[0..app.rfind(".") ?? app.len()].clone()
+    let text = engine.order_file(sheet.scan)
+    s.orders.push(.SaveOrder { name: "${if name.is_empty() { "App" } else { name }}.order", text })
+}
+
+/// One step back in the tab: whatever is open closes, and a recording stops.
+priv fn step_back(mut s: State) {
+    if s.launch.recorder.phase is .Recording { .. } { return move_recorder(mut s, .Stop) }
+    if s.launch.recorder.phase is .Failed { .. } { return move_recorder(mut s, .Dismiss) }
+    if s.launch.preparing { s.launch.preparing = false } else { s.launch.saved = .None }
+}

@@ -1,0 +1,142 @@
+/// What the LinkMaps of a build say about its launches: the pages that they read, by phase, binary and module, now and with an order file.
+namespace launch
+
+/// The answer to a [[Question]].
+pub struct Answer {
+    /// One for each recording, in their order. The path of its file is for others to say.
+    pub recordings: Vec<ir.RecordingRow>,
+    /// What of each nobody can look up, by recording, and then the binary with the most of it first. Who owns a binary is for others to say.
+    pub unmapped: Vec<ir.Unmapped>,
+    /// For each recording, how many functions run before `main`, also of those that nobody can look up, or nothing when it does not say where that begins.
+    pub early: Vec<Option<u64>>,
+    /// One for each of [[ir.LAUNCH_MARKS]], or none without a recording. Who owns a module is for others to say.
+    pub marks: Vec<ir.MarkScan>,
+    /// The lines of an order file for this build, and how many functions no line can name.
+    pub order: Vec<ir.OrderLine>,
+    pub order_left_out: u64,
+    pub follows: Option<ir.Followed>,
+}
+
+/// The phase that ends with `mark`, by its number.
+priv fn phase_at(mark: ir.LaunchMark) -> u64 { match mark { .Launched => 1, .Active => 2, .End => 3 } }
+
+/// What a way to start comes to when it is looked up in a build.
+priv struct Account {
+    /// What nobody can look up, the binary with the most of it first.
+    unmapped: Vec<ir.Unmapped>,
+    /// How many functions that is, and how many all others are.
+    lost: u64,
+    others: u64,
+}
+
+/// Divides what the way `w` needs into what somebody can look up in a build with the `binaries`, and what nobody can. `is_mapped` answers which binaries have a LinkMap here. What is in a binary that this
+/// build does not have can be looked up: it is not there. `recording` is the position of `w`.
+priv fn account_of(w: Way, recording: u64, binaries: Set<str>, is_mapped: str -> bool) -> Account {
+    // For each binary, how many functions run for the first time in each of [[PHASES]].
+    let counts: Vec<u64> = Vec.filled(w.binaries.len() * PHASES.len(), 0)
+    for n in w.needs { if n.binary < w.binaries.len() { counts[n.binary * PHASES.len() + n.phase] += 1 } }
+    let out = Account { unmapped: [], lost: 0, others: w.needs.len() }
+    for b in 0..w.binaries.len() {
+        let (path, nameless) = (w.binaries[b].clone(), w.nameless[b])
+        if !binaries.contains(path) {
+            out.others = std.u64.saturating_add(out.others, nameless)
+            continue
+        }
+        let has_linkmap = is_mapped(path)
+        let by_mark: Vec<u64> = [0]
+        for p in 0..PHASES.len() { by_mark.push(by_mark[p] + (if has_linkmap { 0 } else { counts[b * PHASES.len() + p] })) }
+        let named = by_mark[PHASES.len()]
+        let functions = std.u64.saturating_add(named, nameless)
+        if functions == 0 { continue }
+        out.others -= named
+        out.lost = std.u64.saturating_add(out.lost, functions)
+        let is_named = nameless == 0
+        out.unmapped.push(ir.Unmapped { recording, binary: path, has_linkmap, functions, before_main: if is_named && w.has_main { .Some(by_mark[1]) } else { .None }, launched: if is_named { .Some(by_mark[2]) } else { .None }, active: if is_named { .Some(by_mark[3]) } else { .None } })
+    }
+    out.unmapped.sort_by { x, y => y.functions.cmp(x.functions).then(x.binary.cmp(y.binary)) }
+    out
+}
+
+/// Answers `q` for a build with the code `codes`, all of which [[Question.look]] has seen. `binaries` are the paths of all its binaries, also of those that have no LinkMap here.
+pub fn Question.answer(move q: Question, move codes: Vec<Code>, binaries: [str]) -> Answer {
+    codes.sort_by { a, b => a.path.cmp(b.path) }
+    let Question { names, objects, ways, lines, earlier } = move q
+    number_objects(mut codes, mut objects)
+    let many = has_many(codes, names.len())
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..codes.len() { let _ = by_path.ensure(codes[i].path.clone(), i) }
+    let found = [here(w, codes, by_path) for w in ways]
+    let order = order_of(found, codes, many, names.keys_view(), objects.keys_view())
+    let now = [sheets(codes, h.ran, []) for h in found]
+    let then = [sheets(codes, h.ran, order.at) for h in found]
+    let marks: Vec<ir.MarkScan> = []
+    if ways.len() > 0 {
+        let words = if earlier.is_some() { lasting_numbers(names.keys_view()) } else { [] }
+        for mark in ir.LAUNCH_MARKS {
+            let read = [(pages_read(now[i], phase_at(mark)), pages_read(then[i], phase_at(mark))) for i in 0..ways.len()]
+            let most: u64 = 0
+            for i in 1..read.len() { if read[i].0 > read[most].0 { most = i } }
+            let m = scan(mark, most, ways[most].has_main, codes, found[most].ran, order.at, read)
+            if earlier is .Some(e) && e.now < ways.len() { m.since = .Some(since(e, ways[e.now], mark, codes, by_path, names.keys_view(), objects.keys_view(), words)) }
+            marks.push(m)
+        }
+    }
+    let (rows, unmapped, early): (Vec<ir.RecordingRow>, Vec<ir.Unmapped>, Vec<Option<u64>>) = ([], [], [])
+    let known: Set<str> = Set.new()
+    for b in binaries { let _ = known.insert(b.clone()) }
+    for i in 0..ways.len() {
+        let w = ways[i]
+        let (pages, pages_in_order) = marks[phase_at(.Active) - 1].ways[i]
+        let a = account_of(w, i, known) { path => by_path.contains(path) }
+        rows.push(ir.RecordingRow { path: "", called: w.called.clone(), version: .None, build: .None, launches: w.launches, same_pct: w.same_pct, functions: std.u64.saturating_add(a.lost, a.others), unmapped: a.lost, found: found[i].found, found_pct: ir.share_pct(found[i].found, a.others), pages, pages_in_order })
+        let first = found[i].ran.count { r => r.phase == 0 }
+        for u in a.unmapped { first += u.before_main ?? 0 }
+        early.push(if w.has_main { .Some(first) } else { .None })
+        unmapped.append_move(a.unmapped)
+    }
+    Answer {
+        recordings: rows,
+        unmapped,
+        early,
+        marks,
+        order: order.lines,
+        order_left_out: order.left_out,
+        follows: if lines is .Some(all) { .Some(follow(all, codes)) } else { .None },
+    }
+}
+
+/// Gives the object files of all known functions their numbers, and sorts these functions, so that nobody has to look for one from the beginning.
+priv fn number_objects(mut codes: Vec<Code>, mut objects: Map<str, u64>) {
+    for c in mut codes {
+        let numbers: Vec<u64> = Vec.filled(c.objects.len(), ANY)
+        for all in [c.known.view_of(), c.also_known.view_of()] { for k in all { if numbers[k.object] == ANY { numbers[k.object] = number(mut objects, object_name(c.objects[k.object])) } } }
+        for k in mut c.known { k.object = numbers[k.object] }
+        for k in mut c.also_known { k.object = numbers[k.object] }
+        c.known.sort()
+        // What was folded has no object file anymore, so there it says nothing. Two rows that say the same keep the order of the LinkMap.
+        c.also_known.sort_by { a, b => a.name.cmp(b.name).then(a.bytes.cmp(b.bytes)).then(a.function.cmp(b.function)) }
+    }
+}
+
+/// For each of `names` names, whether several functions in `codes` have it.
+priv fn has_many(codes: [Code], names: u64) -> Vec<bool> {
+    let times: Vec<u32> = Vec.filled(names, 0)
+    for c in codes { for k in c.known { times[k.name] = std.u32.saturating_add(times[k.name], 1) } }
+    [n > 1 for n in times]
+}
+
+/// The pages of all `codes` for a launch that runs `ran`: where `at` puts the functions of each binary, or as they are when it is empty.
+priv fn sheets(codes: [Code], ran: [Ran], at: [Vec<u64>]) -> Vec<Sheet> {
+    let out = [blank(c) for c in codes]
+    for r in ran {
+        let f = codes[r.binary].functions[r.function]
+        runs(mut out[r.binary], if at.is_empty() { f.at } else { at[r.binary][r.function] }, f.bytes, r.phase)
+    }
+    out
+}
+
+priv fn pages_read(all: [Sheet], phase: u64) -> u64 {
+    let total: u64 = 0
+    for s in all { total += read_until(s, phase) }
+    total
+}

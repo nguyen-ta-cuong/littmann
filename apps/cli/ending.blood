@@ -1,17 +1,25 @@
-/// What happens while a question to the App Store takes its time. A download says how far it is, and somebody can end the program in the middle of
-/// it: with Control-C, with `kill`, or because the terminal is gone. `ipatool` is in a group of processes of its own then, so nobody else ends it, and
-/// half of an app is on the disk.
+/// What happens while a command takes its time. A download from the App Store says how far it is, and a recording where it is, and somebody can end the program in the
+/// middle of either: with Control-C, with `kill`, or because the terminal is gone. What they start is in a group of processes of its own, so nobody else ends it, and
+/// half of an app is on the disk, or an app runs in a simulator.
 namespace littmann
 
 /// How often somebody who does something looks whether a signal has come.
 priv const LOOK_NS: u64 = 50_000_000
 
-/// The signals that end a program. A terminal that closes sends the last one, and `nohup` keeps a program from it: then what it prints goes to a
-/// file, and it has to go on.
-priv fn ending_signals() -> Vec<std.sys.Signal> needs { std.sys.Stdio } { if std.sys.Stdio.is_tty(1) { [.Int, .Term, .Hup] } else { [.Int, .Term] } }
+/// The signals that end a program. A terminal that closes sends the last one to all that was started in it, also to the server of an agent. `nohup` keeps a program from it, and then it has to go on.
+/// With a stream that goes to the terminal, nobody has used that.
+priv fn ending_signals() -> Vec<std.sys.Signal> needs { std.sys.Process, std.sys.Stdio } { if std.sys.Stdio.is_tty(1) || std.sys.Stdio.is_tty(2) || !goes_on_alone() { [.Int, .Term, .Hup] } else { [.Int, .Term] } }
 
-/// How wide the place is where a terminal says how far a download is. Each text covers the one before.
-priv const PLACE: u64 = 48
+/// Whether this program goes on when its terminal is gone. The system does not say that without a call to C. But what this starts is as deaf as this is, so a shell that sends the signal to itself lives
+/// on or does not.
+priv fn goes_on_alone() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/sh")
+    for word in ["-c", "kill -HUP $$$$"] { std.sys.arg(mut cmd, word) }
+    (try std.sys.Process.run_status(cmd)) is .Ok(out) && out.status is .Code { code: 0 }
+}
+
+/// How wide the place is where a terminal says how far a command is. Each text covers the one before.
+priv const PLACE: u64 = 72
 
 /// Writes `text` into that place, with the cursor in front of it, so that whatever is printed next takes the place. No text leaves it empty.
 priv fn say_in_place(text: str) needs { std.sys.Stdio } {
@@ -22,34 +30,70 @@ priv fn say_in_place(text: str) needs { std.sys.Stdio } {
     match try std.sys.Stdio.write_err_bytes(std.bytes.of_str(line)) { .Ok(_) | .Err(_) => {} }
 }
 
-/// Whether somebody reads along who has not asked for silence.
-priv fn is_watched(line: Vec<str>) -> bool needs { std.sys.Stdio } {
-    if !std.sys.Stdio.is_tty(2) { return false }
-    match try cli.parse_versioned<Cli>("littmann", TOOL_VERSION, line) { .Ok(.Store(.Download(a))) => !a.out.quiet, _ => false }
+/// What a command says on its way. The terminal and an agent hear the same.
+@derive(Eq, Show, Copy)
+priv enum News {
+    /// So many percent of a download are here.
+    Arrived { percent: u64 },
+    /// This step of a recording begins.
+    Began { step: host.macos.RecordStep },
+}
+
+/// `n` for people.
+priv fn news_text(n: News) -> str { match n { .Arrived(percent) => arrival_text(percent), .Began(step) => step_text(step) } }
+
+/// How whoever reads standard error hears of it.
+@derive(Eq, Show, Copy)
+priv enum Telling {
+    Nothing,
+    /// Each text takes the place of the one before, as only a terminal can show it.
+    InPlace,
+    /// Each on a line of its own, for the log of a job. Percentages would fill it, so this is for the steps of a recording alone.
+    Lines,
+}
+
+/// How somebody hears of what `line` does, unless they have asked for silence.
+priv fn telling_of(line: Vec<str>) -> Telling needs { std.sys.Stdio } {
+    let is_terminal = std.sys.Stdio.is_tty(2)
+    match try cli.parse_versioned<Cli>("littmann", TOOL_VERSION, line) {
+        .Ok(.Store(.Download(a))) => if a.out.quiet || !is_terminal { .Nothing } else { .InPlace },
+        .Ok(.Record(a)) => if a.out.quiet { .Nothing } else if is_terminal { .InPlace } else { .Lines },
+        _ => .Nothing,
+    }
+}
+
+priv fn tell(how: Telling, text: str) needs { std.sys.Stdio } {
+    match how {
+        .Nothing => {},
+        .InPlace => say_in_place("littmann: $text"),
+        .Lines => std.sys.Stdio.eprintln("littmann: $text"),
+    }
 }
 
 /// Does what `line` says, unless one of `signals` comes first. All that it has started is gone then, and so is what it has half done.
 priv fn respond_or_end(line: Vec<str>, signals: Vec<std.sys.Signal>) -> Result<Reply, std.sys.Signal> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } {
+    // With `2>&1 | tee log`, Control-C ends the reader first. The next word to nobody would end this program on the spot then, with everything that it has started still there.
+    std.sys.Process.ignore_sigpipe()
     // Without this the system ends the program, as it does with any other.
     let w = std.sys.Signals.open(signals) ?? (return .Ok(respond(line)))
-    let (env, done, arrivals) = (environment(), std.sync.Channel.new<Reply>(1), std.sync.Channel.unbounded<u64>())
-    let (watched, said) = (is_watched(line), false)
+    let (env, done, news) = (environment(), std.sync.Channel.new<Reply>(1), std.sync.Channel.unbounded<News>())
+    let how = telling_of(line)
     let out: Result<Reply, std.sys.Signal> = .Ok(failure_reply(Failure { code: .Internal, message: "there is no answer" }, .Json, ""))
     scope {
-        let job = fork { let _ = done.send(answer(line, env, arrivals)) }
+        let job = fork { let _ = done.send(answer(line, env, news)) }
         loop {
-            while arrivals.try_recv() is .Ok(percent) {
-                if !watched { continue }
-                say_in_place("littmann: ${arrival_text(percent)}")
-                said = true
-            }
-            match done.recv_timeout(LOOK_NS) {
+            let came = done.recv_timeout(LOOK_NS)
+            // An answer has all of its news in front of it.
+            while news.try_recv() is .Ok(n) { tell(how, news_text(n)) }
+            match came {
                 .Ok(reply) => {
                     out = .Ok(reply.clone())
                     break
                 },
                 .Err(.Timeout) => if (try std.sys.Signals.try_recv(w)) is .Ok(.Some(signal)) {
                     out = .Err(signal)
+                    // A simulator takes some seconds to go off, and nobody has to press the keys once more.
+                    tell(how, "stopping")
                     break
                 },
                 .Err(.Closed) => break,
@@ -58,9 +102,9 @@ priv fn respond_or_end(line: Vec<str>, signals: Vec<std.sys.Signal>) -> Result<R
         // This ends what the job has started, and waits until it has cleaned up.
         job.cancel()
     }
-    if said { say_in_place("") }
+    if how == .InPlace { say_in_place("") }
     done.release()
-    arrivals.release()
+    news.release()
     std.sys.Signals.close(move w) ?? ()
     out
 }

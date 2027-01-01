@@ -8,6 +8,9 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ### Added
 
+- **What runs when an app starts.** The new tab **Launch** (⌘7) says which code runs until somebody can use the app, by module and by team, what of it is new since the last version, and from which source files that is. It also has what runs before `main`, and how many pages of code iOS reads for all that. **Record launch** starts a build in the simulator a few times and writes down what runs. Nothing in the project changes for that. Where Xcode has no such build, **Build and record** has it make one, with the command in sight before it starts, and in a folder of its own. Your archive needs no linker map: without one, the tab shows the pages of the build that was recorded. **Show simulator** opens the simulator, for whoever has to sign in there or to answer what iOS asks.
+- **`littmann record`** makes such a recording in the terminal, and **`littmann launch`** says what it means for the build that you ship: `--since` compares it with an earlier one, `--project` says whose the code is by your `CODEOWNERS`, and `--budget-pages` and `--budget-before-main` stop a job when a start gets larger. An archive without a single linker map still says how much runs in each of its frameworks and what of that is new. Agents have both as tools. `record` has the new exit code 5 with `E_LAUNCH_FAILED`.
+- **Order files.** With **Save order file**, or `launch --order-file`, the linker puts the code of the start side by side, and iOS reads fewer pages. `--follows` says whether it did, since a linker never tells. Do not expect too much of it: 84 pages less were 5 milliseconds on an iPhone 15 Pro, and Littmann says it when there is little to win.
 - **Apps from the App Store.** The new screen **App Store** (⇧⌘O) finds apps by name or link, and shows how large each is in the App Store, without an account. **Get and analyze** downloads one, says how many percent are here, and opens it. **Get and compare** puts the version that people have now beside the build that you have open. **List versions** gets earlier ones, for the tab **History**. Downloads go through [ipatool](https://github.com/majd/ipatool), which one click has Homebrew install, and with your Apple Account. The password goes to ipatool alone. An app is added to your account only after a yes.
 - **`littmann store`** does the same in the terminal: `search`, `versions`, `download`, `purchases` and `status`. It has the new exit code 4 and five codes that begin with `E_STORE_`.
 - **`littmann mcp`** gives agents everything as tools, over the Model Context Protocol: measuring, asking, comparing, dead code and the App Store. `claude mcp add --scope user littmann -- littmann mcp` sets it up, and **Copy agent setup** in the app copies that line. No tool can sign in, or tells whose account it is.
@@ -17,10 +20,12 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 - **`littmann store` goes online,** to Apple alone, and so does `littmann mcp` when an agent uses that through it. Until now, no command did. All others still never do, and [Privacy](https://littmann.dev/docs/privacy/#network) says how to check that.
 - **esc** clears the search on the tabs **Symbols** and **Code** too.
+- Whoever gives all LinkMaps that Xcode has written no longer gets a warning for each package. Xcode makes one object file of most packages, with a LinkMap of its own, which says nothing about the app.
 - When there is a slip in `.littmann-dead-code.json` or in the list for `--decisions`, the message says near which line. A comma too many was hard to find in a long list.
 
 ### Fixed
 
+- An app whose target is called otherwise than the app, such as `MyApp-iOS` for `MyApp`, has its owner. With a linker map, its own module and the bytes of it were `@unowned`, whatever the `CODEOWNERS` said. So was the executable of an app beside which the project makes another one of that name, as for the Mac, that belongs to another team.
 - **⌘⌫ moves a file to the Trash only on the map.** On the tabs **Binaries** and **Symbols**, it moved the file of the finding that was open on the map behind them, which nobody could see there.
 - "Nothing changed its size" stays between the sidebars. In a window of 900 to 1,119 points, it lay over the left one, and in the smallest ones its beginning was cut off.
 - **esc** on the tabs **Binaries**, **Symbols** and **Code** no longer leaves the folder that is open on the map behind them.
@@ -31,6 +36,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - When a storyboard has an AR view, a room capture view, a location button, a Look Around view or an old iAd banner, the last code that uses its framework is no longer certain. Without that code, the app could lose the framework and crash when it loads the storyboard.
 - `dead-code --patch --format markdown` no longer shows a command for an empty patch, which git refuses with "No valid patches in input". It says why the patch is empty, and what to do next.
 - Another worktree of the repository in a hidden folder such as `.worktrees` no longer counts as a part of the project. Names in its scripts kept dead code off the list, and with more than 50,000 files in there nothing was certain.
+- An error in the terminal is always one line of plain text. A name from a file could break it in two, or color all that came after it.
+- A property list that somebody made to keep programs busy no longer does, neither in an app nor in a project. An `Info.plist` of 1.6 MB, in which all keys are one long text, took half a minute to read.
 - The pages of `summary` and `diff` no longer say "Frees 0 bytes" about a build setting or something else whose size nobody knows yet. They say that only the next build can tell.
 
 ## [0.2.2] - 2026-12-31
