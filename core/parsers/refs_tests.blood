@@ -117,9 +117,30 @@ test "a format of C++ has its holes in braces" {
     for (text, all) in [("show(\"flag_{}\");", ""), ("std::format(\"flag.png\")", ""), ("std::format(\"{}\", name)", ""), ("std::format(\"Saved flag_{}.png\", code)", "Saved flag_*.png"), ("LOG(INFO) << \"flag\" << code << \" is there\";", ""), ("NSString *data = @\"{\\\"icon\\\": 3}\";", "")] { assert "$text ${scan(text, .C, sample()).made}" == "$text [$all]" }
 }
 
+test "the width of a number can be known only later" {
+    for (text, syntax, all) in [
+        (r#"String(format: "frame_%0\(digits)d", n)"#, Syntax.Swift, "~frame_*"), (r#"String(format: "frame_%0*d", digits, n)"#, .Swift, "~frame_*"), (r#"String(format: "frame_%1$0*2$d.png", n, digits)"#, .Swift, "~frame_*.png"), (r#"[NSString stringWithFormat:@"frame_%0*ld", digits, n]"#, .C, "~frame_*"),
+        // One makes the format for the other.
+        (r#"[NSString stringWithFormat:@"frame_%%0%dd", digits]"#, .C, "~frame_%%0*d ~frame_*"), (r#"String(format: "flag_%%@_%d", size)"#, .Swift, "~flag_%%@_* ~flag_*_*"),
+        // All that stands behind the sign can come from somewhere else, as `PRIu32` of C does.
+        (r#"String(format: "icon_%\(kind).png", n)"#, .Swift, "~icon_*.png"),
+        (r#"[NSString stringWithFormat:@"icon_%" PRIu32, n]"#, .C, "~icon_*"), (r#"[NSString stringWithFormat:@"icon_%03" PRIu32 @"_big", n]"#, .C, "~icon_* ~*_big"),
+        (r#"[NSString stringWithFormat:@"icon_%D_%U_%o", a, b, c]"#, .C, "~icon_*_*_*"),
+        (r#"val a = "frame_%0${digits}d".format(n)"#, .Other, "~frame_*"), (r#"cp "$(printf "frame_%0${digits}d.png" $i)" there"#, .Words, "~frame_*.png"), (r"a = 'frame_%0*d.png' % (digits, n)", .Words, "~frame_*.png"), (r"a = 'frame_%%0%dd.png' % digits % n", .Words, "~frame_*.png"),
+        // Nothing says which one it is when nothing else is there.
+        (r#"UIImage(named: String(format: "%0\(digits)d", n))"#, .Swift, "?Image"), (r#"[UIImage imageNamed:[NSString stringWithFormat:@"%0*d", digits, n]]"#, .C, "?Image"), (r#"[UIImage imageNamed:[NSString stringWithFormat:[NSString stringWithFormat:@"%%0%dd", digits], n]]"#, .C, "~%%0*d ?Image"),
+        // A sign in front of an extension is one of the name, and `%.f` is a number without a point.
+        (r#"[NSString stringWithFormat:@"sale_%d%%.svg", n]"#, .C, "~sale_*%%.svg ~sale_*%.svg"), (r#"let a = "sale_\(n)%.json""#, .Swift, "~sale_*%.json"), ("<img src=sale_{{n}}.gif>", .Words, "~sale_*.gif"), (r#"String(format: "scale_%.f", n)"#, .Swift, "~scale_*"), (r#"String(format: "scale_%.f.png", n)"#, .Swift, "~scale_*.png"),
+        // These have no number in them.
+        (r#"let a = "frame_%""#, .Swift, ""), (r#"let a = "frame%5D""#, .Swift, ""), (r#"let a = "50%*""#, .Swift, ""), (r#"let a = "\(done)% of \(all)""#, .Swift, ""),
+    ] { assert "$text ${seen(text, syntax)}" == "$text $all" }
+}
+
 test "C joins texts without a sign between them" {
     assert seen("[UIImage imageNamed:kBrand @\"Logo\"]", .C) == "~*Logo @kBrand" && seen("[UIImage imageNamed:@\"img_\" kSize]", .C) == "~img_*" && seen("#define IMAGE(x) @\"img_\" #x", .C) == "~img_*"
     assert seen("[UIImage imageNamed:@\"hero\" @\"_big\"]", .C) == "hero ~hero* ~*_big" && seen("load(\"img_\" NAME \".json\")", .C) == "~img_* ~*.json" && seen("NSString *s = @\"img_\"\n    @\"big\";", .C) == "~img_* ~*big"
+    // What a macro gets becomes a text of its own, also on the next line.
+    for text in ["#define IMAGE(x) [UIImage imageNamed:@\"logo\" @#x]", "#define IMAGE(x) [UIImage imageNamed:@\"logo\" @ #x]", "#define IMAGE(x) [UIImage imageNamed:@\"logo\" \\\n    @#x]", "#define IMAGE(x) [UIImage imageNamed:@\"logo\" \\\n    kSize]"] { assert "$text ${seen(text, .C)}" == "$text ~logo*" }
     assert seen("[UIImage imageNamed:kBrand kLogo]", .C) == "?Image @kBrand"
     // These are whole.
     for text in ["#define kLogo @\"app-logo\"\nint a;", "return @\"app-logo\";", "[self show:@\"app-logo\" image:b]", "[@\"app-logo\" length]", "s = L\"app-logo\";", "s = u8\"app-logo\";", "NSArray *a = @[@\"app-logo\", @\"web-logo\"];", "NSDictionary *d = @{@\"app-logo\": @\"web-logo\"};", "#import \"app-logo\"\nint a;", "extern \"app-logo\" { }", "case 3: return kind ? @\"app-logo\" : @\"web-logo\";"] { assert "$text ${seen(text, .C)}" == "$text " }
@@ -249,7 +270,8 @@ test "an extension of Image makes images of itself, and one of its symbols needs
 
 test "there are more ways to write a name than one" {
     assert seen("<img src=\"big%20photo.png\">", .Words) == "big photo" && seen("url(big%20photo.png)", .Words) == "big photo" && seen("LOGO = big photo\n", .Words) == "big photo" && seen("100%25 %zz %", .Words) == ""
-    assert scan("Bundle.main.paths(forResourcesOfType: \".ttf\", inDirectory: nil)", .Swift, sample()).endings == ["ttf"]
+    assert scan("Bundle.main.paths(forResourcesOfType: \".ttf\", inDirectory: nil)", .Swift, sample()).endings == ["ttf"] && seen("Bundle.main.paths(forResourcesOfType: \"ttf\", inDirectory: nil)", .Swift) == ""
+    for ending in ["\"p\" + kind", "kind + \"g\"", "\"p\\(kind)\"", "\"PNG\".lowercased()", "kind"] { assert "$ending ${seen("Bundle.main.paths(forResourcesOfType: $ending, inDirectory: nil)", .Swift).ends_with("?File")}" == "$ending true" }
     assert seen("let page = \"\"\"\n<img src=\"\\(UIImage(named: name)!.data)\">\n\"\"\"", .Swift) == "?Image"
     // The folder of a catalog is a part of the name.
     assert seen("Image(\"Flags/\\(code)\")", .Swift) == "~Flags/*" && seen("const file = `Flags/$${code}`", .Other) == "~Flags/*" && seen("const page = `https://a.test/$${id}`", .Other) == ""
@@ -298,6 +320,13 @@ test "a text over several lines counts as it stands there, and as the compiler m
     }
     // What nobody can read there is a lookup, also with the backslashes that no quote needs between three of them.
     for line in [r#"<Image source={{uri: \"\(folder)/\(name).png\"}} />"#, r#"show({uri: \"\(folder)/\(name).png\"})"#] { assert "$line ${seen("let a = \"\"\"\n$line\n\"\"\"", .Swift).contains("?Media")}" == "$line true" }
+    // Data that somebody has pasted with its backslashes hides nothing on the lines below it, where nothing else would see a name without quotes.
+    let pasted = "let a = \"\"\"\n{\\\"a\\\": \\\"\\(b)\\\"}\n// icon_\\(a).png\n{\"a\": \"\"}\n\"\"\""
+    assert "$pasted ${seen(pasted, .Swift).split(" ").contains("~icon_*.png")}" == "$pasted true"
+    // A tab parts words, and ends no text in quotes.
+    for text in ["f(\"{\\\"n\\\": \\\"a\\ticon_\\(a).png\\\"}\")", "let a = \"\"\"\n{\\\"n\\\": \\\"a\\ticon_\\(a).png\\\"}\n\"\"\"", "let a = \"\"\"\nconst s = 'a\\ticon_\\(a).png'\n\"\"\"", "let a = #\"\"\"\n\\ticon_\\#(a).png\n\"\"\"#"] { assert "$text ${seen(text, .Swift).split(" ").contains("~icon_*.png")}" == "$text true" }
+    // One with a single line is a text like any other, and a page or data as well.
+    for (text, all) in [("let a = \"\"\"\nicon_\\(a)#sun\n\"\"\"", "~icon_*"), ("let a = \"\"\"\nicon_\\(a)\n\"\"\"", "~icon_*"), ("let a = \"\"\"\n<img src=icon_\\(a)>\n\"\"\"", "~icon_*")] { assert "$text ${seen(text, .Swift).split(" ").contains(all)}" == "$text true" }
 }
 
 test "a comment that begins where nobody reads on ends nothing" {
@@ -401,9 +430,10 @@ test "code in other languages says much that is no name" {
     for text in ["name = 'set' + upper(field)", "'get' + name", "$.each(\"a\",{},\"l.send\")"] { assert "$text ${seen(text, .Other)}" == "$text " }
     assert seen("'img_' + kind", .Other) == "~img_*" && seen("'flags' + kind", .Other) == "~flags*" && seen("kind + '.png'", .Other) == "~*.png"
     // In a page, a part of a name can stand behind something else, or in front of it.
-    for (text, all) in [("el.innerHTML = '<img src=\"flag_' + n + '.png\">'", "~*.png ~flag_*"), ("el.style.backgroundImage = 'url(flag_' + n + '_big.png)'", "~*_big.png ~flag_*"), ("el.style.background = `url(flag_$${n}.png)`", "~flag_*.png"), ("s = '<video src=film_%s.webm>'", "~film_*.webm"), ("s = `<img src=flag_$${n}>`", "~flag_*"), ("s = `<p style=\"background: url(flag_$${n})\">`", "~flag_*"), ("s = '{\"icon\": \"flag_' + n + '_big\"}'", "~*_big ~flag_*"), ("s = \"{\\\"icon\\\": \\\"flag_$${n}\\\"}\"", "~flag_*"), ("s = \"{\\\"icon\\\": \\\"flag_\" + n + \"_big\\\"}\"", "~*_big ~flag_*"), ("s = \"show(\\\"my flag_$$n.png\\\")\"", "~flag_*.png ~flag_*.png ~my flag_*.png"), ("s = '<b data-icon=\"flag_' + n + '\">'", "~flag_*")] {
+    for (text, all) in [("el.innerHTML = '<img src=\"flag_' + n + '.png\">'", "~*.png ~flag_*"), ("el.style.backgroundImage = 'url(flag_' + n + '_big.png)'", "~*_big.png ~flag_*"), ("el.style.background = `url(flag_$${n}.png)`", "~flag_*.png"), ("s = '<video src=film_%s.webm>'", "~film_*.webm"), ("s = `<img src=flag_$${n}>`", "~flag_*"), ("s = `<p style=\"background: url(flag_$${n})\">`", "~flag_*"), ("s = '{\"icon\": \"flag_' + n + '_big\"}'", "~*_big ~flag_*"), ("s = \"{\\\"icon\\\": \\\"flag_$${n}\\\"}\"", "~flag_*"), ("s = \"{\\\"icon\\\": \\\"flag_\" + n + \"_big\\\"}\"", "~*_big ~flag_*"), ("s = \"show(\\\"my flag_$$n.png\\\")\"", "~flag_*.png ~my flag_*.png"), ("s = '<b data-icon=\"flag_' + n + '\">'", "~flag_*")] {
         let sorted = scan(text, .Other, sample()).made
         sorted.sort()
+        sorted.dedup()
         assert "$text ${std.text.join(["~$p" for p in sorted], " ")}" == "$text $all"
     }
     // `UIImage(named: "sun.png")` finds the image `sun` of a catalog, so an extension says nothing about one.
@@ -714,7 +744,10 @@ test "a page that the app shows names pictures in links, in quotes and with thei
 
 test "a path into the app can end in any of its files" {
     for text in ["Bundle.main.bundleURL.appendingPathComponent(name)", "Bundle.main.resourceURL!.appending(path: name)", "Bundle.main.resourcePath! + \"/\" + name", "(Bundle.main.resourcePath! as NSString).appendingPathComponent(name)", "URL(fileURLWithPath: name, relativeTo: Bundle.main.resourceURL)", "let root = Bundle.main.bundleURL", "URL(fileURLWithPath: Bundle.main.bundlePath).appendingPathComponent(name)", "extension Bundle { var root: URL { bundleURL } }", "open(\"\\(Bundle.main.bundlePath)/\\(name)\")", "load(from: Bundle.main.resourceURL)", "CFURLCopyLastPathComponent(Bundle.main.bundleURL as CFURL)", "extension Bundle { var title: CFString { CFURLCopyLastPathComponent(bundleURL as CFURL) } }"] { assert "$text ${seen(text, .Swift)}" == "$text ?File" }
-    for text in ["[[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:name]", "NSString *root = [[NSBundle mainBundle] bundlePath];", "[NSBundle.mainBundle.bundlePath stringByAppendingFormat:@\"/%@\", name]", "[[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@\"Film.MP4\".lowercaseString]", "glob([NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@\"*.json\"].fileSystemRepresentation, 0, NULL, &found);", "show(CFURLCopyLastPathComponent(folder = (__bridge CFURLRef)NSBundle.mainBundle.bundleURL)); open(folder);"] { assert "$text ${seen(text, .C)}" == "$text ?File" }
+    for text in ["[[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:name]", "NSString *root = [[NSBundle mainBundle] bundlePath];", "[NSBundle.mainBundle.bundlePath stringByAppendingFormat:@\"/%@\", name]", "show(CFURLCopyLastPathComponent(folder = (__bridge CFURLRef)NSBundle.mainBundle.bundleURL)); open(folder);"] { assert "$text ${seen(text, .C)}" == "$text ?File" }
+    // What is done to the last part makes another name of it.
+    assert seen("[[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:@\"Film.MP4\".lowercaseString]", .C) == "~*/Film.MP4 ?File" && seen("glob([NSBundle.mainBundle.resourcePath stringByAppendingPathComponent:@\"*.json\"].fileSystemRepresentation, 0, NULL, &found);", .C) == "~*/*.json ?File"
+    assert seen("Bundle.main.bundlePath + \"/\" + \"Film.MP4\".lowercased()", .Swift) == "~*Film.MP4 ?File" && seen("Bundle.main.bundlePath + \"/\" + \"Film.MP4\"", .Swift) == "~*Film.MP4"
     // The rest of it is written down.
     for text in ["Bundle.main.bundleURL.appendingPathComponent(\"intro.json\")", "Bundle.main.resourceURL?.appending(path: \"intro.json\", directoryHint: .notDirectory)", "Bundle.main.resourcePath! + \"/intro.json\"", "(Bundle.main.resourcePath! as NSString).appendingPathComponent(\"intro.json\") + suffix", "URL(fileURLWithPath: Bundle.main.bundlePath).appendingPathComponent(\"intro.json\").path == x", "open(\"\\(Bundle.main.bundlePath)/intro.json\")"] { assert seen(text, .Swift).starts_with("intro intro.json") }
     for text in ["let film = Bundle.main.bundleURL.appendingPathComponent(\"intro.json\")\nplay(film)", "play(Bundle.main.bundleURL.appendingPathComponent(\"intro.json\"))", "let path = Bundle.main.bundlePath + \"/intro.json\"", "Bundle.main.bundleURL.appendingPathComponent(\"intro\").appendingPathExtension(\"json\")"] { assert !seen(text, .Swift).contains("?") }
@@ -848,6 +881,12 @@ test "a line of quotes without end is read once, and each of them still begins a
     assert seen("a 'b \"icon_1' \"hero\" c", .Words) == "hero icon_1"
     // So it is in a script that a text of code has, when something comes in at its end, behind the name in the last quote.
     for many in [4u64, 40_000] { assert seen("let a = \"\"\"\nshow(\\\"${std.text.repeat("\\\\\\\".x", many)}\\\\\\\"big photo\\(b)\n\"\"\"", .Swift) == "big photo ~big photo*" }
+    // An apostrophe ends no text in a sentence, and whether this is one shows only at the end.
+    for syntax in [Syntax.Words, .Other] { assert seen("a = $$\"${std.text.repeat("it\\'s &#39;a ", 6_000)}}\"\nb = 'hero'", syntax) == "hero" }
+    // Behind each quote of a script that another text ends, all the rest of it could be the end of a name.
+    let script = std.text.repeat("return\\'a_\\'+", 6_000)
+    for text in ["a = '$script' + b\nc = 'hero'", "a = `\n$script`; c = 'hero'"] { assert seen(text, .Other).starts_with("hero") }
+    assert seen("let a = \"$script\" + b\nlet c = \"hero\"", .Swift).starts_with("hero") && seen("let a = \"\"\"\n$script\n\"\"\" + b\nlet c = \"hero\"", .Swift).starts_with("hero")
 }
 
 test "a pattern counts only when one of the names can be it" {
@@ -885,12 +924,346 @@ test "a name is the same in both forms of Unicode" {
     }
 }
 
+/// The names of a project that nobody can write without thinking, and what `text` mentions of them: names, those that a sentence has in quotes, patterns and lookups.
+priv fn seen_among(text: str, syntax: Syntax) -> str {
+    let all = ["café", "Flags/de", "it's", "say \"hi\"", "my photo", "sun \u{1f31e}", "q&a", "caf", "hero", "日本.png", "photo(1)", "50%", "à"]
+    let n = Names.new()
+    for name in all { let _ = n.text(name) }
+    let _ = n.text(ALL_LETTERS)
+    let found = scan(text, syntax, n)
+    let used = [all[i].clone() for i in found.names if i < all.len()]
+    used.sort()
+    used.dedup()
+    let quoted = ["'${all[i]}'" for i in found.quoted if i < all.len() && !used.contains(all[i])]
+    quoted.sort()
+    quoted.dedup()
+    used.append_move(quoted)
+    let made = found.patterns.clone()
+    made.append_cloned(found.made)
+    made.sort()
+    made.dedup()
+    for p in made { used.push("~$p") }
+    for b in found.blind { used.push("?$b") }
+    std.text.join(used, " ").replace("Lookup.", "")
+}
+
+test "a name that code writes with escapes is that name" {
+    for (text, syntax, all) in [
+        // Swift, with as many signs behind the backslash as in front of the quote.
+        (r#"Image("caf\u{e9}")"#, Syntax.Swift, "café"), (r##"Image(#"caf\#u{e9}"#)"##, .Swift, "café"), (r###"Image(##"caf\##u{e9}"##)"###, .Swift, "café"), (r#"Image("img/caf\u{e9}.png")"#, .Swift, "café"), (r#"Image("say \"hi\"")"#, .Swift, "say \"hi\""), (r#"enum I: String { case a = "it\'s" }"#, .Swift, "it's"),
+        (r#"Image("sun \u{1F31E}")"#, .Swift, "sun \u{1f31e}"), (r#"Image("cafe\u{301}")"#, .Swift, "café"),
+        // C and Objective-C, with bytes as well, and with letters that no compiler takes for such.
+        (r#"[UIImage imageNamed:@"caf\u00e9"]"#, .C, "café"), (r#"load("caf\xc3\xa9.png")"#, .C, "café"), (r#"load("caf\303\251")"#, .C, "café"), (r#"load(L"caf\xe9")"#, .C, "café"), ("load(@\"ca\\\nf\\u00e9\")", .C, "café"), (r#"load(@"Flags\/de")"#, .C, "Flags/de"),
+        // Data, and what Foundation and Python make of it.
+        (r#"{"icon": "caf\u00e9"}"#, .Quoted, "café"), (r#"{"icon": "Flags\/de"}"#, .Quoted, "Flags/de"), (r#"{"icon": "sun \ud83c\udf1e"}"#, .Quoted, "sun \u{1f31e}"), (r#"{"icon": "q\u0026a"}"#, .Quoted, "q&a"),
+        // JavaScript, Kotlin, Java, Dart, C# and texts.
+        (r"const a = 'caf\u00e9'", .Other, "café"), (r"const a = `caf\xe9`", .Other, "café"), (r"const a = 'c\af\351'", .Other, "café"), (r"const a = 'Flags\/de'", .Other, "Flags/de"), (r"const a = 'it\'s'", .Other, "it's"), (r#"val a = "caf\u00e9""#, .Other, "café"), (r"var a = 'caf\u{e9}';", .Other, "café"), (r#"var a = "caf\x00e9";"#, .Other, "café"),
+        (r#""a" = "caf\U00e9";"#, .Other, "café"), (r#""a" = "caf\335";"#, .Other, "café"), (r#"var a = @"say ""hi""";"#, .Other, "say \"hi\""),
+        // Python, Ruby, Lua, YAML, settings, scripts and style sheets.
+        (r"a = 'caf\xe9'", .Words, "café"), (r#"a = "\u{63 61 66 e9}.png""#, .Words, "café"), (r"a = 'it\39s'", .Words, "it's"), (r"a = '\195\160'", .Words, "à"), (r#"icon: "caf\u00e9""#, .Words, "café"), ("icon: 'it''s'", .Words, "it's"), (r"cp 'it'\''s.png' there", .Words, "it's"), (r#"cp 'it'"'"'s.png' there"#, .Words, "it's"),
+        (r#"1,"say ""hi""",3"#, .Words, "say \"hi\""), (r"icon=caf\u00e9", .Words, "café"), (r"icon = my\u0020photo", .Words, "my photo"), (r"cp my\ photo.png there", .Words, "my photo"), (r"cp it\'s.png there", .Words, "it's"), (r"cp $'caf\303\251.png' there", .Words, "café"), (r#"LOGO = \@\"hero\""#, .Words, "hero"), (r#"LOGO = \@\"my\ photo\""#, .Words, "my photo"), (r#"sh -c "cp \"my photo.png\" there""#, .Words, "my photo"),
+        (r"a { background: url(caf\e9.png) }", .Words, "café"), (r"a { background: url(\65e5\672c.png) }", .Words, "日本.png"), (r"a{background:url(\65e5 \672c .png)}", .Words, "日本.png"), (r#"a { background: url("\65e5 \672c .png") }"#, .Words, "日本.png"), (r#"a { background: url("it\27s.png") }"#, .Words, "it's"), (r#"let a = "a { background: url('\\65e5\\672c.png') }""#, .Swift, "日本.png"),
+        // A line that goes on in the next one: YAML leaves out the blanks in front of that, and all others keep them.
+        ("const a = 'he\\\nro'", .Other, "hero"), ("const a = 'he\\\r\nro'", .Other, "hero"), ("load(@\"my\\\n photo\")", .C, "my photo"), ("const a = `my\\\n photo`", .Other, "my photo"), ("a = 'my\\\n photo'", .Words, "my photo"), ("icon: \"he\\\n    ro\"", .Words, "hero"), ("icon: \"my\n    photo\"", .Words, "'my photo'"),
+        // References in property lists, screens and pages.
+        ("<string>caf&#233;</string>", .Xml, "café"), ("<imageView image=\"q&amp;a\"/>", .Xml, "q&a"), ("<imageView image=\"caf&#xe9;\"/>", .Xml, "café"), ("<string>say &quot;hi&quot;</string>", .Xml, "say \"hi\""), ("<img src=\"caf&eacute;.png\">", .Words, "café"), ("<img src=caf&#233;.png>", .Words, "café"), ("<img src=q&amp;a.png>", .Words, "q&a"),
+        ("{\"page\": \"<img src='my%20photo.png'>\"}", .Quoted, "my photo"), ("![The harbor](caf&eacute;.png)", .Page, "café"), ("let a = \"\"\"\nOne\n![The harbor](caf\\u{e9})\n\"\"\"", .Swift, "café"),
+        // A format has two signs for one.
+        (r#"UIImage(named: String(format: "50%%"))"#, .Swift, "50%"), (r#"[NSString stringWithFormat:@"<img src=\"my%%20photo.png\" width=%d>", n]"#, .C, "my photo ~<img src=\"my photo.png\" width=*> ~<img src=\"my%%20photo.png\" width=*> ~<img src=\"my%20photo.png\" width=*>"),
+    ] { assert "$text ${seen_among(text, syntax)}" == "$text $all" }
+    // In every kind of file, a text also counts as it stands there.
+    let n = Names.new()
+    let whole = n.text(r"a\nb")
+    for syntax in [Syntax.Swift, .C, .Quoted, .Other, .Words] { assert scan(std.bytes.of_str(r#"load("a\nb")"#), syntax, n).names.contains(whole) }
+    let page = n.text("q&amp;a")
+    for text in ["<string>q&amp;a</string>", "<imageView image=\"q&amp;a\"/>"] { assert scan(text, .Xml, n).names.contains(page) }
+    // Another letter, another sign in front, and one that nobody undoes here.
+    for (text, syntax) in [(r#"Image("caf\u{ea}")"#, Syntax.Swift), (r#"Image("cafe\u{300}")"#, .Swift), (r#"load("caf\xc3\xa8")"#, .C), (r#"load("Caf\u00e9")"#, .C), (r#"{"icon": "caf\u00ea"}"#, .Quoted), (r#"{"icon": "Flags\/fr"}"#, .Quoted), (r"const a = 'caf\xea'", .Other), (r"cp my\_photo.png there", .Words), ("<string>caf&#234;</string>", .Xml), ("<string>q&lt;a</string>", .Xml), (r"a { background: url(\65e5\672d.png) }", .Words), ("load(@\"my\\\n  photo\")", .C)] { assert "$text ${seen_among(text, syntax)}" == "$text " }
+}
+
+test "a name with escapes and a hole in it leaves its pattern" {
+    for (text, syntax, all) in [
+        (r#"load("caf\u{e9}_\(n)")"#, Syntax.Swift, "~café_*"), (r##"load(#"caf\#u{e9}_\#(n)"#)"##, .Swift, "~café_*"), (r#"load("\(n)_\u{e9}t\u{e9}")"#, .Swift, "~*_été"), (r#"let a = "caf\u{e9}-""#, .Swift, "~café-*"), (r#"load("caf\u{e9}_" + n)"#, .Swift, "~café_*"), (r#"String(format: "caf\u{e9}_%02d", n)"#, .Swift, "~café_*"),
+        (r#"[NSString stringWithFormat:@"caf\u00e9_%d", n]"#, .C, "~café_*"), (r#"[@"caf\xc3\xa9_" stringByAppendingString:n]"#, .C, "~café_*"), (r#"{"icon": "caf\u00e9_%d"}"#, .Quoted, "~café_*"), (r#"{"icon": "Flags\/{code}"}"#, .Quoted, r"~Flags/* ~Flags\/*"), (r"const a = `caf\u00e9_${n}`", .Other, "~café_*"), (r"const a = 'caf\u00e9_' + n", .Other, "~café_*"),
+        (r"const a = n + '_\u00e9t\xe9'", .Other, "~*_été"), (r"const a = 'my%20photo_' + n", .Other, "~my photo_* ~my%20photo_*"), (r#"val a = "caf\u00e9_$n""#, .Other, "~café_*"), (r"icon=caf\u00e9_${brand}", .Words, "~café_* ~u00e9_*"), (r"cp my\ photo_$X.png there", .Words, "~my photo_*.png ~photo_*.png"), ("<string>caf&#xe9;_$(BRAND)</string>", .Xml, "~café_*"),
+        (r#"val a = "caf\u00e9_${codes["de"]}_big""#, .Other, "~café_* ~café_*_big"), ("icon: my photo_$(BRAND)", .Words, "~my photo_* ~photo_*"), ("$(SRCROOT)/App/my photo_$(BRAND).png\n", .Words, "~*/App/my photo_*.png ~photo_*.png"),
+        // Swift and C, with the signs of an address, of a page and of a format.
+        (r#"load("my%20photo_\(n).png")"#, .Swift, "~my photo_*.png ~my%20photo_*.png"), (r#"let a = "caf&eacute;_""#, .Swift, "~caf&eacute;_* ~café_*"), (r#"String(format: "sale_%d%%", n)"#, .Swift, "~sale_*% ~sale_*%%"), (r#"[NSString stringWithFormat:@"my%%20photo_%d.png", n]"#, .C, "~my photo_*.png ~my%%20photo_*.png ~my%20photo_*.png"),
+        (r"a = 'sale_%d%%'", .Words, "~sale_*% ~sale_*%%"),
+        ("<img src=sale_{{n}}%.gif>", .Words, "~sale_*%.gif"), (r"const a = `sale_${n}%.svg`", .Other, "~sale_*%.svg"),
+        // The bytes of a letter in an address look like parts of a format: `%C`, `%d0`, `%9f`.
+        (r#"load("caf%C3%A9_\(n).png")"#, .Swift, "~caf%C3%A9_*.png ~café_*.png"), (r#"[NSString stringWithFormat:@"caf%%C3%%A9_%d.png", n]"#, .C, "~caf%%C3%%A9_*.png ~caf%C3%A9_*.png ~café_*.png"), (r#"load("sun%20%f0%9f%8c%9e_\(n).png")"#, .Swift, "~sun \u{1f31e}_*.png ~sun%20%f0%9f%8c%9e_*.png"), ("<img src=caf%C3%A9_{{n}}.png>", .Words, "~caf%C3%A9_*.png ~café_*.png"),
+        (r#"load("tab%d7_\(n)")"#, .Swift, "~tab*7_*"),
+        // A page writes an `&` in this way, and without anything else that says nothing.
+        (r#"let a = "\(a)&amp;\(b)""#, .Swift, "~*&amp;*"),
+        // A letter whose bytes lie in two texts, which C joins.
+        (r#"load(@"caf\xc3" @"\xa9")"#, .C, "~caf**"), (r#"load("\303" "\251t\303\251_\303" "\240")"#, .C, "~**té_**"), (r#"load(kFront "/caf\xe9")"#, .C, "café ~*/caf*"),
+        // Which character it is, nobody knows here.
+        (r"a = 'caf\N{LATIN SMALL LETTER E WITH ACUTE}'", .Words, "~'caf*' ~caf*"), ("<!DOCTYPE a [<!ENTITY e \"é\">]><string>caf&e;</string>", .Xml, "~caf*"),
+    ] { assert "$text ${seen_among(text, syntax)}" == "$text $all" }
+    // Signs that a page has for people are no unknown part of a name.
+    for (text, syntax) in [("const a = \"Loading&hellip;\"", Syntax.Other), ("{\"a\": \"photo&mdash;\", \"b\": \"What&rsquo;s new\", \"c\": \"What&#146;s new\"}", .Quoted), ("<p title=\"More&rarr;\">", .Words)] { assert "$text ${seen_among(text, syntax)}" == "$text " }
+}
+
+test "the letters of an escape say nothing about a name" {
+    // `\u{e9}` is one letter and no three, and a tab is none. So these can come to anything.
+    for (text, syntax) in [(r#"Image("\t\(n)")"#, Syntax.Swift), (r#"Image("\(n)\u{2e}png")"#, .Swift), (r#"UIImage.imageNamed("\u00e9$n")"#, .Other), (r#"UIImage.imageNamed("\t" + n)"#, .Other), (r#"[UIImage imageNamed:@"\xc3" kRest]"#, .C)] { assert "$text ${seen_among(text, syntax).ends_with("?Image")}" == "$text true" }
+    assert seen_among(r"{uri: `\u00e9${n}`}", .Other).ends_with("?Media")
+    for text in [r#"static let logo = "\u{e9}" + kind"#, r#"static let logo = "\n\n\n" + kind"#] { assert "$text ${said(text, .Swift)}" == "$text logo false" }
+    // A path into the app ends in a file when it does in both ways to read it.
+    assert seen_among(r#"open(Bundle.main.bundlePath + "/caf\u{e9}.mp4")"#, .Swift) == "café ~*/café.mp4" && seen_among(r#"open(Bundle.main.bundlePath + "/Films.\u{62}undle")"#, .Swift).ends_with("?File") && seen_among(r#"open(Bundle.main.bundlePath + "/film\u{2e}mp4")"#, .Swift).ends_with("?File")
+    // These say enough.
+    assert seen_among(r#"Image("\u{e9}t\u{e9}_\(n)")"#, .Swift) == "~été_*" && said(r#"static let logo = "caf\u{e9}" + kind"#, .Swift) == "logo true" && seen_among(r"{uri: `caf\u00e9_${n}`}", .Other) == "~café_*"
+}
+
+test "what a text quotes is a text as well" {
+    for (text, syntax, all) in [
+        // Data in one line of code, in any way to write it, and in other data.
+        (r#"let a = "{\"icon\": \"hero\"}""#, Syntax.Swift, "hero"), (r##"let a = #"{"icon": "hero"}"#"##, .Swift, "hero"), (r##"let a = #"{"icon": "Flags\/de"}"#"##, .Swift, "Flags/de"), (r#"let a = "{\"icon\": \"flag_\(n)\"}""#, .Swift, "~flag_* ~{\"icon\": \"flag_*\"}"), (r#"NSString *a = @"{\"icon\": \"caf\\u00e9\"}";"#, .C, "café"),
+        (r#"load("{\x22icon\x22: \x22hero\x22}")"#, .C, "hero"), (r##"auto a = R"({"icon": "caf\u00e9"})";"##, .C, "café"), ("let a = \"\"\"\n{\"icon\": \"caf\\u{e9}\",\n \"to\": \"Flags\\\\/de\"}\n\"\"\"", .Swift, "Flags/de café"), (r#"{"a": "{\"icon\":\"Flags\\\/de\"}"}"#, .Quoted, "Flags/de"),
+        (r#"{"page": "<a data-x=\"{&quot;icon&quot;:&quot;hero&quot;}\">"}"#, .Quoted, "hero"), (r#"const a = "{\"icon\": \"hero\"}""#, .Other, "hero"), ("<string>{\"icon\": \"hero\"}</string>", .Xml, "hero"), ("<string>{\"icon\": \"hero\", \"a\": \"\\n\"}</string>", .Xml, "hero"), ("<string>{\"a\": \"\\\"\", \"icon\": \"hero\"}</string>", .Xml, "hero"), ("<string>{\"icon\": \"hero\", \"a\": \"\\Users\"}</string>", .Xml, "hero"), (r#"{"js": "show('hero') \Users"}"#, .Quoted, "hero"), ("<a x=\"{&quot;icon&quot;: &quot;hero&quot;}\"/>", .Xml, "hero"),
+        // Quotes of another kind need no escape: a script, a page and a question to a database.
+        (r#"web.evaluateJavaScript("show('hero')")"#, .Swift, "hero"), (r#"[web evaluateJavaScript:@"show('hero')" completionHandler:nil];"#, .C, "hero"), (r#"{"js": "show('hero')"}"#, .Quoted, "hero"), (r#"let a = "<img src='my photo.png'>""#, .Swift, "my photo"), (r#"let a = "INSERT INTO photos VALUES (`my photo.png`)""#, .Swift, "my photo"),
+        (r#"let a = "'hero'""#, .Swift, "hero"), (r#"web.load("<img src='flag_\(n).png'>")"#, .Swift, "~<img src='flag_*.png'> ~flag_*.png"),
+        // A page and a style sheet need none.
+        (r#"web.load("<img src=flag_\(n).png>")"#, .Swift, "~<img src=flag_*.png> ~flag_*.png"), (r#"web.load("<img src=my%20photo_\(n).png>")"#, .Swift, "~<img src=my photo_*.png> ~<img src=my%20photo_*.png> ~my photo_*.png ~my%20photo_*.png"), (r#"[NSString stringWithFormat:@"a { background: url(flag_%d.png) }", n]"#, .C, "~a { background: url(flag_*.png) } ~flag_*.png"),
+        ("let a = \"\"\"\nbody { }\na { background: url(日本.png) }\n\"\"\"", .Swift, "日本.png"), ("let a = \"\"\"\nbody { }\na { background: url(flag_\\(n).png) }\n\"\"\"", .Swift, "~flag_*.png"), ("let a = \"\"\"\nOne\ncp flag_\\(n).png\n\"\"\"", .Swift, ""), (r#"[NSString stringWithFormat:@"show('flag_%@')", n]"#, .C, "~flag_* ~show('flag_*')"),
+    ] { assert "$text ${seen_among(text, syntax)}" == "$text $all" }
+    // A bracket or a key in front of the quote says that this is code.
+    for text in [r#"web.evaluateJavaScript("setLogo( 'hero' )")"#, r#"let a = "icon:'hero'""#, r#"let a = "setLogo( \"hero\" )""#] { assert "$text ${seen_among(text, .Swift)}" == "$text hero" }
+    // What a sentence quotes can be a picture, and the title of a button as well.
+    for (text, syntax) in [(r#"let a = "Open \"hero\" to allow it.""#, Syntax.Swift), (r#"let a = "Open 'hero' to allow it.""#, .Swift), (r#"{"a": "Open \"hero\" to allow it."}"#, .Quoted), (r#""a" = "Open \"hero\" to allow it.";"#, .Other), ("<label text=\"Open &quot;hero&quot; to allow it.\"/>", .Xml), ("<string>(the \"hero\")</string>", .Xml)] { assert "$text ${seen_among(text, syntax)}" == "$text 'hero'" }
+    // A word of a sentence is only a word, and an apostrophe is no quote.
+    for (text, syntax) in [(r#"let a = "the hero says \"hello\" to him""#, Syntax.Swift), (r#"let a = "the hero's friend, and the other heroes'""#, .Swift), (r#"{"a": "the hero says \"hello\" to him"}"#, .Quoted), ("<string>The hero says \"hello\"</string>", .Xml)] { assert "$text ${seen_among(text, syntax)}" == "$text " }
+}
+
+test "what a shell, a Makefile and others write around a name is no part of it" {
+    for (text, syntax, all) in [
+        (r#"LOGO="${1:-hero}""#, Syntax.Words, "hero"), (r"LOGO: ${LOGO:+hero}", .Words, "hero"), (r"sed -i '' 's/__LOGO__/hero/g' Info.plist", .Words, "hero"), (r"sed 's|__LOGO__|hero|'", .Words, "hero"), (r"sed 's#__LOGO__#hero#'", .Words, "hero"), (r"LOGO=${LOGO-hero}", .Words, "hero"), (r"cp s-hero-big there", .Words, ""), (r"day|hero) LOGO=$1 ;;", .Words, "hero"), (r"asset inputs:file = @hero.png@", .Words, "hero"),
+        // What a pattern of a shell can be, and what none says.
+        (r"cp icons/icon_*.png there", .Words, "~icon_*.png"), (r"cp icon_?.png icon_[0-9].png there", .Words, "~icon_*.png"), (r"cp *.png there", .Words, ""), (r"total = width*height", .Words, ""), (r"https://a.test/hero.png?v=2", .Words, "hero"),
+        // Two signs for one, in a Makefile and behind a text of Kotlin with two in front.
+        ("for t in a b; do cp icon_$$$$t.png there; done", .Words, "~icon_*.png"), ("val a = $$$$\"\"\"{\"icon\": \"flag_$$$${id}\"}\"\"\"", .Native, "~flag_*"),
+        // Code in the braces of a text over several lines.
+        ("var page = $$@\"\n<img src=\"\"flag_{id.ToLower()}.png\"\">\n\";", .Native, "~flag_*.png"), ("page = f'''\n<img src=\"flag_{id.lower()}.png\">\n'''", .Words, "~flag_*.png"),
+        // A letter in front of a text within a text, and a name without quotes that has a sign of an address in it.
+        (r#"out.write("icon(L\"my flag_%s\")");"#, .Other, "~my flag_*"), ("<img src=my%20photo>", .Words, "my photo"), ("<plist><string><![CDATA[<img src=hero>]]></string></plist>", .Xml, "hero"), ("<plist><!-- 5\" wide --><string>hero</string><a b=\"50%\"/></plist>", .Xml, "50% hero"),
+        // A text that stands alone ends with half a name only in code.
+        (r#"{"selector": "div[class^=\"banner-\"]"}"#, .Quoted, ""), (r#"if (type === "%other") return"#, .Other, ""),
+    ] { assert "$text ${seen_among(text, syntax)}" == "$text $all" }
+    // A blank of an address parts no words, and a format has no second width.
+    assert seen_among("const a = `https://a.test/Week%20$${n}.json`", .Other) == "~https://a.test/Week *.json ~https://a.test/Week%20*.json" && !seen_among("let a = \"https://a.test/Photo%20\\(n).png\"", .Swift).contains("Photo*")
+    // A table of Excel begins with a mark, and two names that nobody undoes do not hide a third one.
+    assert seen("\u{feff}hero,1\nicon_1,2\n", .Words) == "hero icon_1" && seen("show('big%20photo.png?title=caf%E9')", .Other) == "big photo"
+}
+
+/// Whether something that `text` puts together can be `name`.
+priv fn builds(text: str, syntax: Syntax, name: str) -> bool {
+    let n = Names.new()
+    let _ = n.text(name)
+    let _ = n.text(ALL_LETTERS)
+    let found = scan(text, syntax, n)
+    found.patterns.view_of().any({ p => can_be(p, name) }) || found.made.view_of().any({ p => can_be(p, name) })
+}
+
+test "within a page, a script or data in a text of code, a name can have escapes of its own" {
+    for (text, syntax, all) in [
+        // In a page, a reference or a sign of an address stands for a letter, and in a script what a script has for it.
+        (r#"web.load("<img src='caf&#233;.png'>")"#, Syntax.Swift, "café"), (r#"[web loadHTMLString:@"<img src=\"caf&eacute;.png\">" baseURL:nil];"#, .C, "café"), (r#"web.load("<img src='my%20photo.png'>")"#, .Swift, "my photo"), (r#"web.run("show('caf\\u{e9}')")"#, .Swift, "café"), (r#"[web run:@"show('caf\\xe9')"];"#, .C, "café"),
+        (r#"NSString *a = @"{\"icon\": \"caf\\u00e9\"}";"#, .C, "café"), (r#"let a = "{\"icon\": \"Flags\\/de\"}""#, .Swift, "Flags/de"), (r#"let a = "a { background: url('caf\\e9.png') }""#, .Swift, "café"),
+        // One in the other, and with quotes that only the reader of the page sees.
+        (r#"let a = "<a onclick=\"show('caf\\u00e9')\">""#, .Swift, "café"), (r#"let a = "<a onclick='show(&quot;caf\\u00e9&quot;)'>""#, .Swift, "café"), (r#"let a = "<a onclick=show(&quot;hero&quot;)>""#, .Swift, "hero"), (r#"let a = "javascript:show(%22hero%22)""#, .Swift, "hero"),
+        ("let a = \"\"\"\n<html>\n<a onclick=show(&quot;caf\\\\u00e9&quot;)>\n\"\"\"", .Swift, "café"),
+        // A link leads to a name in the same ways.
+        (r#"let a = "![A photo](my%20photo)""#, .Swift, "my photo"), (r#"{"a": "![A photo](my&#32;photo)"}"#, .Quoted, "my photo"), ("const a = `![A photo](my%20photo \"Mine\")`", .Other, "my photo"), ("![A photo][1]\n\n[1]: my%20photo\n", .Page, "my photo"), (r#"let a = "![A photo](my%20photos)""#, .Swift, ""),
+    ] { assert "$text ${seen_among(text, syntax)}" == "$text $all" }
+}
+
+test "a page, a script or data and an escape can both cut a name" {
+    for (text, syntax, name, other) in [
+        (r#"web.load("<img src=\"my%20map_\(n).png\">")"#, Syntax.Swift, "my map_7.png", "my mop_7.png"), (r#"web.load("<img src=my%20map_\(n).png>")"#, .Swift, "my map_7.png", "my mop_7.png"), (r#"web.load("<img src='my&#32;map_\(n).png'>")"#, .Swift, "my map_7.png", "my mop_7.png"), (r#"web.load("<img src='my%20dark_\(n).png'>")"#, .Swift, "my dark_7.png", "my mop_7.png"),
+        (r#"[web load:[NSString stringWithFormat:@"<img src='my%%20map_%d.png'>", n]];"#, .C, "my map_7.png", "my mop_7.png"), (r#"web.load("<img src=caf&#233;_\(n)>")"#, .Swift, "café_7", "cafè_7"), (r#"web.load("<img src='caf%C3%A9_\(n)'>")"#, .Swift, "café_7", "cafè_7"), (r#"web.load("a { background: url(caf\\e9_\(n).png) }")"#, .Swift, "café_7.png", "cafè_7.png"),
+        (r#"web.run("show('caf\\u00e9_\(n)')")"#, .Swift, "café_7", "cafè_7"), (r#"NSString *a = [NSString stringWithFormat:@"{\"icon\": \"caf\\u00e9_%d\"}", n];"#, .C, "café_7", "cafè_7"), (r#"web.run("javascript:show(%22caf%C3%A9_\(n)%22)")"#, .Swift, "café_7", "cafè_7"), (r#"let a = "<a onclick=show(&quot;caf&#233;_\(n)&quot;)>""#, .Swift, "café_7", "cafè_7"),
+        // What a `+` puts together, at each end.
+        (r#"let a = "<img src='caf&#233;_" + s + ".png'>""#, .Swift, "café_x", "cafè_x"), (r#"let a = "<img src='" + s + "_my%20map.png'>""#, .Swift, "x_my map.png", "x_my mop.png"), (r#"let a = "<img src=" + s + "_caf&#233;.png>""#, .Swift, "x_café.png", "x_cafè.png"), (r#"let a = "<a onclick=\"show(&quot;" + s + "_caf&#233;&quot;)\">""#, .Swift, "x_café", "x_cafè"),
+        (r#"[page appendString:@"_caf&#233;.png'>"];"#, .C, "x_café.png", "x_cafè.png"), (r#"out << "<img src='caf&#233;_" << s << "'>";"#, .C, "café_x", "cafè_x"), (r#"let a = "![A](" + s + "_caf&eacute;)""#, .Swift, "x_café", "x_cafè"), (r#"let a = "![A](caf%C3%A9_\(n))""#, .Swift, "café_7", "cafè_7"),
+        // Other files have pages and scripts in their texts as well, or are some.
+        ("<img src=caf&#233;_{{n}}.png>", .Words, "café_7.png", "cafè_7.png"), ("<img src=caf&#233;_{{n}}>", .Words, "café_7", "cafè_7"), ("echo \"<img src=caf&#233;_$(BRAND).png>\"", .Words, "café_x.png", "cafè_x.png"), (r#"{"page": "<img src=\"caf&#233;_{{n}}\">"}"#, .Quoted, "café_7", "cafè_7"), (r#"{"page": "<a onclick=\"show('caf\\u00e9_{{n}}')\">"}"#, .Quoted, "café_7", "cafè_7"),
+        (r#"val a = "<img src=\"caf&#233;_$n\">""#, .Other, "café_7", "cafè_7"), (r#"const a = "show('caf\\u00e9_" + n + "')""#, .Other, "café_7", "cafè_7"), (r#"const a = "{\"icon\": \"caf\\u00e9_" + n + "\"}""#, .Other, "café_7", "cafè_7"),
+    ] { assert "$text $name ${builds(text, syntax, name)} $other ${builds(text, syntax, other)}" == "$text $name true $other false" }
+}
+
+test "a script without blanks in a text has names behind its words, and a sentence has an apostrophe there" {
+    for text in [r#"let a = "function f(c){return'flag_'+c}""#, r#"let a = "return'flag_'+c""#, r#"let a = "x=y in'flag_'+c""#, r#"let a = "switch(c){case'flag_'+c:f()}""#, r#"let a = "f(x'flag_'+c)""#] { assert "$text ${builds(text, .Swift, "flag_de")}" == "$text true" }
+    for (text, syntax) in [(r#"{"js": "function f(c){return'flag_'+c}"}"#, Syntax.Quoted), (r#"NSString *a = @"function f(c){return'flag_'+c}";"#, .C), ("<string>function f(c){return'flag_'+c}</string>", .Xml)] { assert "$text ${builds(text, syntax, "flag_de")}" == "$text true" }
+    for text in [r#"let a = "Can't open flag_\(c).png, it's too large""#, r#"let a = "It's flag_\(c).png's turn""#, r#"let a = "The harbor's flag_\(c) and the ship's""#] { assert "$text ${builds(text, .Swift, "flag_de.png")}" == "$text false" }
+}
+
+test "a format in braces says how a number looks, and its width can come in later" {
+    for (text, syntax, name) in [
+        (r#"std::format("flag_{:0{}}.png", n, 3)"#, Syntax.C, "flag_007.png"), (r#"fmt::format("flag_{0:0{1}d}.png", n, 3)"#, .C, "flag_007.png"), (r#"std::format("flag_{:0>3}.png", n)"#, .C, "flag_007.png"), (r#"std::format("flag_{:+.2f}.png", x)"#, .C, "flag_+0.50.png"), (r"a = 'flag_{:0{}d}'.format(n, 3)", .Words, "flag_007"), (r"a = 'flag_{n:0>{w}}'.format(n=n, w=3)", .Words, "flag_007"),
+        // Braces make a format with a percent sign, which makes the name, and a sign that is only that can stand behind them.
+        (r#"printf(std::format("flag_%0{}d.png", 3).c_str(), n)"#, .C, "flag_007.png"), (r#"std::format("flag_{}_%d.png", n)"#, .C, "flag_7_8.png"), (r#"std::format("flag_{}%.png", n)"#, .C, "flag_7%.png"), (r#"std::format("caf\u00e9_{}.png", n)"#, .C, "café_7.png"),
+    ] { assert "$text ${builds(text, syntax, name)} ${builds(text, syntax, "my $name")}" == "$text true false" }
+    for text in [r#"std::format("flag_{:0{}.png", n)"#, r#"std::format("flag_{a{b}}.png", n)"#] { assert "$text ${builds(text, .C, "flag_7.png")}" == "$text false" }
+}
+
+test "what undoes an escape does not take it for something else" {
+    for (text, syntax, all) in [
+        // In XML, the backslash of a script stands for itself.
+        (r"<string>show('it\'s')</string>", Syntax.Xml, "it's"), (r#"<view js="show('it\'s')"/>"#, .Xml, "it's"),
+        // Whoever opens the page undoes its references before anybody reads the script.
+        (r#"<a onclick="show(&quot;say \&quot;hi\&quot;&quot;)">"#, .Words, "say \"hi\""), (r#"<a onclick="show('it\&#39;s')">"#, .Words, "it's"),
+    ] { assert "$text ${seen_among(text, syntax)}" == "$text $all" }
+    // `%C3%A9` is a letter in an address, and `%03d` beside it is a number.
+    for (text, syntax) in [(r#"[NSString stringWithFormat:@"<img src='caf%%C3%%A9_%03d.png'>", n]"#, Syntax.C), (r#"String(format: "<img src='caf%%C3%%A9_%03d.png'>", n)"#, .Swift), (r"a = '<img src=caf%%C3%%A9_%03d.png>' % n", .Words)] { assert "$text ${builds(text, syntax, "café_007.png")} ${builds(text, syntax, "cafè_007.png")}" == "$text true false" }
+}
+
+test "the name of a file in a page needs neither quotes nor an extension" {
+    for (text, syntax, all) in [
+        // `src=` and `url(` say what it is, in a text of code as in data and in a page.
+        (r#"web.load("<img src=hero>")"#, Syntax.Swift, "hero"), (r#"web.load("<img src=img/hero width=24>")"#, .Swift, "hero"), (r#"web.load("a { background: url(hero) }")"#, .Swift, "hero"), (r#"[web loadHTMLString:@"<video poster=hero>" baseURL:nil];"#, .C, "hero"), (r#"{"page": "<img src=hero>"}"#, .Quoted, "hero"), ("<string>&lt;img src=hero&gt;</string>", .Xml, "hero"), ("const a = '<img src=hero>'", .Other, "hero"),
+        // There it has signs that end a word elsewhere. A style has a backslash in front of them, or their number, and a page a reference.
+        (r#"web.load("<img src=photo(1)>")"#, .Swift, "photo(1)"), (r#"web.load("<img src=caf&#233;>")"#, .Swift, "café"), (r#"web.load("<img src=my%20photo>")"#, .Swift, "my photo"), (r#"web.load("<img src=it&apos;s>")"#, .Swift, "it's"), (r#"web.load("a { background: url(my\\ photo) }")"#, .Swift, "my photo"), (r#"web.load("a { background: url(caf\\e9 ) }")"#, .Swift, "café"),
+        (r#"web.load("a { background: url(photo\\(1\\)) }")"#, .Swift, "photo(1)"), (r#"web.load("a { background: url(q&a) }")"#, .Swift, "q&a"), (r#"{"page": "<img src=caf&#233;>"}"#, .Quoted, "café"), (r#"{"page": "a { background: url(my%20photo) }"}"#, .Quoted, "my photo"), ("<string>&lt;img src=caf&amp;#233;&gt;</string>", .Xml, "café"), ("<img src=photo(1)>", .Words, "photo(1)"),
+        // A line of a script, an address and other attributes say nothing of that kind.
+        (r#"web.run("map.src = hero")"#, .Swift, ""), (r#"web.open("https://a.test/?src=hero")"#, .Swift, ""), (r#"web.load("<b class=hero>")"#, .Swift, ""), (r#"web.load("<img src=heroes>")"#, .Swift, ""),
+    ] { assert "$text ${seen_among(text, syntax)}" == "$text $all" }
+    for (text, syntax, name, other) in [
+        (r#"web.load("<img src=it&#39;s_\(n).png>")"#, Syntax.Swift, "it's_7.png", "its_7.png"), (r#"web.load("<img src=photo(\(n)).png>")"#, .Swift, "photo(7).png", "photo[7].png"), (r#"web.load("a { background: url(my\\ map_\(n).png) }")"#, .Swift, "my map_7.png", "my mop_7.png"), (r#"web.load("a { background: url(caf\\e9 _\(n).png) }")"#, .Swift, "café_7.png", "cafè_7.png"),
+        ("<img src=it&#39;s_{{n}}.png>", .Words, "it's_7.png", "its_7.png"), (r"a { background: url(my\ map_{{n}}.png) }", .Words, "my map_7.png", "my mop_7.png"), (r#"const a = "a { background: url(my\\ map_" + n + ".png) }""#, .Other, "my map_7", "my mop_7"),
+        // A script writes the page, and that goes on in the next text.
+        (r#"let a = "add('<img src=.\\/caf\\u00e9_" + s + ".png>')""#, .Swift, "./café_7", "./cafè_7"), (r#"const a = "add('<img src=caf\\u00e9_" + n + ">')""#, .Other, "café_7", "cafè_7"),
+    ] { assert "$text $name ${builds(text, syntax, name)} $other ${builds(text, syntax, other)}" == "$text $name true $other false" }
+}
+
+test "a page, a script or a link is read in other languages as in Swift, on one line as on many" {
+    for (text, syntax, name, other) in [
+        // What begins in one text and goes on in the next one.
+        ("const a = '![A map](my%20map_' + n + ')'", Syntax.Other, "my map_7", "my mop_7"), ("const a = '![A map](' + n + '_my%20map)'", .Other, "x_my map", "x_my mop"), ("const a = '![A map](' + n + '_' + m + '_my%20map) and (more)'", .Other, "x_my map", "x_my mop"), (r#"const a = "<a onclick='show(&quot;" + n + "_caf&#233;&quot;)'>""#, .Other, "x_café", "x_cafè"), ("const a = '<img srcset=\"' + n + '_caf&#233; 2x\">'", .Other, "x_café", "x_cafè"),
+        // A text over many lines: Kotlin and Python have three quotes around it, JavaScript a backtick, and C# an `@` in front.
+        ("val a = \"\"\"\n<img src=caf&#233;_$$n>\n\"\"\"", .Other, "café_7", "cafè_7"), ("const a = `\n<img src=caf&#233;_$${n}>\n`", .Other, "café_7", "cafè_7"), ("const a = `\n![A map](my%20map_$${n})\n`", .Other, "my map_7", "my mop_7"), ("a = f'''\n![A map](my%20map_{n})\n'''", .Words, "my map_7", "my mop_7"), ("const a = `\n<a onclick=show(&quot;caf&#233;_$${n}&quot;)>\n`", .Other, "café_7", "cafè_7"),
+        ("var a = $$@\"\n<b title=\"\"One\"\">\n<img src=caf&#233;_{n}>\n\";", .Other, "café_7", "cafè_7"), ("var a = @\"\n<b>\n<img src=caf&#233;_\" + n + @\">\n\";", .Other, "café_7", "cafè_7"),
+        // A quote within a hole is none of the text.
+        (r#"val a = "![A map](${codes["de"]}_my%20map)""#, .Other, "x_my map", "x_my mop"), (r#"val a = "<a onclick=show(&quot;${codes["de"]}_caf&#233;&quot;)>""#, .Other, "x_café", "x_cafè"), (r#"val a = "show('${codes["de"]}_caf\u00e9')""#, .Other, "x_café", "x_cafè"), (r#"var a = $"![A map]({codes["de"]}_my%20map)";"#, .Other, "x_my map", "x_my mop"), (r#"var a = $"![A map]({"de"}_my%20map)";"#, .Other, "x_my map", "x_my mop"), ("const a = `\n<img src=$${codes[\"de\"]}_caf&#233;>\n`", .Other, "x_café", "x_cafè"),
+    ] { assert "$text $name ${builds(text, syntax, name)} $other ${builds(text, syntax, other)}" == "$text $name true $other false" }
+    for (text, syntax, all) in [
+        ("val a = \"\"\"\n![A photo](my%20photo)\n<img src=hero>\n\"\"\"", Syntax.Other, "hero my photo"), ("const a = `\n![A photo](my%20photo)\n<img src=hero>\n`", .Other, "hero my photo"), ("const a = `\n<img src=日本.png>\n<a onclick=show(&quot;caf&#233;&quot;)>\n`", .Other, "café 日本.png"), ("val a = \"\"\"\ncp my photo.png there\n\"\"\"", .Other, "my photo"), ("var a = @\"\n![A photo](my%20photo)\n<img src=\"\"hero\"\">\n\";", .Other, "hero my photo"),
+        // With nothing behind it, that is all of the name.
+        ("const a = '<img src=\"my photo' + '' + '\">'", .Other, "my photo ~my photo*"), (r#"let a = "show('my photo" + close"#, .Swift, "my photo ~my photo* ~show('my photo*"),
+        // What stands beside such a text, or in a sentence of it, is none of it.
+        ("val a = \"\"\"\nThe hero and my photo\n\"\"\"", .Other, ""), ("const a = `\nThe hero and my photo\n`", .Other, ""),
+    ] { assert "$text ${seen_among(text, syntax)}" == "$text $all" }
+}
+
+test "in other languages, a name that something comes in needs no quotes in a text over many lines" {
+    for (text, syntax) in [
+        // What stands on the first line says nothing about the others: a sign, a variable, or nothing at all.
+        ("const a = `#!/bin/sh\ncp flag_$${code}.png there\n`", Syntax.Other), ("const a = `\nicon: flag_$${code}.png\n`", .Other), ("const a = `${std.text.repeat("one\n", 300)}flag_$${code}.png\n`", .Other), ("val a = \"\"\"cd $$dir\ncp flag_$$code.png there\n\"\"\"", .Native), ("final a = '''# Icons\nflag_$$code.png\n''';", .Native),
+        ("var a = $$@\"100%\nflag_{code}.png\n\";", .Native), ("var a = $$\"\"\"\nflag_{code}.png\n\"\"\";", .Native), ("String a = \"\"\"\nflag_%s.png\n\"\"\".formatted(code);", .Native), ("a = f\"\"\"\nflag_{code}.png\n\"\"\"", .Words),
+        // In the braces of such a text, another one begins, or a choice between two.
+        ("const a = `<ul>$${all.map(x => `\n- flag_$${x}.png\n`)}</ul>`", .Other), ("val a = \"\"\"<ul>$${all.joinToString(\"\") { \"\"\"\n- flag_$$it.png\n\"\"\" }}</ul>\"\"\"", .Native), ("const a = `\nicon: flag_$${dark ? `night` : `day`}.png\n`", .Other),
+    ] { assert "$text ${builds(text, syntax, "flag_de.png")} ${builds(text, syntax, "flog_de.png")}" == "$text true false" }
+    // It takes an extension, and nothing is put together in the code between two texts.
+    for text in ["const a = `\nThe flag_$${code} of it\n`", "const a = `one`\nconst b = { flag_: code }\nshow(flag_, b.png)\nconst c = `two`"] { assert "$text ${made_in(text, .Other)}" == "$text " }
+}
+
+test "a text of one line between three quotes is a text like any other" {
+    for (text, all) in [
+        ("Image(\"\"\"\n    hero\n    \"\"\")", "hero"), ("Image(\"\"\"\n  caf\\u{e9}\n  \"\"\")", "café"), ("Image(#\"\"\"\n  caf\\#u{e9}\n  \"\"\"#)", "café"), ("Image(\"\"\"\r\n  hero\r\n  \"\"\")", "hero"), ("let a = \"\"\"\n  my photo\n  \"\"\"", "my photo"), ("Image(\"\"\"\n    hero_\\(n)\n    \"\"\")", "~hero_*"), ("let a = \"\"\"\n{\"icon\": \"flag_\\(n)\"}\n\"\"\"", "~flag_*"),
+        // No compiler takes these, and whatever stands in quotes there counts.
+        ("let a = \"\"\"one \"hero\"\n\"\"\"", "hero"), ("let a = \"\"\"one \"hero\"\n  two\n\"\"\"", "hero"), ("let a = \"\"\"one \"hero\"", "hero"),
+        // Nobody here knows what comes of several lines, or of one that is changed.
+        ("Image(\"\"\"\n    \\(n)\n    \"\"\")", "?Image"), ("Image(\"\"\"\n    one\n    hero\n    \"\"\")", "?Image"), ("UIImage(named: \"\"\"\n    one\n    hero\n    \"\"\")", "?Image"), ("Image(\"\"\"\n    HERO\n    \"\"\".lowercased())", "?Image"),
+    ] { assert "$text ${seen_among(text, .Swift)}" == "$text $all" }
+    // A line of several is no name.
+    assert seen_among("let a = \"\"\"\n  one\n  hero\n  \"\"\"", .Swift) == "" && seen_among("let a = \"\"\"\n  \n  \"\"\"", .Swift) == "" && seen_among("let a = \"\"\"", .Swift) == ""
+}
+
+test "a name of several words needs no quotes where words have none" {
+    for (text, syntax, all) in [
+        // With the ending of a file, there is no doubt what it is.
+        ("- my photo.png\n", Syntax.Words, "my photo"), ("1,my photo.png,x\n", .Words, "my photo"), ("a { background: url(my photo.png) }", .Words, "my photo"), ("$(SRCROOT)/App/my photo.png\n$(SRCROOT)/App/other.png\n", .Words, "my photo"), ("let a = \"cp my photo.png there\"", .Swift, "my photo"), ("See my photo.png", .Page, "my photo"), ("rm -r Assets.xcassets/my photo.imageset\n", .Words, "my photo"),
+        // Without it, this can be a line for people as well, unless it is all of a value.
+        ("icon: my photo\n", .Words, "my photo"), ("<h1>\n  my photo\n</h1>", .Words, "'my photo'"), ("1,my photo,x\n", .Words, "'my photo'"), ("LOGO = photo(1)\n", .Words, "'photo(1)'"), ("LOGO = it's\n", .Words, "'it's'"), ("icon: my\n    photo\n", .Words, "'my photo'"), ("one my photo", .Words, "'my photo'"), ("icon: cafe\u{301} sun \u{1f31e}\n", .Words, "café 'sun \u{1f31e}'"), ("{ icon = \"a my photo\"; }", .Xml, "'my photo'"),
+    ] { assert "$text ${seen_among(text, syntax)}" == "$text $all" }
+    // What a script has in quotes is not there to be added to, unlike in code.
+    assert seen_among("run('lipo', '-thin', library)\n", .Words) == "" && seen_among("run('lipo', '-thin', library)\n", .Other) == "~*-thin"
+    for (text, syntax) in [("icon: my photos\n", Syntax.Words), ("icon: amy photo\n", .Words), ("my: photo\n", .Words), ("photo(10)\n", .Words), ("photo (1)\n", .Words), ("my photos.png\n", .Words), ("let a = \"This is my photo. It is old\"", .Swift), ("See my photo", .Page)] { assert "$text ${seen_among(text, syntax)}" == "$text " }
+    // Swift has such names in backticks.
+    assert seen_among("enum Icon: String { case one, `my photo`, `it's` }", .Swift) == "it's my photo" && seen_among("enum Icon: String { case `my photos` }\nlet `my photo` = 3", .Swift) == ""
+}
+
+test "a property list in its old form names what stands in it, with quotes and without" {
+    for (text, all) in [("{ icon = hero; }", "hero"), ("// !$$*UTF8*$$!\n{\n\ticons = (\n\t\thero,\n\t\t\"my photo\",\n\t);\n}\n", "hero my photo"), (r#"{ "icon" = "caf\U00e9"; }"#, "café"), (r#"{ icon = "caf\335"; }"#, "café"), ("{ icon = 'my photo'; }", "my photo"), ("{ icon = \"flag_%@\"; }", "~flag_*"), ("\u{feff}{ icon = hero; }", "hero"), ("{ heroes = heroic; }", "")] { assert "$text ${seen_among(text, .Xml)}" == "$text $all" }
+    // Whose name comes from a setting can be any image. Other texts can have one in them.
+    assert seen_among("{ UILaunchScreen = { UIImageName = \"$$(LAUNCH_LOGO)\"; }; }", .Xml) == "?Image" && seen_among("{ CFBundleName = \"$$(PRODUCT_NAME)\"; }", .Xml) == ""
+    // With tags it is read as before, also when it is a list of texts.
+    assert seen_among("\u{feff}<?xml version=\"1.0\"?><plist><string>my photo</string></plist>", .Xml) == "my photo" && seen_among("<?xml version=\"1.0\"?><plist><key>a</key><string>hero</string></plist>", .Other) == "hero"
+    // A word of a text between two tags is only a word.
+    for front in ["", "\u{feff}", "\n "] { assert seen_among("$front<plist><string>The hero</string></plist>", .Xml) == "" }
+}
+
+test "a property list is read by its tags, whatever stands in front of the first one" {
+    // Xcode hands such a list to the preprocessor first.
+    for front in ["#include \"Version.h\"\n", "#define LOGO hero\n", "#if DEBUG\n#endif\n", "// A remark\n", "{{!-- a template --}}\n", "\u{0}"] {
+        for name in ["my photo", "photo(1)", "it's", "Flags/de", "café"] {
+            let text = "$front<?xml version=\"1.0\"?>\n<plist version=\"1.0\"><dict><key>UIImageName</key><string>$name</string></dict></plist>"
+            assert "$text ${seen_among(text, .Xml).replace(" hero", "").replace("hero ", "")}" == "$text $name"
+        }
+        // A setting only counts behind the key of an image, and what stands in front counts too.
+        let list = "$front<plist><dict><key>CFBundleName</key><string>$$(NAME)</string><key>UIImageName</key><string>my photo</string></dict></plist>"
+        assert "$list ${seen_among(list, .Xml).replace("hero ", "")}" == "$list my photo"
+    }
+    // So can lines for it behind the first tag, and a text with such a sign in it is none.
+    assert seen_among("<?xml version=\"1.0\"?>\n#define LOGO hero\n<plist><dict><key>UIImageName</key><string>LOGO</string></dict></plist>", .Xml) == "hero" && seen_among("<plist><string>News:\n# The hero</string></plist>", .Xml) == ""
+    assert seen_among("#define LOGO hero\n<plist><dict/></plist>", .Xml) == "hero" && seen_among("#include \"a.h\"\n<imageView image=\"q&amp;a\"/>", .Xml) == "q&a"
+}
+
+test "a text of XML can stand in other ways than between two tags" {
+    for (text, all) in [("<string><![CDATA[hero]]></string>", "hero"), ("<string><![CDATA[ q&a ]]></string>", "q&a"), ("<string><![CDATA[<b x=\"hero\">my photo</b>]]></string>", "hero my photo"), ("<string><![CDATA[>hero</b>]]></string>", "hero"), ("<imageView image='hero' id='a'/>", "hero"), ("<imageView id = 'a' image = 'hero'/>", "hero"), ("<imageView image='q&amp;a'/><string>hero</string>", "hero q&a"), ("<!DOCTYPE a [<!ENTITY logo 'hero'>]>", "hero")] { assert "$text ${seen_among(text, .Xml)}" == "$text $all" }
+    // An apostrophe in a remark hides nothing behind it.
+    for text in ["<!-- it's --><string>hero</string><!-- it's -->", "<!-- a='b --><string>hero</string>", "<![CDATA[<string>hero</string>", "<!-- x='<string>hero</string>' -->"] { assert "$text ${seen_among(text, .Xml)}" == "$text hero" }
+    assert seen_among("<b>it's a hero</b>", .Xml) == "" && seen_among("<![CDATA[", .Xml) == "" && seen_among("<a b='", .Xml) == ""
+}
+
+test "a damaged escape hides no name" {
+    for (text, syntax) in [(r#"a("\u"); b("hero")"#, Syntax.Swift), (r#"a("\u{"); b("hero")"#, .Swift), (r#"a("\u{110000}", "hero")"#, .Swift), (r#"a("\ud800"); b("hero")"#, .C), (r#"{"a": "\u", "b": "\ud800", "c": "\u{110000}", "d": "hero"}"#, .Quoted), (r"a('\x'); b('hero')", .Other), (r"a \u hero", .Words), ("<a>&#; &#xd800; &x</a><b>hero</b>", .Xml)] { assert "$text ${seen_among(text, syntax)}" == "$text hero" }
+    // One for the end of a line ends the name in front of it, and is no part of the one behind it.
+    for (text, syntax) in [(r#"{"a": "hero.png \ud800"}"#, Syntax.Quoted), (r#"a("\u{} hero.png")"#, .Swift), (r#"{"files": "one.png\nhero.png"}"#, .Quoted), (r#"a("hero.png\ttwo.png")"#, .C)] {
+        let n = Names.new()
+        let file = n.text("hero.png")
+        assert scan(text, syntax, n).names.contains(file)
+    }
+    // Texts in texts come to an end, however many there are.
+    for piece in ["\\\"", "&amp;quot;'", "\\\\\"'", "&quot;`%22", "'\\''", "%%25\\34"] { for syntax in [Syntax.Quoted, .Other, .Words, .Xml, .C] { let _ = seen_among("\"${std.text.repeat(piece, 4_000)}\"", syntax) } }
+}
+
+test "machine code says what it puts together, and what its texts stand for" {
+    let n = Names.new()
+    let all = ["my photo", "café", "hero", "50%"]
+    for name in all { let _ = n.text(name) }
+    let _ = n.text(ALL_LETTERS)
+    for (text, expected) in [
+        ("sale_%d", "~sale_*"), ("flag_", "~flag_*"), ("sale_%d%%", "~sale_*% ~sale_*%%"), (r#"<img src="my%20photo.png">"#, "my photo"), (r#"{"icon": "caf\u00e9"}"#, "café"), ("my%20photo_%d", "~my photo_* ~my%20photo_*"),
+        // A name as it stands there is for others to see, and these say nothing.
+        ("hero", ""), ("_hero", ""), ("%d", ""), ("a\n%d", ""),
+    ] {
+        let found = built_in(std.bytes.of_str("\u{1}\u{2}\u{0}$text\u{0}\u{3}"), n)
+        let said = [all[i].clone() for i in found.names if i < all.len()]
+        found.made.sort()
+        for x in found.made { said.push("~$x") }
+        said.dedup()
+        assert "$text ${std.text.join(said, " ")}" == "$text $expected"
+    }
+}
+
 test "a page names its pictures without quotes, and code names files within a longer string" {
     assert seen("<img src=intro.json><p>", .Words) == "intro intro.json" && seen("a { background: url(img/hero.png) }", .Words) == "hero" && seen("run: sh -c \"cp intro.json there\"", .Words) == "intro intro.json"
-    assert seen("let page = \"<object data='intro.json' width=3>\"", .Swift) == "intro intro.json" && seen("\"a\": \"<img src=\\\"intro.json\\\">\"", .Quoted) == "intro.json"
-    assert seen("let page = \"<img src='a.png'><p>Hi. <object data=intro.json>\"", .Swift) == "intro.json"
+    assert seen("let page = \"<object data='intro.json' width=3>\"", .Swift) == "intro intro.json" && seen("\"a\": \"<img src=\\\"intro.json\\\">\"", .Quoted) == "intro intro.json"
+    assert seen("let page = \"<img src='a.png'><p>Hi. <object data='intro.json'>\"", .Swift) == "intro intro.json" && seen("let page = \"<img src='a.png'><p>Hi. <object data=intro.json>\"", .Swift) == "intro.json"
     // In a link, a space is written as `%20`.
-    assert seen("![The map](big%20photo.png)", .Page) == "" && seen("<img src=\"big%20photo.png\">", .Words) == "big photo"
+    assert seen("![The map](big%20photo.png)", .Page) == "big photo" && seen("<img src=\"big%20photo.png\">", .Words) == "big photo"
     for text in ["let page = \"<p>One</p><img src='my%20film.json'>\"", "let page = \"![The film](my%20film.json)\"", "let page = \"<img src='my&#32;film.json'> <img src='my%20film.json'>\""] {
         let n = sample()
         let film = n.text("my film.json")
@@ -953,6 +1326,9 @@ test "a name that begins in one piece of a page and ends in another leaves a pat
     for text in ["\"<img src='flag_\" + file + \"'>\"", "[@\"<img src='flag_\" stringByAppendingString:file]", "\"show('flag\" + code + \"')\"", "\"<img src=flag_\" + file"] { assert "$text ${made_in(text, if text.starts_with("[") { .C } else { .Swift }).split(" ")[0]}" == "$text ${if text.contains("flag_") { "flag_*" } else { "flag*" }}" }
     // An address that code puts together has more around the name as well. In a sentence, these signs mean something else.
     for (text, syntax) in [("\"app:flag_\\(code).png\"", Syntax.Swift), ("\"flag_\\(code).png?v=2\"", .Swift), ("\"flag_\\(code).png#pin\"", .Swift), ("@\"app:flag_%@.png?v=%d\"", .C)] { assert "$text ${made_in(text, syntax).split(" ").contains("flag_*.png")}" == "$text true" }
+    assert made_in("\"\"\"\napp:flag_\\(code).png?v=2\n\"\"\"", .Swift).split(" ").contains("flag_*.png")
+    // In other quotes within a text of C#, the braces have code in them as well.
+    for text in ["var page = $$\"show('flag_{code.ToLower()}.png')\";", "var data = $$\"{{\\\"icon\\\": \\\"flag_{code.ToLower()}.png\\\"}}\";"] { assert "$text ${made_in(text, .Native).split(" ").contains("flag_*.png")}" == "$text true" }
     assert made_in("URL(string: \"app://local/flag_\\(code).png?scale=\\(scale)\")", .Swift) == "app://local/flag_*.png" && made_in("\"Where is \\(name)?\"; \"Time: \\(time)\"", .Swift) == ""
     for (text, syntax, part) in [("@\"<img src='flag_\" CODE @\".png'>\"", Syntax.C, "*.png"), ("[page appendString:@\"_big.png'>\"]", .C, "*_big.png"), ("page += \"_big.png'>\"", .Swift, "*_big.png"), ("code + \"_big')\"", .Swift, "*_big"), ("\"url(\" + code + \"_big.png)\"", .Swift, "*_big.png"), ("\"<img src=\" + code + \"_big.png>\"", .Swift, "*_big.png"), ("\"show('\" + code + \"_big.png'in names)\"", .Swift, "*_big.png"), ("\"show('\" + title + \"', 'flag_\\(code).png')\"", .Swift, "flag_*.png"), ("\"<video title='\" + title + \"' poster='flag_\\(code).png'>\"", .Swift, "flag_*.png")] { assert "$text ${made_in(text, syntax).split(" ").contains(part)}" == "$text true" }
     assert made_in("page << \"<img src=flag\" << code << \">\";", .C) == "flag*" && made_in("page << \"' src=flag\" << code << \">\";", .C) == "flag*"

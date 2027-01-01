@@ -26,8 +26,8 @@ priv enum State {
     /// Nothing names it, and the code in `place` has the beginning of its name in full. Some code
     /// may add the rest.
     Begun { stub: str, place: str },
-    /// Nothing that the scan can read names it, and `place` has the name in it, a file of a kind that nobody here knows. When nobody has `seen` that, it is a library
-    /// that may ask for it by a name which cannot be read there.
+    /// Nothing that the scan can read names it, and `place` has the name in it: a file of a kind that nobody here knows, or one in which a sentence has it in quotes. When nobody has `seen` that,
+    /// it is a library that may ask for it by a name which cannot be read there.
     Mentioned { place: str, seen: bool },
 }
 
@@ -73,6 +73,8 @@ priv struct Mentions {
     /// The first file that uses each name, or [[NOWHERE]]. The number of files stands for a build setting, and the one
     /// after it for the inputs of build scripts.
     used: Vec<u64>,
+    /// The same for whoever may only talk about it, [[parsers.refs.Found.quoted]].
+    quoted: Vec<u64>,
     /// Whether a list that a tool made has the name.
     listed: Vec<bool>,
     /// What the names look like that something builds, as far as they can be those of resources.
@@ -298,13 +300,18 @@ priv fn asset_resources(b: parsers.build.Build, sets: [parsers.xcassets.AssetSet
         let s = sets[i]
         if is_preview(b, s.path) || (b.targets.len() > 0 && !ships.contains(s.catalog)) { continue }
         let last = std.path.file_name(s.name) ?? s.name.clone()
-        let numbers: Vec<u64> = [names.text(s.name)]
-        numbers.append_move(names.symbol(last))
-        // Code that asks for the atlas gets every sprite in it.
-        if !s.atlas.is_empty() {
-            numbers.push(names.text(s.atlas))
-            numbers.append_move(names.symbol(s.atlas))
+        // A catalog can provide a namespace itself, `App.xcassets/Icons/close`. Whoever leaves that out may mean the same image, so both names count.
+        let inner = std.text.strip_prefix(s.name, "${base_name(s.catalog)}/") ?? s.name
+        let (numbers, texts): (Vec<u64>, Vec<str>) = ([], [])
+        // Code that asks for the atlas gets every sprite in it. The last one is the name that a number or a word at its end makes one of several.
+        for name in [s.atlas.clone(), s.name.clone(), inner.clone()] {
+            if name.is_empty() || texts.contains(parsers.forms.one(name)) { continue }
+            numbers.push(names.text(name))
+            // In Objective-C, the symbol of `Icons/close` has the folder in it as well: `ACImageNameIconsClose`.
+            numbers.append_move(names.symbol(name))
+            texts.push(parsers.forms.one(name))
         }
+        numbers.append_move(names.symbol(last))
         out.push(Resource {
             kind: if s.is_data { .Data } else { .Image },
             name: s.name.clone(),
@@ -314,8 +321,8 @@ priv fn asset_resources(b: parsers.build.Build, sets: [parsers.xcassets.AssetSet
             bytes: s.bytes(),
             lengths: [s.bytes()],
             numbers,
-            texts: [parsers.forms.one(s.name)],
-            stub: stub_of(s.name, mut names),
+            texts,
+            stub: match stub_of(inner, mut names) { .Some(x) => .Some(x), .None => stub_of(s.atlas, mut names) },
             state: .Used,
         })
     }
@@ -539,7 +546,7 @@ priv const NOWHERE: u64 = std.u64.MAX
 
 /// What there is to say before any file was read.
 priv fn silence(names: parsers.refs.Names) -> Mentions {
-    Mentions { used: [NOWHERE for _ in 0..names.len()], listed: [false for _ in 0..names.len()], shapes: [], built: [], endings: Set.new(), blind: [0; 8], constants: [], settings: [], blind_in: "", vague: Map.new() }
+    Mentions { used: [NOWHERE for _ in 0..names.len()], quoted: [NOWHERE for _ in 0..names.len()], listed: [false for _ in 0..names.len()], shapes: [], built: [], endings: Set.new(), blind: [0; 8], constants: [], settings: [], blind_in: "", vague: Map.new() }
 }
 
 /// What `files` mention, or with `apart` those that are not known to be part of other apps alone.
@@ -561,6 +568,7 @@ priv fn mentions_in(p: Project, found: [Option<Result<parsers.refs.Found, ir.Sou
             // Code says more about a file than a list of what a build script reads.
             if out.used[n] == NOWHERE || is_file_list(files, out.used[n]) { out.used[n] = i }
         }
+        for n in f.quoted { if out.quoted[n] == NOWHERE && !(itself is .Some(r) && p.resources[r].numbers.contains(n)) { out.quoted[n] = i } }
         for n in f.listed { out.listed[n] = true }
         if is_only_for_tests(p.build, files, i) { continue }
         for e in f.endings { let _ = out.endings.insert(".${std.text.ascii_lower_str(e)}") }
@@ -580,6 +588,7 @@ priv fn mentions_in(p: Project, found: [Option<Result<parsers.refs.Found, ir.Sou
     for text in p.build.texts {
         let f = parsers.refs.scan(text, .Words, names)
         for n in f.names { if out.used[n] == NOWHERE || is_file_list(files, out.used[n]) { out.used[n] = files.len() } }
+        for n in f.quoted { if out.quoted[n] == NOWHERE { out.quoted[n] = files.len() } }
         for x in f.made { note_file(mut made, x, files.len()) }
         // `LAUNCH_LOGO = "Launch Logo"` is one name.
         if text.contains(" ") && !text.contains("\n") {
@@ -596,7 +605,10 @@ priv fn mentions_in(p: Project, found: [Option<Result<parsers.refs.Found, ir.Sou
         if (!apart || p.whose[i] != .Others) && f.given.view_of().any({ x => pictured.contains(x) }) && !is_only_for_tests(p.build, files, i) { out.miss(.Image, files[i]) }
     }
     for text in p.build.inputs {
-        for n in parsers.refs.scan(text, .Words, names).names { if out.used[n] == NOWHERE { out.used[n] = files.len() + 1 } }
+        let f = parsers.refs.scan(text, .Words, names)
+        for n in f.names { if out.used[n] == NOWHERE { out.used[n] = files.len() + 1 } }
+        for n in f.quoted { if out.quoted[n] == NOWHERE { out.quoted[n] = files.len() } }
+        for x in f.made { note_file(mut made, x, files.len()) }
     }
     for i in 0..patterns.len() {
         let pattern = patterns.keys_view()[i].clone()
@@ -668,19 +680,21 @@ priv const MAX_CLOSER_BYTES: u64 = 67_108_864
 
 /// What can have the name of a resource in it and use nothing: pictures, sound, film and fonts, what is written for people,
 /// and what Xcode and Git keep about a project. All of that lists files, or talks about them.
-priv const SILENT: [str; 74] = [
+priv const SILENT: [str; 73] = [
     "png", "jpg", "jpeg", "gif", "heic", "heif", "webp", "avif", "tif", "tiff", "bmp", "ico", "icns", "pdf", "ai", "eps", "psd", "sketch", "fig", "xd",
     "mp3", "wav", "m4a", "aac", "caf", "aif", "aiff", "aifc", "flac", "ogg", "opus", "mid", "mp4", "mov", "m4v", "avi", "webm", "mkv", "ttf", "otf", "ttc", "woff", "woff2", "eot",
-    "md", "markdown", "rst", "adoc", "txt", "log", "patch", "diff", "pbxproj", "xcscheme", "xcworkspacedata", "xctestplan", "xcuserstate", "xcbkptlist", "xcsettings", "resolved", "lock",
+    "md", "markdown", "rst", "adoc", "txt", "log", "patch", "diff", "pbxproj", "xcworkspacedata", "xctestplan", "xcuserstate", "xcbkptlist", "xcsettings", "resolved", "lock",
     "pem", "cer", "p12", "mobileprovision", "provisionprofile", "swiftdoc", "swiftmodule", "swiftsourceinfo", "modulemap", "car", "zip", "gz", "xcactivitylog",
 ]
 
 /// Whether the file at `path` may use a resource although the scan does not know how to read it.
 priv fn may_use(path: str) -> bool {
     let name = base_name(path)
-    if parsers.refs.syntax_of(path).is_some() || name.starts_with(".") || path.ends_with("/Contents.json") || name is "CodeResources" | "LICENSE" | "NOTICE" | "CODEOWNERS" | "README" | "CHANGELOG" { return false }
+    // `.env.production` has settings in it.
+    if parsers.refs.syntax_of(path).is_some() || name.starts_with(".") && !name.starts_with(".env") || path.ends_with("/Contents.json") || name is "CodeResources" | "LICENSE" | "NOTICE" | "CODEOWNERS" | "README" | "CHANGELOG" { return false }
     let ending = std.text.ascii_lower_str(std.path.extension(name) ?? "")
-    !SILENT[..].any({ e => e == ending })
+    // This one builds something, whatever its ending says.
+    name == "CMakeLists.txt" || !SILENT[..].any({ e => e == ending })
 }
 
 /// Whether `name` is somewhere in `data`: in a text as a word of its own, and in anything else wherever it is.
@@ -694,6 +708,39 @@ priv fn has_name(data: [u8], name: [u8], is_text: bool) -> bool {
         at = found + 1
     }
     false
+}
+
+/// The scripts in a scheme of Xcode, which run before or after something is built. All else in there are names of targets.
+priv fn scripts_of_scheme(data: [u8]) -> Vec<u8> {
+    let (out, key): (std.bytes.Bytes, [u8]) = (std.bytes.Bytes.new(), b"scriptText")
+    let at = std.bytes.find(data, 0, data.len(), key)
+    while at < data.len() {
+        // `scriptText = "..."` of Xcode, and `scriptText="..."` of other tools.
+        let from = at + key.len()
+        while from < data.len() && (std.bytes.is_space(data[from]) || data[from] == '=') { from += 1 }
+        if from == data.len() || !(data[from] is '"' | '\'') {
+            at = std.bytes.find(data, from, data.len(), key)
+            continue
+        }
+        let end = data.find_byte(from + 1, data.len(), data[from])
+        from += 1
+        match parsers.escapes.without_references(data[from..end]) { .Some(x) => out.push_bytes(x), .None => out.push_bytes(data[from..end]) }
+        out.push_byte('\n')
+        at = std.bytes.find(data, end, data.len(), key)
+    }
+    out.view_of().to_vec()
+}
+
+/// The same for `data` that is no text. When a name has other letters than those of ASCII, machine code of Objective-C has it with two bytes for each of them, and so have property lists, in the
+/// other order. Kotlin has each of its texts so, and then `all` names are looked for.
+priv fn has_wide_name(data: [u8], name: str, all: bool) -> bool {
+    if !all && parsers.forms.is_plain(name) { return false }
+    let (little, big) = (std.bytes.Bytes.new(), std.bytes.Bytes.new())
+    for unit in std.utf16.utf8_to_utf16(name) {
+        little.push_u16_le(unit)
+        big.push_u16_be(unit)
+    }
+    has_name(data, little, false) || has_name(data, big, false)
 }
 
 priv fn is_name_part(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' || c >= 0x80 }
@@ -710,7 +757,8 @@ priv fn has_quoted(data: [u8], name: [u8], is_xml: bool) -> bool {
         if found == data.len() { return false }
         let end = found + name.len()
         let (front, behind): (u8, u8) = (if found > 0 { data[found - 1] } else { 0 }, if end < data.len() { data[end] } else { 0 })
-        if front is '"' | '\'' | '`' | '/' && behind is '"' | '\'' | '`' | '.' | '@' | '~' || front == '>' && behind == '<' { return true }
+        // The backslash is that of a text in a text: `"{\"icon\": \"hero\"}"`.
+        if front is '"' | '\'' | '`' | '/' && behind is '"' | '\'' | '`' | '.' | '@' | '~' | '\\' || front == '>' && behind == '<' { return true }
         if is_xml {
             // `<string>img/hero.png</string>`, and a text that has a line of its own between two tags.
             let (from, to): (u64, u64) = (found, end)
@@ -726,23 +774,36 @@ priv fn has_quoted(data: [u8], name: [u8], is_xml: bool) -> bool {
 /// Swift puts a text of so many bytes or fewer into the instructions, where no search finds it.
 priv const MAX_HIDDEN_NAME: u64 = 15
 
-/// What machine code has in it when it asks for a picture or a file by a name: parts of selectors, a class, how Swift writes `Image` of SwiftUI, and where the files of an app are.
-priv const ASKING: [str; 9] = ["imageNamed:", "ForResource:", "ForResources", "NSDataAsset", "7SwiftUI5ImageV", "bundlePath", "bundleURL", "resourcePath", "resourceURL"]
+/// What machine code has in it when it asks for a picture or a file by a name: parts of selectors such as `textureWithImageNamed:`, a class, a function of C, how Swift writes its own functions, such as
+/// those of `Image` and `Label` in SwiftUI and of `Entity` in RealityKit, and where the files of an app are.
+priv const ASKING: [str; 28] = [
+    "mageNamed:", "TemplateImageName:", "magesNamed:", "textureNamed:", "atlasNamed:", "tlasesNamed:", "ileNamed:", "sceneNamed:", "ourceNamed:", "SCNMaterial", "extureWithName:", "exturesWithNames:", "ForResource:", "ForResources", "NSDataAsset", "CFBundleCopyResourceURL", "7SwiftUI5ImageV", "E_5image", "13ImageResourceV4name", "LiteralResourceName", "5named2in", "5named4from", "5named2at", "5named13loadingPolicy", "bundlePath", "bundleURL", "resourcePath", "resourceURL",
+]
 
 /// Whether the machine code `data` was written in Swift and asks for something by a name. Then a short one can be meant, and nobody sees which.
 priv fn hides_names(data: [u8]) -> bool {
-    ["__swift5_", "_swift_"][..].any({ w => std.bytes.find(data, 0, data.len(), w) < data.len() }) && ASKING[..].any({ w => std.bytes.find(data, 0, data.len(), w) < data.len() })
+    ["__swift5_", "_swift_"][..].any({ w => std.bytes.find(data, 0, data.len(), w) < data.len() }) && ASKING[..].any({ w => has_call(data, w) })
 }
 
-/// The resources that would certainly be unused as far as anybody knows by now, each with the name to look for.
+/// Whether `word` of [[ASKING]] is in the machine code `data`. Whoever calls `systemImageNamed:` asks for a picture of iOS.
+priv fn has_call(data: [u8], word: str) -> bool {
+    let at = std.bytes.find(data, 0, data.len(), word)
+    while at < data.len() && data[..at].ends_with(b"systemI") { at = std.bytes.find(data, at + 1, data.len(), word) }
+    at < data.len()
+}
+
+/// The resources that would certainly be unused as far as anybody knows by now, each with the names to look for.
 priv fn suspects_in(p: Project) -> Vec<(u64, str)> {
     let out: Vec<(u64, str)> = []
     for i in 0..p.resources.len() {
         let r = p.resources[i]
         if r.state != .Unused || r.kind == .Stray || r.needed_by.len() > 0 || confidence_of(p, r) != .High { continue }
-        let stem = if r.set.is_some() { std.path.file_name(r.name) ?? r.name.clone() } else { plain_name(r.name) }
-        out.push((i, stem.clone()))
-        if !parsers.forms.is_plain(stem) { out.push((i, parsers.forms.one(stem))) }
+        let names: Vec<str> = [if r.set.is_some() { std.path.file_name(r.name) ?? r.name.clone() } else { plain_name(r.name) }]
+        // Whoever asks for an atlas gets every sprite in it.
+        if r.set is .Some(k) && !p.sets[k].atlas.is_empty() { names.push(p.sets[k].atlas.clone()) }
+        let known: Set<str> = Set.new()
+        // As the disk has it, and in both forms of Unicode, since what is searched can have any of them.
+        for name in names { for form in [name.clone(), parsers.forms.one(name), parsers.forms.together(name)] { if known.insert(form.clone()) { out.push((i, form.clone())) } } }
     }
     out
 }
@@ -834,9 +895,13 @@ priv fn look_closer(mut p: Project, packages: [str]) needs { ir.ProjectSource, s
     // What Xcode keeps of a build in there names every image that the app has.
     for f in code_aside(p, aside, p.tree.with(rest)).files { if !read.contains(f) && !f.contains(".build/") && !base_name(f).starts_with("GeneratedAssetSymbols") { places.push((f.clone(), true)) } }
     let names = parsers.refs.Names.new()
+    // In the code of others, a case of an enum that is called like a picture is none.
+    names.in_texts = true
+    // Whose name each number is.
+    let whose: Map<u64, Vec<u64>> = Map.new()
     for (i, name) in suspects {
-        let _ = names.text(name)
-        for t in p.resources[i].texts { let _ = names.text(t) }
+        whose.push_entry(names.text(name), i)
+        for t in p.resources[i].texts { whose.push_entry(names.text(t), i) }
     }
     let numbered = [(k, places[k].0.clone(), places[k].1) for k in 0..places.len()]
     let hits = std.tasks.par_map_dynamic(numbered, 2) { place =>
@@ -847,43 +912,43 @@ priv fn look_closer(mut p: Project, packages: [str]) needs { ir.ProjectSource, s
         if (try ir.ProjectSource.read(path, MAX_CLOSER_BYTES, mut data)).is_err() {
             if k >= own && k < code { for (i, _) in suspects { out.names.push((i, false)) } }
         } else {
-            let all = data.view_of()
+            let plain = if path.ends_with(".xcscheme") { scripts_of_scheme(data) } else { parsers.refs.decoded(data) ?? data.into_vec() }
+            let all = plain.view_of()
             if parsers.own.is_document(all) { return out }
             let is_text = std.bytes.count_byte(all[0..std.num.min(all.len(), 8_192)], 0) == 0
             let syntax: Option<parsers.refs.Syntax> = if is_theirs && is_text { parsers.refs.syntax_of(path) } else { .None }
             let is_code: bool = syntax is .Some(.Swift) | .Some(.C) | .Some(.Quoted) | .Some(.Other) | .Some(.Native) || syntax is .Some(.Xml) && k < libraries
-            let hides: bool = is_theirs && !is_text && hides_names(all)
+            let (hides, is_wide): (bool, bool) = (!is_text && !parsers.macho.is_program(all) && hides_names(all), !is_text && std.bytes.find(all, 0, all.len(), "Kotlin") < all.len())
             for (i, name) in suspects {
-                let seen: bool = if is_code { has_quoted(all, name, syntax is .Some(.Xml)) } else { has_name(all, name, is_text) }
+                let seen: bool = if is_code { has_quoted(all, name, syntax is .Some(.Xml)) } else { has_name(all, name, is_text) || !is_text && has_wide_name(all, name, is_wide) }
                 if seen || hides && name.len() <= MAX_HIDDEN_NAME { out.names.push((i, seen)) }
             }
-            let (made, is_cut): (Vec<str>, bool) = ([], false)
-            if is_theirs && !is_text {
-                let said = parsers.refs.built_in(all, names)
-                made = said.made.clone()
-                is_cut = said.is_cut
-            }
-            if syntax is .Some(kind) && !is_test_path(path) && !is_test_elsewhere(path) {
-                let said = mentioned_in(path, all, kind, names)
-                made.append_cloned(said.patterns)
-                made.append_cloned(said.made)
-                is_cut = said.is_cut
-                // The screens of React Native, and code that is shared with Android, lie beside the project and are part of the app. A library asks for what it is told.
-                let is_code_of_app: bool = k >= libraries && (kind is .Other | .Native || has_ending(path, WITH_CODE))
-                if is_code_of_app { out.blind = said.blind.clone() }
+            // The same as whoever reads such a file sees it: `caf\u{e9}`, `my\ photo`, `{ icon = hero; }`, `icon_$(BRAND)`.
+            let said = if is_text { mentioned_in(path, all, syntax ?? .Words, names) } else if all.starts_with(b"bplist") { mentioned_in(path, all, .Xml, names) } else { parsers.refs.built_in(all, names) }
+            for n in said.names { for i in whose.lookup(n) ?? [] { out.names.push((i, true)) } }
+            for n in said.quoted { for i in whose.lookup(n) ?? [] { out.names.push((i, true)) } }
+            if is_text && (is_test_path(path) || is_test_elsewhere(path)) { return out }
+            // Nobody knows what else such a file asks for.
+            if said.is_cut && !is_for_others(path, all) { out.blind = [.Any] }
+            // The screens of React Native, and code that is shared with Android, lie beside the project and are part of the app. A library asks for what it is told. In a file of a kind that nobody knows, there
+            // can be code of any language, wherever it lies: F# and Rust get into the app in the same way. Most of them build something, though, so names of which only the extension is known say nothing there.
+            let is_unknown: bool = is_text && parsers.refs.syntax_of(path).is_none()
+            if (k < own || k >= libraries) && (is_unknown || syntax is .Some(.Other) | .Some(.Native) || syntax.is_some() && has_ending(path, WITH_CODE)) {
+                if is_unknown { parsers.refs.ask_unknown(all, mut said) }
+                out.blind = said.blind.clone()
                 // `${name}.json` there can be any of these files, and so can what a call lists.
-                if is_code_of_app && !is_for_others(path, all) {
+                if !is_unknown && !is_for_others(path, all) {
                     out.vague = [".${std.text.ascii_lower_str(e)}" for e in said.endings]
                     for x in said.made { if !is_on_server(x) { out.vague.push(shape_of(x, []).vague.clone()) } }
                 }
             }
-            // Nobody knows what else such a file asks for.
-            if is_cut { out.blind = [.Any] }
             let known: Set<str> = Set.new()
-            for x in made {
-                if !names.may_be(x) || !known.insert(x.clone()) { continue }
-                let shape = shape_of(x, [path.clone()])
-                for (i, _) in suspects { if can_build(shape, p.resources[i].texts) { out.built.push((i, x.clone())) } }
+            for made in [said.patterns.view_of(), said.made.view_of()] {
+                for x in made {
+                    if !names.may_be(x) || !known.insert(x.clone()) { continue }
+                    let shape = shape_of(x, [path.clone()])
+                    for (i, _) in suspects { if can_build(shape, p.resources[i].texts) { out.built.push((i, x.clone())) } }
+                }
             }
         }
         out
@@ -1011,10 +1076,14 @@ priv fn state_of(r: Resource, said: Mentions, files: [str]) -> State {
     if best is .Some(i) { return .Built { pattern: said.shapes[i].pattern.clone(), place: said.shapes[i].place.clone() } }
     if r.stub is .Some(stub) {
         let at = said.used[stub.0]
-        if at != NOWHERE { return .Begun { stub: stub.1.clone(), place: if at < files.len() { base_name(files[at]) } else { SETTING } } }
+        if at != NOWHERE { return .Begun { stub: stub.1.clone(), place: place_of(files, at) } }
     }
+    for n in r.numbers { if said.quoted[n] != NOWHERE { return .Mentioned { place: place_of(files, said.quoted[n]), seen: true } } }
     .Unused
 }
+
+/// What to call the file at `index`, or whatever comes after all files.
+priv fn place_of(files: [str], index: u64) -> str { if index < files.len() { base_name(files[index]) } else { SETTING.clone() } }
 
 /// A file that ships, and where it is from: its set, or itself.
 priv struct Shipped {

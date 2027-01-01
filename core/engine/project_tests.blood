@@ -202,6 +202,12 @@ test "in an app, an unused asset costs what its catalog says" {
         assert a.capabilities.assets_car == ir.Capability.Ok && a.capabilities.project_scan == ir.Capability.Ok
         // Both scales are one asset, and the largest asset comes first.
         assert ["${x.name} ${x.install_bytes} ${x.renditions}" for x in a.assets] == ["old 240000 2", "kept 5 1"]
+        // A sprite is in there by the name that Xcode gives it: with its atlas, and without the extension of that.
+        let ships = harness.imageset("App/M.xcassets/Ships.spriteatlas", "ferry", ["2x"], 1_000, 1)
+        ships.push(("App/M.xcassets/Ships.spriteatlas/Contents.json", harness.folder_json("\"provides-namespace\" : true")))
+        let packed = harness.car_info([harness.CarImage { name: "Ships/ferry", bytes: 1_500 }])
+        let b = scan_both(one_app(synced()), move ships, [("A", harness.Macho {}.bytes()), ("Assets.car", harness.filler(3_000, 1))], [("Assets.car", packed)], [])?
+        assert ["${f.summary} ${f.reclaimable_basis == ir.Basis.Artifact}" for f in b.findings if f.rule == .UnusedXcasset] == ["'Ships/ferry' (1 KB) is in the asset catalog, and nothing refers to it true"]
     }
 }
 
@@ -569,6 +575,165 @@ test "before something is certain, files of kinds that nobody knows are searched
             let files = base.clone()
             files.push((path.clone(), data.clone()))
             assert "$path ${shown(scan(one_app(synced()), files)?, .UnusedLooseResource)}" == "$path high 500 ship.png"
+        }
+        // Of a scheme, the scripts count, in whichever way a tool writes them.
+        for script in ["scriptText = \"cp ship.png there\"", "scriptText=\"cp &quot;ship.png&quot; there\"", "scriptText = 'cp ship.png there'"] {
+            let files = base.clone()
+            files.push(("A.xcodeproj/xcshareddata/xcschemes/A.xcscheme", text("<Scheme><PreActions><ActionContent title = \"x\" $script/></PreActions></Scheme>")))
+            assert "$script ${shown(scan(one_app(synced()), files)?, .UnusedLooseResource)}" == "$script medium 500 ship.png"
+        }
+    }
+}
+
+test "a file of a kind that nobody knows can have code with a path into the app, or a lookup that nobody can read" {
+    provide { std.tasks.PoolTasks } {
+        let base: Vec<(str, Vec<u8>)> = [("App/a.swift", text("let a = 1")), ("App/ship.png", harness.filler(500, 1)), ("App/words.json", text("{}"))]
+        base.append_move(harness.imageset("App/M.xcassets", "hero", ["2x"], 700, 2))
+        // F#, Rust and CoffeeScript, within the project or beside it: these say where the files of the app are, so all of them can be meant, and no image of a catalog.
+        for (path, data) in [("Shared/Words.fs", "let path = Path.Combine(NSBundle.MainBundle.BundlePath, name)"), ("Shared/words.rs", "let path = NSBundle::mainBundle().resourcePath().unwrap() + \"/\" + name;"), ("App/words.coffee", "path = RNFS.MainBundlePath + '/' + name"), ("Shared/Words.fs", "let all = NSBundle.MainBundle.PathsForResources(kind)")] {
+            let files = base.clone()
+            files.push((path.clone(), text(data)))
+            let a = scan(one_app(synced()), files)?
+            assert "$path ${shown(a, .UnusedLooseResource)} | ${shown(a, .UnusedXcasset)}" == "$path medium 2 words.json; medium 500 ship.png | high 700 hero.imageset"
+        }
+        // This one asks for an image, and what is left of a name says of which kind the file is.
+        for (path, data, loose, image) in [("Shared/Icons.fs", "let icon = UIImage.FromBundle(name)", "high 2 words.json; medium 500 ship.png", "medium 700 hero.imageset")] {
+            let files = base.clone()
+            files.push((path.clone(), text(data)))
+            let a = scan(one_app(synced()), files)?
+            assert "$path ${shown(a, .UnusedLooseResource)} | ${shown(a, .UnusedXcasset)}" == "$path $loose | $image"
+        }
+        // The rest of the path is written down, or the words mean something else. A library asks for what it is told. Most files of such a kind build something, so the ending of a name alone says nothing there, and only React Native takes
+        // `{uri: name}` for a picture.
+        for (path, data) in [("Makefile", "copy:\n\tcp App/$$(NAME).json build"), ("Photo.graphql", "mutation Add($$uri: String!) { add(input: {id: 1, uri: $$uri}) { id } }"), ("Shared/client.rs", "pub fn fetch(client: &Client, uri: &str) {}"), ("Shared/Words.fs", "let path = Path.Combine(NSBundle.MainBundle.BundlePath, \"other.json\")"), ("Tools/pack", "cp \"$$BUILT/Nimbus.app\" there"), ("Pods/Kit/words.rs", "let path = NSBundle::mainBundle().resourcePath().unwrap() + \"/\" + name;")] {
+            let files = base.clone()
+            files.push((path.clone(), text(data)))
+            let a = scan(one_app(synced()), files)?
+            assert "$path ${shown(a, .UnusedLooseResource)} | ${shown(a, .UnusedXcasset)}" == "$path high 2 words.json; high 500 ship.png | high 700 hero.imageset"
+        }
+    }
+}
+
+/// How sure it is that nothing uses the image `name`, beside a file with `data` at `path`, or `used`. Its folder provides a namespace, when it has one.
+priv fn about_image(name: str, path: str, data: Vec<u8>) -> str needs { std.tasks.Tasks } fails { Error } {
+    let folder = std.path.parent(name) ?? ""
+    let files = harness.imageset(if folder.is_empty() { "App/M.xcassets" } else { "App/M.xcassets/$folder" }, base_name(name), ["2x"], 1_000, 1)
+    if !folder.is_empty() { files.push(("App/M.xcassets/$folder/Contents.json", harness.folder_json("\"provides-namespace\" : true"))) }
+    files.append_move([("App/main.swift", text("run()")), (path.clone(), data.clone())])
+    let a = scan(one_app(synced()), move files)?
+    for f in a.findings { if f.rule == .UnusedXcasset { return "${ir.wire_name(f.confidence)}" } }
+    "used"
+}
+
+test "an image is in use when its name is written with escapes" {
+    provide { std.tasks.PoolTasks } {
+        for (name, path, code, expected) in [
+            ("café", "App/a.swift", r#"let a = Image("caf\u{e9}")"#, "used"), ("café", "App/a.m", r#"id a(void) { return [UIImage imageNamed:@"caf\xc3\xa9"]; }"#, "used"), ("café", "App/a.json", r#"{"icon": "caf\u00e9"}"#, "used"), ("Flags/de", "App/a.json", r#"{"icon": "Flags\/de"}"#, "used"), ("café", "App/a.plist", "<plist><string>caf&#233;</string></plist>", "used"),
+            ("café", "App/a.plist", r#"{ icon = "caf\U00e9"; }"#, "used"), ("hero", "App/a.plist", "{ icon = hero; }", "used"), ("hero", "App/a.strings", "<?xml version=\"1.0\"?><plist><dict><key>a</key><string>hero</string></dict></plist>", "used"), ("日本", "App/a.css", r"a { background: url(\65e5\672c.png) }", "used"),
+            // A name with a hole in it, and one of which nothing is known.
+            ("café_de", "App/a.swift", r#"func a(_ n: Int) { let b = Image("caf\u{e9}_\(n)") }"#, "low"), ("Flags/de", "App/a.json", r#"{"icon": "Flags\/%@"}"#, "low"), ("été", "App/a.swift", r#"func a(_ n: Int) { let b = Image("\t\(n)") }"#, "medium"), ("été", "App/a.swift", "enum N { static let logo = \"\\u{e9}\" + String(3) }\nlet a = Image(N.logo)", "medium"),
+            ("sale_50%", "App/a.swift", r#"func a(_ n: Int) { let b = Image(String(format: "sale_%d%%", n)) }"#, "low"), ("café", "App/a.m", r#"id a(void) { return [UIImage imageNamed:@"caf\xc3" @"\xa9"]; }"#, "low"), ("hero", "App/a.swift", "let a = Image(\"\"\"\n    one\n    two\n    \"\"\")", "medium"),
+            // The same with another letter.
+            ("café", "App/a.swift", r#"let a = Image("caf\u{ea}")"#, "high"), ("Flags/de", "App/a.json", r#"{"icon": "Flags\/fr"}"#, "high"), ("café_de", "App/a.swift", r#"func a(_ n: Int) { let b = Image("caf\u{ea}_\(n)") }"#, "high"), ("hero", "App/a.plist", "{ icon = heroes; }", "high"), ("Loading_1", "App/a.js", "const a = 'Loading&hellip;'", "high"),
+        ] { assert "$name $path $code ${about_image(name, path, text(code))?}" == "$name $path $code $expected" }
+    }
+}
+
+test "what stands around the project is read as whoever reads such a file does" {
+    provide { std.tasks.PoolTasks } {
+        for (name, path, code, expected) in [
+            // Files of kinds that nobody knows, with a name in full and with one that they put together.
+            ("my photo", "Makefile", r"cp my\ photo.png there", "medium"), ("café", "App/a.scene", r#"icon: "caf\u00e9""#, "medium"), ("icon_nimbus", "Makefile", "cp icon_$$(BRAND).png there", "low"), ("icon_nimbus", "fastlane/Fastfile", "sh(\"cp icon_#{brand}.png there\")", "low"), ("icon_nimbus", "CMakeLists.txt", "copy(icon_$${BRAND}.png there)", "low"),
+            ("icon_nimbus", "tools/pack", "#!/bin/sh\ncp icon_$$BRAND.png there", "low"), ("my icon_nimbus", "Makefile", r"cp my\ icon_$(BRAND).png there", "low"), ("icon_nimbus", "tools/pack.sh", "cp -R icon_$$BRAND.imageset there", "low"), ("icon_nimbus", "Makefile", "cp -R icon_$$(BRAND).imageset there", "low"), ("icon_nimbus", "Tests/Makefile", "cp icon_$$(BRAND).png there", "high"), ("icon_nimbus", "Makefile", "cp logo_$$(BRAND).png there", "high"),
+            // The code of others, in which only a text is a name, and their data.
+            ("café", "Pods/Kit/a.swift", r#"let a = "caf\u{e9}""#, "medium"), ("café", "Pods/Kit/a.json", r#"{"icon": "caf\u00e9"}"#, "medium"), ("café", "Pods/Kit/main.jsbundle", r#"var a={uri:"caf\xe9"}"#, "medium"), ("hero", "Pods/Kit/a.swift", r#"let a = "{\"icon\": \"hero\"}""#, "medium"), ("hero", "Pods/Kit/a.swift", "enum Icon: String { case hero }", "high"),
+            ("hero", "Pods/Kit/a.plist", "{ icon = hero; }", "medium"), ("hero", "Pods/Kit/a.xml", "<a><![CDATA[hero]]></a>", "medium"), ("hero", "Pods/Kit/a.xml", "<a b=\"{&quot;icon&quot;: &quot;hero&quot;}\"/>", "medium"), ("hero", "Pods/Kit/a.plist", "{ icon = heroes; }", "high"),
+            // As macOS writes the name to a disk, and as people type it.
+            ("cafe\u{301}", "Pods/Kit/a.swift", "let a = \"caf\u{e9}\"", "medium"), ("cafe\u{301}", "App/a.sqlite", "SQLite\u{0}caf\u{e9}\u{1}", "medium"), ("caf\u{e9}", "App/a.sqlite", "SQLite\u{0}cafe\u{301}\u{1}", "medium"), ("caf\u{e9}", "App/a.sqlite", "SQLite\u{0}caf\u{ea}\u{1}", "high"),
+            // An atlas is asked for by its own name.
+            ("café", "Pods/Kit/a.swift", r#"let a = "caf\u{ea}""#, "high"), ("my photo", "Makefile", r"cp my\ photos.png there", "high"), ("hero", "Pods/Kit/a.swift", r#"let a = "the hero says \"hello\"""#, "high"),
+        ] { assert "$name $path $code ${about_image(name, path, text(code))?}" == "$name $path $code $expected" }
+        // Property lists of others can be binary ones, and in machine code of Objective-C a text with other letters than those of ASCII has two bytes for each.
+        for name in ["caf\u{e9}_de", "cafe\u{301}_de"] {
+            for (path, data, expected) in [
+                ("Pods/Kit/a.plist", harness.bplist([("icon", "caf\u{e9}_de")]), "medium"), ("Pods/Kit/a.plist", harness.bplist([("icon", "caf\u{e9}_%@")]), "low"), ("Pods/Kit/a.plist", harness.bplist([("icon", "caf\u{ea}_de")]), "high"),
+                ("Vendor/Kit.framework/Kit", harness.Macho { wide_texts: ["caf\u{e9}_de"] }.bytes(), "medium"), ("Vendor/Kit.framework/Kit", harness.Macho { wide_texts: ["caf\u{e9}_%@"] }.bytes(), "low"), ("Vendor/Kit.framework/Kit", harness.Macho { wide_texts: ["caf\u{ea}_%@", "caf\u{ea}_de"] }.bytes(), "high"),
+                ("Vendor/libKit.a", harness.Macho { wide_texts: ["caf\u{e9}_%@"] }.bytes(), "low"),
+            ] { assert "$name $path ${about_image(name, path, data)?}" == "$name $path $expected" }
+        }
+        // Core Data keeps such lists in its database, where the first of the two bytes is the greater one.
+        for (name, expected) in [("日本_de", "medium"), ("caf\u{e9}_de", "medium"), ("日木_de", "high")] {
+            let stored = b"SQLite\0".to_vec()
+            stored.append_move(harness.bplist([("icon", "日本_de"), ("other", "caf\u{e9}_de")]))
+            assert "$name ${about_image(name, "App/a.sqlite", stored)?}" == "$name $expected"
+        }
+        // One of Swift keeps a name of 15 bytes in its instructions, however long that is on the disk.
+        let hidden = b"\0__swift5_types\0imageNamed:\0".to_vec()
+        assert about_image("de\u{301}ja\u{300}_e\u{301}te\u{301}_1", "Vendor/Kit.framework/Kit", hidden)? == "medium" && about_image("de\u{301}ja\u{300}_e\u{301}te\u{301}_100", "Vendor/Kit.framework/Kit", hidden)? == "high"
+        assert about_image("hero", "Vendor/libKit.a", hidden)? == "medium" && about_image("hero", "Vendor/libKit.a", b"\0__swift5_types\0".to_vec())? == "high"
+        // What swiftc leaves of each way to ask for something by its name.
+        for left in [
+            "textureWithImageNamed:", "atlasNamed:", "preloadTextureAtlasesNamed:withCompletionHandler:", "nodeWithFileNamed:", "sceneNamed:", "audioSourceNamed:", "_OBJC_CLASS_$$_SCNMaterial", "newTexturesWithNames:scaleFactor:bundle:options:completionHandler:", "newTextureWithName:scaleFactor:bundle:options:error:", "_CFBundleCopyResourceURL", "_$$s7SwiftUI5LabelVA2A4TextVRszAA5ImageVRs_rlE_5imageACyAeGGAA18LocalizedStringKeyV_SStcfC", "_$$s21DeveloperToolsSupport13ImageResourceV4name6bundleACSS_So8NSBundleCtcfC",
+            "_$$sSo7UIImageC5UIKitE24imageLiteralResourceNameABSS_tcfC", "_$$s10RealityKit6EntityC4load5named2inACSS_So8NSBundleCSgtKFZ", "_$$s10RealityKit17AudioFileResourceC0A10FoundationE4load5named4from2inACSS_SSSo8NSBundleCSgtKFZ",
+        ] { assert "$left ${about_image("hero", "Vendor/Kit.framework/Kit", text("\u{0}__swift5_types\u{0}$left\u{0}"))?}" == "$left medium" }
+    }
+}
+
+test "an image that only a sentence has in quotes is named there, and maybe not meant" {
+    provide { std.tasks.PoolTasks } {
+        for (path, code, expected) in [
+            ("App/en.lproj/Localizable.strings", r#""a" = "Open \"Settings\" to allow it.";"#, "medium"), ("App/a.xcstrings", r#"{"value": "Open \"Settings\" to allow it."}"#, "medium"), ("App/a.storyboard", "<label text=\"Open &quot;Settings&quot; to allow it.\"/>", "medium"), ("App/a.swift", r#"let a = Text("Open 'Settings' to allow it.")"#, "medium"),
+            // What is no sentence asks for it, and one that says more in quotes does not name it.
+            ("App/a.swift", r#"web.evaluateJavaScript("show('Settings')")"#, "used"), ("App/a.json", r#"{"page": "<img src='Settings.png'>"}"#, "used"), ("App/a.swift", r#"let a = Text("Open 'All Settings' to allow it.")"#, "high"),
+        ] { assert "$path $code ${about_image("Settings", path, text(code))?}" == "$path $code $expected" }
+        // So may a build setting, when nobody can tell where a name in there ends.
+        for (value, expected) in [("photo(1)", "medium 1000 photo(1).imageset"), ("photo(12)", "high 1000 photo(1).imageset")] {
+            let files = harness.imageset("App/M.xcassets", "photo(1)", ["2x"], 1_000, 1)
+            files.push(("App/a.swift", text("run()")))
+            assert shown(scan(one_app(harness.XcodeTarget { settings: [("LOGO", value.clone())], ..synced() }), move files)?, .UnusedXcasset) == expected
+        }
+        let files = harness.imageset("App/M.xcassets", "Settings", ["2x"], 1_000, 1)
+        files.push(("App/a.swift", text(r#"let a = Text("Open 'Settings' to allow it.")"#)))
+        let a = scan(one_app(synced()), move files)?
+        assert a.findings[0].summary == "'Settings' (1000 bytes) is in the asset catalog, and only a.swift has its name in it" && a.findings[0].remediation == "Check whether a.swift asks for it, then delete Settings.imageset"
+    }
+}
+
+test "whoever names an atlas may ask for every sprite in it" {
+    provide { std.tasks.PoolTasks } {
+        for (path, code, expected) in [
+            ("App/a.swift", "func a(_ n: Int) { let b = SKTextureAtlas(named: \"Level_\\(n)\") }", "low"), ("App/a.swift", "func a(_ n: Int) { let b = SKTextureAtlas(named: String(format: \"Level_%d\", n)) }", "low"), ("App/a.m", "id a(int n) { return [SKTextureAtlas atlasNamed:[NSString stringWithFormat:@\"Level_%d\", n]]; }", "low"),
+            ("App/a.swift", "let a = SKTextureAtlas(named: \"Level_1\")", ""), ("Makefile", "cp Level_1.atlas there", "medium"), ("Makefile", "cp Level_$$(N).atlas there", "low"), ("Pods/Kit/a.swift", "let a = SKTextureAtlas(named: \"Level_1\")", "medium"), ("Pods/Kit/a.json", "{\"atlas\": \"Level_1\"}", "medium"), ("Vendor/Kit.framework/Kit", "\u{0}atlasNamed:\u{0}Level_1\u{0}", "medium"),
+            // Another atlas.
+            ("App/a.swift", "let a = SKTextureAtlas(named: \"Level_2\")", "high"), ("App/a.swift", "func a(_ n: Int) { let b = SKTextureAtlas(named: \"Stage_\\(n)\") }", "high"), ("Makefile", "cp Level_12.atlas there", "high"),
+        ] {
+            for named in [true, false] {
+                let files = harness.imageset("App/M.xcassets/Level_1.spriteatlas", "ferry", ["2x"], 1_000, 1)
+                if named { files.push(("App/M.xcassets/Level_1.spriteatlas/Contents.json", harness.folder_json("\"provides-namespace\" : true"))) }
+                files.append_move([("App/main.swift", text("run()")), (path.clone(), text(code))])
+                let a = scan(one_app(synced()), move files)?
+                assert "$path $code ${std.text.join([ir.wire_name(f.confidence) for f in a.findings if f.rule == .UnusedXcasset], "")}" == "$path $code $expected"
+                if expected == "medium" { assert a.findings[0].summary.contains("has its name or that of its atlas in it") }
+            }
+        }
+        // The first part of its name is one of eight letters.
+        let files = harness.imageset("App/M.xcassets/character_walk.spriteatlas", "ferry", ["2x"], 1_000, 1)
+        files.push(("App/a.swift", text("let a = \"character\"")))
+        assert shown(scan(one_app(synced()), move files)?, .UnusedXcasset) == "low 1000 ferry.imageset"
+    }
+}
+
+test "a file with a blank or a bracket in its name is in use when a list of files or a build phase has it" {
+    provide { std.tasks.PoolTasks } {
+        for name in ["my photo.png", "photo(1).png", "it's.png", "a,b.png", "a=b.png"] {
+            for (listed, expected) in [(name.clone(), ""), ("other $name", "high 500 $name")] {
+                // `$(SRCROOT)/App/other my photo.png` is another file.
+                let place = "$$(SRCROOT)/App/${listed.replace("other ", "other_")}"
+                let files: Vec<(str, Vec<u8>)> = [("App/a.swift", text("let a = 1")), ("Config/in.xcfilelist", text("# What it needs\n$place\n")), ("App/$name", harness.filler(500, 1))]
+                assert "$listed ${shown(scan(one_app(synced()), move files)?, .UnusedLooseResource)}" == "$listed $expected"
+                let phase: Vec<(str, Vec<u8>)> = [("App/a.swift", text("let a = 1")), ("App/$name", harness.filler(500, 1))]
+                assert "$listed ${shown(scan(one_app(harness.XcodeTarget { scripts: [("true", [place])], ..synced() }), move phase)?, .UnusedLooseResource)}" == "$listed $expected"
+            }
         }
     }
 }
@@ -1055,6 +1220,41 @@ test "a name in a folder of a catalog, and one that several files put together, 
             let all = files.clone()
             if !config.is_empty() { all.push(("Brand.xcconfig", text(config))) }
             assert "$settings $config ${shown(scan(one_app(harness.XcodeTarget { settings: settings.clone(), ..synced() }), all)?, .UnusedXcasset)}" == "$settings $config ${if expected.is_empty() { "" } else { "$expected 1000 Launch Logo.imageset" }}"
+        }
+    }
+}
+
+test "a symbol that Xcode makes of an image in a folder is in use, in Swift and in Objective-C" {
+    provide { std.tasks.PoolTasks } {
+        // What `actool` makes of `Flags/de`, `Flags/Old/de` and `Ships/de`, when each of these folders provides a namespace.
+        for (folder, name, swift, objc) in [("Flags", "Flags/de", ".Flags.de", "FlagsDe"), ("Flags/Old", "Flags/Old/de", ".Flags.Old.de", "FlagsOldDe"), ("Ships.spriteatlas", "Ships/de", ".Ships.de", "ShipsDe"), ("Tab bar", "Tab bar/de", ".TabBar.de", "TabBarDe")] {
+            for (path, code, expected) in [
+                ("App/a.swift", "import SpriteKit\nlet flag = SKSpriteNode(imageNamed: \"$name\")\n", ""), ("App/a.swift", "import SpriteKit\nlet flag = SKSpriteNode(imageNamed: \"Old$name\")\n", "high 1000 de.imageset"),
+                ("App/a.swift", "import SwiftUI\nlet flag = Image($swift)\n", ""), ("App/a.m", "#import <UIKit/UIKit.h>\nUIImage *flag(void) { return [UIImage imageNamed:ACImageName$objc]; }\n", ""),
+                // Those of another image, and of one that lies in no folder.
+                ("App/a.m", "#import <UIKit/UIKit.h>\nUIImage *flag(void) { return [UIImage imageNamed:ACImageName${objc}r]; }\n", "high 1000 de.imageset"), ("App/a.m", "#import <UIKit/UIKit.h>\nUIImage *flag(void) { return [UIImage imageNamed:ACImageNameFlags]; }\n", "high 1000 de.imageset"),
+            ] {
+                let files = harness.imageset("App/M.xcassets/$folder", "de", ["2x"], 1_000, 1)
+                files.push((path.clone(), text(code)))
+                for f in ["Flags", "Flags/Old", "Ships.spriteatlas", "Tab bar"] { files.push(("App/M.xcassets/$f/Contents.json", harness.folder_json("\"provides-namespace\" : true"))) }
+                assert "$code ${shown(scan(one_app(synced()), move files)?, .UnusedXcasset)}" == "$code $expected"
+            }
+        }
+        // A catalog can provide one itself, with its extension. Whoever leaves that out may mean the same image.
+        for (path, code, expected) in [
+            ("App/a.m", "id a(void) { return [UIImage imageNamed:ACImageNameMXcassetsFlagsDe]; }", ""), ("App/a.swift", "let a = Image(\"M.xcassets/Flags/de\")", ""), ("App/a.swift", "let a = Image(.MXcassets.Flags.de)", ""), ("App/a.swift", "let a = Image(\"Flags/de\")", ""), ("App/a.m", "id a(void) { return [UIImage imageNamed:ACImageNameFlagsDe]; }", ""),
+            ("App/a.swift", "let a = Image(\"N.xcassets/Flags/de\")", "high 1000 de.imageset"), ("App/a.swift", "let a = Image(\"de\")", "high 1000 de.imageset"),
+        ] {
+            let files = harness.imageset("App/M.xcassets/Flags", "de", ["2x"], 1_000, 1)
+            for f in ["App/M.xcassets", "App/M.xcassets/Flags"] { files.push(("$f/Contents.json", harness.folder_json("\"provides-namespace\" : true"))) }
+            files.push((path.clone(), text(code)))
+            assert "$code ${shown(scan(one_app(synced()), move files)?, .UnusedXcasset)}" == "$code $expected"
+        }
+        // Without a namespace, the folder is no part of the symbol.
+        for (symbol, expected) in [("De", ""), ("FlagsDe", "high 1000 de.imageset")] {
+            let files = harness.imageset("App/M.xcassets/Flags", "de", ["2x"], 1_000, 1)
+            files.push(("App/a.m", text("#import <UIKit/UIKit.h>\nUIImage *flag(void) { return [UIImage imageNamed:ACImageName$symbol]; }\n")))
+            assert "$symbol ${shown(scan(one_app(synced()), move files)?, .UnusedXcasset)}" == "$symbol $expected"
         }
     }
 }

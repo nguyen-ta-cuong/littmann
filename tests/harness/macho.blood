@@ -48,6 +48,8 @@ pub struct Macho {
     pub platform_command: PlatformCommand = PlatformCommand.BuildVersion,
     /// `(name, bytes)` of sections in `__TEXT`.
     pub sections: Vec<(str, u64)> = [],
+    /// What is in `__ustring`, where Objective-C keeps texts with other letters than those of ASCII, two bytes for each.
+    pub wide_texts: Vec<str> = [],
     pub text_bytes: u64 = 16_384,
     pub data_bytes: u64 = 16_384,
     pub linkedit_bytes: u64 = 1_024,
@@ -79,7 +81,8 @@ priv fn section_type(name: str) -> u32 { match name { "__mod_init_func" => 0x09,
 /// How far `__text` lies behind the beginning of `__TEXT` in an image that says where its functions begin.
 priv const TEXT_AT: u64 = 0x4000
 
-priv fn push_segment(mut b: std.bytes.Bytes, name: str, vmsize: u64, fileoff: u64, filesize: u64, sections: [(str, u64)], address: u64 = 0) {
+/// Each of `sections` has a name, its length, and where it is in the file.
+priv fn push_segment(mut b: std.bytes.Bytes, name: str, vmsize: u64, fileoff: u64, filesize: u64, sections: [(str, u64, u64)], address: u64 = 0) {
     b.push_u32_le(0x19)
     b.push_u32_le((72 + 80 * sections.len()).to_u32())
     push_name(mut b, name)
@@ -96,7 +99,7 @@ priv fn push_segment(mut b: std.bytes.Bytes, name: str, vmsize: u64, fileoff: u6
         push_name(mut b, name)
         b.push_u64_le(address)
         b.push_u64_le(s.1)
-        for word in [0u32, 0, 0, 0, section_type(s.0), 0, 0, 0] { b.push_u32_le(word) }
+        for word in [s.2.to_u32(), 0, 0, 0, section_type(s.0), 0, 0, 0] { b.push_u32_le(word) }
     }
 }
 
@@ -128,6 +131,16 @@ priv fn symbol_table(names: [str], wide: bool) -> (Vec<u8>, Vec<u8>) {
         texts.push_byte(0)
     }
     (table.view_of().to_vec(), texts.view_of().to_vec())
+}
+
+/// `texts` with two bytes for each letter, and a 0 behind each.
+priv fn wide_bytes(texts: [str]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for text in texts {
+        for unit in std.utf16.utf8_to_utf16(text) { out.push_u16_le(unit) }
+        out.push_u16_le(0)
+    }
+    out.view_of().to_vec()
 }
 
 /// `LC_SYMTAB` for a table that begins at `at`.
@@ -163,12 +176,16 @@ pub fn Macho.bytes(m: Macho) -> Vec<u8> {
     let starts = if m.function_starts.is_empty() { [] } else { distances(m.function_starts) }
     let linkedit_bytes = std.num.max(m.linkedit_bytes, (if m.symbols.is_empty() { 0 } else { table.len() + texts.len() }) + starts.len())
     push_segment(mut cmds, "__PAGEZERO", 0x1_0000_0000, 0, 0, [])
-    push_segment(mut cmds, "__TEXT", m.text_bytes, 0, m.text_bytes, m.sections, if starts.is_empty() { 0 } else { TEXT_AT })
+    // They are the last thing in their segment.
+    let wide = wide_bytes(m.wide_texts)
+    let sections = [(s.0.clone(), s.1, 0u64) for s in m.sections]
+    if wide.len() > 0 { sections.push(("__ustring", wide.len(), m.text_bytes - wide.len())) }
+    push_segment(mut cmds, "__TEXT", m.text_bytes, 0, m.text_bytes, sections, if starts.is_empty() { 0 } else { TEXT_AT })
     if !m.const_sections.is_empty() {
-        push_segment(mut cmds, "__DATA_CONST", const_bytes, m.text_bytes, const_bytes, m.const_sections)
+        push_segment(mut cmds, "__DATA_CONST", const_bytes, m.text_bytes, const_bytes, [(s.0.clone(), s.1, 0u64) for s in m.const_sections])
         count += 1
     }
-    push_segment(mut cmds, "__DATA", m.data_bytes + 4_096, m.text_bytes + const_bytes, m.data_bytes, [("__bss", 4_096)])
+    push_segment(mut cmds, "__DATA", m.data_bytes + 4_096, m.text_bytes + const_bytes, m.data_bytes, [("__bss", 4_096, 0)])
     push_segment(mut cmds, "__LINKEDIT", linkedit_bytes, linkedit_at, linkedit_bytes, [])
     if m.fixups != .Missing {
         let words: Vec<u32> = match m.fixups { .Chained => [0x8000_0034, 16, linkedit_at.to_u32(), 0], .Info => [0x22, 48], _ => [0x8000_0022, 48] }
@@ -221,6 +238,7 @@ pub fn Macho.bytes(m: Macho) -> Vec<u8> {
     }
     fill(mut out, linkedit_at + linkedit_bytes - starts.len(), m.seed)
     out.push_bytes(starts)
+    out.copy_from_slice(m.text_bytes - wide.len(), wide, 0, wide.len())
     out.view_of().to_vec()
 }
 
@@ -229,14 +247,17 @@ pub fn Macho.bytes32(m: Macho) -> Vec<u8> {
     let cmds = std.bytes.Bytes.new()
     let (table, texts) = symbol_table(m.symbols, false)
     let bytes = m.text_bytes.to_u32()
+    let wide = wide_bytes(m.wide_texts)
+    let sections = [(s.0.clone(), s.1, 0u64) for s in m.sections]
+    if wide.len() > 0 { sections.push(("__ustring", wide.len(), m.text_bytes - wide.len())) }
     cmds.push_u32_le(1)
-    cmds.push_u32_le((56 + 68 * m.sections.len()).to_u32())
+    cmds.push_u32_le((56 + 68 * sections.len()).to_u32())
     push_name(mut cmds, "__TEXT")
-    for word in [0x4000u32, bytes, 0, bytes, 5, 5, m.sections.len().to_u32(), 0] { cmds.push_u32_le(word) }
-    for s in m.sections {
+    for word in [0x4000u32, bytes, 0, bytes, 5, 5, sections.len().to_u32(), 0] { cmds.push_u32_le(word) }
+    for s in sections {
         push_name(mut cmds, s.0)
         push_name(mut cmds, "__TEXT")
-        for word in [0x4000u32, s.1.to_u32(), 0, 0, 0, 0, 0, 0, 0] { cmds.push_u32_le(word) }
+        for word in [0x4000u32, s.1.to_u32(), s.2.to_u32(), 0, 0, 0, 0, 0, 0] { cmds.push_u32_le(word) }
     }
     push_symtab(mut cmds, m.text_bytes, m.symbols.len(), table.len(), texts.len())
     for word in [0x0bu32, 80, 0, m.local_symbols] { cmds.push_u32_le(word) }
@@ -245,6 +266,7 @@ pub fn Macho.bytes32(m: Macho) -> Vec<u8> {
     for word in [0xfeed_faceu32, m.cpu.0, m.cpu.1, m.file_type, 3, cmds.len().to_u32(), 0x0020_0085] { out.push_u32_le(word) }
     out.push_bytes(cmds)
     fill(mut out, m.text_bytes, m.seed)
+    out.copy_from_slice(m.text_bytes - wide.len(), wide, 0, wide.len())
     out.push_bytes(table)
     out.push_bytes(texts)
     out.view_of().to_vec()
