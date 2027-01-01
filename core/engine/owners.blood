@@ -140,8 +140,12 @@ priv struct Attribution {
     beside: Vec<(str, parsers.owners.Owners)>,
     /// The one owner of all the owned sources of each module, or `.None` when they have several.
     modules: Map<str, Option<str>>,
-    /// Owners of source files, by the module and the name of the object file made from them.
+    /// The same by the names of targets, which is what a LinkMap says. One that is called `Nimbus-iOS` can make the module `Nimbus`, and another one for the Mac makes that as well.
+    targets: Map<str, Option<str>>,
+    /// Owners of source files, by the target and the name of the object file made from them.
     objects: Map<str, Option<str>>,
+    /// The same by the module, for a binary of which nobody knows the target. Of a package, Xcode makes a single object file, so its sources are not in here.
+    sources: Map<str, Option<str>>,
 }
 
 /// The owner of the file at `path` in the project, or in a folder that was read along.
@@ -153,27 +157,68 @@ priv fn Attribution.file(a: Attribution, path: str) -> Option<str> {
 }
 
 priv fn learn(rules: parsers.owners.Owners, beside: [(str, parsers.owners.Owners)], project: Option<Project>) -> Attribution {
-    let out = Attribution { rules: rules.clone(), beside: beside.to_vec(), modules: Map.new(), objects: Map.new() }
+    let out = Attribution { rules: rules.clone(), beside: beside.to_vec(), modules: Map.new(), targets: Map.new(), objects: Map.new(), sources: Map.new() }
     let .Some(p) = project else { return out }
+    // Another app often makes a module of the same name, such as the one for the Mac, and nothing of it is in the app that somebody has opened.
+    let opened: Set<str> = Set.new()
+    for t in p.build.targets { if t.whose == .Opened { let _ = opened.insert(t.module.clone()) } }
     for m in p.build.compiled {
+        let t = p.build.targets[m.target]
+        if t.whose == .Others && opened.contains(t.module) { continue }
         let path = p.tree.files[m.file]
         let owner = out.file(path)
-        let module = p.build.targets[m.target].module
-        out.objects.insert("$module/${plain_name(std.path.file_name(path) ?? "")}", owner.clone())
+        let stem = plain_name(std.path.file_name(path) ?? "")
+        out.objects.insert("${t.name}/$stem", owner.clone())
+        if !t.is_of_package() { note_owner(mut out.sources, "${t.module}/$stem", owner) }
         if owner.is_none() { continue }
-        match out.modules.lookup_str(module) {
-            .None => out.modules.insert(module.clone(), owner),
-            .Some(known) => if known != owner { out.modules.insert(module.clone(), .None) },
-        }
+        note_owner(mut out.modules, t.module, owner)
+        note_owner(mut out.targets, t.name, owner)
     }
     // The sources that are not here may be somebody else's.
     for module in p.torn { out.modules.insert(module.clone(), .None) }
+    for t in p.build.targets { if p.torn.contains(t.module) { out.targets.insert(t.name.clone(), .None) } }
     out
 }
 
+/// Notes that a source of `name` is `owner`'s. When another one is somebody else's, nobody owns all of it.
+priv fn note_owner(mut all: Map<str, Option<str>>, name: str, owner: Option<str>) {
+    match all.lookup_str(name) {
+        .None => all.insert(name.clone(), owner.clone()),
+        .Some(known) => if known != owner { all.insert(name.clone(), .None) },
+    }
+}
+
+/// The owner of the module that a LinkMap calls `name`: the target that Xcode has compiled, or else a module.
 priv fn Attribution.module(a: Attribution, name: str) -> Option<str> {
     if a.rules.of(.Module, name) is .Some(owner) { return .Some(owner.clone()) }
+    if a.targets.lookup_str(name) is .Some(owner) { return owner.clone() }
     a.modules.lookup_str(parsers.xcode.module_name(name)) ?? .None
+}
+
+/// The owner of the binary that is called `name`, which is what a module is called, and not its target.
+priv fn Attribution.product(a: Attribution, name: str) -> Option<str> {
+    if a.rules.of(.Module, name) is .Some(owner) { return .Some(owner.clone()) }
+    a.modules.lookup_str(parsers.xcode.module_name(name)) ?? .None
+}
+
+/// Whose the module `name` in the binary at `binary` is: as an analysis says it, by a rule about the module or by whose its sources are, or else by a rule about the binary.
+priv fn module_owner(a: Attribution, name: str, binary: str) -> str {
+    let owner = a.module(name)
+    or_nobody(if owner.is_some() { owner } else { a.rules.of(.Bundle, binary) })
+}
+
+/// Whose the binary at `path` is, when nobody knows its modules: by a rule about it, or else as the module that is called like it.
+priv fn binary_owner(a: Attribution, path: str) -> str {
+    let owner = a.rules.of(.Bundle, path)
+    or_nobody(if owner.is_some() { owner } else { a.product(std.path.file_name(path) ?? path) })
+}
+
+/// Whose the object file of `f` is: that of the source file that it was made from, or else that of its module, or of its binary when nobody knows a module.
+priv fn object_owner(a: Attribution, f: ir.NewInFile) -> str {
+    let stem = if f.whole_module { "" } else { std.text.strip_suffix(f.object, ".o") ?? "" }
+    let made = if f.module is .Some(module) { a.objects.lookup_str("$module/$stem") } else { a.sources.lookup_str("${parsers.xcode.module_name(std.path.file_name(f.binary) ?? f.binary)}/$stem") }
+    if made is .Some(.Some(owner)) { return owner.clone() }
+    if f.module is .Some(module) { module_owner(a, module, f.binary) } else { binary_owner(a, f.binary) }
 }
 
 /// The owner of the first of `paths` that has one.
@@ -205,7 +250,7 @@ priv fn attribute(mut facts: Facts, mut findings: Vec<ir.Finding>) -> Vec<ir.Own
     for m in mut facts.links.modules { m.owner = .Some(or_nobody(a.module(m.name))) }
     for map in mut facts.links.maps {
         for o in mut map.objects {
-            let made = a.objects.lookup_str("${parsers.xcode.module_name(o.module)}/${o.stem}") ?? .None
+            let made = a.objects.lookup_str("${o.module}/${o.stem}") ?? .None
             o.owner = .Some(or_nobody(if made.is_some() { made } else { a.module(o.module) }))
         }
     }
@@ -268,7 +313,7 @@ priv fn bundle_owner(path: str, facts: Facts, a: Attribution) -> Option<str> {
         }
     }
     let name = std.path.file_name(path) ?? path.clone()
-    if facts.app is .Some(app) && binary_at(app, path).is_some() { a.module(name) } else { .None }
+    if facts.app is .Some(app) && binary_at(app, path).is_some() { a.product(name) } else { .None }
 }
 
 /// The owner of what comes from the files `sources` of the project, and is at `bundles` in the app.

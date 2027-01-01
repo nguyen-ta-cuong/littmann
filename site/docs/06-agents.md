@@ -21,7 +21,7 @@ mkdir -p ~/.codex/skills && ln -sfn ~/.agents/skills/littmann ~/.codex/skills/li
 
 If you copied the skill out of the disk image of an older version, delete the folder `~/.agents/skills/littmann` first.
 
-Start the agent again. It uses the skill whenever the size of an iOS app is the question, or code that nothing uses.
+Start the agent again. It uses the skill whenever the size of an iOS app is the question, code that nothing uses, or what runs when an app starts.
 
 ## As tools {#mcp}
 
@@ -43,7 +43,7 @@ Other clients take this in the file with their servers:
 
 When the client does not find the program, write where it is: `/Applications/Littmann.app/Contents/Helpers/littmann`. **Copy agent setup** at the bottom of the screen [App Store](/docs/app/#store) copies the line for Claude Code with that in it.
 
-The server is started by your agent and ends with it. It runs on your Mac, and what it reads goes to that agent, and so to whoever runs it. It writes no file but those that a tool is asked for: a snapshot, a patch, a download. The skill is worth having beside it, because it says in which order things are done and how to prove a change.
+The server is started by your agent and ends with it. It runs on your Mac, and what it reads goes to that agent, and so to whoever runs it. It writes no file but those that a tool is asked for: a snapshot, a patch, a recording, an order file, a download. The tool `record` starts your app in a simulator. The skill is worth having beside it, because it says in which order things are done and how to prove a change.
 
 ## What to ask {#ask}
 
@@ -55,6 +55,7 @@ Open the agent in the folder of your Xcode project, and say what you want:
 - “Fail our pull requests when the app grows by more than 500 KB.”
 - “Take out the dead code in App/Checkout, and prove that the app still builds and passes its tests.”
 - “Is LegacyBanner still used?”
+- “What does this branch add to the launch of the app, and which of it could wait?”
 - “How large are the five weather apps at the top of the App Store, and what makes the largest one so large?”
 - “Compare this build with the version that is in the App Store.”
 
@@ -116,4 +117,4 @@ Everything that an agent has to know is in one command:
 littmann agent-guide
 ```
 
-It prints the workflow, every option and every field in about 700 lines, or what one subcommand needs in less than half of that: `littmann agent-guide dead-code`. The answers are bounded: as it is, a summary has at most 16 KB, about 4,000 tokens, and lists have pages. These docs are one text file as well, [llms.txt](/llms.txt).
+It prints the workflow, every option and every field in about 1,000 lines, or what one subcommand needs in less than half of that: `littmann agent-guide dead-code`. The answers are bounded: as it is, a summary has at most 16 KB, about 4,000 tokens, and lists have pages. These docs are one text file as well, [llms.txt](/llms.txt).

@@ -1,0 +1,817 @@
+/// `littmann launch` from the files on disk to the document, the page, the order file and the exit code, and the whole way from `record` to there. The builds and the Mac are those
+/// of `record_tests.blood`.
+namespace littmann
+
+/// A recording of the start `s` of `b`, which is called `called`, as `record` would have saved it.
+priv fn recorded_start(b: Nimbus, s: Start, called: str) -> ir.Recording {
+    let functions = [ir.RecordedFunction { binary: if n.starts_with("_tile") { 1u64 } else { 0 }, object: if n.starts_with("_tile") { "libMaps.a(Tile.o)" } else if n.starts_with("_ad") { "Banner.o" } else { "Home.o" }, name: n.clone(), bytes: FUNCTION_BYTES } for n in s.ran]
+    let launch = ir.RecordedLaunch { main: s.ran.find_index({ n => n == "_main" }) ?? 0, launched: s.launched, active: s.active, ran: [i for i in 0..s.ran.len()] }
+    ir.Recording {
+        schema_version: ir.SCHEMA_VERSION, tool_version: "0.0.0", called: called.clone(), bundle_id: .Some("com.example.nimbus"), version: .Some("7.4.0"), build: .Some(b.build.clone()), ios: "26.5", launches: [launch.clone(), launch],
+        binaries: [ir.RecordedBinary { path: "Nimbus", functions: b.main.len(), left_alone: 0, named: true }, ir.RecordedBinary { path: KIT.clone(), functions: b.kit.len(), left_alone: 0, named: true }], functions,
+    }
+}
+
+priv fn save_start(path: str, b: Nimbus, s: Start, called: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(recorded_start(b, s, called))))? }
+
+/// Puts Nimbus into the folder `/w` as an `.ipa` for phones, with its LinkMaps and a recording of its usual start.
+priv fn lay_launch() -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let b = Nimbus { platform: harness.IOS, ..nimbus() }
+    lay_nimbus("/w", b)?
+    std.sys.Fs.write("/w/Nimbus.ipa", harness.ipa("Nimbus.app", files_of(b), harness.ZipStyle {}))?
+    save_start("/w/now.json", b, usual(), "")?
+}
+
+priv const MAPS: str = "--linkmap /w/Nimbus.txt --linkmap /w/Kit.txt"
+
+/// The document that `line` prints when all goes well.
+priv fn launch_of(line: str) -> ir.LaunchReport needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { std.json.Bad } { printed<ir.LaunchReport>(line)? }
+
+test "the whole way: record, change the app, record again, see what is new, write an order file, and check that the linker used it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        // Yesterday's build, and today's: somebody has added a package with banners, which come up at the start.
+        let old = Nimbus { build: "4098", ..nimbus() }
+        lay_nimbus("/old", old)?
+        assert run_on("/old", ToyMac { build: old, ..toy_mac() }, record_line("/old", QUICK)).code == 0
+        let new = nimbus()
+        for name in ["_adShow", "_adLoad", "_adIdle"] { new.main.push(name.clone()) }
+        lay_nimbus("/new", new)?
+        let start = usual()
+        for (at, name) in [(4u64, "_adLoad"), (6, "_adShow")] { start.ran.insert(at, name.clone())? }
+        let run_now = run_on("/new", ToyMac { build: new.clone(), starts: [Start { launched: 6, active: 9, ..start.clone() }], ..toy_mac() }, record_line("/new", QUICK))
+        assert run_now.code == 0
+        // The build for the App Store has the same functions at other places.
+        let shop = Nimbus { platform: harness.IOS, ..new.clone() }
+        shop.main.reverse()
+        lay_nimbus("/shop", shop)?
+        std.sys.Fs.write("/shop/Nimbus.ipa", harness.ipa("Nimbus.app", files_of(shop), harness.ZipStyle {}))?
+        std.sys.write_text("/shop/owners.json", "{\"rules\": [{\"bundle\": \"Nimbus\", \"owner\": \"@app\"}, {\"module\": \"Ads\", \"owner\": \"@growth\"}]}")?
+        let line = "launch /shop/Nimbus.ipa --linkmap /shop/Nimbus.txt --linkmap /shop/Kit.txt --recording /new/now.json"
+        provide { std.sys.Env.Empty, std.sys.Process.Test } {
+            let r = run("$line --since /old/now.json --owners /shop/owners.json --order-file /shop/Nimbus.order")
+            let doc = std.json.decode<ir.LaunchReport>(r.out)?
+            assert r.code == 0 && doc.app.platform == .Device && doc.recordings[0].found_pct == 100 && doc.totals is .Some(t) && (t.ran, t.pages, t.pages_in_order) == (9, 7, 3)
+            assert doc.since is .Some(s) && s.path == "/old/now.json" && s.build == .Some("4098") && (s.functions_before, s.functions, s.added, s.gone) == (7, 9, 2, 0)
+            assert doc.since is .Some(s) && ["${m.name} ${m.owner ?? "-"} ${m.added}" for m in s.modules] == ["Ads @growth 2"] && [f.object.clone() for f in s.files] == ["Banner.o"] && [f.name.clone() for f in s.new_functions] == ["_adLoad", "_adShow"]
+            assert doc.order_file == .Some(ir.WrittenOrder { path: "/shop/Nimbus.order", names: 10, with_object: 0, left_out: 0 })
+            assert r.err.lines().len() == 2 && r.err.lines()[0].starts_with("littmann: 2 LinkMaps and 1 recording in ") && r.err.lines()[1] == "littmann: wrote /shop/Nimbus.order, which the build setting ORDER_FILE takes. Behind xcodebuild it reaches packages too: ORDER_FILE=/shop/Nimbus.order"
+            let order = std.sys.Fs.read_text("/shop/Nimbus.order")?
+            assert order == "# littmann:order 1\n# com.example.nimbus 7.4.0 (4120), 1 launch, 10 functions\n${std.text.join(start.ran, "\n")}\n"
+            // This build was linked without it.
+            let before = run("$line --follows /shop/Nimbus.order")
+            let was = std.json.decode<ir.LaunchReport>(before.out)?
+            assert before.code == 0 && was.follows is .Some(f) && (f.names, f.found) == (10, 10) && f.found_pct == 100 && [b.followed for b in f.binaries] == [false, false]
+            // The linker of the next one puts what the file names in front, in the executable and in the framework.
+            let next = shop.clone()
+            let front = [n.clone() for n in start.ran if !n.starts_with("_tile")]
+            next.main = front.clone()
+            next.main.append_move([n.clone() for n in shop.main if !front.contains(n)])
+            next.kit = ["_tile0", "_tile4"]
+            next.kit.append_move([n.clone() for n in shop.kit if !(n is "_tile0" | "_tile4")])
+            lay_nimbus("/next", next)?
+            let after = launch_of("launch /next/Nimbus.app --linkmap /next/Nimbus.txt --linkmap /next/Kit.txt --recording /new/now.json --follows /shop/Nimbus.order")?
+            assert after.follows is .Some(f) && ["${b.path} ${b.in_place} of ${b.found} ${b.followed}" for b in f.binaries] == ["Nimbus 8 of 8 true", "$KIT 2 of 2 true"]
+            // It reads what the forecast has said.
+            assert after.totals is .Some(t) && (t.ran, t.pages, t.pages_in_order) == (9, 3, 3)
+        }
+    }
+}
+
+test "launch says what runs until each moment, and its lists are as long as somebody wants" {
+    provide { TestHost } {
+        lay_launch()?
+        let r = run("launch /w/Nimbus.ipa $MAPS --recording /w/now.json")
+        assert r.code == 0 && r.out.starts_with("{\"schema_version\":\"${ir.SCHEMA_VERSION}\",\"tool_version\":\"$TOOL_VERSION\",\"app\":{\"name\":\"Nimbus.ipa\",") && r.out.ends_with("}\n") && r.out.lines().len() == 1
+        let doc = std.json.decode<ir.LaunchReport>(r.out)?
+        assert doc.until == .Active && doc.warnings.is_empty() && doc.budgets.is_empty() && doc.since.is_none() && doc.order_file.is_none() && doc.follows.is_none()
+        assert doc.before_main.own_libraries == [KIT] && doc.recordings[0].path == "/w/now.json"
+        for (until, ran) in [("launched", 5u64), ("active", 7), ("end", 8)] { assert launch_of("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --until $until")?.totals is .Some(t) && t.ran == ran }
+        let short = launch_of("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --top-n 1")?
+        assert short.binaries.len() == 1 && short.binaries_total == 2 && short.modules.len() == 1 && short.modules_total == 2 && short.totals == doc.totals
+        // One without any numbers is known by its file as well.
+        let bare = recorded_start(nimbus(), usual(), "")
+        bare.version = .None
+        bare.build = .None
+        std.sys.Fs.write("/w/bare.json", std.bytes.of_str(std.json.encode(bare)))?
+        assert run("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --since /w/bare.json --format markdown").out.contains(" Nothing is new since `bare.json`.\n")
+        // A page says of each list how much of it is missing.
+        save_start("/w/old.json", Nimbus { platform: harness.IOS, ..nimbus() }, Start { ran: ["_main"], launched: 1, active: 1 }, "")?
+        let page = run("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --since /w/old.json --top-n 1 --format markdown").out
+        assert page.split("\n1 more not shown. Raise --top-n to see them.\n").len() == 4 && page.contains("\n- and 5 more\n")
+        for heading in ["| Module | Functions | New | Pages |", "| File | Module | New functions |", "| Binary | Functions | Pages | With an order file |"] { assert page.split("$heading\n")[1].split("\n\n")[1].starts_with("1 more not shown.") }
+        // The same input gives the same bytes, and silence is about the other stream.
+        let quiet = run("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --quiet")
+        assert quiet.out == r.out && quiet.err.is_empty() && r.err.starts_with("littmann: 2 LinkMaps and 1 recording in ") && r.err.ends_with(" ms")
+        // An archive and a folder say the same as the .ipa.
+        for path in ["/w/Nimbus.app", "/w/Nimbus.app/"] { assert launch_of("launch $path $MAPS --recording /w/now.json")?.totals == doc.totals }
+    }
+}
+
+test "what does not go together in launch is refused, and names what is missing" {
+    provide { TestHost } {
+        lay_launch()?
+        let b = Nimbus { platform: harness.IOS, ..nimbus() }
+        save_start("/w/guest.json", b, usual(), "as a guest")?
+        std.sys.write_text("/w/notes.txt", "mine")?
+        std.sys.write_text("/w/other.order", "_main\n")?
+        std.sys.Fs.make_dir_all("/w/folder")?
+        for (name, text) in [("CODEOWNERS", "* @everyone\n/Ads @growth\n"), ("paths.json", "{\"rules\": [{\"path\": \"Ads\", \"owner\": \"@growth\"}]}"), ("broken.json", "{")] { std.sys.write_text("/w/$name", text)? }
+        let line = "launch /w/Nimbus.ipa $MAPS"
+        let recording = "needs --recording PATH, which littmann record makes: the app itself does not say what runs when it starts"
+        for (more, code, why) in [
+            ("--since /w/now.json", "E_INVALID_ARGS 2", "--since $recording"), ("--order-file /w/a.order", "E_INVALID_ARGS 2", "--order-file $recording"), ("--budget-pages 3", "E_INVALID_ARGS 2", "--budget-pages $recording"), ("--budget-before-main 3", "E_INVALID_ARGS 2", "--budget-before-main $recording"),
+            ("--top-n 0", "E_INVALID_ARGS 2", "--top-n must be at least 1"), ("--until ready", "E_INVALID_ARGS 2", ""), ("--budget-pages many", "E_INVALID_ARGS 2", ""),
+            ("--recording /w/now.json --order-file /w/other.order", "E_INVALID_ARGS 2", "--order-file: '/w/other.order' exists and was not written by this command, so it was left alone"), ("--recording /w/now.json --order-file /w/now.json", "E_INVALID_ARGS 2", "--order-file: '/w/now.json' exists and was not written by this command, so it was left alone"),
+            ("--recording /w/now.json --order-file /w/folder", "E_INVALID_ARGS 2", "--order-file: '/w/folder' is not a file"), ("--recording /w/now.json --order-file /none/a.order", "E_INVALID_ARGS 2", "--order-file: there is no folder '/none'"), ("--recording /w/now.json --order-file /w/folder/", "E_INVALID_ARGS 2", "--order-file needs the path of a file, got '/w/folder/'"),
+            ("--recording /w/gone.json", "E_FILE_NOT_FOUND 2", "--recording not found: /w/gone.json"), ("--recording /w/now.json --since /w/gone.json", "E_FILE_NOT_FOUND 2", "--since not found: /w/gone.json"), ("--follows /w/gone.order", "E_FILE_NOT_FOUND 2", "--follows not found: /w/gone.order"), ("--owners /w/gone", "E_FILE_NOT_FOUND 2", "--owners not found: /w/gone"),
+            ("--project /w/gone", "E_FILE_NOT_FOUND 2", "--project not found: /w/gone"), ("--project /w/notes.txt", "E_INVALID_ARGS 2", "'/w/notes.txt' is a file, and --project needs a folder"),
+            ("--recording /w/notes.txt", "E_FILE_NOT_FOUND 2", "/w/notes.txt: not a recording of a launch: littmann record writes one"), ("--recording /w/now.json --since /w/guest.json", "E_FILE_NOT_FOUND 2", "/w/guest.json: it is about the start 'as a guest', and no other recording is"),
+            ("--follows /w/Nimbus.ipa", "E_FILE_NOT_FOUND 2", "/w/Nimbus.ipa: it is not text"), ("--linkmap /w/notes.txt", "E_FILE_NOT_FOUND 2", "/w/notes.txt: "),
+            ("--owners /w/CODEOWNERS", "E_INVALID_ARGS 2", "--owners: '/w/CODEOWNERS' has no rule about a module or a bundle, and what runs is known by these. With --project PATH, its paths say whose the sources of a module are. Or a .littmann-owners.json has such rules: {\"rules\":[{\"module\":\"PATTERN\",\"owner\":\"@team\"}]}"), ("--owners /w/paths.json", "E_INVALID_ARGS 2", "--owners: '/w/paths.json' has no rule about"),
+            ("--owners /w/broken.json", "E_FILE_NOT_FOUND 2", "/w/broken.json: not a JSON object with a list of rules"), ("--recording /w/now.json --order-file -", "E_INVALID_ARGS 2", "--order-file needs the path of a file, got '-'"),
+        ] {
+            let r = run("$line $more")
+            let said = error_of(r)?.message
+            assert "$more: ${refusal(r)} ${said[0..std.num.min(why.len(), said.len())]}" == "$more: $code $why"
+        }
+        assert refusal(run("launch /w/notes.txt")) == "E_INVALID_ARGS 2" && refusal(run("launch /w/Gone.ipa")) == "E_FILE_NOT_FOUND 2" && refusal(run("launch")) == "E_INVALID_ARGS 2"
+        assert std.sys.Fs.read_text("/w/other.order")? == "_main\n" && !(std.sys.Fs.exists("/w/a.order")?)
+        // A budget that nobody can judge is no budget that was kept, and nothing is written on the way to that.
+        let unknown = run("launch /w/Nimbus.ipa --linkmap /w/Kit.txt --recording /w/now.json --budget-pages 1000 --order-file /w/a.order")
+        assert refusal(unknown) == "E_INVALID_ARGS 2" && error_of(unknown)?.message == "--budget-pages needs the LinkMaps of what runs: nobody can look up 6 of the 8 functions in /w/now.json. Nimbus has no LinkMap here. LD_GENERATE_MAP_FILE=YES behind xcodebuild makes one for each framework and package that Xcode links, and --linkmap takes them. A framework that came built has none" && !(std.sys.Fs.exists("/w/a.order")?)
+        let page = run("launch /w/Gone.ipa --format markdown")
+        assert page.out.is_empty() && page.err == "littmann: error[E_FILE_NOT_FOUND]: artifact not found: /w/Gone.ipa"
+    }
+}
+
+/// Puts the project of Nimbus into the folder `at`, with a `CODEOWNERS` that has these `rules`, or none.
+priv fn lay_sources(at: str, rules: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let project = harness.XcodeProject { targets: [harness.XcodeTarget { name: "Nimbus", folders: [("App", [])] }] }
+    for (path, data) in [("Nimbus.xcodeproj/project.pbxproj", project.bytes()), ("App/Home.swift", std.bytes.of_str("@main struct A {}"))] {
+        std.sys.Fs.make_dir_all(std.path.parent("$at/$path") ?? "")?
+        std.sys.Fs.write("$at/$path", data)?
+    }
+    if !rules.is_empty() { std.sys.write_text("$at/CODEOWNERS", rules)? }
+}
+
+test "the project says whose the code is that runs, and there a CODEOWNERS is enough" {
+    provide { TestHost } {
+        lay_launch()?
+        lay_sources("/w/ios", "/App/ @app\n")?
+        lay_sources("/w/bare", "")?
+        let line = "launch /w/Nimbus.ipa --recording /w/now.json"
+        let r = run("$line $MAPS --project /w/ios")
+        let doc = std.json.decode<ir.LaunchReport>(r.out)?
+        assert ["${m.name} ${m.owner ?? "-"}" for m in doc.modules] == ["Nimbus @app", "Maps @unowned"] && doc.warnings.is_empty() && r.err.lines().len() == 1
+        assert run("$line $MAPS --project /w/ios/ --format markdown").out.contains("\n| Module | Owner | Functions | Pages |\n| :--- | :--- | ---: | ---: |\n| Nimbus | `@app` | 5 | 4 |\n| Maps in Kit | `@unowned` | 2 | 2 |\n")
+        // The same of binaries without a LinkMap, by what they are called.
+        assert run("$line --project /w/ios --format markdown").out.contains("\n| Binary without a LinkMap | Owner | Functions |\n| :--- | :--- | ---: |\n| Nimbus | `@app` | 5 |\n| Kit | `@unowned` | 2 |\n") && [u.owner.clone() for u in launch_of("$line --project /w/ios")?.unmapped] == [.Some("@app"), .Some("@unowned")]
+        save_start("/w/old.json", nimbus(), Start { ran: ["_early", "_main"], launched: 1, active: 2 }, "")?
+        assert run("$line --project /w/ios --since /w/old.json --format markdown").out.contains("\n| File | Module | Owner | New functions |\n| :--- | :--- | :--- | ---: |\n| Home | Nimbus has no LinkMap here | `@app` | 3 |\n| libMaps.a(Tile) | Kit has no LinkMap here | `@unowned` | 2 |\n")
+        // Rules that somebody names take the place of those in there. Beside a project, paths are enough, and without one nobody knows what is at them.
+        std.sys.write_text("/w/rules", "* @all\n")?
+        assert [m.owner.clone() for m in launch_of("$line $MAPS --project /w/ios --owners /w/rules")?.modules] == [.Some("@all"), .Some("@unowned")]
+        assert refusal(run("$line $MAPS --owners /w/rules")) == "E_INVALID_ARGS 2"
+        // Where nobody has written down any, that is a word on the other stream, and nothing in the document.
+        let none = run("$line $MAPS --project /w/bare")
+        assert none.code == 0 && none.err.lines().len() == 2 && none.err.lines()[1] == "littmann: there is no CODEOWNERS and no .littmann-owners.json in /w/bare, so nobody knows whose the code is"
+        assert none.out == run("$line $MAPS").out && run("$line $MAPS --project /w/bare --quiet").err.is_empty() && run("$line $MAPS --project /w/ios --owners /w/rules").err.lines().len() == 1
+        // Rules that are there and cannot be read are no rules that nobody has written, and the document says which these are.
+        std.sys.write_text("/w/bare/.littmann-owners.json", "{")?
+        let unread = run("$line $MAPS --project /w/bare")
+        assert unread.err.lines().len() == 1 && ["${w.code} ${w.message}" for w in std.json.decode<ir.LaunchReport>(unread.out)?.warnings] == ["W_COMPANION_SKIPPED .littmann-owners.json: not a JSON object with a list of rules"]
+        std.sys.Fs.remove("/w/bare/.littmann-owners.json")?
+        // Without a recording no module runs, so nobody has looked.
+        assert run("launch /w/Nimbus.ipa $MAPS --project /w/bare").err.lines().len() == 1
+        // One that cannot be read is a warning, as in a summary.
+        std.sys.write_text("/w/ios/.littmann-owners.json", "{")?
+        let half = launch_of("$line $MAPS --project /w/ios")?
+        assert [w.code.clone() for w in half.warnings] == ["W_COMPANION_SKIPPED"] && half.modules[0].owner == .Some("@app")
+    }
+}
+
+test "an order file replaces another one of littmann, and never a good one with nothing" {
+    provide { TestHost } {
+        lay_launch()?
+        std.sys.write_text("/w/a.order", "")?
+        let line = "launch /w/Nimbus.ipa $MAPS --recording /w/now.json --order-file /w/a.order --quiet"
+        assert run(line).code == 0 && run(line).code == 0
+        let good = std.sys.Fs.read_text("/w/a.order")?
+        assert good.starts_with("# littmann:order 1\n") && good.ends_with("\n_home21\n") && [e.name.clone() for e in std.sys.Fs.list("/w")? if e.name.contains("a.order")] == ["a.order"]
+        // One of a later version is one as well, and it can be read and replaced in one run.
+        std.sys.write_text("/w/a.order", "# littmann:order 9\n_main\n")?
+        assert launch_of("$line --follows /w/a.order")?.follows is .Some(f) && f.names == 1 && std.sys.Fs.read_text("/w/a.order")? == good
+        // Somebody has forgotten the LinkMaps. Then nothing that ran is known here.
+        let r = run("launch /w/Nimbus.ipa --recording /w/now.json --order-file /w/a.order")
+        assert refusal(r) == "E_INVALID_ARGS 2" && error_of(r)?.message == "--order-file: no function that ran is in the LinkMaps of this build, so there is nothing to put in order. Give those of this very build with --linkmap"
+        assert std.sys.Fs.read_text("/w/a.order")? == good
+        // Without a word on the other stream, the document says what was written.
+        assert run(line).err.is_empty() && launch_of(line)?.order_file is .Some(o) && o.path == "/w/a.order" && o.names == 8
+    }
+}
+
+test "a budget that is broken ends with 1, and says so in the document, on the page and in one line" {
+    provide { TestHost } {
+        lay_launch()?
+        let line = "launch /w/Nimbus.ipa $MAPS --recording /w/now.json --quiet"
+        let kept = run("$line --budget-pages 6 --budget-before-main 2")
+        assert kept.code == 0 && kept.err.is_empty() && std.json.decode<ir.LaunchReport>(kept.out)?.budgets.view_of().all({ b => b.kept })
+        let broken = run("$line --budget-pages 5 --budget-before-main 1")
+        assert broken.code == EXIT_BUDGET && broken.err == "littmann: error[E_BUDGET_EXCEEDED]: a launch reads 6 pages of code until the app is active, and the budget is 5 at most; 2 functions run before main, and the budget is 1 at most"
+        let doc = std.json.decode<ir.LaunchReport>(broken.out)?
+        assert ["${v.budget} ${v.limit} ${v.actual}" for v in doc.budget_violations] == ["--budget-pages 5 6", "--budget-before-main 1 2"]
+        let page = run("$line --budget-pages 6 --budget-before-main 1 --format markdown")
+        assert page.code == EXIT_BUDGET && page.out.contains("\n| Budget | Limit | Actual | |\n| :--- | ---: | ---: | :--- |\n| `--budget-pages` | 6 | 6 | kept |\n| `--budget-before-main` | 1 | 2 | **broken** |\n")
+        // The other line stands in front of this one, and an order file is written all the same.
+        let loud = run("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --budget-pages 0 --order-file /w/a.order")
+        assert loud.code == EXIT_BUDGET && loud.err.lines().len() == 3 && loud.err.lines()[2].starts_with("littmann: error[E_BUDGET_EXCEEDED]") && std.sys.Fs.exists("/w/a.order")?
+    }
+}
+
+test "the page about a launch says first what runs, then whose it is, and last what an order file would spare" {
+    provide { TestHost } {
+        lay_launch()?
+        let b = Nimbus { platform: harness.IOS, build: "4098", ..nimbus() }
+        save_start("/w/old.json", b, Start { ran: ["_early", "_tile0", "_main", "_home9", "_home30", "_home31"], launched: 4, active: 6 }, "")?
+        std.sys.write_text("/w/owners.json", "{\"rules\": [{\"module\": \"Nimbus\", \"owner\": \"@app\"}, {\"module\": \"Maps\", \"owner\": \"@maps\"}]}")?
+        let page = run("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --since /w/old.json --owners /w/owners.json --top-n 2 --format markdown").out
+        assert page == """
+# Launch of Nimbus.ipa 7.4.0 (4120)
+
+7 functions run until the app is active. 3 of them are new since 7.4.0 (4098), and 2 others no longer run by then.
+
+| Module | Owner | Functions | New | Pages |
+| :--- | :--- | ---: | ---: | ---: |
+| Nimbus | `@app` | 5 | 2 | 4 |
+| Maps in Kit | `@maps` | 2 | 1 | 2 |
+
+## New since 7.4.0 (4098)
+
+| File | Module | Owner | New functions |
+| :--- | :--- | :--- | ---: |
+| Home | Nimbus | `@app` | 2 |
+| libMaps.a(Tile) | Maps in Kit | `@maps` | 1 |
+
+In the order in which they run:
+
+- `_home13` in Home
+- `_tile4` in libMaps.a(Tile)
+- and 1 more
+
+## Before main
+
+2 functions run before the first line of the app. The headers name 0 static initializers and 0 `+load` methods, and iOS loads 1 framework or library of the app first: `Kit`.
+
+## Pages of code
+
+What runs is on 6 of 13 pages of code. With an order file it would be on 3. 3 pages fewer to read is little to win.
+
+| Part of the launch | Functions | Pages |
+| :--- | ---: | ---: |
+| Before main | 2 | 2 |
+| Then until the app has launched | 3 | 2 |
+| Then until the app is active | 2 | 2 |
+
+| Binary | Functions | Pages | With an order file |
+| :--- | ---: | ---: | ---: |
+| Nimbus | 5 | 4 | 2 |
+| Frameworks/Kit.framework/Kit | 2 | 2 | 1 |
+
+## Recordings
+
+| Recording | Build | Way to start | Launches | The same each time | In this build | Pages | With an order file |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| /w/now.json | 7.4.0 (4120) | - | 2 | 100% | 100% of 8 | 6 | 3 |
+
+Compared with `/w/old.json` of 7.4.0 (4098).
+
+"""
+        // `_home9` runs in both, and now a moment later. Until the app has launched, one function less does.
+        save_start("/w/early.json", b, Start { ran: ["_early", "_tile0", "_main", "_home9", "_home13", "_home17"], launched: 6, active: 6 }, "")?
+        assert run("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --since /w/early.json --until launched --format markdown").out.contains("\n\n5 functions run until the app has launched. Nothing is new since 7.4.0 (4098), and 1 other no longer runs by then.\n")
+        // Nobody is asked to make a file for so little, and nothing here says how long anything takes.
+        for word in ["--order-file", " ms", "second", "faster", "touch"] { assert "$word ${page.contains(word)}" == "$word false" }
+    }
+}
+
+/// What a page says about how to get LinkMaps that are missing.
+priv const HOW_TO_MAP: str = "`LD_GENERATE_MAP_FILE=YES` behind `xcodebuild` has Xcode write a LinkMap for each framework and package that it links, and `--linkmap` takes them. A framework that came built has none."
+
+test "an app without any LinkMap, as Xcode archives it when nobody asks for one, has a whole page all the same" {
+    provide { TestHost } {
+        lay_launch()?
+        save_start("/w/old.json", Nimbus { platform: harness.IOS, build: "4098", ..nimbus() }, Start { ran: ["_early", "_tile0", "_main", "_home9", "_home30", "_home31"], launched: 4, active: 6 }, "")?
+        assert run("launch /w/Nimbus.ipa --recording /w/now.json --since /w/old.json --format markdown").out == """
+# Launch of Nimbus.ipa 7.4.0 (4120)
+
+7 functions run until the app is active. They are in 2 binaries that have no LinkMap here, so nobody knows their modules and pages. 3 of them are new since 7.4.0 (4098), and 2 others no longer run by then.
+
+| Binary without a LinkMap | Functions | New |
+| :--- | ---: | ---: |
+| Nimbus | 5 | 2 |
+| Kit | 2 | 1 |
+
+$HOW_TO_MAP
+
+## New since 7.4.0 (4098)
+
+| File | Module | New functions |
+| :--- | :--- | ---: |
+| Home | Nimbus has no LinkMap here | 2 |
+| libMaps.a(Tile) | Kit has no LinkMap here | 1 |
+
+In the order in which they run:
+
+- `_home13` in Home
+- `_tile4` in libMaps.a(Tile)
+- `_home17` in Home
+
+## Before main
+
+2 functions run before the first line of the app. The headers name 0 static initializers and 0 `+load` methods, and iOS loads 1 framework or library of the app first: `Kit`.
+
+## Recordings
+
+| Recording | Build | Way to start | Launches | The same each time | In this build | Pages | With an order file |
+| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |
+| /w/now.json | 7.4.0 (4120) | - | 2 | 100% | 8 without a LinkMap | - | - |
+
+Compared with `/w/old.json` of 7.4.0 (4098).
+
+## Warnings
+
+- `W_LINKMAP_MISSING`: now.json: 8 of its 8 functions are in 2 binaries that have no LinkMap here. LD_GENERATE_MAP_FILE=YES behind xcodebuild makes one for each
+
+"""
+        // The document has the same, and what is new is by binary there too.
+        let doc = launch_of("launch /w/Nimbus.ipa --recording /w/now.json --since /w/old.json")?
+        assert doc.recordings[0].unmapped == 8 && doc.recordings[0].found == 0 && doc.totals is .Some(t) && t.ran == 0 && doc.unmapped_total == 2
+        assert ["${u.binary} ${u.functions} ${u.before_main ?? 9} ${u.launched ?? 9} ${u.active ?? 9}" for u in doc.unmapped] == ["Nimbus 6 1 4 5", "$KIT 2 1 1 2"]
+        for (until, first) in [("launched", "5 functions run until the app has launched. They are in 2 binaries"), ("end", "8 functions run until the recording ends. They are in 2 binaries")] { assert run("launch /w/Nimbus.ipa --recording /w/now.json --until $until --format markdown").out.contains("\n\n$first that have no LinkMap here, so nobody knows their modules and pages.\n") }
+    }
+}
+
+test "beside what is known of a launch, a page says how much more runs in binaries without a LinkMap, and whose they are" {
+    provide { TestHost } {
+        lay_launch()?
+        save_start("/w/old.json", nimbus(), Start { ran: ["_early", "_main"], launched: 1, active: 2 }, "")?
+        let line = "launch /w/Nimbus.ipa --recording /w/now.json --format markdown"
+        let page = run("$line --linkmap /w/Nimbus.txt --since /w/old.json").out
+        assert page.contains("\n\n5 functions run until the app is active. 2 more ran in `Kit`, which has no LinkMap here, so nobody knows its modules and pages. 5 of the 7 in the recording until then are new since `old.json`.\n")
+        assert page.contains("\n| Nimbus | 5 | 3 | 4 |\n\n| Binary without a LinkMap | Functions | New |\n| :--- | ---: | ---: |\n| Kit | 2 | 2 |\n\n$HOW_TO_MAP\n\n## New since")
+        assert page.contains("\n2 functions run before the first line of the app, 1 of them in binaries without a LinkMap here. The headers ")
+        // Nobody can say that there is little to win when a quarter of the launch is somewhere else.
+        assert page.contains("\nWhat can be looked up is on 4 of 10 pages of code in the binaries with a LinkMap. With an order file it would be on 2. What it would spare of the rest, nobody knows.\n") && page.contains("| 100% of 6, 2 without a LinkMap | 4 | 2 |\n")
+        assert run("$line --linkmap /w/Nimbus.txt --order-file /w/a.order").out.contains("\n\nWhat nobody can look up is not in it.\n")
+        // One of three functions that nobody can look up is in the framework, and a list is as long as somebody wants.
+        assert run("$line --linkmap /w/Kit.txt").out.contains("\n\n2 functions run until the app is active. 5 more ran in `Nimbus`, which has no LinkMap here, so nobody knows its modules and pages.\n")
+        assert run("$line --top-n 1").out.contains("\n| Nimbus | 5 |\n\n1 more not shown. Raise --top-n to see them.\n\n$HOW_TO_MAP\n")
+        // What is gone from the rest is said of the rest alone.
+        let worn = recorded_start(nimbus(), usual(), "")
+        for i in [3u64, 4, 6] { worn.functions[i].name = "_gone$i" }
+        std.sys.Fs.write("/w/worn.json", std.bytes.of_str(std.json.encode(worn)))?
+        let part = run("launch /w/Nimbus.ipa --linkmap /w/Nimbus.txt --recording /w/worn.json --format markdown").out
+        assert part.contains(" so nobody knows its modules and pages. That is not all of it: only 50% of what can be looked up of the recording is in this build.\n") && part.contains("| 50% of 6, 2 without a LinkMap |") && !part.contains("run before the first line")
+        // Where one in ten functions cannot be looked up, there is little to win all the same. Of one in nine, nobody can say it.
+        let ran: Vec<str> = ["_early", "_main", "_tile0", "_home9", "_home13", "_home17", "_home21", "_home25", "_home29", "_home33"]
+        for (n, said) in [(10u64, "is on 8 of 10 pages of code in the binaries with a LinkMap. With an order file it would be on 3. 5 pages fewer to read is little to win.\n"), (9, "is on 7 of 10 pages of code in the binaries with a LinkMap. With an order file it would be on 2. What it would spare of the rest, nobody knows.\n")] {
+            save_start("/w/most.json", nimbus(), Start { ran: ran.view_of()[0..n].to_vec(), launched: 2, active: n }, "")?
+            assert run("launch /w/Nimbus.ipa --linkmap /w/Nimbus.txt --recording /w/most.json --format markdown").out.contains(said)
+        }
+    }
+}
+
+test "what ran without a name is said once, and only when that is much, somebody hears how to change it" {
+    provide { TestHost } {
+        lay_launch()?
+        // Somebody has recorded with the LinkMap of the executable alone, and gives all of them here.
+        let blind = recorded_start(Nimbus { platform: harness.IOS, ..nimbus() }, Start { ran: ["_early", "_main", "_home9", "_home13"], launched: 2, active: 4 }, "")
+        blind.binaries[1].named = false
+        blind.binaries[1].unnamed_ran = 2
+        std.sys.Fs.write("/w/blind.json", std.bytes.of_str(std.json.encode(blind)))?
+        let more = "By the end of the recording, 2 more functions had run in `Kit`, and nobody knows which: it had no LinkMap when that was recorded."
+        let how = HOW_TO_MAP.replace("takes them", "takes them, for `littmann record` and here")
+        let page = run("launch /w/Nimbus.ipa $MAPS --recording /w/blind.json --format markdown").out
+        assert page.contains("\n\n4 functions run until the app is active.\n\n| Module | Functions | Pages |\n| :--- | ---: | ---: |\n| Nimbus | 4 | 3 |\n\n$more\n\n$how\n\n## Before main\n\nAt least 1 function runs before the first line of the app. ")
+        // The framework has a LinkMap here, and something of it ran, so nobody says that nothing did.
+        assert !page.contains("nothing runs in") && page.contains("| 100% of 4, 2 without a LinkMap |")
+        assert page.contains("\n- `W_LINKMAP_MISSING`: blind.json: the 2 functions that ran in Kit have no names, because it had no LinkMap when that was recorded\n")
+        // A little of what somebody else has built is no reason to do anything about it.
+        blind.binaries[1].unnamed_ran = 1
+        for i in 14u64..20 {
+            for l in mut blind.launches { l.ran.push(blind.functions.len()) }
+            blind.functions.push(ir.RecordedFunction { name: "_home$i", ..blind.functions[3].clone() })
+        }
+        std.sys.Fs.write("/w/few.json", std.bytes.of_str(std.json.encode(blind)))?
+        let few = run("launch /w/Nimbus.ipa --linkmap /w/Nimbus.txt --recording /w/few.json --format markdown").out
+        assert few.contains("\n\nBy the end of the recording, 1 more function had run in `Kit`, and nobody knows which: it had no LinkMap when that was recorded.\n\n## Before main") && !few.contains("Xcode write a LinkMap") && few.contains("| 100% of 10, 1 without a LinkMap |")
+        // Two that both have no names for it are no reason to say that nothing is new in there.
+        assert run("launch /w/Nimbus.ipa $MAPS --recording /w/blind.json --since /w/few.json --format markdown").out.contains(" Nothing is new since `few.json`. Of `Kit`, nobody knows that: it had no LinkMap when one of the two was recorded.\n")
+        // Whoever records with the LinkMap of the app alone has this of each framework, and a page names a few of them.
+        for i in 0u64..12 { blind.binaries.push(ir.RecordedBinary { path: "Frameworks/K$i.framework/K$i", functions: 1, left_alone: 0, named: false, unnamed_ran: 1 }) }
+        std.sys.Fs.write("/w/many.json", std.bytes.of_str(std.json.encode(blind)))?
+        assert run("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --since /w/many.json --format markdown").out.contains(". Of `Kit`, `K0`, `K1`, `K2`, `K3`, `K4`, `K5`, `K6`, `K7`, `K8` and 3 more, nobody knows that: they had no LinkMap when one of the two was recorded.\n")
+        // Beside one that has names for the framework, nothing of that is new, and nobody says so either.
+        let since = run("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --since /w/blind.json --format markdown").out
+        assert since.contains(" 1 of them is new since `blind.json`. Of `Kit`, nobody knows that: it had no LinkMap when one of the two was recorded.\n") && since.contains("\n| Maps in Kit | 2 | - | 2 |\n") && !since.contains("_tile0")
+        assert launch_of("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --since /w/blind.json")?.since is .Some(s) && s.not_compared == [KIT] && s.added == 1
+        // The same when its LinkMap is missing here.
+        assert run("launch /w/Nimbus.ipa --linkmap /w/Nimbus.txt --recording /w/now.json --since /w/blind.json --format markdown").out.contains("\n| Kit | 2 | - |\n")
+    }
+}
+
+test "a page is about what runs until its moment, and does not say of a framework that runs later that nothing of it ever does" {
+    provide { TestHost } {
+        lay_launch()?
+        save_start("/w/late.json", nimbus(), Start { ran: ["_early", "_main", "_home9", "_tile0"], launched: 2, active: 3 }, "")?
+        for (until, said) in [("active", true), ("end", false)] { assert "$until ${run("launch /w/Nimbus.ipa $MAPS --recording /w/late.json --until $until --format markdown").out.contains("\nUntil then, nothing runs in 1 more.\n")}" == "$until $said" }
+    }
+}
+
+test "where something new is says whether its LinkMap is missing or it is not in this build" {
+    provide { TestHost } {
+        lay_launch()?
+        save_start("/w/old.json", nimbus(), Start { ran: ["_early", "_main"], launched: 1, active: 2 }, "")?
+        let new = run("launch /w/Nimbus.ipa --linkmap /w/Nimbus.txt --recording /w/now.json --since /w/old.json --format markdown").out
+        assert new.contains("\n| Home | Nimbus | 3 |\n") && new.contains("\n| libMaps.a(Tile) | Kit has no LinkMap here | 2 |\n") && !new.contains("not in this build")
+        // One that this build really does not have, and a framework that it does not have.
+        let gone = recorded_start(nimbus(), usual(), "")
+        gone.functions[3].name = "_gone"
+        gone.binaries.push(ir.RecordedBinary { path: "Frameworks/Ads.framework/Ads", functions: 9, left_alone: 0, named: true })
+        gone.functions[4] = ir.RecordedFunction { binary: 2, object: "Ads.o", ..gone.functions[4].clone() }
+        std.sys.Fs.write("/w/gone.json", std.bytes.of_str(std.json.encode(gone)))?
+        let page = run("launch /w/Nimbus.ipa $MAPS --recording /w/gone.json --since /w/old.json --format markdown").out
+        assert page.contains("\n| Home | not in this build | 1 |\n") && page.contains("\n| Ads | not in this build | 1 |\n") && !page.contains("no LinkMap")
+        // Another binary whose LinkMap is missing changes nothing about these two.
+        let both = run("launch /w/Nimbus.ipa --linkmap /w/Nimbus.txt --recording /w/gone.json --since /w/old.json --format markdown").out
+        assert both.contains("\n| Home | not in this build | 1 |\n") && both.contains("\n| Ads | not in this build | 1 |\n") && both.contains("\n| libMaps.a(Tile) | Kit has no LinkMap here | 2 |\n")
+    }
+}
+
+test "an object file that is all of a package does not look like a source file" {
+    provide { TestHost } {
+        let b = Nimbus { main: ["_early", "_main", "_adLoad", "_adShow"], kit: ["_tile0"], platform: harness.IOS }
+        lay_nimbus("/w", b)?
+        // Xcode compiles a package on its own, and puts one file for all of it beside the app.
+        let map = std.text.from_utf8_lossy(std.sys.Fs.read("/w/Nimbus.txt")?).replace("/b/Ads.build/Objects-normal/arm64/Banner.o", "/b/Build/Products/Release-iphoneos/Ads.o")
+        std.sys.write_text("/w/Nimbus.txt", map)?
+        let now = recorded_start(b, Start { ran: ["_early", "_main", "_adLoad", "_adShow"], launched: 2, active: 4 }, "")
+        for f in mut now.functions { if f.object == "Banner.o" { f.object = "Ads.o" } }
+        std.sys.Fs.write("/w/now.json", std.bytes.of_str(std.json.encode(now)))?
+        save_start("/w/old.json", b, Start { ran: ["_main"], launched: 1, active: 1 }, "")?
+        let line = "launch /w/Nimbus.app $MAPS --recording /w/now.json --since /w/old.json"
+        assert launch_of(line)?.since is .Some(s) && ["${f.object} ${f.whole_module}" for f in s.files] == ["Ads.o true", "Home.o false"]
+        assert run("$line --format markdown").out.contains("\n| all of Ads | Ads | 2 |\n| Home | Nimbus | 1 |\n\nOf a Swift package, Xcode makes a single object file, so which of its files that is only the names below can say.\n\nIn the order in which they run:\n")
+        // Without one there is nothing to explain.
+        save_start("/w/old.json", b, Start { ran: ["_main", "_adLoad", "_adShow"], launched: 1, active: 3 }, "")?
+        assert !run("$line --format markdown").out.contains("single object file")
+    }
+}
+
+test "a page about a launch that nobody knows does not say that nothing runs" {
+    provide { TestHost } {
+        lay_launch()?
+        let page = run("launch /w/Nimbus.ipa $MAPS --format markdown").out
+        assert page.starts_with("# Launch of Nimbus.ipa 7.4.0 (4120)\n\nWhat runs until the app is active is not known: that takes a recording, which `littmann record` makes.\n\n## Before main\n\nThe headers name 0 static initializers") && !page.contains("| Module |") && !page.contains("## Pages") && !page.contains("run before the first line")
+        // All that ran has no name, nothing ran in half of the launches, or nothing did until this moment.
+        let bare = recorded_start(nimbus(), Start { ran: [], launched: 0, active: 0 }, "")
+        for b in mut bare.binaries { b.named = false }
+        for (names, left, said) in [(3u64, 0u64, "3 functions had run by the end of the recording, without names, because `Nimbus` had no LinkMap then"), (1, 4, "5 functions had run by the end of the recording, without names, because `Kit`, `Nimbus` had no LinkMap then"), (1, 0, "1 function had run by the end of the recording, without a name, because `Nimbus` had no LinkMap then"), (0, 0, "no function ran in half of the launches of the recording")] {
+            bare.binaries[0].unnamed_ran = names
+            bare.binaries[1].unnamed_ran = left
+            std.sys.Fs.write("/w/bare.json", std.bytes.of_str(std.json.encode(bare)))?
+            for maps in ["", MAPS] { assert run("launch /w/Nimbus.ipa $maps --recording /w/bare.json --format markdown").out.contains("\n\nWhat runs until the app is active is not known: $said.\n") }
+        }
+        save_start("/w/late.json", nimbus(), Start { ran: ["_home9", "_tile0"], launched: 0, active: 0 }, "")?
+        for maps in ["", "--linkmap /w/Kit.txt", MAPS] { assert run("launch /w/Nimbus.ipa $maps --recording /w/late.json --format markdown").out.contains(" is not known: the recording has nothing that ran until then.\n") }
+        // Without a main function, the recording says nothing about what came before it.
+        let headless = recorded_start(nimbus(), Start { ran: ["_home9", "_home13"], launched: 1, active: 2 }, "")
+        std.sys.Fs.write("/w/headless.json", std.bytes.of_str(std.json.encode(headless)))?
+        for (maps, table) in [(MAPS.clone(), "\n| :--- | ---: | ---: |\n| Until the app has launched | 1 | 1 |\n| Then until the app is active | 1 | 1 |\n"), ("", "\n## Before main\n\nThe headers name ")] { assert run("launch /w/Nimbus.ipa $maps --recording /w/headless.json --format markdown").out.contains(table) }
+        // A recording of quite another app.
+        let other = recorded_start(nimbus(), usual(), "")
+        for f in mut other.functions { f.name = "_tram${f.name}" }
+        std.sys.Fs.write("/w/tram.json", std.bytes.of_str(std.json.encode(other)))?
+        let tram = run("launch /w/Nimbus.ipa $MAPS --recording /w/tram.json --format markdown").out
+        assert tram.contains("\n\nWhat runs until the app is active is not known: nothing of the recording is in this build, so it is of another app.\n") && tram.contains("| 0% of 8 | - | - |\n") && tram.contains("- `W_RECORDING_OTHER_BUILD`: ")
+    }
+}
+
+test "a page names what was linked for an old version of iOS, and does not say which" {
+    provide { TestHost } {
+        let files = files_of(Nimbus { platform: harness.IOS_SIMULATOR, ..nimbus() })
+        files[1].1 = harness.Macho { platform: harness.IOS_SIMULATOR, fixups: .Info, sections: [("__text", 4_096)], text_bytes: 8_192 }.bytes()
+        std.sys.Fs.write("/Nimbus.ipa", harness.ipa("Nimbus.app", files, harness.ZipStyle {}))?
+        // For a simulator with iOS 14, the linker of today still does it the old way.
+        assert run("launch /Nimbus.ipa --format markdown").out.contains("\n\nAll pointers in these have to be put right first, because they were linked for an old version of iOS: `Nimbus`.\n")
+    }
+}
+
+test "an error is one line without orders to the terminal, whatever is in a file" {
+    provide { TestHost } {
+        lay_launch()?
+        save_start("/w/odd.json", nimbus(), usual(), "\u{1b}[31mred\u{7}\n\u{9b}31m\u{202e}")?
+        let r = run("launch /w/Nimbus.ipa $MAPS --recording /w/now.json --since /w/odd.json")
+        assert r.err == "littmann: error[E_FILE_NOT_FOUND]: /w/odd.json: it is about the start '?[31mred? ?31m?', and no other recording is"
+        // The document has all of it, as JSON says such letters.
+        assert error_of(r)?.message.contains("\u{1b}[31mred\u{7}\n") && !r.out.contains("\u{1b}")
+    }
+}
+
+test "a recording of another version says which one it is of, and that nothing which differs is in it" {
+    provide { TestHost } {
+        lay_launch()?
+        let line = "launch /w/Nimbus.ipa $MAPS --recording /w/old.json"
+        // What the recording says about itself, and whether that is another version than the 7.4.0 (4120) of the app. A number alone is none: a job in CI gives an archive its own.
+        for (version, build, of, is_other) in [
+            (Option.Some("7.3.1"), Option.Some("4098"), "7.3.1 (4098)", true), (Option.Some("7.5.0"), Option.None, "7.5.0", true), (Option.Some("7.4.0"), Option.Some("1"), "7.4.0 (1)", false), (Option.Some("7.4"), Option.Some("1"), "7.4 (1)", false),
+            (Option.None, Option.Some("4098"), "(4098)", false), (Option.None, Option.None, "-", false),
+        ] {
+            std.sys.Fs.write("/w/old.json", std.bytes.of_str(std.json.encode(ir.Recording { version: version.clone(), build: build.clone(), ..recorded_start(nimbus(), usual(), "") })))?
+            // All of it is in this build, and so nothing else would say that it is an old one. A budget is held all the same: whoever ships a small repair need not record first.
+            let doc = launch_of("$line --budget-pages 6")?
+            assert doc.recordings[0].version == version && doc.recordings[0].build == build && doc.recordings[0].found_pct == 100 && doc.budgets[0].kept
+            let said = "old.json was recorded with $of, and this is 7.4.0 (4120): what differs is not in it"
+            assert [w.message.clone() for w in doc.warnings] == (if is_other { [said] } else { [] }) && doc.warnings.view_of().all({ w => w.code == ir.W_RECORDING_OTHER_VERSION })
+            let page = run("$line --format markdown").out
+            assert page.contains("\n\n7 functions run until the app is active.${if is_other { " $of was recorded, so what this build does differently is not in it." } else { "" }}\n\n") && page.contains("| /w/old.json | $of | - | 2 |")
+        }
+    }
+}
+
+test "a version that nobody has set tells no build from another one" {
+    provide { TestHost } {
+        lay_launch()?
+        for (version, build) in [("0.0", "0"), ("1.0", "1")] {
+            // What Xcode builds on somebody's own Mac, beside the archive of a job.
+            std.sys.Fs.write("/w/own.json", std.bytes.of_str(std.json.encode(ir.Recording { version: .Some(version.clone()), build: .Some(build.clone()), ..recorded_start(nimbus(), usual(), "") })))?
+            let page = run("launch /w/Nimbus.ipa $MAPS --recording /w/own.json --since /w/own.json --format markdown").out
+            assert page.contains("\n\n7 functions run until the app is active. Nothing is new since `own.json`.\n") && page.contains("| /w/own.json | $version ($build) |") && !page.contains("## Warnings")
+            assert launch_of("launch /w/Nimbus.ipa $MAPS --recording /w/own.json")?.warnings.is_empty()
+        }
+    }
+}
+
+/// Saves the usual start as if it was made in a simulator with this iOS and of this model.
+priv fn save_made(path: str, ios: str, device: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write(path, std.bytes.of_str(std.json.encode(ir.Recording { ios: ios.clone(), device: device.clone(), ..recorded_start(nimbus(), usual(), "") })))? }
+
+test "a page says with what two recordings were made when that differs" {
+    provide { TestHost } {
+        lay_launch()?
+        let line = "launch /w/Nimbus.ipa $MAPS --recording /w/new.json --since /w/was.json"
+        for (then, on, now, off, said, warns) in [
+            ("26.5", "iPhone 17 Pro", "26.5", "iPhone 17 Pro", "", false), ("26.4", "iPhone 17 Pro", "26.5", "iPhone 17 Pro", " That was made with iPhone 17 Pro and iOS 26.4, and the one of now with iPhone 17 Pro and iOS 26.5.", false),
+            ("18.6", "iPhone 16", "26.5", "iPhone 17 Pro", " That was made with iPhone 16 and iOS 18.6, and the one of now with iPhone 17 Pro and iOS 26.5.", true), ("26.5", "iPad mini (A17 Pro)", "26.5", "iPhone 17 Pro", " That was made with iPad mini (A17 Pro) and iOS 26.5, and the one of now with iPhone 17 Pro and iOS 26.5.", true),
+            // A file from before that was written down says nothing, and so does the page.
+            ("18.6", "", "26.5", "iPhone 17 Pro", "", false), ("26.5", "iPad mini", "18.6", "", "", false),
+        ] {
+            save_made("/w/was.json", then, on)?
+            save_made("/w/new.json", now, off)?
+            let page = run("$line --format markdown").out
+            assert page.contains("\nCompared with `/w/was.json` of 7.4.0 (4120).$said\n")
+            assert page.contains("\n- `W_RECORDING_OTHER_SYSTEM`: was.json was made with $on (iOS $then), and new.json with $off (iOS $now): other code can run there\n") == warns
+            let doc = launch_of(line)?
+            assert [w.code.clone() for w in doc.warnings] == (if warns { ["W_RECORDING_OTHER_SYSTEM"] } else { [] }) && doc.recordings[0].device == off && doc.recordings[0].ios == now && doc.since is .Some(s) && s.ios == then && s.device == on
+        }
+    }
+}
+
+test "with several ways to start, a page says which one its numbers are about" {
+    provide { TestHost } {
+        lay_launch()?
+        let b = Nimbus { platform: harness.IOS, ..nimbus() }
+        let first = Start { ran: ["_early", "_main", "_home9", "_home13", "_home17", "_home21", "_home25", "_home29", "_home33"], launched: 3, active: 9 }
+        save_start("/w/first.json", b, first, "first start")?
+        save_start("/w/signed.json", b, usual(), "signed in")?
+        save_start("/w/old.json", b, Start { ran: ["_early", "_main", "_home9", "_home13"], launched: 2, active: 4 }, "signed in")?
+        let line = "launch /w/Nimbus.ipa $MAPS --recording /w/signed.json --recording /w/first.json --since"
+        let page = run("$line /w/old.json --format markdown").out
+        // What is new is about the other start, so no column and no sentence above mixes the two.
+        assert page.contains("\n\n9 functions run until the app is active when it starts as `first start`, which reads the most of 2 recordings.\n\n| Module | Functions | Pages |\n")
+        assert page.contains("\n\n## New since `old.json`\n\nWhen it starts as `signed in`, 3 of 7 functions are new since `old.json`.\n\n| File | Module | New functions |\n")
+        assert page.contains("| /w/signed.json | 7.4.0 (4120) | signed in | 2 | 100% | 100% of 8 | 6 | 3 |\n| /w/first.json | 7.4.0 (4120) | first start | 2 | 100% | 100% of 9 | 8 | 3 |\n")
+        save_start("/w/same.json", b, first, "first start")?
+        let same = run("$line /w/same.json --format markdown").out
+        assert same.contains(" recordings. Nothing is new since `same.json`.\n\n| Module | Functions | New | Pages |\n") && !same.contains("## New since") && same.contains("\nCompared with `/w/same.json` of 7.4.0 (4120).\n")
+        // Without a name, it is the file.
+        save_start("/w/bare.json", b, usual(), "")?
+        save_start("/w/older.json", b, Start { ran: ["_early", "_main", "_home9", "_home13", "_tile0", "_tile4"], launched: 2, active: 6 }, "")?
+        assert run("launch /w/Nimbus.ipa $MAPS --recording /w/bare.json --recording /w/first.json --since /w/older.json --format markdown").out.contains("\n\nIn `/w/bare.json`, 1 of 7 functions is new since `older.json`.\n")
+        save_start("/w/plain.json", b, first, "")?
+        assert run("launch /w/Nimbus.ipa $MAPS --recording /w/signed.json --recording /w/plain.json --format markdown").out.contains("\n\n9 functions run until the app is active in `/w/plain.json`, which reads the most of 2 recordings.\n")
+        // Without a LinkMap nobody knows which one that is.
+        assert run("launch /w/Nimbus.ipa --recording /w/signed.json --recording /w/plain.json --format markdown").out.contains("\n\n7 functions run until the app is active when it starts as `signed in`, the first of 2 recordings. They are in 2 binaries that")
+    }
+}
+
+test "an order file is recommended only when it spares many pages" {
+    provide { TestHost } {
+        // One function of each page runs, and with an order file there are four on one: that spares 200 pages of 267, and 199 of 266.
+        for (pages, much) in [(267u64, true), (266, false)] {
+            let b = Nimbus { main: numbered("_home", 0, pages * 4), kit: ["_tile0"], platform: harness.IOS }
+            b.main[1] = "_main"
+            lay_nimbus("/w", b)?
+            let ran = ["_home${i * 4}" for i in 0..pages]
+            save_start("/w/now.json", b, Start { ran, launched: 1, active: pages }, "")?
+            let doc = launch_of("launch /w/Nimbus.app $MAPS --recording /w/now.json")?
+            let spared = if doc.totals is .Some(t) { t.pages - t.pages_in_order } else { 0 }
+            let line = "launch /w/Nimbus.app $MAPS --recording /w/now.json --format markdown"
+            let page = run(line).out
+            assert "$spared ${page.contains("**$spared pages fewer to read.** `--order-file PATH` writes one.\n")} ${page.contains("$spared pages fewer to read is little to win.\n")}" == "${if much { 200u64 } else { 199 }} $much ${!much}" && ir.LITTLE_GAIN == 200
+            // Whoever writes one already need not be told how.
+            let written = run("$line --order-file /w/a.order").out
+            assert !written.contains("writes one") && written.contains("\n## Order file\n\n`/w/a.order` has ${engine.grouped(pages)} names. The build setting `ORDER_FILE` takes it, for Release. A setting of the project does not reach packages: for these, `ORDER_FILE=PATH` goes behind `xcodebuild`.\n")
+            std.sys.Fs.remove("/w/a.order")?
+        }
+    }
+}
+
+test "the page says whether the linker has followed an order file, and where not" {
+    provide { TestHost } {
+        // The file names the first functions of the framework, and the last ones of the executable.
+        lay_launch()?
+        let names = numbered("_tile", 0, 12)
+        names.append_move(numbered("_home", 28, 40))
+        std.sys.write_text("/w/a.order", "# littmann:order 1\n${std.text.join(names, "\n")}\n_gone\n")?
+        let page = run("launch /w/Nimbus.ipa $MAPS --follows /w/a.order --format markdown").out
+        assert page.contains("""
+## Does the linker follow /w/a.order?
+
+Not everywhere: it has used it for 1 of 2 binaries. 24 of its 25 names are in the LinkMaps that are here (96%). A setting of the project does not reach packages: for these, `ORDER_FILE=PATH` goes behind `xcodebuild`.
+
+| Binary | Functions with a line | In place | |
+| :--- | ---: | ---: | :--- |
+| Nimbus | 12 | 0 | **not used** |
+| Frameworks/Kit.framework/Kit | 12 | 12 | used |
+
+## Warnings
+
+- `W_ORDER_NOT_FOLLOWED`: Nimbus: the linker did not use a.order (0 of 12 functions in place). A setting of a project does not reach packages
+""")
+        std.sys.write_text("/w/a.order", "# littmann:order 1\n${std.text.join(numbered("_tile", 0, 12), "\n")}\n")?
+        assert run("launch /w/Nimbus.ipa $MAPS --follows /w/a.order --format markdown").out.contains("\n\nYes: it has used it for 1 of 1 binary. 12 of its 12 names are in the LinkMaps that are here (100%).\n")
+        std.sys.write_text("/w/a.order", "# littmann:order 1\n_gone\n")?
+        let none = run("launch /w/Nimbus.ipa $MAPS --follows /w/a.order --format markdown").out
+        // Without the LinkMaps, all of its names can be in this build, and nobody sees them.
+        std.sys.write_text("/w/b.order", "_main\n_tile0\n")?
+        for maps in ["", "--linkmap /w/Kit.txt"] {
+            let some = run("launch /w/Nimbus.ipa $maps --follows /w/b.order --format markdown").out
+            assert !some.contains("names is in this build") && !some.contains("names are in this build") && some.contains(" of its 2 names ${if maps.is_empty() { "is" } else { "are" }} in the LinkMaps that are here")
+        }
+        assert none.contains("\n\nNobody can say: none of its 1 name is in the LinkMaps that are here.\n") && !none.contains("| Binary |")
+    }
+}
+
+test "a page has a few warnings of each kind, and says how many there are" {
+    provide { TestHost } {
+        let files = files_of(Nimbus { platform: harness.IOS, ..nimbus() })
+        // An app with five more frameworks, and no LinkMap at all.
+        let libraries = ["@rpath/F$i.framework/F$i" for i in 0..5]
+        for i in 0..5 { files.push(("Frameworks/F$i.framework/F$i", image_with(["_x$i"], harness.IOS, []))) }
+        files[1].1 = image_with(nimbus().main, harness.IOS, libraries)
+        std.sys.Fs.write("/Nimbus.ipa", harness.ipa("Nimbus.app", files, harness.ZipStyle {}))?
+        let page = run("launch /Nimbus.ipa --top-n 2 --format markdown").out
+        assert page.contains("iOS loads 5 frameworks and libraries of the app first: `F0`, `F1` and 3 more.\n") && page.ends_with("- `W_LINKMAP_MISSING`: 3 more like these\n")
+        assert page.split("- `W_LINKMAP_MISSING`: ").len() == 5 && launch_of("launch /Nimbus.ipa")?.warnings.len() == 6
+    }
+}
+
+test "names from an app or a recording cannot pretend to be something else on a page" {
+    provide { TestHost } {
+        let odd = Nimbus { main: ["_main", "_a|b`c", "-[Shop @design:]", "_home3"], kit: ["_tile0"], platform: harness.IOS }
+        lay_nimbus("/w", odd)?
+        save_start("/w/now.json", odd, Start { ran: odd.main.clone(), launched: 1, active: 4 }, "@everyone | `x`")?
+        save_start("/w/old.json", odd, Start { ran: ["_main"], launched: 1, active: 1 }, "@everyone | `x`")?
+        std.sys.write_text("/w/owners.json", "{\"rules\": [{\"module\": \"Nimbus\", \"owner\": \"@design\"}]}")?
+        let page = run("launch /w/Nimbus.app $MAPS --recording /w/now.json --since /w/old.json --owners /w/owners.json --format markdown").out
+        assert called_in(page).is_empty() && page.contains("| Nimbus | `@design` | 4 | 3 | 1 |\n") && page.contains("- `_a/b'c` in Home\n- `-[Shop @design:]` in Home\n") && page.contains("| /w/now.json | 7.4.0 (4120) | `@everyone` / 'x' |")
+        // What a recording says about its app can be anything as well.
+        std.sys.Fs.write("/w/odd.json", std.bytes.of_str(std.json.encode(ir.Recording { version: .Some("@everyone | `y`\n# 1"), build: .Some("@design"), ..recorded_start(odd, Start { ran: odd.main.clone(), launched: 1, active: 4 }, "") })))?
+        let told = run("launch /w/Nimbus.app $MAPS --recording /w/odd.json --format markdown").out
+        assert called_in(told).is_empty() && told.contains(" was recorded, so what this build does differently is not in it.\n") && !told.contains("\n# 1") && told.contains("- `W_RECORDING_OTHER_VERSION`: ")
+        // A name without an end is cut on the page, and whole in the document. So is that of a way to start, which this program would not have taken.
+        let long = "_$$s${std.text.repeat("6Nimbus", 90)}"
+        let huge = recorded_start(odd, Start { ran: ["_main", "_home3"], launched: 1, active: 2 }, "a\n${std.text.repeat("b", 900)}")
+        huge.functions[1].name = long.clone()
+        std.sys.Fs.write("/w/long.json", std.bytes.of_str(std.json.encode(huge)))?
+        save_start("/w/old.json", odd, Start { ran: ["_main"], launched: 1, active: 1 }, huge.called)?
+        let line = "launch /w/Nimbus.app $MAPS --recording /w/long.json --recording /w/now.json --since /w/old.json"
+        assert launch_of(line)?.since is .Some(s) && s.new_functions[0].name == long && run("$line --format markdown").out.lines().all({ l => l.len() < 400 })
+    }
+}
+
+test "a scan knows every page and every document of both commands again, whatever they name" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        let prints: Vec<str> = [run_on("/w", toy_mac(), record_line("/w", QUICK)).out, run_on("/w", toy_mac(), record_line("/w", "$QUICK --format markdown")).out]
+        let start = "--recording /w/now.json"
+        for more in ["", start, "$start --until launched", "$start --until end", "$start --recording /w/now.json --since /w/now.json", "$start --follows /w/a.order", "$start --budget-pages 1", "$start --linkmap /w/Kit.txt"] {
+            for format in ["json", "markdown"] {
+                for maps in ["", MAPS] { prints.push(run_on("/w", toy_mac(), "launch /w/Nimbus.app $maps $more --format $format${if more.is_empty() || maps.is_empty() { "" } else { " --order-file /w/a.order" }}").out.clone()) }
+            }
+        }
+        for text in [std.sys.Fs.read_text("/w/now.json")?, std.sys.Fs.read_text("/w/a.order")?] { prints.push(text.clone()) }
+        let missed = [p[0..std.num.min(200, p.len())].clone() for p in prints if !p.is_empty() && !parsers.own.is_document(std.bytes.of_str(p))]
+        assert std.text.join(missed, "\n---\n") == "" && prints.len() == 36
+    }
+}
+
+/// Numbers that look like chance and are the same in every run. Those of `std.Tape` need the virtual machine, and a command asks the system how late it is.
+@derive(Copy)
+priv struct Dice {
+    last: u64,
+}
+
+/// A number below `n`.
+@overflow(wrap)
+priv fn roll(mut d: Dice, n: u64) -> u64 {
+    d.last = d.last * 6_364_136_223_846_793_005 + 1_442_695_040_888_963_407
+    (d.last >> 33) % n
+}
+
+/// `data` with a few of its bytes changed, or without its end.
+priv fn spoiled(mut d: Dice, data: Vec<u8>) -> Vec<u8> {
+    let out = data.clone()
+    for _ in 0..1 + roll(mut d, 4) {
+        if out.is_empty() { break }
+        let at = roll(mut d, out.len())
+        // Most of a file with a damaged number, a broken line or a name with an odd letter can still be read.
+        if roll(mut d, 8) == 0 { out.truncate(at) } else { out[at] = [roll(mut d, 256).to_u8(), '0', '9', '\n', '#', '"', '`', '|'][roll(mut d, 8)] }
+    }
+    out
+}
+
+/// Asks for the document and for the page of `line`. Both have to say the same, and nothing that somebody gives is a mistake of the program.
+priv fn check_both(line: str) -> () needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let doc = run(line)
+    let page = run("$line --format markdown")
+    assert doc.code == page.code && doc.code <= EXIT_USAGE && parsers.own.is_document(std.bytes.of_str(doc.out))
+    if doc.code == EXIT_USAGE { assert page.out.is_empty() && doc.out.contains("\"error\":{\"code\":\"E_") && doc.err.starts_with("littmann: error[E_") && doc.err.len() > 40 } else { assert parsers.own.is_document(std.bytes.of_str(page.out)) && called_in(page.out).is_empty() }
+}
+
+test "whatever somebody gives to launch, there is a page, a document or a reason" {
+    provide { TestHost } {
+        let b = Nimbus { main: ["_early", "_main", "_home2", "_home3", "_home4", "_adLoad"], kit: ["_tile0", "_tile1"], platform: harness.IOS }
+        let d = Dice { last: 7 }
+        for _ in 0..300 {
+            lay_nimbus("/w", b)?
+            save_start("/w/now.json", b, Start { ran: ["_early", "_tile0", "_main", "_home3", "_adLoad", "_home4"], launched: 4, active: 5 }, "guest")?
+            save_start("/w/old.json", b, Start { ran: ["_early", "_main", "_home2"], launched: 2, active: 3 }, "guest")?
+            std.sys.write_text("/w/a.order", "# littmann:order 1\n_main\nHome.o:_home3\n_tile1\n")?
+            std.sys.write_text("/w/owners.json", "{\"rules\": [{\"module\": \"Ads\", \"owner\": \"@growth\"}]}")?
+            for name in ["now.json", "old.json", "a.order", "owners.json", "Nimbus.txt", "Kit.txt", "Nimbus.app/Info.plist", "Nimbus.app/Nimbus"] {
+                if roll(mut d, 5) == 0 {
+                    let data = std.sys.Fs.read("/w/$name")?
+                    std.sys.Fs.write("/w/$name", spoiled(mut d, data))?
+                }
+            }
+            let line = "launch /w/Nimbus.app $MAPS --top-n ${1 + roll(mut d, 3)}"
+            for more in ["--recording /w/now.json", "--since /w/old.json", "--follows /w/a.order", "--owners /w/owners.json", "--budget-pages 2", "--until end"] { if roll(mut d, 4) > 0 { line.push(" $more") } }
+            check_both(line)
+        }
+    }
+}
+
+/// The names of all members in `json`, however deep.
+priv fn all_members(c: std.json.Cursor, mut into: Set<str>) -> () fails { std.json.Bad } {
+    let here = c
+    match here.kind()? {
+        .Object => while here.next_field()? is .Some(f) {
+            let _ = into.insert(f.key_str()?)
+            all_members(f.value, mut into)?
+        },
+        .Array => while here.next_elem()? is .Some(x) { all_members(x, mut into)? },
+        _ => {},
+    }
+}
+
+test "agent-guide names every member of a recording and of what both commands print, and every code" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        let printed_by_record = run_on("/w", toy_mac(), record_line("/w", QUICK).replace(" --linkmap /w/Kit.txt", "")).out
+        // No budget is held by that one, since what ran in the framework has no names in it.
+        assert refusal(run_on("/w", toy_mac(), "launch /w/Nimbus.app $MAPS --recording /w/now.json --budget-pages 100")) == "E_INVALID_ARGS 2" && run_on("/w", toy_mac(), record_line("/w", QUICK)).code == 0
+        let start = usual()
+        start.ran.push("_home30")
+        save_start("/w/old.json", nimbus(), Start { ran: ["_main"], launched: 1, active: 1 }, "")?
+        std.sys.write_text("/w/a.order", "# littmann:order 1\n_main\n")?
+        let printed_by_launch = run_on("/w", toy_mac(), "launch /w/Nimbus.app $MAPS --recording /w/now.json --since /w/old.json --follows /w/a.order --order-file /w/a.order --budget-pages 0 --budget-before-main 0").out
+        let names: Set<str> = Set.new()
+        // Without the LinkMap of the framework, there is something that nobody can look up.
+        let blind = run_on("/w", toy_mac(), "launch /w/Nimbus.app --linkmap /w/Nimbus.txt --recording /w/now.json").out
+        for text in [printed_by_record, printed_by_launch, blind, std.sys.Fs.read_text("/w/now.json")?] { all_members(std.json.Cursor.new(text), mut names)? }
+        let guide = run_on("/w", toy_mac(), "agent-guide launch").out
+        let documents = section(guide, "LAUNCH REPORTS")
+        // What stands in a budget is said where diff is.
+        let missing = [n.clone() for n in names.items_view() if !documents.contains(n) && !(n is "limit" | "actual" | "kept" | "budget")]
+        assert names.len() > 70 && std.text.join(missing, ", ") == ""
+        for code in [ir.W_RECORDING_OTHER_BUILD, ir.W_RECORDING_OTHER_VERSION, ir.W_RECORDING_OTHER_SYSTEM, ir.W_COMPANION_SKIPPED, ir.W_RECORDING_UNEVEN, ir.W_ORDER_NOT_FOLLOWED, ir.W_LINKMAP_MISSING] { assert documents.contains(code) }
+        for mark in ir.LAUNCH_MARKS { assert documents.contains(ir.wire_name(mark)) }
+        // What people have to know before they record. Whoever asks about the other command reads the same.
+        let way = section(guide, "LAUNCH WORKFLOW")
+        let other = run_on("/w", toy_mac(), "agent-guide record").out
+        assert guide.contains("   5  E_LAUNCH_FAILED: ") && section(other, "LAUNCH REPORTS") == documents && section(other, "LAUNCH WORKFLOW") == way
+        for part in ["goes online as it always does", "Xcode signs it to run locally", "past the welcome screens, signed in", "with the very build that is recorded", "says nothing about code that is new tomorrow", "ORDER_FILE=/full/path/Nimbus.order", "a quarter of the gain was gone after a month", "xcrun swift-demangle NAME", "give --launches 1", "In Xcode it belongs into the project and not into one target, and there it reaches no package", "--wait N gives a slow machine more", "Xcode makes a single one of a Swift package", "that is no reason to record again", "in one kind of simulator"] { assert "$part ${std.text.join(std.text.split_whitespace(run_on("/w", toy_mac(), "agent-guide launch").out), " ").contains(part)}" == "$part true" }
+        assert way.contains("littmann record Nimbus.app") && way.contains("Fewer than ${ir.LITTLE_GAIN} are little") && !guide.contains(" ms ") && !guide.contains("faster")
+    }
+}

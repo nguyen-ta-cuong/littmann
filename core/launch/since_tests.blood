@@ -1,0 +1,190 @@
+/// What is new in a launch since an earlier recording, and what only looks as if it were.
+namespace launch
+
+/// What the answer to `now` says since `before` about each mark, for a build that has `builds`.
+priv fn since_of(before: ir.Recording, now: ir.Recording, builds: [(str, Vec<u8>)]) -> Vec<ir.LaunchSince> needs { std.tasks.Tasks } fails { parsers.linkmap.Error } {
+    let q = ask([now.clone()], .None)
+    q.compare(0, before)
+    let codes: Vec<Code> = []
+    for (path, text) in builds {
+        let c = read(path, text)?
+        q.look(mut c, text)
+        codes.push(c)
+    }
+    let out: Vec<ir.LaunchSince> = []
+    for m in Question.answer(move q, move codes, [b.0.clone() for b in builds]).marks { if m.since is .Some(s) { out.push(s.clone()) } }
+    out
+}
+
+/// `s` as how many functions ran then and now, how many are new and gone, and the new ones with their modules.
+priv fn told(s: ir.LaunchSince) -> str { "${s.functions_before}>${s.functions} +${s.added} -${s.gone}: ${std.text.join(["${f.name}(${f.module ?? "?"})" for f in s.new_functions], " ")}" }
+
+/// The same about two launches in which all of `functions` run until the app is active.
+priv fn told_of(before: [(u64, str, str, u64)], now: [(u64, str, str, u64)]) -> str needs { std.tasks.Tasks } fails { parsers.linkmap.Error } {
+    let binaries: Vec<str> = ["Nimbus", "Frameworks/Kit.framework/Kit"]
+    let all = since_of(launched(binaries, before), launched(binaries, now), [])?
+    assert all.len() == 3 && all[1] == all[2]
+    told(all[1])
+}
+
+test "what runs now and did not run then is new, until each mark and with its module" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let before = starts(["_app0 _kit4 | _main _app9 | _app20 _kit5 | _app2"])
+        let now = starts(["_app0 _kit4 _app3 | _main _app9 _kit7 | _kit5 _app5 _app6 | _app2 _app10"])
+        let all = since_of(before, now, nimbus())?
+        // `_app20` ran then and does not now. What is new until a mark is new until the next one as well.
+        assert [told(s) for s in all] == ["4>6 +2 -0: _app3(Nimbus) _kit7(Kit)", "6>9 +4 -1: _app3(Nimbus) _kit7(Kit) _app5(Radar) _app6(Nimbus)", "7>11 +5 -1: _app3(Nimbus) _kit7(Kit) _app5(Radar) _app6(Nimbus) _app10(Nimbus)"]
+        assert ["${m.name} ${m.binary} ${m.added} ${m.code_bytes}" for m in all[2].modules] == ["Nimbus Nimbus 3 12288", "Kit Frameworks/Kit.framework/Kit 1 4096", "Radar Nimbus 1 4096"] && all[2].modules_total == 3
+        assert all[1].new_functions[1] == ir.NewFunction { module: .Some("Kit"), binary: "Frameworks/Kit.framework/Kit", object: "x.o", name: "_kit7" }
+        // All of them are from `x.o` in this recording, which is a file for each module.
+        assert ["${f.object} ${f.module ?? "?"} ${f.binary} ${f.added}" for f in all[2].files] == ["x.o Nimbus Nimbus 3", "x.o Kit Frameworks/Kit.framework/Kit 1", "x.o Radar Nimbus 1"] && all[2].files_total == 3
+        assert all[1].path.is_empty() && all[1].version.is_none() && all[1].modules.view_of().all({ m => m.owner.is_none() })
+        // The other way round, what was new is gone.
+        assert [told(s) for s in since_of(now, before, nimbus())?] == ["6>4 +0 -2: ", "9>6 +1 -4: _app20(Radar)", "11>7 +1 -5: _app20(Radar)"]
+    }
+}
+
+test "what one of the two has no names for is neither new nor gone" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let whole = starts(["_app0 _kit4 | _main _app9 | _app20 _kit5 | _app2"])
+        // The same launch, recorded without the LinkMap of the framework: what ran there is only counted.
+        let blind = starts(["_app0 | _main _app9 | _app20 | _app2"])
+        blind.binaries[1] = ir.RecordedBinary { named: false, unnamed_ran: 2, ..blind.binaries[1].clone() }
+        for (before, now) in [(blind.clone(), whole.clone()), (whole.clone(), blind.clone())] {
+            let all = since_of(before, now, nimbus())?
+            assert [told(s) for s in all] == ["3>3 +0 -0: ", "4>4 +0 -0: ", "5>5 +0 -0: "] && all.all({ s => s.not_compared == ["Frameworks/Kit.framework/Kit"] })
+        }
+        // What is new elsewhere is new all the same.
+        let more = starts(["_app0 _kit4 | _main _app9 _app3 | _app20 _kit5 | _app2"])
+        assert told(since_of(blind, more, nimbus())?[2]) == "5>6 +1 -0: _app3(Nimbus)"
+        // Two that know as little of it have nothing to say about it, and nobody may take that for nothing new. The same when somebody else's framework has come since then, or is gone.
+        let without = blind.clone()
+        without.binaries.truncate(1)
+        for (before, now) in [(blind.clone(), blind.clone()), (without.clone(), blind.clone()), (blind.clone(), without)] { assert since_of(before, now, nimbus())?.all({ s => s.not_compared == ["Frameworks/Kit.framework/Kit"] && s.added == 0 && s.gone == 0 }) }
+        // One in which nothing ran is no secret: all of it is new.
+        blind.binaries[1].unnamed_ran = 0
+        assert told(since_of(blind, whole, nimbus())?[2]) == "5>7 +2 -0: _kit4(Maps) _kit5(Maps)" && since_of(blind, whole, nimbus())?[2].not_compared.is_empty()
+    }
+}
+
+test "nothing is new since the same recording" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = starts(["_app0 _kit4 | _main _app9 | _app20 _kit5 | _app2", "_kit4 _app0 | _main _app9 | _kit5 | _app2 _app3"])
+        assert [told(s) for s in since_of(r, r, nimbus())?] == ["4>4 +0 -0: ", "6>6 +0 -0: ", "8>8 +0 -0: "]
+        assert since_of(r, r, nimbus())?.all({ s => s.modules.is_empty() && s.modules_total == 0 })
+    }
+}
+
+test "what runs earlier than before is new until the earlier mark, and until the later ones it is not" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (before, now) = (starts(["| _main | _app9 | _app2"]), starts(["| _main _app2 | _app9 |"]))
+        assert [told(s) for s in since_of(before, now, nimbus())?] == ["1>2 +1 -0: _app2(Radar)", "2>3 +1 -0: _app2(Radar)", "3>3 +0 -0: "]
+    }
+}
+
+test "in both recordings a function counts when it ran in half of the launches" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let once = starts(["| _main _app9 | |", "| _main | |", "| _main | |"])
+        let twice = starts(["| _main _app9 | |", "| _main _app9 | |", "| _main | |"])
+        assert told(since_of(once, twice, nimbus())?[0]) == "1>2 +1 -0: _app9(Nimbus)" && told(since_of(twice, once, nimbus())?[0]) == "2>1 +0 -1: "
+        assert told(since_of(twice, twice, nimbus())?[0]) == "2>2 +0 -0: "
+    }
+}
+
+test "new functions stand in the order in which they run, and a module is one of a binary" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // The places of `_app20` are 2 and 0, and those of `_app9` are 1 and 2.
+        let now = starts(["| _main _app9 _app20 | |", "| _app20 _main _app9 | |"])
+        assert told(since_of(starts(["| _main | |"]), now, nimbus())?[0]) == "1>3 +2 -0: _app20(Radar) _app9(Nimbus)"
+        // The same library is in both binaries.
+        let builds = [("Nimbus", map_of([("/k/libRadar.a[1](R.o)", 4, "_r0")]).bytes()), ("Kit", map_of([("/k/libRadar.a[1](S.o)", 4, "_r1")]).bytes())]
+        let s = since_of(launched(["Nimbus", "Kit"], []), launched(["Nimbus", "Kit"], [(0, "x.o", "_r0", 4), (1, "x.o", "_r1", 4)]), builds)?[1].clone()
+        assert ["${m.name} ${m.binary} ${m.added}" for m in s.modules] == ["Radar Kit 1", "Radar Nimbus 1"]
+    }
+}
+
+test "of functions with one name, as many are new as there are more of them" {
+    provide { std.tasks.Tasks.Deterministic } {
+        assert told_of([(0, "A.o", "_same", 4)], [(0, "A.o", "_same", 4), (0, "B.o", "_same", 4), (0, "B.o", "_same", 8)])? == "1>3 +2 -0: _same(?) _same(?)"
+        assert told_of([(0, "A.o", "_same", 4), (0, "B.o", "_same", 4), (0, "B.o", "_same", 8)], [(0, "A.o", "_same", 4)])? == "3>1 +0 -2: "
+        // The one of the same file is the same, wherever it stands among the others.
+        let all = since_of(launched(["Nimbus"], [(0, "B.o", "_same", 4)]), launched(["Nimbus"], [(0, "A.o", "_same", 4), (0, "B.o", "_same", 4)]), [])?
+        assert [f.object.clone() for f in all[1].new_functions] == ["A.o"]
+        // So is the one of the same binary, when two binaries have a file with one name.
+        let both = since_of(launched(["Nimbus", "Kit"], [(1, "A.o", "_same", 4)]), launched(["Nimbus", "Kit"], [(0, "A.o", "_same", 4), (1, "A.o", "_same", 4)]), [])?
+        assert [f.binary.clone() for f in both[1].new_functions] == ["Nimbus"]
+    }
+}
+
+test "what has moved to another file or into a framework is not new" {
+    provide { std.tasks.Tasks.Deterministic } {
+        assert told_of([(0, "A.o", "_a", 4), (0, "A.o", "_b", 4)], [(0, "New.o", "_a", 4), (1, "libKit.a(A.o)", "_b", 90)])? == "2>2 +0 -0: "
+        // There were two then, so one of three is new.
+        assert told_of([(0, "A.o", "_a", 4), (1, "A.o", "_a", 4)], [(1, "B.o", "_a", 4), (0, "B.o", "_a", 4), (0, "C.o", "_a", 4)])? == "2>3 +1 -0: _a(?)"
+    }
+}
+
+test "the numbers that compilers give to shared code make nothing new" {
+    provide { std.tasks.Tasks.Deterministic } {
+        assert told_of([(0, "A.o", "_OUTLINED_FUNCTION_1", 4), (0, "A.o", "_OUTLINED_FUNCTION_7", 4)], [(0, "A.o", "_OUTLINED_FUNCTION_12", 4), (0, "A.o", "_OUTLINED_FUNCTION_3", 4)])? == "2>2 +0 -0: "
+        assert told_of([(0, "A.o", "_OUTLINED_FUNCTION_1", 4)], [(0, "A.o", "_OUTLINED_FUNCTION_12", 4), (0, "A.o", "_OUTLINED_FUNCTION_3", 4)])? == "1>2 +1 -0: _OUTLINED_FUNCTION_3(?)"
+        assert told_of([(0, "A.o", "_store.llvm.123", 4), (0, "A.o", "_cart", 4)], [(0, "A.o", "_store.llvm.98765", 4), (0, "A.o", "_cart.llvm.5", 4)])? == "2>2 +0 -0: "
+        // Closures have numbers as well, and one more of them is one more function.
+        assert told_of([(0, "A.o", "_openyyXEfU_", 4)], [(0, "A.o", "_openyyXEfU_", 4), (0, "A.o", "_openyyXEfU0_", 4)])? == "1>2 +1 -0: _openyyXEfU0_(?)"
+        // So has what a compiler has made several times for one file. A name that is nothing but a number is none of these.
+        assert told_of([(0, "A.o", "_helper.72", 4), (0, "A.o", "_helper", 4)], [(0, "A.o", "_helper.9", 4), (0, "A.o", "_helper.10", 4), (0, "A.o", "_helper.11", 4)])? == "2>3 +1 -0: _helper.11(?)"
+        assert told_of([(0, "A.o", "_a1", 4), (0, "A.o", ".1", 4), (0, "A.o", "_b.x1", 4)], [(0, "A.o", "_a2", 4), (0, "A.o", ".2", 4), (0, "A.o", "_b.x2", 4)])? == "3>3 +3 -3: _a2(?) .2(?) _b.x2(?)"
+    }
+}
+
+test "what is new is counted for each file that it is from, the one with the most of it first" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let now = launched(["Nimbus", "Kit"], [(0, "A.o", "_a", 4), (0, "B.o", "_b", 4), (0, "B.o", "_c", 4), (1, "B.o", "_d", 4), (1, "B.o", "_e", 4)])
+        let s = since_of(launched(["Nimbus"], []), now, [("Kit", map_of([("/k/B.o", 4, "_d"), ("/k/B.o", 4, "_e")]).bytes())])?[1].clone()
+        assert ["${f.object} ${f.module ?? "?"} ${f.binary} ${f.added}" for f in s.files] == ["B.o ? Nimbus 2", "B.o B Kit 2", "A.o ? Nimbus 1"] && s.files_total == 3
+    }
+}
+
+test "an object file that Xcode has made of a whole package says so, and one of a source file does not" {
+    provide { std.tasks.Tasks.Deterministic } {
+        for (path, object, whole) in [
+            ("/dd/Build/Products/Release-iphoneos/Images.o", "Images.o", true), ("/dd/Nimbus.build/Release-iphoneos/Images.build/Objects-normal/arm64/Images.o", "Images.o", false),
+            ("/dd/Nimbus.build/Release-iphoneos/Nimbus.build/Objects-normal/arm64/Banner.o", "Banner.o", false), ("/dd/libImages.a(Images.o)", "libImages.a(Images.o)", false), ("/dd/Images.framework/Images(Banner.o)", "Images(Banner.o)", false),
+        ] {
+            let s = since_of(launched(["Nimbus"], []), launched(["Nimbus"], [(0, object.clone(), "_a", 4)]), [("Nimbus", map_of([(path.clone(), 4, "_a")]).bytes())])?[1].clone()
+            assert "$path ${s.files.len()} ${s.files[0].object} ${s.files[0].whole_module}" == "$path 1 $object $whole"
+        }
+        // Without the LinkMap nobody knows.
+        assert !since_of(launched(["Nimbus"], []), launched(["Nimbus"], [(0, "Images.o", "_a", 4)]), [])?[1].files[0].whole_module
+    }
+}
+
+test "only the first of very many new functions are named, and all of them are counted" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let many = MOST_ADDED + 5
+        let s = since_of(launched(["Nimbus"], []), launched(["Nimbus"], [(0u64, "R.o", "_f$i", 4u64) for i in 0..many]), [])?[1].clone()
+        assert s.added == many && s.new_functions.len() == MOST_ADDED && s.new_functions[MOST_ADDED - 1].name == "_f${MOST_ADDED - 1}"
+    }
+}
+
+test "of several ways to start, only the one that is compared counts, and nothing else in the answer changes" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let (one, two) = (starts(["| _main | _app9 _app20 _kit0 |"]), starts(["| _main _app9 _app20 | | _kit4"]))
+        let before = starts(["| _main | _app9 _app7 | _app8"])
+        let plain = answered([one.clone(), two.clone()], .Some(lines_of([("", "_app9")])), nimbus())?
+        for (now, said) in [(0u64, ["1>1 +0 -0: ", "3>4 +2 -1: _app20(Radar) _kit0(Maps)", "4>4 +2 -2: _app20(Radar) _kit0(Maps)"]), (1, ["1>3 +2 -0: _app9(Nimbus) _app20(Radar)", "3>3 +1 -1: _app20(Radar)", "4>4 +2 -2: _app20(Radar) _kit4(Maps)"])] {
+            let q = ask([one.clone(), two.clone()], .Some(lines_of([("", "_app9")])))
+            q.compare(now, before)
+            let codes: Vec<Code> = []
+            for (path, text) in nimbus() {
+                let c = read(path, text)?
+                q.look(mut c, text)
+                codes.push(c)
+            }
+            let a = Question.answer(move q, move codes, ["Nimbus", "Frameworks/Kit.framework/Kit"])
+            assert [if m.since is .Some(s) { told(s) } else { "" } for m in a.marks] == said
+            for m in mut a.marks { m.since = .None }
+            assert a.marks == plain.marks && a.order == plain.order && a.recordings == plain.recordings && a.follows == plain.follows
+        }
+    }
+}

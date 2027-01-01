@@ -1,0 +1,167 @@
+/// What somebody wants to know about a build: which functions its launches need, as recordings of them say, and whether the linker followed an
+/// order file. A LinkMap has a million names and a recording a few thousand, so only those that somebody asks for are looked up.
+namespace launch
+
+/// A function that one way to start the app needs. Its names are numbers, those of [[Question]].
+@derive(Copy)
+priv struct Need {
+    /// Index of its binary in [[Way.binaries]].
+    binary: u64,
+    name: u64,
+    object: u64,
+    /// What tells it from others with this name in this object file: its size, and how many of that size lie in front of it.
+    bytes: u64,
+    nth: u64,
+    /// In how many launches it ran, and the sum of its places in these. One divided by the other is its place.
+    times: u64,
+    places: u64,
+    /// By the end of this phase, it had run in half of the launches or more.
+    phase: u64,
+}
+
+/// One way to start the app, as its recording has it.
+priv struct Way {
+    called: str,
+    launches: u64,
+    same_pct: ir.Percent,
+    /// Paths in the app, and how many functions ran in each without a name, because it had no LinkMap then.
+    binaries: Vec<str>,
+    nameless: Vec<u64>,
+    /// Those that ran in half of the launches or more.
+    needs: Vec<Need>,
+    /// Whether the recording says where `main` begins.
+    has_main: bool,
+}
+
+/// A line of an order file. Its object file and its name are numbers of a [[Question]].
+@derive(Copy, Eq, Hash)
+priv struct Line {
+    /// [[ANY]] when the line has a name alone.
+    object: u64,
+    name: u64,
+}
+
+/// The object file of a line that fits all of them.
+priv const ANY: u64 = 0xffff_ffff_ffff_ffff
+
+/// What to find out with the LinkMaps of a build.
+pub struct Question {
+    /// The names of all functions that somebody asks for, and those of their object files. The number of each is its position.
+    priv names: Map<str, u64>,
+    priv objects: Map<str, u64>,
+    priv ways: Vec<Way>,
+    /// The lines of the order file, when it is about one.
+    priv lines: Option<Vec<Line>>,
+    /// What the launches are compared with ([[Question.compare]]).
+    priv earlier: Option<Earlier>,
+}
+
+/// The number of `text`. One that is new gets the next.
+priv fn number(mut all: Map<str, u64>, text: str) -> u64 {
+    let next = all.len()
+    all.ensure_str(text, next)
+}
+
+/// Asks what the launches in `recordings` need, and whether the linker followed the lines `follows` of an order file.
+pub fn ask(recordings: [ir.Recording], follows: Option<Vec<ir.OrderLine>>) -> Question {
+    let (names, objects): (Map<str, u64>, Map<str, u64>) = (Map.new(), Map.new())
+    let ways = [way_of(r, mut names, mut objects) for r in recordings]
+    let lines: Option<Vec<Line>> = .None
+    if follows is .Some(all) {
+        lines = .Some([Line { object: if l.object is .Some(o) { number(mut objects, o) } else { ANY }, name: number(mut names, l.name) } for l in all])
+    }
+    Question { names, objects, ways, lines, earlier: .None }
+}
+
+/// What each function of `r` did.
+priv struct Tally {
+    /// In how many launches it ran for the first time in each of [[PHASES]]: four numbers for each function.
+    by_phase: Vec<u32>,
+    /// In how many launches it ran, and the sum of its places in these.
+    times: Vec<u64>,
+    places: Vec<u64>,
+}
+
+priv fn tally(r: ir.Recording) -> Tally {
+    let n = r.functions.len()
+    let out = Tally { by_phase: Vec.filled(n * 4, 0), times: Vec.filled(n, 0), places: Vec.filled(n, 0) }
+    for l in r.launches {
+        for place in 0..l.ran.len() {
+            let f = l.ran[place]
+            if f >= n { continue }
+            let phase: u64 = if place < l.main { 0 } else if place < l.launched { 1 } else if place < l.active { 2 } else { 3 }
+            out.by_phase[f * 4 + phase] += 1
+            out.times[f] += 1
+            out.places[f] = std.u64.saturating_add(out.places[f], place)
+        }
+    }
+    out
+}
+
+/// How many of the functions that ran in any launch of `r` ran in every one.
+pub fn same_pct(r: ir.Recording) -> ir.Percent { same_of(tally(r), r.launches.len()) }
+
+priv fn same_of(t: Tally, launches: u64) -> ir.Percent { ir.share_pct(t.times.count { n => n >= launches && n > 0 }, t.times.count { n => n > 0 }) }
+
+/// Which of two comes first: by the mean of its places, and without a fraction that somebody would have to round.
+priv fn by_place(a: Need, b: Need) -> std.Ordering { std.u64.saturating_mul(a.places, b.times).cmp(std.u64.saturating_mul(b.places, a.times)) }
+
+priv fn way_of(r: ir.Recording, mut names: Map<str, u64>, mut objects: Map<str, u64>) -> Way {
+    let t = tally(r)
+    let launches = r.launches.len()
+    let needs: Vec<Need> = []
+    let has_main = r.launches.any { l => l.main > 0 }
+    for f in 0..r.functions.len() {
+        let x = r.functions[f]
+        // Half of the launches make it a function that this way to start needs, and the phase in which it is half of them the phase that it belongs to.
+        let (ran, phase): (u64, u64) = (0, NEVER)
+        for p in 0..PHASES.len() {
+            ran += t.by_phase[f * 4 + p].to_u64()
+            if phase == NEVER && ran > 0 && ran * 2 >= launches { phase = p }
+        }
+        // The main executable lies in the app itself, and a framework in a folder of its own.
+        if ran > 0 && x.name == "_main" && r.binaries.get_view(x.binary) is .Some(b) && !b.path.contains("/") { has_main = true }
+        if phase != NEVER { needs.push(Need { binary: x.binary, name: number(mut names, x.name), object: number(mut objects, x.object), bytes: x.bytes, nth: x.nth, times: t.times[f], places: t.places[f], phase }) }
+    }
+    Way { called: r.called.clone(), launches, same_pct: same_of(t, launches), binaries: [b.path.clone() for b in r.binaries], nameless: [if b.named { 0 } else { b.unnamed_ran } for b in r.binaries], needs, has_main }
+}
+
+/// A function with a name that somebody asked for.
+@derive(Copy, Eq, Ord)
+priv struct Known {
+    name: u64,
+    /// Its object file: the number in [[Code.objects]], and once all LinkMaps are read that of a [[Question]].
+    object: u64,
+    bytes: u64,
+    /// Its position in [[Code.functions]].
+    function: u64,
+}
+
+/// How many functions a worker looks at before it asks for more.
+priv const PIECE: u64 = 16_384
+
+/// Finds the functions of `c` that somebody asked for. `text` is that of its LinkMap.
+pub fn Question.look(q: Question, mut c: Code, text: [u8]) needs { std.tasks.Tasks } {
+    c.known = known_among(q, c.functions, text)
+    let also: Vec<Known> = []
+    for k in known_among(q, c.other_names, text) {
+        // The function that such a row lies in is the last one that does not begin behind it.
+        let at = c.other_names[k.function].at
+        let behind = c.functions.view_of().partition_point { f => f.at <= at }
+        if behind > 0 { also.push(Known { bytes: c.functions[behind - 1].bytes, function: behind - 1, ..k }) }
+    }
+    c.also_known = also
+}
+
+/// Those of `all` whose names somebody asked for, each with its position there.
+priv fn known_among(q: Question, all: [Function], text: [u8]) -> Vec<Known> needs { std.tasks.Tasks } {
+    let pieces = [i * PIECE for i in 0..(all.len() + PIECE - 1) / PIECE]
+    let parts = std.tasks.par_map_dynamic(pieces, 1) { from =>
+        let out: Vec<Known> = []
+        for i in from..std.num.min(from + PIECE, all.len()) { if q.names.lookup_bytes(all[i].name(text)) is .Some(name) { out.push(Known { name, object: all[i].object.to_u64(), bytes: all[i].bytes, function: i }) } }
+        out
+    }
+    let known: Vec<Known> = []
+    for p in parts { known.append_copy(p) }
+    known
+}

@@ -1,0 +1,644 @@
+/// How an app starts: a build with its LinkMaps, and recordings of what ran when a build of it for the simulator was started.
+/// `launch` prints what comes of it, and the window shows it.
+namespace engine
+
+/// What to look into. Only the artifact has to be there.
+pub struct LaunchRequest {
+    pub artifact: ArtifactRef,
+    /// Those of the binaries of this very build. One that is about an extension or an app for the watch says nothing here, because these start by themselves.
+    pub linkmaps: Vec<Companion> = [],
+    pub owners: Option<Companion> = Option<Companion>.None,
+    /// The folder of the project, to say whose the code is as an analysis of both does: by the rules in there, unless `owners` has some, and by whose the sources of a module are. `home` and `above` say
+    /// where it is, as in a [[Request]].
+    pub project: Option<str> = Option<str>.None,
+    pub home: str = "",
+    pub above: Option<u64> = Option<u64>.None,
+    /// Each is about one way to start the app.
+    pub recordings: Vec<Companion> = [],
+    /// An earlier recording of one of these ways, to say what runs now and did not run then.
+    pub since: Option<Companion> = Option<Companion>.None,
+    /// An order file that this build was linked with, or should have been.
+    pub follows: Option<Companion> = Option<Companion>.None,
+}
+
+/// What a launch is held to.
+@derive(Copy)
+pub struct LaunchBudgets {
+    /// It may read this many pages of code until the mark of the report.
+    pub pages: Option<u64> = Option<u64>.None,
+    /// So many functions may run before `main`.
+    pub before_main: Option<u64> = Option<u64>.None,
+}
+
+/// The build for the simulator that is recorded.
+pub struct RecordingRequest {
+    pub artifact: ArtifactRef,
+    pub linkmaps: Vec<Companion> = [],
+    /// What this way to start is called, or nothing.
+    pub called: str = "",
+    /// The version of iOS in the simulator, and its model: `iPhone 17 Pro`.
+    pub ios: str = "",
+    pub device: str = "",
+}
+
+/// Why a build cannot be recorded.
+@derive(Eq, Show)
+pub struct NotRecordable {
+    pub reason: str,
+}
+
+/// What has Xcode write the LinkMaps of all that it links. Behind `xcodebuild` it reaches packages too, and a setting of one target reaches nothing else.
+priv const MAKES_LINKMAPS: str = "LD_GENERATE_MAP_FILE=YES behind xcodebuild"
+
+/// A binary that the linker has not used an order file for is worth a warning from this many functions on. Fewer can have the names of others by chance.
+priv const MANY_NAMED: u64 = 10
+
+/// The app that somebody asks about, without what is only good for sizes.
+priv struct Launching {
+    opened: Opened,
+    /// Never `.None`. LinkMaps can be matched without an app as well, and whoever does that asks for one like this.
+    app: Option<App>,
+    executable: str,
+    /// The paths of its binaries, in their order.
+    binaries: Vec<str>,
+    warnings: Vec<ir.Warning>,
+}
+
+priv fn open_launching(artifact: ArtifactRef, options: Options) -> Launching needs { ir.ArtifactSource } fails { Error } {
+    let opened = open(artifact.kind, artifact.name, options.limits)?
+    let app = read_bundle(artifact.kind, artifact.name, opened, false)?
+    // The other warnings about an app are about sizes.
+    let warnings = [w.clone() for w in app.warnings if w.code == ir.W_MACHO_MALFORMED || w.code == ir.W_INFO_PLIST_UNREADABLE]
+    Launching { opened, executable: app.executable.clone(), binaries: [b.path.clone() for b in app.binaries], app: .Some(app), warnings }
+}
+
+/// The main executable of `l`, as far as its header can be read.
+priv fn main_binary(l: Launching) -> Option<ir.Binary> { if l.app is .Some(a) && binary_at(a, l.executable) is .Some(b) { .Some(b.to_owned()) } else { .None } }
+
+/// Which of the slices of a binary runs, by the processor and the platform of each: the one for `arm64` of a device, or else of the simulator, since that is what a Mac with Apple silicon
+/// starts, or else the first one.
+priv fn running(slices: [(ir.Arch, ir.Platform)]) -> Option<u64> {
+    let phone = slices.find_index { s => s.0 == .Arm64 && s.1 == .Device }
+    if phone.is_some() { return phone }
+    let arm = slices.find_index { s => s.0 == .Arm64 }
+    if arm.is_some() || slices.is_empty() { arm } else { .Some(0) }
+}
+
+/// The names of the app `l` in a document. The artifact is called `name`.
+priv fn launch_app(l: Launching, name: str) -> ir.LaunchApp {
+    let (bundle_id, version, build) = l.opened.names()
+    let slices: Vec<(ir.Arch, ir.Platform)> = []
+    if main_binary(l) is .Some(b) { for s in b.slices { if s.image is .Some(i) { slices.push((s.arch, i.platform)) } } }
+    let platform: ir.Platform = if running(slices) is .Some(i) { slices[i].1 } else { .Unknown }
+    ir.LaunchApp { name: cut(name, MAX_VALUE), bundle_id: bounded(bundle_id), version: bounded(version), build: bounded(build), platform }
+}
+
+/// The code of a binary, and the position of the LinkMap that it is from.
+priv struct LinkedCode {
+    code: launch.Code,
+    from: u64,
+    arch: str,
+}
+
+/// Whether the binary at `path` runs in a process of its own, as extensions and an app for the watch do. It has no part in a launch of the app then.
+priv fn starts_alone(path: str, executable: str) -> bool { parsers.classify.category(path, executable) is .AppExtension | .WatchApp }
+
+/// Where the functions of the binary at `path` begin, in its slice for `arch`, or nothing when it does not say so.
+priv fn function_starts(opened: Opened, path: str, arch: str) -> Vec<u64> needs { ir.ArtifactSource } fails { Error } {
+    let .Some(m) = opened.bundle.member(path) else { return [] }
+    try { parsers.macho.function_starts(m, arch)? ?? [] } catch {
+        ir.SourceError { path: at, reason } => fail Error.Source { error: ir.SourceError { path: at, reason } },
+        parsers.macho.Error.Truncated | parsers.macho.Error.BadSlices | parsers.macho.Error.BadCommand { .. } | parsers.macho.Error.CommandsTooLarge { .. } => [],
+        e => fail Error.Archive { error: e },
+    }
+}
+
+/// Reads those of `linkmaps` that are of the very build `l`, one after the other: each is read in parallel already. `most` is how much code an app can have. `links` gets the object files of each, by which
+/// [[judge_whole]] compares them with a project.
+priv fn read_codes(linkmaps: [Companion], l: Launching, most: u64, mut links: Links, mut warnings: Vec<ir.Warning>) -> Vec<LinkedCode> needs { ir.ArtifactSource, std.tasks.Tasks } fails { Error } {
+    let out: Vec<LinkedCode> = []
+    let taken: Set<str> = Set.new()
+    let room = most
+    for from in telling(linkmaps) {
+        let c = linkmaps[from]
+        let m = try { parsers.linkmap.parse(c.data)? } catch { e => fail Error.Companion { name: c.name.clone(), reason: e.message() } }
+        let head = head_of(c.name, m.path, m.arch, m.sections)
+        let name = head.name.clone()
+        let .Some(path) = described(head, l.app, mut taken, mut warnings) else { continue }
+        if m.skipped > 0 { warnings.push(warning(ir.W_LINKMAP_MALFORMED, "$name: ${count_of(m.skipped, "line")} could not be read")) }
+        links.maps.push(MapTotals { head, objects: own_objects(m.objects), skipped: m.skipped, symbols: .None })
+        links.binaries.push(.Some(path.clone()))
+        if starts_alone(path, l.executable) { continue }
+        let (arch, unread) = (m.arch.clone(), m.skipped)
+        let .Some(code) = launch.code_of(path, move m, room) else {
+            warnings.push(warning(ir.W_LINKMAP_UNMATCHED, "$name: from another build of $path: no app has that much code"))
+            continue
+        }
+        let starts = function_starts(l.opened, path, arch)?
+        let lost = code.lacks(starts)
+        // A line that could not be read can be that of a function.
+        if lost > unread {
+            warnings.push(warning(ir.W_LINKMAP_UNMATCHED, "$name: from another build of $path: $lost of its ${count_of(starts.len(), "function")} begin elsewhere in the app"))
+            // There may be a right one behind it.
+            let _ = taken.remove(slice_key(path, arch))
+            continue
+        }
+        room -= code.bytes
+        // Of a binary for several processors, a phone runs one slice.
+        match out.find_index({ x => x.code.path == path }) {
+            .None => out.push(LinkedCode { code, from, arch }),
+            .Some(i) => if arch == "arm64" { out[i] = LinkedCode { code, from, arch } },
+        }
+    }
+    out
+}
+
+/// Those of `objects` that Xcode has compiled for a target of the project, without what each of them has added.
+priv fn own_objects(objects: [str]) -> Vec<ObjectShare> {
+    [ObjectShare { index: i, module: parsers.linkmap.module_of(objects[i]), stem: std.text.strip_suffix(std.path.file_name(objects[i]) ?? objects[i].clone(), ".o") ?? "", own: true, bytes: 0, symbols: 0, dead_bytes: 0, runs_at_load: false } for i in 0..objects.len() if parsers.linkmap.is_own(objects[i])]
+}
+
+/// What is loaded before the first line of an app runs: the paths of its `executable` and of those of its `binaries` that this is linked with, that these are linked
+/// with, and so on, each once. `start_of` says how the one at a path starts.
+priv fn loaded_at_start(executable: str, binaries: [str], start_of: str -> Option<parsers.macho.Start> fails E) -> Vec<(str, Option<parsers.macho.Start>)> fails E {
+    let out: Vec<(str, Option<parsers.macho.Start>)> = []
+    let at: Set<str> = Set.new()
+    for b in binaries { let _ = at.insert(b.clone()) }
+    let is_loaded: Set<str> = Set.new()
+    let next: Vec<str> = if at.contains(executable) { [executable.clone()] } else { [] }
+    let i: u64 = 0
+    while i < next.len() {
+        let path = next[i].clone()
+        i += 1
+        if !is_loaded.insert(path.clone()) { continue }
+        let start = start_of(path)?
+        if start is .Some(s) { for library in s.libraries { if place_in_app(library, path, executable, at) is .Some(found) { next.push(found.clone()) } } }
+        out.push((path, start))
+    }
+    out
+}
+
+/// How the binary at `path` of the app `opened` starts: the slice of it that runs. One whose header does not parse is a warning.
+priv fn read_start(opened: Opened, path: str, mut warnings: Vec<ir.Warning>) -> Option<parsers.macho.Start> needs { ir.ArtifactSource } fails { Error } {
+    let .Some(m) = opened.bundle.member(path) else { return .None }
+    let read: Result<Option<Vec<parsers.macho.Start>>, str> = try { .Ok(parsers.macho.starts(m)?) } catch {
+        ir.SourceError { path: at, reason } => fail Error.Source { error: ir.SourceError { path: at, reason } },
+        parsers.macho.Error.Truncated => .Err(parsers.macho.Error.Truncated.message()),
+        parsers.macho.Error.BadSlices => .Err(parsers.macho.Error.BadSlices.message()),
+        parsers.macho.Error.BadCommand { index } => .Err(parsers.macho.Error.BadCommand { index }.message()),
+        parsers.macho.Error.CommandsTooLarge { bytes } => .Err(parsers.macho.Error.CommandsTooLarge { bytes }.message()),
+        e => fail Error.Archive { error: e },
+    }
+    match read {
+        .Ok(all) => running_start(all.clone() ?? []),
+        .Err(why) => {
+            warnings.push(warning(ir.W_MACHO_MALFORMED, "$path: $why"))
+            .None
+        },
+    }
+}
+
+/// Of the slices of a binary, the one that runs.
+priv fn running_start(all: Vec<parsers.macho.Start>) -> Option<parsers.macho.Start> { if running([(s.arch, s.platform) for s in all]) is .Some(i) { .Some(all[i].clone()) } else { .None } }
+
+/// The folder that `path` is in, or nothing when it is in the app itself.
+priv fn folder_of(path: str) -> str {
+    let end = path.len()
+    while end > 0 && path.byte(end - 1) != '/' { end -= 1 }
+    if end == 0 { "" } else { path[0..end - 1].clone() }
+}
+
+/// Where the library is in the app that the binary at `path` calls `library`: the path of one of `binaries`, or `.None` for one of the system.
+priv fn place_in_app(library: str, path: str, executable: str, binaries: Set<str>) -> Option<str> {
+    let slash = library.find("/") ?? (return .None)
+    let rest = library[slash + 1..].clone()
+    let (own, main) = (folder_of(path), folder_of(executable))
+    let folders: Vec<str> = match library[0..slash] {
+        "@executable_path" => [main],
+        "@loader_path" => [own],
+        // Where these are looked for is another part of the header. Xcode puts them where the first two lead.
+        "@rpath" => [parsers.tree.join(main, "Frameworks"), parsers.tree.join(own, "Frameworks"), main, own],
+        _ => return .None,
+    }
+    for folder in folders {
+        let place = std.path.normalize(parsers.tree.join(folder, rest))
+        if binaries.contains(place) { return .Some(place) }
+    }
+    if library[0..slash] != "@rpath" { return .None }
+    let ends = "/$rest"
+    let others = [b.clone() for b in binaries.items_view() if b.ends_with(ends) && !starts_alone(b, executable)]
+    if others.len() == 1 { .Some(others[0].clone()) } else { .None }
+}
+
+/// What the headers of all that is loaded at the start come to.
+priv fn before_main(loaded: [(str, Option<parsers.macho.Start>)]) -> ir.BeforeMain {
+    let out = ir.BeforeMain { initializers: 0, load_methods: 0, own_libraries: [loaded[i].0.clone() for i in 1..loaded.len()], own_libraries_total: std.u64.saturating_sub(loaded.len(), 1), old_fixups: [] }
+    for (path, start) in loaded {
+        let .Some(s) = start else { continue }
+        out.initializers = std.u64.saturating_add(out.initializers, s.initializers)
+        out.load_methods = std.u64.saturating_add(out.load_methods, s.load_methods)
+        if s.old_fixups { out.old_fixups.push(path.clone()) }
+    }
+    out
+}
+
+/// The recordings that the user named.
+priv fn given_recordings(files: [Companion]) -> Vec<ir.Recording> needs { std.tasks.Tasks } fails { Error } {
+    let read = std.tasks.par_map_dynamic(files, 1) { c => try parsers.recording.read(c.data) }
+    let out: Vec<ir.Recording> = []
+    for i in 0..files.len() {
+        match read[i] {
+            .Ok(r) => out.push(r.clone()),
+            .Err(e) => fail Error.Companion { name: files[i].name.clone(), reason: e.message() },
+        }
+    }
+    out
+}
+
+/// The earlier recording that the user named, and the position in `recordings` of the one that it is compared with: the first that is about the same way to start.
+priv fn given_earlier(file: Option<Companion>, recordings: [ir.Recording]) -> Option<(ir.Recording, u64)> needs { std.tasks.Tasks } fails { Error } {
+    let .Some(c) = file else { return .None }
+    let earlier = given_recordings([c.clone()])?[0].clone()
+    if recordings.find_index({ r => r.called == earlier.called }) is .Some(i) { return .Some((earlier, i)) }
+    let reason = if recordings.is_empty() { "there is no other recording that it could be compared with" } else if earlier.called.is_empty() { "its way to start has no name, and each of the other recordings is about one with a name" } else { "it is about the start '${earlier.called}', and no other recording is" }
+    fail Error.Companion { name: c.name.clone(), reason }
+}
+
+/// The lines of the order file that the user named.
+priv fn given_order(file: Option<Companion>) -> Option<Vec<ir.OrderLine>> fails { Error } {
+    let .Some(c) = file else { return .None }
+    try { .Some(parsers.orderfile.read(c.data)?) } catch { e => fail Error.Companion { name: c.name.clone(), reason: e.message() } }
+}
+
+/// Who says whose the code is that runs: the rules in `given`, or else those in the project of `request`, which are looked for in the way of an analysis ([[discover_owners]]). `links` are the LinkMaps of
+/// the app `opened`, and they say whether the project has all sources of a module.
+priv fn ownership_of(request: LaunchRequest, move given: Option<parsers.owners.Owners>, opened: Opened, move links: Links, options: Options, mut warnings: Vec<ir.Warning>) -> Option<Attribution> needs { ir.ProjectSource, std.tasks.Tasks } fails { Error } {
+    let facts = Facts { app: .None, project: .None, links: Links { maps: [] }, owners: given, packages: [] }
+    // Without a recording no module runs, so nobody asks whose any is.
+    if request.project is .Some(root) && request.recordings.len() > 0 {
+        let p = read_outline(root, request.home, request.above, .Some(identity_of(opened)), options)?
+        judge_whole(mut p, links, true)
+        facts.project = .Some(p)
+    }
+    let _ = discover_owners(mut facts, mut warnings)
+    let .Some(rules) = facts.owners else { return .None }
+    .Some(learn(rules, facts.owners_beside, facts.project))
+}
+
+/// All that is known about how the build of `request` starts.
+pub fn read_launch(request: LaunchRequest, options: Options) -> ir.LaunchScan needs { ir.ArtifactSource, ir.ProjectSource, std.tasks.Tasks } fails { Error } {
+    let given = given_owners(request.owners)?
+    let lines = given_order(request.follows)?
+    let recordings = given_recordings(request.recordings)?
+    let earlier = given_earlier(request.since, recordings)?
+    let l = open_launching(request.artifact, options)?
+    let warnings = l.warnings.clone()
+    let loaded = loaded_at_start(l.executable, l.binaries) { path => read_start(l.opened, path, mut warnings)? }?
+    let question = launch.ask(recordings, lines)
+    if earlier is .Some((before, now)) { question.compare(now, before) }
+    let links = Links { maps: [] }
+    let linked = read_codes(request.linkmaps, l, options.limits.max_install_bytes, mut links, mut warnings)?
+    for x in mut linked { question.look(mut x.code, request.linkmaps[x.from].data) }
+    let known: Set<str> = Set.new()
+    let codes: Vec<launch.Code> = []
+    for x in move linked {
+        let _ = known.insert(x.code.path.clone())
+        codes.push(x.code)
+    }
+    let answer = launch.Question.answer(move question, move codes, l.binaries)
+    let app = launch_app(l, request.artifact.name)
+    for i in 0..recordings.len() {
+        let r = recordings[i]
+        answer.recordings[i] = ir.RecordingRow { path: request.recordings[i].name.clone(), version: bounded(r.version), build: bounded(r.build), ios: cut(r.ios, MAX_VALUE), device: cut(r.device, MAX_VALUE), ..answer.recordings[i].clone() }
+        judge_recording(answer.recordings[i], r, app, mut warnings)
+        judge_linkmaps(answer.recordings[i], [u.clone() for u in answer.unmapped if u.recording == i], mut warnings)
+    }
+    let silent = silent_in(recordings)
+    for (path, _) in loaded {
+        // What a recording has of it is said above.
+        if known.contains(path) || silent.contains(path) || answer.unmapped.view_of().any({ u => u.binary == path }) { continue }
+        warnings.push(warning(ir.W_LINKMAP_MISSING, "$path is loaded at the start and has no LinkMap here, so nobody knows what a launch reads of it"))
+    }
+    let owners = ownership_of(request, move given, l.opened, move links, options, mut warnings)?
+    if owners is .Some(a) {
+        for m in mut answer.marks { for x in mut m.modules { x.owner = .Some(module_owner(a, x.name, x.binary)) } }
+        for u in mut answer.unmapped { u.owner = .Some(binary_owner(a, u.binary)) }
+        // Whoever has rules and reads that all of it is nobody's wants to know why.
+        let nobody: Option<str> = .Some(parsers.owners.UNOWNED.clone())
+        if request.project.is_some() && a.objects.is_empty() && (answer.unmapped.view_of().any({ u => u.owner == nobody }) || answer.marks.view_of().any({ m => m.modules.view_of().any({ x => x.owner == nobody }) })) {
+            warnings.push(warning(ir.W_PROJECT_PARTIAL, "no Xcode project in this folder says what a module is made of, so rules about files do not say whose it is. Give the folder that has one, or generate it first"))
+        }
+    }
+    if request.since is .Some(c) && earlier is .Some((before, now)) {
+        for m in mut answer.marks { if m.since is .Some(s) { m.since = .Some(about_earlier(s, c.name, before, owners)) } }
+        // It is the same recording for each mark.
+        if answer.marks[0].since is .Some(s) { judge_system(answer.recordings[now], s, mut warnings) }
+    }
+    let follows = answer.follows.clone()
+    if request.follows is .Some(c) {
+        if follows is .Some(f) { follows = .Some(ir.Followed { path: c.name.clone(), ..f.clone() }) }
+        if follows is .Some(f) { judge_order(f, mut warnings) }
+    }
+    ir.LaunchScan {
+        app,
+        before_main: before_main(loaded),
+        recordings: answer.recordings,
+        early: answer.early,
+        marks: answer.marks,
+        order: answer.order,
+        order_left_out: answer.order_left_out,
+        follows,
+        warnings,
+        unmapped: answer.unmapped,
+    }
+}
+
+/// `s` with what only the file at `path` says, which has the recording `before`, and with the owners of the modules.
+priv fn about_earlier(s: ir.LaunchSince, path: str, before: ir.Recording, owners: Option<Attribution>) -> ir.LaunchSince {
+    let (modules, files) = (s.modules.clone(), s.files.clone())
+    if owners is .Some(a) {
+        for x in mut modules { x.owner = .Some(module_owner(a, x.name, x.binary)) }
+        for f in mut files { f.owner = .Some(object_owner(a, f)) }
+    }
+    ir.LaunchSince { path: path.clone(), version: bounded(before.version), build: bounded(before.build), ios: cut(before.ios, MAX_VALUE), device: cut(before.device, MAX_VALUE), modules, files, ..s.clone() }
+}
+
+/// Warns when the recording `r`, which comes to `row` here, says little about this build of `app`, or nothing of what is new in it.
+priv fn judge_recording(row: ir.RecordingRow, r: ir.Recording, app: ir.LaunchApp, mut warnings: Vec<ir.Warning>) {
+    let name = std.path.file_name(row.path) ?? row.path
+    let found: u64 = row.found_pct
+    let others = std.u64.saturating_sub(row.functions, row.unmapped)
+    if row.functions == 0 {
+        warnings.push(warning(ir.W_RECORDING_OTHER_BUILD, "$name has no function that ran in half of its launches, so it says nothing about this build"))
+    } else if row.is_worn() {
+        // Of what nobody can look up, nobody knows whether it is gone. Whoever records again for want of a LinkMap hears the same once more.
+        let of = if row.unmapped == 0 { "its $others functions" } else { "the $others functions of it that can be looked up" }
+        warnings.push(warning(ir.W_RECORDING_OTHER_BUILD, "$name: only ${row.found} of $of are in this build ($found%), so it is time to record again"))
+    } else if ir.is_other_version(row, app) {
+        let (then, now) = (cut(ir.version_text(row.version, row.build), MAX_NAMED), cut(ir.version_text(app.version, app.build), MAX_NAMED))
+        warnings.push(warning(ir.W_RECORDING_OTHER_VERSION, "$name was recorded with $then, and this is $now: what differs is not in it"))
+    }
+    let same: u64 = row.same_pct
+    if same < ir.ENOUGH_PCT && r.launches.any({ l => l.ran.len() > 0 }) { warnings.push(uneven(name, same)) }
+}
+
+/// Warns about what nobody can look up of the recording that `row` is about: `lost` has it by binary. It takes the LinkMaps that are missing here, or a recording with those that were missing then.
+priv fn judge_linkmaps(row: ir.RecordingRow, lost: [ir.Unmapped], mut warnings: Vec<ir.Warning>) {
+    let name = short_name(row.path)
+    let (named, nameless) = ([u.clone() for u in lost if !u.is_nameless()], [u.clone() for u in lost if u.is_nameless() && !u.has_linkmap])
+    if named.len() > 0 { warnings.push(warning(ir.W_LINKMAP_MISSING, "$name: ${functions_of(named)} of its ${row.functions} functions ${if functions_of(named) == 1 { "is" } else { "are" }} in ${places_of(named)}${if named.len() == 1 { ", which has" } else { " that have" }} no LinkMap here. $MAKES_LINKMAPS makes one${if named.len() == 1 { "" } else { " for each" }}")) }
+    if nameless.len() > 0 { warnings.push(warning(ir.W_LINKMAP_MISSING, "$name: ${functions_of(nameless)} of its ${row.functions} functions ${if functions_of(nameless) == 1 { "has no name" } else { "have no names" }}. ${places_of(nameless)} had no LinkMap when that was recorded, and ${if nameless.len() == 1 { "has" } else { "have" }} none here")) }
+    for u in lost {
+        if !u.has_linkmap { continue }
+        let what = if u.functions == 1 { "1 function that ran in ${short_name(u.binary)} has no name" } else { "${u.functions} functions that ran in ${short_name(u.binary)} have no names" }
+        warnings.push(warning(ir.W_LINKMAP_MISSING, "$name: the $what, because it had no LinkMap when that was recorded"))
+    }
+}
+
+/// The binaries that each of `recordings` has watched and in which nothing ran in any launch. A launch reads nothing of these, so nobody needs their LinkMaps for that.
+priv fn silent_in(recordings: [ir.Recording]) -> Set<str> {
+    let times: Map<str, u64> = Map.new()
+    for r in recordings {
+        let is_silent = [b.unnamed_ran == 0 for b in r.binaries]
+        for f in r.functions { is_silent[f.binary] = false }
+        let here: Set<str> = Set.new()
+        for i in 0..is_silent.len() { if is_silent[i] && here.insert(r.binaries[i].path.clone()) { let _ = times.put(r.binaries[i].path.clone(), (times.lookup_str(r.binaries[i].path) ?? 0) + 1) } }
+    }
+    let out: Set<str> = Set.new()
+    times.for_each { path, n => if n == recordings.len() { let _ = out.insert(path.clone()) } }
+    out
+}
+
+/// Warns when `now` is compared with an earlier recording from another kind of simulator. An app runs other code there, and all of that looks new.
+priv fn judge_system(now: ir.RecordingRow, s: ir.LaunchSince, mut warnings: Vec<ir.Warning>) {
+    if ir.is_other_system(now, s) { warnings.push(warning(ir.W_RECORDING_OTHER_SYSTEM, "${short_name(s.path)} was made with ${system_text(s.ios, s.device)}, and ${short_name(now.path)} with ${system_text(now.ios, now.device)}: other code can run there")) }
+}
+
+/// The model of a simulator and its iOS, for a sentence that has two of these: `iPhone 17 Pro (iOS 26.5)`.
+priv fn system_text(ios: str, device: str) -> str { "${cut(device, MAX_NAMED)}${if ios.is_empty() { "" } else { " (iOS ${cut(ios, 8)})" }}" }
+
+/// How many functions `all` has together.
+priv fn functions_of(all: [ir.Unmapped]) -> u64 {
+    let out: u64 = 0
+    for u in all { out = std.u64.saturating_add(out, u.functions) }
+    out
+}
+
+/// Where these are, in a sentence: `Kit`, or `16 binaries`.
+priv fn places_of(all: [ir.Unmapped]) -> str { if all.len() == 1 { short_name(all[0].binary) } else { "${all.len()} binaries" } }
+
+priv fn uneven(name: str, same: u64) -> ir.Warning { warning(ir.W_RECORDING_UNEVEN, "$name: only $same% of the functions that ran in one of its launches ran in all of them") }
+
+/// How much of a name goes into a sentence that says at its end what may be the reason. All of that has to fit into a warning.
+priv const MAX_NAMED: u64 = 24
+
+/// `path` without its folders, for such a sentence.
+priv fn short_name(path: str) -> str { cut(std.path.file_name(path) ?? path, MAX_NAMED) }
+
+/// Warns about each binary for which the linker has not used the order file of `f`.
+priv fn judge_order(f: ir.Followed, mut warnings: Vec<ir.Warning>) {
+    let name = short_name(f.path)
+    for b in f.binaries {
+        if !b.followed && b.found >= MANY_NAMED { warnings.push(warning(ir.W_ORDER_NOT_FOLLOWED, "${short_name(b.path)}: the linker did not use $name (${b.in_place} of ${b.found} functions in place). A setting of a project does not reach packages")) }
+    }
+}
+
+/// `rows` of `all`. What makes the other numbers mean something else comes first, and binaries without a LinkMap come last: an app can have a hundred of these.
+priv fn weightiest(all: [ir.Warning], rows: u64) -> Vec<ir.Warning> {
+    let (first, others, last): (Vec<ir.Warning>, Vec<ir.Warning>, Vec<ir.Warning>) = ([], [], [])
+    for w in all { if w.code == ir.W_RECORDING_OTHER_BUILD || w.code == ir.W_RECORDING_OTHER_VERSION || w.code == ir.W_RECORDING_OTHER_SYSTEM || w.code == ir.W_ORDER_NOT_FOLLOWED { first.push(w.clone()) } else if w.code == ir.W_LINKMAP_MISSING || w.code == ir.W_LINKMAP_UNMATCHED { last.push(w.clone()) } else { others.push(w.clone()) } }
+    first.append_move(others)
+    first.append_move(last)
+    first.truncate(rows)
+    first
+}
+
+/// The document about `scan` until the mark `until`, with `page.rows` rows in each list. `written` is the order file that this run has saved.
+pub fn launch_report(scan: ir.LaunchScan, until: ir.LaunchMark, page: Page, budgets: LaunchBudgets, written: Option<ir.WrittenOrder>, tool_version: str) -> ir.LaunchReport fails { Unmeasured } {
+    let own = scan.before_main
+    let out = ir.LaunchReport {
+        schema_version: ir.SCHEMA_VERSION,
+        tool_version: tool_version.clone(),
+        app: scan.app.clone(),
+        until,
+        before_main: ir.BeforeMain { own_libraries: first(own.own_libraries, page.rows), old_fixups: first(own.old_fixups, page.rows), ..own.clone() },
+        recordings: scan.recordings.clone(),
+        unmapped: scan.unmapped.view_of()[0..std.num.min(page.rows, scan.unmapped.len())].to_vec(),
+        unmapped_total: scan.unmapped.len(),
+        recording: .None,
+        totals: .None,
+        phases: [],
+        binaries: [],
+        binaries_total: 0,
+        modules: [],
+        modules_total: 0,
+        since: .None,
+        order_file: written.clone(),
+        follows: .None,
+        budgets: [],
+        budget_violations: [],
+        warnings: weightiest(scan.warnings, page.rows),
+    }
+    if scan.follows is .Some(f) { out.follows = .Some(ir.Followed { binaries: f.binaries.view_of()[0..std.num.min(page.rows, f.binaries.len())].to_vec(), ..f.clone() }) }
+    if scan.marks.find_index({ m => m.mark == until }) is .Some(i) {
+        let m = scan.marks[i]
+        for r in 0..std.num.min(out.recordings.len(), m.ways.len()) {
+            out.recordings[r].pages = m.ways[r].0
+            out.recordings[r].pages_in_order = m.ways[r].1
+        }
+        out.recording = .Some(m.recording)
+        out.totals = .Some(m.totals)
+        out.phases = m.phases.clone()
+        out.binaries = m.binaries.view_of()[0..std.num.min(page.rows, m.binaries.len())].to_vec()
+        out.binaries_total = m.binaries.len()
+        out.modules = m.modules.view_of()[0..std.num.min(page.rows, m.modules.len())].to_vec()
+        out.modules_total = m.modules.len()
+        if m.since is .Some(s) { out.since = .Some(ir.LaunchSince { modules: s.modules.view_of()[0..std.num.min(page.rows, s.modules.len())].to_vec(), files: s.files.view_of()[0..std.num.min(page.rows, s.files.len())].to_vec(), new_functions: s.new_functions.view_of()[0..std.num.min(page.rows, s.new_functions.len())].to_vec(), not_compared: first(s.not_compared, page.rows), ..s.clone() }) }
+    }
+    hold_launch(budgets, scan, mut out)?
+    out
+}
+
+/// Checks `d` against the budgets, and notes each of them and those that it breaks.
+priv fn hold_launch(budgets: LaunchBudgets, scan: ir.LaunchScan, mut d: ir.LaunchReport) -> () fails { Unmeasured } {
+    if budgets.pages is .Some(limit) {
+        if unsure(scan) is .Some(why) { fail unmeasured("--budget-pages", why) }
+        let .Some(t) = d.totals else { fail unmeasured("--budget-pages", "a recording") }
+        let actual = t.pages
+        let when = match d.until { .Launched => "until the app has launched", .Active => "until the app is active", .End => "until its end" }
+        check_launch(mut d, "--budget-pages", limit, actual, "a launch reads ${count_of(actual, "page")} of code $when, and the budget is $limit at most")
+    }
+    if budgets.before_main is .Some(limit) {
+        if unsure(scan) is .Some(why) { fail unmeasured("--budget-before-main", why) }
+        if !d.phases.any({ p => p.phase == .BeforeMain }) || scan.early.any({ n => n.is_none() }) { fail unmeasured("--budget-before-main", "a recording that says where main begins, and this one was made without the LinkMap of the main executable") }
+        // Every way to start has to keep it. The report is about the one that reads the most pages, and that need not be the one that runs the most before `main`.
+        let actual: u64 = 0
+        for n in scan.early { actual = std.num.max(actual, n ?? 0) }
+        check_launch(mut d, "--budget-before-main", limit, actual, "${count_of(actual, "function")} ${if actual == 1 { "runs" } else { "run" }} before main, and the budget is $limit at most")
+    }
+}
+
+/// What it takes to say what a launch reads, when that is not there. A number that leaves out half of a launch would keep every budget.
+priv fn unsure(scan: ir.LaunchScan) -> Option<str> {
+    if scan.recordings.is_empty() { return .Some("a recording") }
+    for i in 0..scan.recordings.len() {
+        let r = scan.recordings[i]
+        if r.is_part() { return .Some(missing_linkmaps(r, [u.clone() for u in scan.unmapped if u.recording == i])) }
+        let found: u64 = r.found_pct
+        if r.is_worn() { return .Some("a recording of this build: of ${r.path}, $found% of the functions${if r.unmapped > 0 { " that can be looked up" } else { "" }} are here") }
+    }
+    .None
+}
+
+/// What a budget needs when too much of the recording `r` is in the binaries `lost`, and how somebody gets that.
+priv fn missing_linkmaps(r: ir.RecordingRow, lost: [ir.Unmapped]) -> str {
+    // A LinkMap that is here is of no use for what has no name, and nobody may say of that one that it is missing.
+    let (here, then) = ([u.binary.clone() for u in lost if !u.has_linkmap], [u.binary.clone() for u in lost if u.is_nameless()])
+    let said = ["the LinkMaps of what runs: nobody can look up ${grouped(r.unmapped)} of the ${grouped(r.functions)} functions in ${r.path}"].to_vec()
+    if here.len() > 0 { said.push("${some_of(here)} ${if here.len() == 1 { "has" } else { "have" }} no LinkMap here") }
+    if then.len() > 0 { said.push("${some_of(then)} had no LinkMap when that was recorded, so what ran there has no names") }
+    said.push("$MAKES_LINKMAPS makes one for each framework and package that Xcode links, and --linkmap takes them${if then.is_empty() { "" } else { ", also for littmann record" }}. A framework that came built has none")
+    std.text.join(said, ". ")
+}
+
+/// `all` as the beginning of a sentence: the only one, or how many and the first.
+priv fn some_of(all: [str]) -> str { if all.len() == 1 { all[0].clone() } else { "${grouped(all.len())} binaries, such as ${all[0]}," } }
+
+priv fn check_launch(mut d: ir.LaunchReport, budget: str, limit: u64, actual: u64, message: str) {
+    let (most, now) = (ir.signed_delta(0, limit), ir.signed_delta(0, actual))
+    d.budgets.push(ir.Budget { budget: budget.clone(), limit: most, actual: now, kept: actual <= limit })
+    if actual > limit { d.budget_violations.push(ir.BudgetViolation { budget: budget.clone(), limit: most, actual: now, message: message.clone() }) }
+}
+
+/// The text of the order file that `scan` comes to.
+pub fn order_file(scan: ir.LaunchScan) -> str {
+    let launches: u64 = 0
+    for r in scan.recordings { launches = std.u64.saturating_add(launches, r.launches) }
+    let version = if scan.app.version is .Some(v) { " $v" } else { "" }
+    let build = if scan.app.build is .Some(b) { " ($b)" } else { "" }
+    let about = "${scan.app.bundle_id ?? scan.app.name}$version$build, ${if launches == 1 { "1 launch" } else { "$launches launches" }}, ${count_of(scan.order.len(), "function")}"
+    parsers.orderfile.text(scan.order, about)
+}
+
+/// What is recorded, when that can be done with the build of `request`: a Release build for the simulator.
+pub fn recordable(request: RecordingRequest) -> ir.LaunchApp needs { ir.ArtifactSource } fails { Error, NotRecordable } {
+    let name = request.artifact.name
+    if request.artifact.kind != .App { fail NotRecordable { reason: "$name is not an .app, and the simulator can start nothing else" } }
+    let l = open_launching(request.artifact, Options {})?
+    let .Some(b) = main_binary(l) else { fail NotRecordable { reason: "$name has no main executable that can be read" } }
+    if why_not(b) is .Some(why) { fail NotRecordable { reason: "$name $why" } }
+    // Xcode keeps the code of a Debug build apart, so that it can put new code into the app while it runs.
+    let debug = "${l.executable}.debug.dylib"
+    if l.opened.bundle.member(debug).is_some() { fail NotRecordable { reason: "$name is a Debug build, with its code in $debug. What runs in a Release build is something else, so record one of these" } }
+    ir.LaunchApp { platform: .Simulator, ..launch_app(l, name) }
+}
+
+/// Why the simulator of a Mac with Apple silicon cannot start the main executable `b`, or `.None` when it can.
+priv fn why_not(b: ir.Binary) -> Option<str> {
+    let platforms: Vec<ir.Platform> = []
+    for s in b.slices {
+        let .Some(i) = s.image else { continue }
+        if s.arch == .Arm64 && i.platform == .Simulator { return .None }
+        platforms.push(i.platform)
+    }
+    if platforms.contains(.Device) || platforms.is_empty() { return .Some("is built for devices, and the simulator needs a build of its own") }
+    if platforms.contains(.Simulator) { return .Some("has no code for arm64, and only that can be recorded") }
+    if platforms.contains(.Mac) { .Some("is built for the Mac, and only the simulator can be recorded") } else { .Some("does not say what it is built for") }
+}
+
+/// Why nothing that runs in the main executable of `request` would have a name in a recording, or `.None` when one of its LinkMaps says them. The app itself has no names, and without them
+/// a recording says nothing about any other build.
+pub fn nameless(request: RecordingRequest) -> Option<str> needs { ir.ArtifactSource, std.tasks.Tasks } fails { Error } {
+    let options = Options {}
+    let l = open_launching(request.artifact, options)?
+    let (links, warnings) = (Links { maps: [] }, Vec.new<ir.Warning>())
+    if read_codes(request.linkmaps, l, options.limits.max_install_bytes, mut links, mut warnings)?.any({ x => x.code.path == l.executable }) { return .None }
+    // Why the one of the executable was left out says the most, and nobody is helped by what is wrong with another one.
+    for w in warnings { if w.message.contains(" ${l.executable}: ") || w.message.contains(" ${l.executable} is ") { return .Some(w.message.clone()) } }
+    .Some(if request.linkmaps.is_empty() { "there is none" } else { "none of those that were given is about ${l.executable}" })
+}
+
+/// The position in `at`, the binaries by their paths in the app, of the one that the system has loaded from `image`. `folder` is that of the app: `Nimbus.app`. A framework can
+/// have the name of its app, so the longest path counts, and it has to begin in that folder.
+priv fn binary_of(image: str, folder: str, at: Map<str, u64>) -> Option<u64> {
+    let (path, front) = ("/$image", "/$folder")
+    let is_inside: bool = path.contains("$front/")
+    for i in 0..path.len() {
+        if path.byte(i) != '/' || is_inside && !path[0..i].ends_with(front) { continue }
+        if at.lookup_str(path[i + 1..].clone()) is .Some(b) { return .Some(b) }
+    }
+    .None
+}
+
+/// What the recorder saw in `runs`, one for each launch, with the names that the LinkMaps give.
+pub fn recording_of(request: RecordingRequest, runs: [parsers.hits.Hits], tool_version: str) -> (ir.Recording, Vec<ir.Warning>) needs { ir.ArtifactSource, std.tasks.Tasks } fails { Error } {
+    let options = Options {}
+    let l = open_launching(request.artifact, options)?
+    let (links, warnings) = (Links { maps: [] }, l.warnings.clone())
+    let linked = read_codes(request.linkmaps, l, options.limits.max_install_bytes, mut links, mut warnings)?
+    let texts = [x.from for x in linked]
+    let codes: Vec<launch.Code> = []
+    for x in move linked { codes.push(x.code) }
+    let at: Map<str, u64> = Map.new()
+    for i in 0..l.binaries.len() { at.insert(l.binaries[i].clone(), i) }
+    let app = launch.Subject { binaries: l.binaries.clone(), executable: l.executable.clone() }
+    let seen = launch.record(app, runs, codes, { image => binary_of(image, request.artifact.name, at) }) { c, f => f.name(request.linkmaps[texts[c]].data) }
+    for b in seen.binaries { if !b.named { warnings.push(warning(ir.W_LINKMAP_MISSING, "${b.path} has no LinkMap here, so what ran in it has no names")) } }
+    let (bundle_id, version, build) = l.opened.names()
+    let out = ir.Recording {
+        schema_version: ir.SCHEMA_VERSION,
+        tool_version: tool_version.clone(),
+        called: request.called.clone(),
+        launches: seen.launches,
+        bundle_id,
+        version,
+        build,
+        ios: request.ios.clone(),
+        device: request.device.clone(),
+        binaries: seen.binaries,
+        functions: seen.functions,
+    }
+    let same: u64 = launch.same_pct(out)
+    if same < ir.ENOUGH_PCT && out.functions.len() > 0 { warnings.push(uneven(request.artifact.name, same)) }
+    (out, warnings)
+}

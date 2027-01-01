@@ -10,6 +10,14 @@ priv fn linked_app(map: harness.LinkMap, main: harness.Macho, move owners: Optio
     }
 }
 
+/// The same with these LinkMaps.
+priv fn analyzed_with(maps: [harness.LinkMap]) -> ir.Analysis needs { std.tasks.Tasks } fails { Error } {
+    let bytes = harness.ipa("A.app", [("A", harness.Macho {}.bytes())], harness.ZipStyle {})
+    provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Absent, parsers.assetutil.AssetCatalogTool.Absent } {
+        analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "A.ipa" }), linkmaps: [Companion { name: "/maps/$i.txt", data: maps[i].bytes() } for i in 0..maps.len()] }, Options {})?
+    }
+}
+
 /// What the first warning with `code` says, or nothing.
 priv fn warned(a: ir.Analysis, code: str) -> str {
     for w in a.warnings { if w.code == code { return w.message.clone() } }
@@ -47,6 +55,20 @@ test "a LinkMap for something else is left out, and the warning says why" {
         old.symbols.push(("__objc_methname", 1, 40, "literal string: x"))
         let main = harness.Macho { sections: [("__objc_methname", 48)] }
         assert warned(linked_app(old, main, .None)?, ir.W_LINKMAP_UNMATCHED) == "m.txt: from another build of A: __objc_methname is 40 bytes there and 48 in the app"
+    }
+}
+
+test "the LinkMap of an object file, as Xcode makes it of a package, is left out without a word when there are others" {
+    provide { std.tasks.PoolTasks } {
+        let (app, part) = (map_of("/b/A.app/A"), map_of("/b/Release-iphoneos/Kit.o"))
+        // Whoever gives all that Xcode has written has made no mistake, in whatever order.
+        for maps in [[app.clone(), part.clone()], [part.clone(), app.clone()]] {
+            let a = analyzed_with(maps)?
+            assert a == analyzed_with([app.clone()])? && a.capabilities.linkmap == ir.Capability.Ok && a.modules.len() == 2 && warned(a, ir.W_LINKMAP_UNMATCHED).is_empty()
+        }
+        // Another stranger is one all the same, and so is this one when nothing else is there.
+        assert warned(analyzed_with([app, part.clone(), map_of("/b/Other.app/Other")])?, ir.W_LINKMAP_UNMATCHED) == "2.txt: describes Other, and the app has no such binary"
+        assert warned(analyzed_with([part])?, ir.W_LINKMAP_UNMATCHED) == "0.txt: describes Kit.o, and the app has no such binary"
     }
 }
 
@@ -207,6 +229,31 @@ test "CODEOWNERS in the project divide the app by the sources it was made from" 
         // The last line that matches a file decides, for findings as well.
         let dead = a.findings.filter({ f => f.rule == .UnusedLooseResource })[0].clone()
         assert dead.owner == .Some("@data") && a.owners.filter({ o => o.owner == "@data" })[0].reclaimable_install_bytes == 500
+    }
+}
+
+test "a module has its owner although the app is called otherwise than its target, and another target makes an app of that name" {
+    provide { std.tasks.PoolTasks } {
+        // As in a project with an app for the phone and one for the Mac. Both are `A`, and the LinkMap says which of them this is.
+        let phone = harness.XcodeTarget { name: "A-iOS", folders: [("Phone", [])], settings: [("PRODUCT_NAME", "A")] }
+        let mac = harness.XcodeTarget { name: "A", folders: [("Mac", [])], settings: [("SDKROOT", "macosx")] }
+        let files: Vec<(str, Vec<u8>)> = [
+            ("CODEOWNERS", text("/Phone/ @phone\n/Phone/Cart.swift @cart\n/Mac/ @mac")), ("A.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [phone, mac] }.bytes()),
+            ("Phone/Home.swift", b"@main struct A {}"), ("Mac/Main.swift", b"let a = 1"),
+        ]
+        let map = harness.LinkMap { path: "/b/A.app/A", objects: ["/b/A.build/Release-iphoneos/A-iOS.build/Objects-normal/arm64/Home.o", "/b/A.build/Release-iphoneos/A-iOS.build/Objects-normal/arm64/Cart.o"], symbols: [("__text", 1, 3_000, "_h"), ("__text", 2, 1_000, "_c")] }
+        for with_cart in [false, true] {
+            if with_cart { files.push(("Phone/Cart.swift", b"let c = 1")) }
+            let bytes = harness.ipa("A.app", [("A", harness.Macho {}.bytes())], harness.ZipStyle {})
+            let a = provide { ir.ArtifactSource.Memory(move bytes), ir.ProjectSource.Memory(files.clone()), parsers.assetutil.AssetCatalogTool.Absent } {
+                analyze(Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "A.ipa" }), project: .Some("."), linkmaps: [Companion { name: "m.txt", data: map.bytes() }] }, Options {})?
+            }
+            // With two owners it is nobody's, and each source counts for its own. With one, what the LinkMap does not say is theirs too: whoever has the app for the Mac has no part in this one.
+            assert ["${m.name} ${m.owner ?? "-"}" for m in a.modules] == ["A-iOS ${if with_cart { "@unowned" } else { "@phone" }}"]
+            let of = [(o.owner.clone(), o.install_bytes) for o in a.owners if o.owner != "@unowned"]
+            let whole = a.files.filter({ f => f.path == "A" })[0].install_bytes
+            assert whole > 4_000 && of == (if with_cart { [("@phone", 3_000), ("@cart", 1_000)] } else { [("@phone", whole)] })
+        }
     }
 }
 

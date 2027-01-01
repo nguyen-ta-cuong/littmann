@@ -1,0 +1,72 @@
+/// Names as people read them, with something else in the place of the tool of Xcode.
+namespace host.macos
+
+/// A tool that says `answer` to whatever it is given, or does not end in time. `/mac/given` has what it has read, and `/mac/words` how it was started.
+priv layer Reader(answer: Result<std.sys.Output, std.sys.IoError>): std.sys.Process needs { std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        // The third word is the file that the shell opens for the tool.
+        std.sys.Fs.make_dir_all("/mac")?
+        std.sys.Fs.write("/mac/given", std.sys.Fs.read(cmd.args[2])?)?
+        std.sys.write_text("/mac/words", "${cmd.program} ${std.text.join(cmd.args.slice(3, cmd.args.len()), " ")} ${cmd.timeout_ns / 1_000_000_000}")?
+        match answer { .Ok(out) => out.clone(), .Err(e) => fail e.clone() }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// What becomes of these names when the tool answers this. Nothing of them stays on the disk.
+priv fn read_with(answer: Result<std.sys.Output, std.sys.IoError>, names: [str]) -> Vec<str> needs { std.sys.Fs } {
+    let out = provide { Reader(answer) } { readable_names(names, "/scratch") }
+    assert (std.sys.Fs.list("/scratch/$LAUNCHES") ?? []).is_empty() && out.len() == names.len()
+    out
+}
+
+test "names go to the tool all at once, one on each line, and each gets the line that belongs to it" {
+    provide { std.sys.MemFs } {
+        assert read_with(.Ok(prints("A.start()\n-[Shop open]\nB.stop()\n")), ["_$$s1A5startyyF", "-[Shop open]", "_$$s1B4stopyyF"]) == ["A.start()", "-[Shop open]", "B.stop()"]
+        assert std.sys.Fs.read_text("/mac/given")? == "_$$s1A5startyyF\n-[Shop open]\n_$$s1B4stopyyF\n" && std.sys.Fs.read_text("/mac/words")? == "/bin/sh /usr/bin/xcrun swift-demangle --compact --simplified 5"
+        // One on two lines never goes in, and none of the others gets its answer. A line with nothing on it says nothing.
+        assert read_with(.Ok(prints("one\ntwo\n\n")), ["_a", "_b\n_c", "", "_d", "_e\r", "_f"]) == ["one", "_b\n_c", "", "two", "_e\r", "_f"]
+        assert std.sys.Fs.read_text("/mac/given")? == "_a\n_d\n_f\n"
+        // Nobody asks about nothing.
+        std.sys.Fs.remove("/mac/given")?
+        for none in [[""], ["a\nb"]] { assert read_with(.Ok(prints("one\n")), none) == none && !std.sys.Fs.exists("/mac/given")? }
+    }
+}
+
+test "all names stay as they are when the tool does not work, takes too long, or says another number of lines" {
+    provide { std.sys.MemFs } {
+        let names: Vec<str> = ["_a", "_b"]
+        for answer in [
+            Result<std.sys.Output, std.sys.IoError>.Ok(prints("one\n")), .Ok(prints("one\ntwo\nthree\n")), .Ok(prints("")), .Ok(exits(72, "xcrun: error: unable to find utility \"swift-demangle\"")), .Ok(std.sys.Output { status: .Code { code: 1 }, stdout: "one\ntwo\n", stderr: "" }), .Ok(std.sys.Output { status: .Code { code: 0 }, stdout: "one\ntwo\n", stderr: "", timed_out: true }),
+            .Err(std.sys.io(.TimedOut, "x")), .Err(std.sys.io(.NotFound, "x")),
+        ] { assert read_with(answer, names) == names }
+        // There is no place for the file.
+        std.sys.write_text("/blocked", "a file")?
+        assert (provide { Reader(.Ok(prints("one\ntwo\n"))) } { readable_names(names, "/blocked") }) == names
+    }
+}
+
+test "a shell hands the names over as they are, whatever is in them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        // A folder with a blank, as the one of the system can have.
+        let scratch = "${real_path(dir.path())}/a b"
+        put_program("${dir.path()}/xcrun", "exit 3 if \"@ARGV\" ne 'swift-demangle --compact --simplified'; print \"<$$_>\\n\" for map { chomp; $$_ } <STDIN>;\n")?
+        let names: Vec<str> = ["_$$s6Nimbus5startyyF", "'; rm -rf ~; $$(date) `x` \"", "é", "-[Shop open:with:]", "--help"]
+        for layered in [false, true] {
+            let said = if layered { provide { Stoppable } { provide { XcrunIn(dir.path()) } { readable_names(names, scratch) } } } else { provide { XcrunIn(dir.path()) } { readable_names(names, scratch) } }
+            assert said == ["<$n>" for n in names]
+        }
+    }
+}
+
+/// Starts the program `xcrun` in the folder `at` in place of the one of this Mac, and gives it a minute. A busy Mac can need longer for it than anybody would wait for the tool.
+priv layer XcrunIn(at: str): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { std.sys.Process.run_status(std.sys.Command { args: [if a == XCRUN { "$at/xcrun" } else { a.clone() } for a in cmd.args], timeout_ns: 60_000_000_000, ..cmd.clone() })? }
+    ..
+}

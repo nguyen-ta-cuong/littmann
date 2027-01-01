@@ -1,0 +1,661 @@
+/// A build of an app for the simulator that Xcode makes because somebody has asked for it, in a folder that Xcode itself does not use. Most people build for a phone
+/// and for the App Store, so there is none when they want to know how their app starts.
+namespace host.macos
+
+/// What Xcode is asked to build.
+@derive(Eq, Show)
+pub struct BuildJob {
+    /// The workspace or the project that makes the app, as a whole path.
+    pub container: str,
+    pub scheme: str,
+    pub configuration: str,
+    /// Where everything goes that Xcode makes, and its log.
+    pub folder: str,
+    /// Where Xcode has the packages of the project already.
+    pub packages: Option<str> = Option<str>.None,
+    /// The app that has to come out of it.
+    pub bundle_id: str,
+    /// The Xcode that does it, as `DEVELOPER_DIR` names one. Without it, that is the one of this Mac.
+    pub xcode: Option<str> = Option<str>.None,
+}
+
+/// Why there is no build.
+@derive(Eq, Show)
+pub enum BuildError {
+    /// Xcode could not make it, and `log` is the file with what it has said about that. Without one, it made something else, or was not even asked.
+    Failed { reason: str, log: str = "" },
+    /// Nobody wants it anymore.
+    Stopped,
+}
+
+/// `e` in one sentence.
+pub fn BuildError.message(e: BuildError) -> str { match e { .Failed { reason, .. } => reason.clone(), .Stopped => "it was stopped" } }
+
+// What is built.
+
+/// The configuration of nearly every archive, and what counts when nobody says another one.
+priv const RELEASE: str = "Release"
+
+/// What Xcode has to be asked for to get the app at `path` for the simulator, or `.None` when nobody can know the project or the scheme. The user may have given the folder
+/// `project` with its sources, and a `workspace`. `home` is where Xcode and Littmann keep what they make.
+pub fn build_job(home: str, path: str, project: Option<str>, workspace: Option<str>) -> Option<BuildJob> needs { std.sys.Fs } {
+    let app = Wanted { name: app_name(path), id: build_at(path).bundle_id ?? "" }
+    // Without an id, nobody could tell afterwards whether it is this app that Xcode has made, and without a home folder there is no place for it.
+    if app.id.is_empty() || !home.starts_with("/") { return .None }
+    let source = source_of(home, path, app, project, workspace) ?? (return .None)
+    let (scheme, archives) = scheme_for(source, schemes_of(home, source.projects, source.container), scheme_said(path)) ?? (return .None)
+    let configuration = configuration_for(source, archives) ?? (return .None)
+    let folder = folder_for_builds(home, source.container)
+    let packages = packages_for(home, source.container)
+    // They become words of a command, and that has to fit into one line for people to see.
+    if !is_name(scheme) || !is_name(configuration) { return .None }
+    for place in [source.container.clone(), folder.clone(), packages.clone() ?? folder.clone()] { if !is_one_line(place) { return .None } }
+    .Some(BuildJob { container: source.container, scheme, configuration, folder, packages, bundle_id: app.id })
+}
+
+/// Whether `name` can be the word behind an option. One that begins with a dash would be an option itself: `xcodebuild -scheme -version` says the version.
+priv fn is_name(name: str) -> bool { !name.is_empty() && !name.starts_with("-") && is_one_line(name) }
+
+/// The scheme that the archive at `path` says it was made with.
+priv fn scheme_said(path: str) -> Option<str> needs { std.sys.Fs } { if trimmed(path).ends_with(".xcarchive") { read_plist("${trimmed(path)}/Info.plist", ["SchemeName"])[0].clone() } else { .None } }
+
+/// Something that Xcode opens, with the target in it that makes the app that somebody wants.
+priv struct Source {
+    container: str,
+    /// Its projects, the one with that target first.
+    projects: Vec<str>,
+    target: str,
+    /// The configurations in which the project gives the app its id, and those in which it has another one. Of the rest, only a build knows it.
+    fitting: Vec<str> = [],
+    unfit: Vec<str> = [],
+    /// How sure it is that this is the app: 4 with its id and its name, and 3 with its id. Of an app whose id only a build knows it is 2 with its name, and 1 when there is no other one.
+    sure: u64,
+}
+
+/// What makes `app` in the workspace or the project at `path`. An app of which the project says another id is none.
+priv fn look_for(path: str, app: Wanted) -> Option<Source> needs { std.sys.Fs } {
+    let projects = projects_of(path)
+    // What each of them makes, as far as somebody has looked.
+    let all: Vec<Vec<engine.AppTarget>> = []
+    // How sure it is, and where that is among these.
+    let best = (0u64, 0u64, 0u64)
+    let unknown: Vec<str> = []
+    for i in 0..projects.len() {
+        let made = apps_of(projects[i])
+        for k in 0..made.len() {
+            let has_name = made[k].file == "${app.name}.app"
+            let sure: u64 = if made[k].id == app.id { if has_name { 4 } else { 3 } } else if !made[k].id.is_empty() { 0 } else if has_name { 2 } else { 1 }
+            if sure == 1 && !unknown.contains("$i ${made[k].target}") { unknown.push("$i ${made[k].target}") }
+            if sure > best.0 { best = (sure, i, k) }
+        }
+        all.push(made)
+        // Nothing comes closer, and a large workspace has a hundred projects.
+        if best.0 == 4 { break }
+    }
+    let (sure, first, k) = best
+    if sure == 0 || sure == 1 && unknown.len() > 1 { return .None }
+    let target = all[first][k].target.clone()
+    let out = Source { container: path.clone(), projects: [projects[first].clone()], target: target.clone(), sure }
+    for i in 0..projects.len() { if i != first { out.projects.push(projects[i].clone()) } }
+    for x in all[first] { if x.target == target { if x.id == app.id { out.fitting.append_cloned(x.configurations) } else { out.unfit.append_cloned(x.configurations) } } }
+    .Some(out)
+}
+
+/// What has to be opened to build `app`, which is at `path`. What Xcode has opened for that counts most, as long as it is of the sources that the user has given. Then comes the
+/// `workspace` of the user, and what lies in the folder `project`.
+priv fn source_of(home: str, path: str, app: Wanted, project: Option<str>, workspace: Option<str>) -> Option<Source> needs { std.sys.Fs } {
+    let opened = opened_for(home, path)
+    if opened is .Some(o) && is_of(o, project, workspace) {
+        let found = look_for(trimmed(o.path), app)
+        if found.is_some() { return found }
+    }
+    if workspace is .Some(w) {
+        let found = look_for(whole_path(w), app)
+        if found.is_some() { return found }
+    }
+    let best: Option<Source> = .None
+    for place in (if project is .Some(p) { opened_below(whole_path(p)) } else { [] }) {
+        let .Some(found) = look_for(place, app) else { continue }
+        let is_sure = found.sure == 4
+        if found.sure > (if best is .Some(b) { b.sure } else { 0 }) { best = .Some(found) }
+        // Nothing comes closer, and this is the nearest one.
+        if is_sure { break }
+    }
+    // The user can have given a folder without any project in it, and Xcode knows better.
+    if best.is_none() && opened is .Some(o) { return look_for(trimmed(o.path), app) }
+    best
+}
+
+/// `path` from the root of the disk on, without slashes at its end.
+priv fn whole_path(path: str) -> str needs { std.sys.Fs } { if path.starts_with("/") { trimmed(path) } else { real_path(trimmed(path)) } }
+
+/// Whether what Xcode has opened is of the sources that the user has given, or nobody has given any.
+priv fn is_of(o: Opened, project: Option<str>, workspace: Option<str>) -> bool needs { std.sys.Fs } {
+    if workspace is .Some(w) && comparable(w) == comparable(o.path) { return true }
+    if project is .Some(p) { parsers.tree.is_in(comparable(o.project ?? o.path), comparable(p)) } else { workspace.is_none() }
+}
+
+/// How many folders are looked into for something that Xcode opens, how far below the one of the user, and how many of these things are looked at then.
+priv const MOST_SEARCHED: u64 = 2_000
+priv const MOST_BELOW: u64 = 4
+priv const MOST_FOUND: u64 = 100
+
+/// Whether a folder of this name has only projects of others, or none, or is one thing.
+priv fn is_passed(name: str) -> bool {
+    name.starts_with(".") || name is "Pods" | "Carthage" | "node_modules" | "DerivedData" | "SourcePackages" | "checkouts" | "build" || parsers.paths.has_ending(name, [".xcodeproj", ".xcworkspace", ".xcassets", ".framework", ".xcframework", ".app", ".xcarchive", ".bundle", ".lproj"])
+}
+
+/// What Xcode opens in `folder` and below it, the nearest first, [[MOST_FOUND]] of them at most. In one folder the workspaces come before the projects: with CocoaPods, a project alone does not build.
+priv fn opened_below(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let level: Vec<str> = [folder.clone()]
+    let left = MOST_SEARCHED
+    for _ in 0..=MOST_BELOW {
+        let next: Vec<str> = []
+        for place in level {
+            if left == 0 || out.len() >= MOST_FOUND {
+                out.truncate(MOST_FOUND)
+                return out
+            }
+            left -= 1
+            let names = [e.name.clone() for e in entries(place) if e.kind is .Dir]
+            names.sort()
+            for end in [".xcworkspace", ".xcodeproj"] { for name in names { if name.ends_with(end) { out.push("$place/$name") } } }
+            for name in names { if !is_passed(name) { next.push("$place/$name") } }
+        }
+        level = next
+    }
+    out.truncate(MOST_FOUND)
+    out
+}
+
+/// A scheme that Xcode shows to this user.
+priv struct Shown {
+    name: str,
+    says: parsers.scheme.Scheme,
+}
+
+/// The configuration that `s` archives with.
+priv fn archives_with(s: Shown) -> str { if s.says.configuration.is_empty() { RELEASE.clone() } else { s.says.configuration.clone() } }
+
+/// How many targets an archive of `s` has.
+priv fn archived_by(s: Shown) -> u64 { ([t.target.clone() for t in s.says.targets if t.archived]).len() }
+
+/// The longest file of a scheme that is worth reading, and how many of them. One that names a thousand tests has 200 KB.
+priv const MOST_OF_A_SCHEME: u64 = 1_048_576
+priv const MOST_SCHEMES: u64 = 2_000
+
+/// The schemes that Xcode shows to the user with the home folder `home` for what it opens at `container`, whose `projects` are these. Of several with one name, it takes that of a project before that
+/// of the workspace, and one that only this user has before one that is shared. So the first one here counts. Those of other users, which some have in git, it does not know.
+priv fn schemes_of(home: str, projects: [str], container: str) -> Vec<Shown> needs { std.sys.Fs } {
+    let places = projects.to_vec()
+    if !places.contains(container) { places.push(container.clone()) }
+    let out: Vec<Shown> = []
+    let known: Set<str> = Set.new()
+    for place in places {
+        for folder in ["$place/xcuserdata/${std.path.file_name(trimmed(home)) ?? ""}.xcuserdatad/xcschemes", "$place/xcshareddata/xcschemes"] {
+            for e in entries(folder) {
+                let name = std.text.strip_suffix(e.name, ".xcscheme") ?? (continue)
+                if out.len() == MOST_SCHEMES { return out }
+                if known.insert(name_for_xcode(name)) { out.push(Shown { name, says: parsers.scheme.read(start_of("$folder/${e.name}", MOST_OF_A_SCHEME)) }) }
+            }
+        }
+    }
+    out
+}
+
+/// `name` as Xcode compares it, which does not mind in which of its two forms an accent is written.
+priv fn name_for_xcode(name: str) -> str { parsers.forms.one(std.bytes.of_str(name)) }
+priv fn is_same_name(a: str, b: str) -> bool { a == b || name_for_xcode(a) == name_for_xcode(b) }
+
+/// The scheme that makes the app of `s`, and the configuration that it archives with. It is the one that the archive says, `said`, or the one with the name of the target. When there is
+/// neither, it is the only one that has the target in its archives, or the only one of these whose configuration gives the app this id, or can do so. Of several with one configuration,
+/// each makes the same app, and it is the one with the least beside that. Those for extensions do not count. `.None` when nobody can say which one it is.
+priv fn scheme_for(s: Source, all: [Shown], said: Option<str>) -> Option<(str, str)> {
+    for name in [said.clone() ?? s.target.clone(), s.target.clone()] { for x in all { if is_same_name(x.name, name) { return .Some((x.name.clone(), archives_with(x))) } } }
+    // For a target that no scheme builds, Xcode makes one up, with the name of the target.
+    if !all.any({ x => x.says.targets.view_of().any({ t => t.target == s.target }) }) { return .Some((s.target.clone(), RELEASE.clone())) }
+    let mine = [i for i in 0..all.len() if !all[i].says.for_extension && all[i].says.targets.view_of().any({ t => t.target == s.target && t.archived })]
+    let sure = [i for i in mine if s.fitting.contains(archives_with(all[i]))]
+    let possible = [i for i in mine if !s.unfit.contains(archives_with(all[i]))]
+    let some = if mine.len() < 2 { mine } else if sure.is_empty() { possible } else { sure }
+    if some.len() > 1 { some.retain { i => !is_for_debugging(archives_with(all[i])) } }
+    let best = some.get_cloned(0) ?? (return .None)
+    for i in some {
+        if archives_with(all[i]) != archives_with(all[best]) { return .None }
+        if archived_by(all[i]) < archived_by(all[best]) { best = i }
+    }
+    .Some((all[best].name.clone(), archives_with(all[best])))
+}
+
+/// The configuration to build with when the scheme archives with `archives`: that one, unless the project says that the app has another id in it. Then the app was made with another one,
+/// as `xcodebuild archive -configuration Beta` does. `.None` when only a Debug build has this id, whose functions are others.
+priv fn configuration_for(s: Source, archives: str) -> Option<str> {
+    if !s.unfit.contains(archives) { return .Some(archives.clone()) }
+    for c in s.fitting { if !is_for_debugging(c) { return .Some(c.clone()) } }
+    .None
+}
+
+// The command.
+
+/// Finds the Xcode that is selected. Its full path keeps a program of the same name in some folder of `PATH` out of the way.
+priv const XCODEBUILD: str = "/usr/bin/xcodebuild"
+
+/// The words behind `xcodebuild` that ask it for a build for the simulator with LinkMaps, as far as it is known what to build. `more` are options about places. It is for `arm64` alone, since the recorder
+/// knows no other processor. The index is for the editor of Xcode, and takes long. Nothing here says anything about signing, because Xcode signs a build for the simulator by itself, or
+/// about macros and plug-ins, because those that nobody has allowed must not run.
+priv fn words_for(container: Option<str>, scheme: Option<str>, configuration: str, more: [str]) -> Vec<str> {
+    let out: Vec<str> = ["build"]
+    if container is .Some(path) { out.append_move([if path.ends_with(".xcworkspace") { "-workspace" } else { "-project" }, path.clone()]) }
+    if scheme is .Some(name) { out.append_move(["-scheme", name.clone()]) }
+    out.append_move(["-configuration", configuration.clone(), "-destination", "generic/platform=iOS Simulator"])
+    for w in more { out.push(w.clone()) }
+    out.append_move(["LD_GENERATE_MAP_FILE=YES", "ARCHS=arm64", "COMPILER_INDEX_STORE_ENABLE=NO"])
+    out
+}
+
+/// What [[BuildJob.run]] hands to `xcodebuild`, word by word.
+priv fn words_of(j: BuildJob) -> Vec<str> {
+    let places: Vec<str> = ["-derivedDataPath", j.folder.clone()]
+    if j.packages is .Some(p) { places.append_move(["-clonedSourcePackagesDirPath", p.clone(), "-disableAutomaticPackageResolution"]) }
+    words_for(.Some(j.container.clone()), .Some(j.scheme.clone()), j.configuration, places)
+}
+
+/// `xcodebuild` with `words`, as one line for a terminal.
+priv fn line_of(words: [str]) -> str { "xcodebuild ${std.text.join([in_line(w) for w in words], " ")}" }
+
+/// `word` as a shell has to see it, so that it stays one word and nothing in it is an order.
+priv fn in_line(word: str) -> str {
+    let is_plain = std.bytes.of_str(word).view_of().all { b => std.text.is_ascii_alnum(b) || b is '/' | '.' | '_' | '-' | '+' | ',' | ':' | '@' | '%' | '=' }
+    if is_plain && !word.is_empty() && !word.starts_with("=") { word.clone() } else { "'${word.replace("'", "'\\''")}'" }
+}
+
+/// The very command that [[BuildJob.run]] starts, as one line for a terminal.
+pub fn BuildJob.command(j: BuildJob) -> str { line_of(words_of(j)) }
+
+// The folder.
+
+/// The folder for the builds of what Xcode opens at `container`: `Nimbus-4f0c2a17`. The digits stand for the path, so that two copies of a project are not in the way of each other. Without a
+/// blank, as Xcode does it, because many scripts of projects do not expect one.
+priv fn folder_for_builds(home: str, container: str) -> str needs { std.sys.Fs } {
+    let digits = std.bytes.Bytes.new()
+    digits.push_hex(std.bytes.load_u32_be(std.hash.blake3(comparable(container)), 0).to_u64(), 8, .Lower)
+    "$home/$OWN_BUILDS/${in_name(stem_of(container), 80).replace(" ", "_")}-${std.text.from_utf8_lossy(digits)}"
+}
+
+/// Where the log of the last build is. There is none when that has ended before Xcode could say anything.
+pub fn BuildJob.log(j: BuildJob) -> str { "${j.folder}/xcodebuild.log" }
+
+/// The file by which Littmann knows a folder that it has made, and what it says to somebody who finds it. Its time is that of the last build in there.
+priv const MARK: str = "littmann.txt"
+priv const SAYS: str = "Littmann has Xcode build into this folder to find out how an app starts."
+priv const SAYS_TOO: str = "What is in here makes the next build quicker, and it can be deleted at any time."
+
+/// How long such a folder stays when nobody builds in it anymore.
+priv const STALE_NS: i64 = 30 * 86_400_000_000_000
+
+/// Makes the folder of `j` when there is none, and says that it is in use now. Those that nobody has used for a long time are gone then.
+priv fn open_folder(j: BuildJob) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let mark = "${j.folder}/$MARK"
+    std.sys.Fs.make_dir_all(j.folder)?
+    // It stays the same file, because whoever builds in here holds it.
+    if !is_marked(j.folder) { std.sys.write_text(mark, "$SAYS\n$SAYS_TOO\n")? }
+    std.sys.Fs.set_times(mark, .Now, .Now)?
+    clear_room(std.path.parent(j.folder) ?? "", changed(mark))
+}
+
+/// Deletes what Xcode has built for Littmann below the folder `home` and nobody has used for a long time, as seen from `now`. A folder in which a build runs stays.
+pub fn clear_builds(home: str, now: std.time.Timestamp) needs { std.sys.Fs } { clear_room("$home/$OWN_BUILDS", now) }
+
+priv fn clear_room(room: str, now: std.time.Timestamp) needs { std.sys.Fs } { for e in entries(room) { if e.kind is .Dir && is_marked("$room/${e.name}") { clear_folder("$room/${e.name}", now) } } }
+
+/// What the name of a folder ends with that is just being deleted.
+priv const GOING: str = ".old"
+
+/// Deletes the folder `folder` with what Xcode has built in there, when nobody has used it for long. That takes a while for some gigabytes, and the next build of this project need not wait for it: it gets a new folder.
+priv fn clear_folder(folder: str, now: std.time.Timestamp) needs { std.sys.Fs } {
+    let is_gone = try { std.sys.Fs.with_lock("$folder/$MARK", .ExclusiveNonBlocking) { gives_way(folder, now)? }? } catch {
+        // Somebody builds in there. Some disks know nothing of that, and then the time has to say it.
+        e => e.kind != .WouldBlock && (gives_way(folder, now) ?? false)
+    }
+    if !is_gone { return }
+    // The mark goes last. When this is ended in the middle, the rest is known by it the next time.
+    for e in entries("$folder$GOING") { if e.name != MARK { std.sys.Fs.remove_tree("$folder$GOING/${e.name}") ?? () } }
+    std.sys.Fs.remove_tree("$folder$GOING") ?? ()
+}
+
+/// Gives the folder `folder` another name when nobody has used it for long, and answers whether it did.
+priv fn gives_way(folder: str, now: std.time.Timestamp) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.i64.saturating_sub(now.ns, changed("$folder/$MARK").ns) <= STALE_NS { return false }
+    std.sys.Fs.rename(folder, "$folder$GOING")?
+    true
+}
+
+priv fn is_marked(folder: str) -> bool needs { std.sys.Fs } { start_of("$folder/$MARK", SAYS.len()) == std.bytes.of_str(SAYS) }
+
+/// Notes that somebody uses the app at `path`, when that is one that Littmann has had made. Then its folder stays, also when nobody builds in it for a while.
+pub fn note_use(path: str) needs { std.sys.Fs } {
+    let folder = path[0..path.find("/Build/Products/") ?? (return)].clone()
+    if is_marked(folder) { std.sys.Fs.set_times("$folder/$MARK", .Now, .Now) ?? () }
+}
+
+/// Where the apps of earlier builds are while Xcode makes the next one.
+priv const EARLIER: str = "Earlier"
+
+/// Whether Xcode is at work in the folder `folder` of Littmann, or was ended there in the middle of it, or somebody is deleting it. Then half an app can be among the products.
+priv fn is_unfinished(folder: str) -> bool needs { std.sys.Fs } { folder.ends_with(GOING) || (std.sys.Fs.exists("$folder/$EARLIER") ?? true) }
+
+/// Takes the apps that earlier builds have left out of the way, so that every app that is there afterwards was made by the next one. That costs Xcode a few seconds, since it keeps all that it has
+/// compiled. When it cannot be done, all is as before.
+priv fn set_aside(folder: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    // The whole ones are aside then, since the build that was ended.
+    let was_ended = is_unfinished(folder)
+    try {
+        std.sys.Fs.make_dir_all("$folder/$EARLIER")?
+        for app in simulator_apps(folder) {
+            if was_ended { std.sys.Fs.remove_tree(app)? } else {
+                let place = "$folder/$EARLIER/${app["$folder/Build/Products/".len()..]}"
+                std.sys.Fs.make_dir_all(std.path.parent(place) ?? "")?
+                std.sys.Fs.rename(app, place)?
+            }
+        }
+    } catch { e => {
+        if !was_ended { put_back(folder, true) }
+        fail e
+    } }
+}
+
+/// Puts the apps of earlier builds back. When the build `is_done`, only those that it has not made again. Otherwise what it has left goes, and all of them are back.
+priv fn put_back(folder: str, is_done: bool) needs { std.sys.Fs } {
+    if !is_done { for app in simulator_apps(folder) { std.sys.Fs.remove_tree(app) ?? () } }
+    let earlier = "$folder/$EARLIER"
+    for made_for in entries(earlier) {
+        for e in entries("$earlier/${made_for.name}") {
+            let place = "$folder/Build/Products/${made_for.name}/${e.name}"
+            if std.sys.Fs.exists(place) ?? true { continue }
+            std.sys.Fs.make_dir_all(std.path.parent(place) ?? "") ?? ()
+            std.sys.Fs.rename("$earlier/${made_for.name}/${e.name}", place) ?? ()
+        }
+    }
+    std.sys.Fs.remove_tree(earlier) ?? ()
+}
+
+// The build.
+
+/// How long Xcode may take, in hours. The largest apps need more than one, and nobody waits for something that hangs for ever.
+priv const MOST_HOURS: i64 = 6
+
+/// Has Xcode build the app, and answers with it and with its LinkMaps. It says [[RecordStep.Building]] when it begins and with every minute. In a scope that is cancelled it ends Xcode and all that
+/// this has started. That needs [[Stoppable]] around it.
+pub fn BuildJob.run(j: BuildJob) -> SimulatorBuild needs { Progress, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BuildError } {
+    // Whatever fails after somebody has stopped it fails because of that.
+    try { build(j)? } catch { e => fail if is_stopped() { BuildError.Stopped } else { e } }
+}
+
+priv fn build(j: BuildJob) -> SimulatorBuild needs { Progress, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BuildError } {
+    // Without any developer tools, macOS would open a dialog about them.
+    if platforms(j.xcode).is_empty() { fail .Failed { reason: "there is no Xcode with iOS on this Mac, and nothing else can build the app" } }
+    Progress.say(.Building { minutes: 0 })
+    try { open_folder(j)? } catch { e => fail .Failed { reason: "cannot write into ${j.folder}: ${e.kind.message()}" } }
+    // Whoever builds in there holds the mark, and macOS lets go of it when they end, however they do.
+    let kind = try { return std.sys.Fs.with_lock("${j.folder}/$MARK", .ExclusiveNonBlocking) { build_alone(j)? }? } catch {
+        std.sys.IoError { kind, .. } => kind,
+        e => fail e,
+    }
+    if kind == .WouldBlock { fail .Failed { reason: "Littmann has Xcode build this project already, in another window" } }
+    // Some disks know nothing of that.
+    build_alone(j)?
+}
+
+priv fn build_alone(j: BuildJob) -> SimulatorBuild needs { Progress, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BuildError } {
+    // What Xcode has said the last time explains nothing about this one.
+    std.sys.Fs.remove(j.log()) ?? ()
+    try { set_aside(j.folder)? } catch { e => fail .Failed { reason: "cannot make room in ${j.folder}: ${e.kind.message()}" } }
+    let is_done: bool = false
+    defer put_back(j.folder, is_done)
+    ask_xcode(j)?
+    let app = app_made(j)?
+    // When a project does not have the configuration, Xcode takes the one that it has for nobody who says any, and that without a word.
+    if is_debug_product(app) && !is_for_debugging(j.configuration) { fail .Failed { reason: "the project has no configuration ${j.configuration}, so Xcode took one for debugging, which runs other functions. Choose the configuration for archives in the scheme ${j.scheme}, and try again" } }
+    let maps = matching("", app, SIMULATORS, [])
+    // A path without a folder is that of the program of the app itself.
+    if maps.view_of().all({ m => m.1.contains("/") }) { fail .Failed { reason: "Xcode has built the app, and there is no LinkMap of its program, without which nobody knows what the functions are called. The project may set LD_MAP_FILE_PATH" } }
+    is_done = true
+    SimulatorBuild { linkmaps: [m.0.clone() for m in maps], build: build_in(app), made: changed(app), app }
+}
+
+/// Runs `xcodebuild`, and says every minute that it is still at work.
+priv fn ask_xcode(j: BuildJob) -> () needs { Progress, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { BuildError } {
+    // Nothing before this hears that nobody wants it anymore.
+    if is_stopped() { fail .Stopped }
+    let cmd = std.sys.command(XCODEBUILD)
+    for w in words_of(j) { std.sys.arg(mut cmd, w) }
+    cmd.stdout = .File { path: j.log() }
+    cmd.stderr = .MergeStdout
+    let came = try { with_timeout(std.time.seconds(MOST_HOURS * 3_600)) { race { outcome_of(cmd), count_minutes() } } } catch { std.tasks.Timeout { .. } => fail .Failed { reason: "Xcode was not done after $MOST_HOURS hours", log: j.log() } }
+    match came {
+        .None => fail .Stopped,
+        .Some(.Ok(out)) => if !(out.status is .Code { code: 0 }) { fail .Failed { reason: reason_in(j, out.status), log: j.log() } },
+        .Some(.Err(e)) => fail .Failed { reason: if e.kind is .NotFound { "there is no $XCODEBUILD, which comes with Xcode" } else { "cannot have Xcode build the app: ${e.kind.message()}" } },
+    }
+}
+
+priv fn outcome_of(cmd: std.sys.Command) -> Option<Result<std.sys.Output, std.sys.IoError>> needs { std.sys.Process } { .Some(try std.sys.Process.run_status(cmd)) }
+
+/// Says how many minutes it takes, until nobody wants to know it anymore.
+priv fn count_minutes() -> Option<Result<std.sys.Output, std.sys.IoError>> needs { Progress, std.tasks.Tasks } {
+    let minutes: u64 = 0
+    while (try std.tasks.sleep(std.time.seconds(60))).is_ok() {
+        minutes += 1
+        Progress.say(.Building { minutes })
+    }
+    .None
+}
+
+/// The app that `j` is about, among those that Xcode has just made.
+priv fn app_made(j: BuildJob) -> str needs { std.sys.Fs } fails { BuildError } {
+    let all = simulator_apps(j.folder)
+    for app in all { if build_in(app).bundle_id == .Some(j.bundle_id.clone()) { return app.clone() } }
+    let others = parsers.store.one_line(std.text.join(["${std.path.file_name(app) ?? ""} (${build_in(app).bundle_id ?? "without an id"})" for app in all], ", "), MOST_REASON)
+    fail .Failed { reason: "Xcode has built the scheme ${j.scheme}, and among what it has made is ${if others.is_empty() { "no app for the simulator" } else { "$others, and not ${j.bundle_id}" }}" }
+}
+
+// Why Xcode could not do it.
+
+/// How long the reason in a sentence may be, in bytes.
+priv const MOST_REASON: u64 = 300
+
+/// How much of a log is read at a time. A line that is longer is a command, and says nothing that would be of use here.
+priv const PIECE: u64 = 262_144
+
+/// Hands each line of the file at `path` to `body`, and answers whether all of it could be read.
+@inline
+priv fn each_line(path: str, body: str -> ()) -> bool needs { std.sys.Fs } {
+    try {
+        let file = open_file(path)?
+        defer std.sys.close_quiet(move file)
+        let (at, held) = (0u64, std.bytes.Bytes.new())
+        // Whether this is the end of a line that was too long, of which nobody has seen the beginning.
+        let is_rest: bool = false
+        loop {
+            let more = read_open(file, path, at, PIECE, mut held)?
+            at += more
+            // The last line can lack its end.
+            if more == 0 && held.len() > 0 { held.push_byte('\n') }
+            let from: u64 = 0
+            loop {
+                let end = held.view_of().find_byte(from, held.len(), '\n')
+                if end == held.len() { break }
+                if !is_rest { body(std.text.from_utf8_lossy(held.view_of()[from..end])) }
+                is_rest = false
+                from = end + 1
+            }
+            let rest = std.bytes.Bytes.new()
+            if held.len() - from <= PIECE { rest.push_bytes(held.view_of()[from..]) } else { is_rest = true }
+            held = rest
+            if more == 0 { break }
+        }
+        true
+    } catch { ir.SourceError { .. } => false }
+}
+
+/// What a log has said so far about something that did not work.
+priv struct Heard {
+    /// The first mistake: where it is, and what.
+    place: str = "",
+    error: str = "",
+    /// How many of the lines that follow still belong to that.
+    more: u64 = 0,
+    /// The linker has failed, in the words of the compiler that started it.
+    linker: str = "",
+    /// What Xcode asks somebody first, before it runs that: `the macro ShineMacros of the package shine-kit`.
+    asks: str = "",
+    /// The project leaves `arm64` out.
+    lacks_arm64: bool = false,
+    /// No simulator fits the scheme, and why, when Xcode says that.
+    lacks_simulator: Option<str> = Option<str>.None,
+    /// What stands in the way whatever the project is.
+    setup: str = "",
+    /// The last line that something has said, and that line when a command failed.
+    last: str = "",
+    before: str = "",
+    /// The commands that failed, as the end of the log lists them, and whether that has begun.
+    failed: Vec<str> = [],
+    is_list: bool = false,
+}
+
+/// The text between two marks of quotation in `text`, whatever these look like, for the `n`th of these from 0 on.
+priv fn quoted_in(text: str, n: u64) -> str {
+    let parts = text.replace("“", "\"").replace("”", "\"").split("\"")
+    parts.get_cloned(2 * n + 1) ?? ""
+}
+
+/// What Xcode wants to know whether it may run, a macro or a plug-in, from a line such as `Macro “ShineMacros” from package “shine-kit” must be enabled before it can be used`.
+priv fn asked_about(what: str, line: str) -> str {
+    let (name, package) = (quoted_in(line, 0), quoted_in(line, 1))
+    if name.is_empty() || package.is_empty() { "a $what" } else { "the $what $name of the package $package" }
+}
+
+/// The parts of a line that is about a mistake: where that is, and what. `/work/App/Shop.swift:3:5: error: cannot find 'x' in scope`.
+priv fn error_in(line: str) -> Option<(str, str)> {
+    for word in ["error: ", "fatal error: "] { if line.starts_with(word) { return .Some(("", line[word.len()..].clone())) } }
+    let best: Option<(str, str)> = .None
+    for word in [": error: ", ": fatal error: "] { if (try line.find(word)).ok() is .Some(at) { if best.is_none() || best is .Some(b) && b.0.len() > at { best = .Some((line[0..at].clone(), line[at + word.len()..].clone())) } } }
+    best
+}
+
+/// Takes the next line of the log in.
+priv fn hear(mut h: Heard, line: str) {
+    let text = line.trim()
+    let is_inside = line.starts_with(" ") || line.starts_with("\t")
+    if h.more > 0 {
+        if text.is_empty() || !is_inside { h.more = 0 } else if !text.starts_with("Cloning into ") {
+            h.more -= 1
+            h.error.push(" $text")
+        }
+    }
+    if h.is_list {
+        if line.starts_with("\t") && h.failed.len() < 8 && !text.starts_with("Building ") { h.failed.push(text) }
+        return
+    }
+    if line == "The following build commands failed:" { h.is_list = true }
+    // What stands for any iPhone says what is wrong with all of them, and a phone on the desk only what is wrong with that.
+    if h.lacks_simulator == .Some("") && text.contains("platform:iOS") && text.contains(":placeholder") && text.contains("error:") { h.lacks_simulator = .Some(std.text.trim_matches(text[text.find("error:") ?? 0..]["error:".len()..].trim(), "}").trim()) }
+    if text.is_empty() || is_inside { return }
+    if line.starts_with("Command ") && (line.contains(" failed with a nonzero exit code") || line.contains(" failed due to signal")) && h.before.is_empty() { h.before = h.last.clone() }
+    h.last = text.clone()
+    if text.contains("None of the architectures in ARCHS (arm64) are valid") { h.lacks_arm64 = true }
+    if text.contains("license") && text.contains("Xcode") && std.text.ascii_lower_str(text).contains("agree") { h.setup = "nobody has agreed to its license yet. Open Xcode once, or run sudo xcodebuild -license in a terminal" }
+    if text.contains("requires Xcode, but active developer directory") { h.setup = "the Command Line Tools are selected, and they cannot build an app. This selects Xcode: sudo xcode-select -s /Applications/Xcode.app" }
+    if text.contains("two concurrent builds running in the same filesystem location") { h.setup = "it is still at another build in the same folder. Try again when that is done, or end xcodebuild in the app Activity Monitor" }
+    if text.contains("-runFirstLaunch") { h.setup = "it wants to install parts of its own first. Open Xcode once" }
+    if text.contains("must be enabled before it can be used") && h.asks.is_empty() { h.asks = asked_about("macro", text) }
+    if !h.error.is_empty() { return }
+    // The linker says this in lines of its own, and the compiler that started it only that it has failed.
+    if text.starts_with("Undefined symbol") || text.starts_with("duplicate symbol") || text.starts_with("ld: ") && !text.starts_with("ld: warning: ") {
+        h.more = if text.ends_with(":") { 2 } else { 0 }
+        h.error = std.text.strip_prefix(text, "ld: ") ?? text
+        return
+    }
+    let .Some((place, what)) = error_in(line) else { return }
+    if what.starts_with("Unable to find a destination matching") {
+        h.lacks_simulator = .Some("")
+        return
+    }
+    // It says so also of a command that went well.
+    if what.contains("failed with exit code 0 but produced no further output") { return }
+    if what.starts_with("linker command failed") {
+        h.linker = what
+        return
+    }
+    h.more = if place == "xcodebuild" { 3 } else { 0 }
+    h.place = place
+    h.error = what
+}
+
+/// Why Xcode has ended with `status` when it was to do `j`: the first mistake in the log, or else the command that failed, in words that somebody can go on with.
+priv fn reason_in(j: BuildJob, status: std.sys.Exit) -> str needs { std.sys.Fs } {
+    let h = Heard {}
+    let is_read = each_line(j.log()) { line => hear(mut h, line) }
+    if !h.setup.is_empty() { return h.setup }
+    for f in h.failed { if f.starts_with("Validate plug-in ") && h.asks.is_empty() { h.asks = asked_about("plug-in", f) } }
+    if !h.asks.is_empty() { return "it asks somebody first whether ${h.asks} may run. Open the project in Xcode, build it there once, and choose Trust & Enable" }
+    if h.lacks_arm64 { return "the project leaves out arm64 for the simulator, with the setting EXCLUDED_ARCHS or VALID_ARCHS, and this Mac runs nothing else there" }
+    if h.lacks_simulator is .Some(why) { return if why.is_empty() { "the scheme ${j.scheme} makes nothing for the simulator of an iPhone" } else { tidy(why) } }
+    // What `-disableAutomaticPackageResolution` leads to, in the words of a tool that nobody has asked for anything.
+    if h.error.contains("when automatic dependency resolution is disabled") { return "it asks for other packages now than those that Xcode has for this project. Open the project in Xcode once, so that it fetches them" }
+    if !h.error.is_empty() {
+        let spot = spot_of(h.place, [folder_of(j.container), real_path(folder_of(j.container))])
+        return if spot.is_empty() { tidy(h.error) } else { "${tidy(h.error)} ($spot)" }
+    }
+    if !h.linker.is_empty() { return tidy(h.linker) }
+    if h.failed.len() > 0 {
+        let what = step_in(h.failed[0])
+        // Above what a step has said stands the step itself.
+        return if h.before.is_empty() || h.before == h.failed[0] { "$what has failed, and did not say why" } else { "$what has failed, and the last that it said is: ${tidy(h.before)}" }
+    }
+    let how = match status { .Code { code } => "it ended with the error $code", .Signal { number } => "it was ended by the signal $number", .Unknown => "it ended without a word" }
+    if is_read { how } else { "$how, and its log cannot be read" }
+}
+
+/// `text` as a part of a sentence: one line of a length that somebody reads, without the target that Xcode names behind it, and without a mark at its end.
+priv fn tidy(text: str) -> str {
+    let line = parsers.store.one_line(text[0..text.rfind(" (in target '") ?? text.len()], MOST_REASON)
+    while line.ends_with(".") || line.ends_with(":") { line = line[0..line.len() - 1].clone() }
+    line
+}
+
+/// Where a mistake is, for somebody who knows the project in one of the folders `roots`: `App/Shop.swift:3`. Nothing when `place` is no file.
+priv fn spot_of(place: str, roots: [str]) -> str {
+    if !place.starts_with("/") { return "" }
+    let (path, line) = (place.clone(), "")
+    // Behind the path stand the line and the column.
+    for _ in 0..2 {
+        let at = path.rfind(":") ?? path.len()
+        let number: str = if at < path.len() { path[at + 1..].clone() } else { "" }
+        if number.is_empty() || !std.bytes.of_str(number).view_of().all({ b => std.text.is_ascii_digit(b) }) { break }
+        line = number
+        path = path[0..at].clone()
+    }
+    let name = std.path.file_name(path) ?? path.clone()
+    for root in roots { if parsers.tree.is_in(path, root) && path.len() > root.len() { name = path[root.len() + 1..].clone() } }
+    parsers.store.one_line(if line.is_empty() { name } else { "$name:$line" }, MOST_REASON)
+}
+
+/// What a step that Xcode lists as failed is to a person: `PhaseScriptExecution Check\ it /work/Script-1.sh (in target 'Nimbus' from project 'Nimbus')` is the script 'Check it' of the target Nimbus.
+priv fn step_in(line: str) -> str {
+    let end = line.find(" ") ?? line.len()
+    let (step, rest) = (line[0..end].clone(), std.bytes.of_str(line[end..].trim()))
+    let of = quoted_in(line[line.find("(in target '") ?? line.len()..].clone().replace("'", "\""), 0)
+    let target = if of.is_empty() { "" } else { " of the target $of" }
+    if step != "PhaseScriptExecution" { return "the step $step$target" }
+    let name = std.bytes.Bytes.new()
+    let i: u64 = 0
+    // Its name ends at the first blank without a mark in front of it.
+    while i < rest.len() && rest[i] != ' ' {
+        if rest[i] == '\\' && i + 1 < rest.len() { i += 1 }
+        name.push_byte(rest[i])
+        i += 1
+    }
+    "the script '${parsers.store.one_line(std.text.from_utf8_lossy(name), MOST_REASON)}'$target"
+}

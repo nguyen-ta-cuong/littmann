@@ -6,7 +6,8 @@ stands there, with the runner of the skill, `try_job.py`. The exit code, the not
 stand-ins, and nothing goes online. The job that opens a pull request with a removal gets patches of a hostile build as well, and has to refuse them.
 That takes some seconds. With --build, Xcode builds the app as well, for the job that takes dead code out, which takes two minutes or so. One of these
 builds leaves a hook and tools of its own behind, and none of them may ever see a token. A file that is no workflow, or has a job that the runner
-cannot do, has to get one line that says why.
+cannot do, has to get one line that says why. The job that records a launch stands on a page of the website alone (site/docs/04c-launch.md). It runs
+with the made-up Xcode of stop.py, so nothing is built for it and no simulator starts.
 $LITTMANN is the program, and without that build/littmann.
 """
 import json
@@ -24,6 +25,7 @@ LITTMANN = os.path.realpath(os.environ.get('LITTMANN') or os.path.join(ROOT, 'bu
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(SKILL, 'scripts'))
 from try_job import Runner, git, workflow_in  # noqa: E402
+from stop import Desk  # noqa: E402
 
 SETTINGS = 'CLANG_ENABLE_MODULES = YES; CLANG_ENABLE_OBJC_ARC = YES; CODE_SIGN_STYLE = Automatic; GENERATE_INFOPLIST_FILE = YES; IPHONEOS_DEPLOYMENT_TARGET = 17.0; PRODUCT_BUNDLE_IDENTIFIER = org.example.case; PRODUCT_NAME = "$(TARGET_NAME)"; SDKROOT = iphoneos; SWIFT_OBJC_BRIDGING_HEADER = "App/Bridging.h"; SWIFT_VERSION = 5.0; TARGETED_DEVICE_FAMILY = 1;'
 
@@ -359,6 +361,41 @@ def by_hand(place):
     return [] if said.returncode == 1 and report['verdict'] == 'review' and reasons else ['a change by hand ended with %d, %s: %s' % (said.returncode, report['verdict'], report['reasons'])]
 
 
+# What stands in for the build: an app and its linker map, where Xcode would have put them.
+XCODEBUILD = r'''#!/bin/sh -e
+while [ "$1" != -derivedDataPath ]; do shift; done
+mkdir -p "$2/Build/Products/Release-iphonesimulator" "$2/Build/Intermediates.noindex/An app"
+cp -R "$DESK/Nimbus.app" "$2/Build/Products/Release-iphonesimulator/"
+cp "$DESK/map.txt" "$2/Build/Intermediates.noindex/An app/Nimbus-LinkMap-normal-arm64.txt"
+'''
+
+
+def launch(place):
+    """The job on the page about launches, as it stands there. On this machine, every folder has a space in its name."""
+    place = os.path.join(place, 'a machine')
+    desk, source = Desk(os.path.join(place, 'desk')), os.path.join(place, 'source')
+    begin(source, BASE)
+    runner = Runner(place, LITTMANN, source)
+    write(runner.bin, {'xcodebuild': XCODEBUILD})
+    os.chmod(os.path.join(runner.bin, 'xcodebuild'), 0o755)
+    folder = runner.clone('main')
+    # The page has people copy the program into the repository.
+    os.makedirs(os.path.join(folder, 'tools', 'littmann'))
+    os.rename(os.path.join(runner.bin, 'littmann'), os.path.join(folder, 'tools', 'littmann', 'littmann'))
+    with open(os.path.join(ROOT, 'site', 'docs', '04c-launch.md'), encoding='utf-8') as f:
+        text = re.search(r'^```yaml \.github/workflows/launch\.yml\n(.*?)^```', f.read(), re.S | re.M).group(1)
+    # One short start says as much about the job as three long ones.
+    text = text.replace('MyApp', 'Nimbus').replace('littmann record ', 'littmann record --launches 1 --seconds 1 ')
+    code, said, page, _ = runner.work(workflow_in(text), 'launch', folder, PATH=runner.bin + ':/usr/bin:/bin', DESK=desk.at, DEVELOPER_DIR=desk.env['DEVELOPER_DIR'], TMPDIR=desk.at)
+    lacks = [x for x in ('# Launch of Nimbus.app\n', '1 function runs until the app is active.', '| `--budget-before-main` | 100 | 0 | kept |') if x not in page]
+    # When nothing was asked of the simulator, nothing can be left of it, and what the steps said has the reason.
+    left = desk.left() if desk.calls() else []
+    desk.end()
+    if code or lacks or left:
+        return ['the job that records a launch ended with %d, its page lacks %s, and this is left: %s\n%s\n%s' % (code, lacks, left, said, page)]
+    return []
+
+
 def refused(place):
     """What is no workflow, or has a job that the runner cannot do, gets one line that says why, and no traceback. A job of that kind that is skipped is no reason."""
     os.makedirs(os.path.join(place, 'folder.yml'))
@@ -394,11 +431,11 @@ def main():
         sys.exit('there is no program at %s' % LITTMANN)
     place, wrong, builds = tempfile.mkdtemp(prefix='littmann-ci-'), [], '--build' in sys.argv[1:]
     try:
-        for case in (refused, gate, handed) + ((removal, broken, planted, by_hand) if builds else ()):
+        for case in (refused, gate, handed, launch) + ((removal, broken, planted, by_hand) if builds else ()):
             wrong += case(os.path.join(place, case.__name__))
     finally:
         shutil.rmtree(place, ignore_errors=True)
-    print('\n\n'.join(wrong) or '%d pull requests and %d patches of a hostile build%s: as they should be' % (len(PULLS), len(HOSTILE), ', a removal that Xcode has proven, one that fails, one whose build wants a token, and a change by hand' if builds else ''))
+    print('\n\n'.join(wrong) or '%d pull requests, %d patches of a hostile build and a recording%s: as they should be' % (len(PULLS), len(HOSTILE), ', a removal that Xcode has proven, one that fails, one whose build wants a token, and a change by hand' if builds else ''))
     return 1 if wrong else 0
 
 

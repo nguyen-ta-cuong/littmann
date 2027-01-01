@@ -1,0 +1,103 @@
+/// Recordings of launches, as `record` saves them. One can come from anybody, so every number in it is checked before somebody uses it.
+namespace parsers.recording
+
+/// Why a file is no recording that can be read.
+@derive(Eq, Show)
+pub enum Error {
+    NotARecording,
+    /// It is of a layout that this version does not know.
+    Version { found: str },
+    TooLarge { limit: str },
+    /// It ends too early, or a number in it leads nowhere.
+    Damaged { reason: str },
+}
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotARecording => "not a recording of a launch: littmann record writes one",
+        .Version { found } => "its schema_version is $found, which this version of littmann cannot read",
+        .TooLarge { limit } => "it has more than $limit",
+        .Damaged { reason } => "it is damaged: $reason",
+    }
+}
+
+/// How much a recording may have. The largest app that was tried runs 3,900 functions of its 99,851, and its recording has less than 1 MB.
+@derive(Copy)
+priv struct Limits {
+    bytes: u64 = 268_435_456,
+    launches: u64 = 100,
+    functions: u64 = 4_000_000,
+    binaries: u64 = 10_000,
+}
+
+priv fn size_of(l: Limits) -> str { "${l.bytes / ir.MB} MB" }
+
+/// How much of the name of a version stands in a sentence.
+priv const MAX_VERSION: u64 = 32
+
+/// Reads a recording. In what this answers, every index is one of something that is there, no launch has a function twice, its marks come one after the other, and a name
+/// is one line for the linker.
+pub fn read(data: [u8]) -> ir.Recording fails { Error } { read_within(data, Limits {})? }
+
+priv fn read_within(data: [u8], most: Limits) -> ir.Recording fails { Error } {
+    if data.len() > most.bytes { fail .TooLarge { limit: size_of(most) } }
+    let version = try { std.json.Cursor.new(data).field("schema_version")?.as_str()? } catch { std.json.Bad { .. } => fail unread(data) }
+    if version != ir.SCHEMA_VERSION { fail .Version { found: version[0..version.floor_char_boundary(std.num.min(version.len(), MAX_VERSION))].clone() } }
+    let r = try { std.json.decode_bytes<ir.Recording>(data)? } catch { std.json.Bad { .. } => fail unread(data) }
+    for (count, limit, what) in [(r.launches.len(), most.launches, "launches"), (r.functions.len(), most.functions, "functions"), (r.binaries.len(), most.binaries, "binaries")] { if count > limit { fail .TooLarge { limit: "$limit $what" } } }
+    check(r)?
+    r
+}
+
+/// What a recording says about itself in front.
+@derive(Eq, Show)
+pub struct Label {
+    pub called: str,
+    pub bundle_id: Option<str>,
+    pub version: Option<str>,
+    pub build: Option<str>,
+}
+
+/// How much of a recording [[read_label]] needs at most. Only an app that somebody has made for that has longer names.
+pub const LABEL_BYTES: u64 = 4_096
+
+/// The label of the recording that begins with `start`, or `.None` when it is not one that this version reads.
+pub fn read_label(start: [u8]) -> Option<Label> {
+    if !parsers.own.is_recording(start) { return .None }
+    let c = std.json.Cursor.new(start)
+    try {
+        if c.field("schema_version")?.as_str()? != ir.SCHEMA_VERSION { return .None }
+        // What stands behind these has to be there, or one of them could be cut.
+        let _ = c.field("launches")?
+        .Some(Label { called: c.field("called")?.as_str()?, bundle_id: c.opt_str("bundle_id")?, version: c.opt_str("version")?, build: c.opt_str("build")? })
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// What a file is that is no recording as it stands.
+priv fn unread(data: [u8]) -> Error { if parsers.own.is_recording(data) { .Damaged { reason: "it ends too early, or something in it is not what belongs there" } } else { .NotARecording } }
+
+/// Whether `name` is one line, as everybody takes it who writes it down. A `#` is in the names that Kotlin gives its functions. The linker reads nothing behind one, so an order file leaves such a
+/// name out ([[parsers.orderfile.can_say]]), and all else that a recording is good for needs it.
+priv fn is_one_line(name: [u8]) -> bool { !name.any({ b => b < ' ' }) }
+
+/// Fails unless everything in `r` fits together.
+priv fn check(r: ir.Recording) -> () fails { Error } {
+    if r.launches.is_empty() { fail .Damaged { reason: "it has no launch" } }
+    for i in 0..r.functions.len() {
+        let f = r.functions[i]
+        if f.binary >= r.binaries.len() { fail .Damaged { reason: "a function is in binary ${f.binary}, and there are ${r.binaries.len()}" } }
+        if !is_one_line(f.name) || !is_one_line(f.object) { fail .Damaged { reason: "the name of function $i or of its object file has a line break or a sign that nobody can print" } }
+    }
+    // For each function, the last launch that has it.
+    let seen: Vec<u64> = [0 for _ in r.functions]
+    for i in 0..r.launches.len() {
+        let l = r.launches[i]
+        for k in l.ran {
+            if k >= r.functions.len() { fail .Damaged { reason: "launch ${i + 1} has run function $k, and there are ${r.functions.len()}" } }
+            if seen[k] == i + 1 { fail .Damaged { reason: "launch ${i + 1} has run function $k twice" } }
+            seen[k] = i + 1
+        }
+        if l.main > l.launched || l.launched > l.active || l.active > l.ran.len() { fail .Damaged { reason: "the marks of launch ${i + 1} do not fit the ${l.ran.len()} functions that ran" } }
+    }
+}

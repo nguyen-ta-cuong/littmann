@@ -83,6 +83,23 @@ priv struct Desk {
     at_door: bool = false,
     /// What is remembered about the App Store.
     shopped: Shopped = Shopped {},
+    /// The errands about launches whose worker is not back yet, by their numbers, each with what it is for and with what stops it. And how many there were.
+    away: Vec<(u64, Aim, std.sync.Sink<()>)> = [],
+    errands: u64 = 0,
+    /// Whether the launch has to be looked at once more when the answer is there that is on its way, because that does not know the latest.
+    looks_again: bool = false,
+    /// The simulator that a worker shows, by its UDID, as long as one is out for that.
+    showing: str = "",
+    /// What Xcode would be asked to build, as the window has shown it for the app at this path, the last one last.
+    offered: Vec<(str, host.macos.BuildJob)> = [],
+    /// The app that was recorded last, and the file with that recording. And the simulator for the next one, as it is remembered.
+    taken: Option<(str, str)> = Option<(str, str)>.None,
+    simulator: str = "",
+    /// How often an app starts for a recording, and how many seconds each launch goes on once the app is active. A test has less time.
+    launches: u64 = 3,
+    seconds: u64 = 5,
+    /// Whether macOS was asked to keep the Mac awake for that.
+    awake: bool = false,
     /// Whether the window takes files that are dropped on it, which it can once it is open.
     takes_files: bool = false,
     /// Tests keep the window off the screen.
@@ -96,6 +113,7 @@ priv fn open_desk(home: str, visible: bool) -> Desk needs { Extras, std.sys.Fs }
     let m = read_memory(home)
     state.backlog.wanted = m.watches
     state.recall_sides(m.sides)
+    state.launch.simulator = m.simulator.clone()
     state.can_look = true
     state.looks = m.looks
     let shopped = read_shopped(home)
@@ -103,7 +121,7 @@ priv fn open_desk(home: str, visible: bool) -> Desk needs { Extras, std.sys.Fs }
     state.store.country = parsers.store.country_of(shopped.country) ?? host.macos.country_here(home)
     state.store.typed_country = std.text.ascii_upper_str(state.store.country)
     shopped.country = state.store.country.clone()
-    Desk { state, home: home.clone(), visible, watches: m.watches, sides: m.sides, known: read_ledger(home), looks: m.looks, look_at: std.u64.saturating_add(m.looked, DAY), shopped }
+    Desk { state, home: home.clone(), visible, watches: m.watches, sides: m.sides, simulator: m.simulator, known: read_ledger(home), looks: m.looks, look_at: std.u64.saturating_add(m.looked, DAY), shopped }
 }
 
 /// Stops every job. Nobody waits for them anymore, but whoever has signed out is signed out when the app is gone.
@@ -114,7 +132,12 @@ priv fn close_desk(move d: Desk, todo: std.sync.Channel<Errand>) needs { Extras,
     // The highest of all turns, so nothing goes online after this.
     Updates.stop(std.u64.MAX)
     Extras.close_door()
-    let Desk { running, quiet, asking, searching, .. } = move d
+    Extras.stay_awake(0)
+    let Desk { running, quiet, asking, searching, away, .. } = move d
+    for x in move away {
+        let (_, _, stop) = move x
+        stop.release()
+    }
     for x in move asking {
         let (_, stop) = move x
         stop.release()
@@ -193,7 +216,7 @@ priv fn give(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, move fi
     inputs.finds_maps = known.finds_maps
     inputs.give(.Artifact, artifact)
     for f in others { inputs.give(f.0, f.1) }
-    for kind in [viewer.InputKind.Project, .LinkMap, .Owners, .Resolved] {
+    for kind in [viewer.InputKind.Project, .LinkMap, .Owners, .Resolved, .Recording, .OrderFile] {
         if inputs.names(kind).is_empty() { for name in known.names(kind) { inputs.give(kind, name) } }
     }
     if inputs.workspace.is_none() && inputs.project == known.project { inputs.workspace = known.workspace }
@@ -227,6 +250,8 @@ priv fn pick(kind: viewer.InputKind) -> Option<Vec<str>> needs { ui.desktop.Host
         .Resolved => ui.desktop.OpenFileOptions { title: .Some("Choose the project's Package.resolved") },
         .Base => ui.desktop.OpenFileOptions { title: .Some("Choose another build, or a snapshot of one"), prompt: .Some("Compare"), can_choose_directories: true },
         .BaseMap => ui.desktop.OpenFileOptions { title: .Some("Choose the LinkMaps of the other build"), allows_multiple: true },
+        .Recording => ui.desktop.OpenFileOptions { title: .Some("Choose recordings of launches"), allows_multiple: true },
+        .OrderFile => ui.desktop.OpenFileOptions { title: .Some("Choose the order file of the app") },
     }
     ui.desktop.open_files(what)?
 }
@@ -332,6 +357,7 @@ priv fn perform(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo
                     .App => host.macos.place_in(d.state.inputs.artifact ?? "", path),
                     .Base => host.macos.place_in(d.state.inputs.base ?? "", path),
                     .Shelf => shelf(d.home),
+                    .Disk => path.clone(),
                 }
                 if (try ui.desktop.reveal_file(at)) is .Err(_) { tell(mut d, mut r, .Say { note: "There is nothing at $at" }) }
             },
@@ -390,6 +416,7 @@ priv fn perform(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo
             },
             .Visit { url } => if (try ui.desktop.open_url(url)).is_err() { tell(mut d, mut r, .Say { note: "Your browser did not open $url" }) },
             .Store(what) => ask_for(mut d, mut r, todo, what),
+            .LookAtLaunch { .. } | .LookForBuilds | .Record { .. } | .BuildAndRecord { .. } | .StopRecording { .. } | .SaveOrder { .. } | .ShowSimulator { .. } | .ForgetOrder | .PickBuild => see_to_launch(mut d, mut r, todo, order),
         }
     }
 }
@@ -744,6 +771,10 @@ priv fn frame_up(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>) nee
         d.sides = d.state.sides
         let _ = write_memory(d.home, Memory { sides: d.sides, ..read_memory(d.home) })
     }
+    if d.state.launch.simulator != d.simulator {
+        d.simulator = d.state.launch.simulator.clone()
+        let _ = write_memory(d.home, Memory { simulator: d.simulator.clone(), ..read_memory(d.home) })
+    }
 }
 
 /// Takes in what happened outside of the window: news, dropped files, a change of appearance.
@@ -868,6 +899,8 @@ priv fn listen(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo:
                     if why.is_none() { d.leaving = true } else { tell(mut d, mut r, .GotNewer { turn: d.state.online, why }) }
                 },
                 .Store(heard) => have_heard(mut d, mut r, todo, move heard),
+                .RecordingAt { job, step } => tell(mut d, mut r, .RecordingAt { job, step }),
+                .Launch { number, seen } => have_seen(mut d, mut r, number, move seen),
                 .CaughtUp => d.caught_up = true,
                 .Arrived { archive } => {
                     d.settled = false
@@ -891,6 +924,7 @@ priv fn listen(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo:
     }
     let files = dropped_files()
     if files.len() > 0 { hand_over(mut d, mut r, todo, files) }
+    mind_launches(mut d)
     frame_up(mut d, mut r)
     keep_up(mut d, todo)
     settle(mut d)
@@ -919,13 +953,13 @@ priv fn come_or_go(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, h
 /// How long the window sleeps when nothing happens, and how long while it waits for an answer.
 priv const IDLE_MS: u64 = 1_000
 priv const BUSY_MS: u64 = 20
-/// A download takes minutes, and says five times a second how far it is.
+/// A download takes minutes, and says five times a second how far it is. A recording says it with every step.
 priv const SLOW_MS: u64 = 100
 
 /// One turn of the window. Answers whether it is still open.
 priv fn turn(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) -> bool needs { Dates, Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
     perform(mut d, mut r, todo)
-    r.set_idle_wait_ms(if d.state.jobs.is_busy() || d.asked > 0 || d.searching.len() > 0 { BUSY_MS } else if d.asking.len() > 0 || d.at_door { SLOW_MS } else { IDLE_MS })
+    r.set_idle_wait_ms(if d.state.jobs.is_busy() || d.asked > 0 || d.searching.len() > 0 || is_soon_back(d) { BUSY_MS } else if d.asking.len() > 0 || d.at_door || d.away.len() > 0 { SLOW_MS } else { IDLE_MS })
     let visible = d.visible
     let title = if d.state.report() is .Some(x) && x.analysis.artifact is .Some(a) { a.name.clone() } else { viewer.APP }
     let open = r.next(
@@ -944,9 +978,22 @@ priv fn turn(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: s
     !d.leaving
 }
 
+/// Gives the window turns until it is closed, or until a signal ends the app, as `killall` and Control-C send one. That is the same then: without the app, Xcode would go on building
+/// for nobody, and an app would go on in a simulator.
+priv fn stay_open(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) needs { Dates, Extras, std.sys.Fs, std.sys.Signals, ui.WindowHost, ui.desktop.Host, Updates } {
+    match move try std.sys.Signals.open([.Int, .Term, .Hup]) {
+        .Ok(w) => {
+            while turn(mut d, mut r, todo, news) && !((try std.sys.Signals.try_recv(w)) is .Ok(.Some(_))) {}
+            // The next signal does not wait until everything is cleaned up.
+            std.sys.Signals.close(move w) ?? ()
+        },
+        .Err(_) => while turn(mut d, mut r, todo, news) {},
+    }
+}
+
 /// Shows the window until it is closed. `given` are files to start with. Answers how the process
 /// ends.
-priv fn run_window(given: [str], home: str, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) -> u8 needs { Dates, Extras, std.sys.Fs, ui.WindowHost, ui.desktop.Host, Updates } {
+priv fn run_window(given: [str], home: str, todo: std.sync.Channel<Errand>, news: std.sync.Channel<News>) -> u8 needs { Dates, Extras, std.sys.Fs, std.sys.Signals, ui.WindowHost, ui.desktop.Host, Updates } {
     Extras.accept_documents()
     let d = open_desk(home, true)
     let r = ui.app.Runner.open<ui.app.Main, viewer.Msg>()
@@ -956,7 +1003,7 @@ priv fn run_window(given: [str], home: str, todo: std.sync.Channel<Errand>, news
     // Before the window opens, so that macOS hands over the click that started the app.
     answer_clicks(mut d, mut r)
     hand_over(mut d, mut r, todo, given)
-    while turn(mut d, mut r, todo, news) {}
+    stay_open(mut d, mut r, todo, news)
     let fresh = d.fresh.clone()
     close_desk(move d, todo)
     leave(fresh)
@@ -974,7 +1021,7 @@ priv bundle Hands = { std.tasks.PoolTasks, host.macos.Stoppable }
 
 /// Runs `body` with the workers beside it, and comes back once nothing of them is left. One of them looks for new archives, every `every_ns`.
 @inline
-priv fn with_workers(home: str, scratch: str, programs: host.macos.StorePrograms, every_ns: u64, body: (std.sync.Channel<Errand>, std.sync.Channel<News>) -> ()) needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Trash, Updates } {
+priv fn with_workers(home: str, scratch: str, programs: host.macos.StorePrograms, every_ns: u64, body: (std.sync.Channel<Errand>, std.sync.Channel<News>) -> ()) needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Trash, Updates, Xcode } {
     let todo = std.sync.Channel.unbounded<Errand>()
     let news = std.sync.Channel.unbounded<News>()
     // Closes with the window.
@@ -984,8 +1031,9 @@ priv fn with_workers(home: str, scratch: str, programs: host.macos.StorePrograms
     scope {
         // One for each of two builds, and as many again, so that new ones do not have to wait until
         // the jobs before them have cleaned up, one for archives that nobody waits for, one that finds out
-        // sizes, one for a newer version of the app, which can take minutes to arrive, and two for the App Store: a download takes as
-        // long, and somebody can search for the next app meanwhile.
+        // sizes, one for a newer version of the app, which can take minutes to arrive, two for the App Store: a download takes as
+        // long, and somebody can search for the next app meanwhile. And four for launches: a recording takes as long as Xcode needs
+        // for a build, a list of simulators can take a minute and so can the start of one that somebody wants to see, and somebody looks at another app meanwhile.
         let one = fork { work(todo, news, home, scratch, programs) }
         let two = fork { work(todo, news, home, scratch, programs) }
         let three = fork { work(todo, news, home, scratch, programs) }
@@ -995,7 +1043,13 @@ priv fn with_workers(home: str, scratch: str, programs: host.macos.StorePrograms
         let seven = fork { work(todo, news, home, scratch, programs) }
         let eight = fork { work(todo, news, home, scratch, programs) }
         let nine = fork { work(todo, news, home, scratch, programs) }
+        let ten = fork { work(todo, news, home, scratch, programs) }
+        let eleven = fork { work(todo, news, home, scratch, programs) }
+        let twelve = fork { work(todo, news, home, scratch, programs) }
+        let thirteen = fork { work(todo, news, home, scratch, programs) }
         let watcher = fork { watch(home, since, every_ns, done, news) }
+        // Nobody builds yet. Whoever has recorded once and never again would keep some gigabytes for good.
+        send(todo, .ClearBuilds)
         body(todo, news)
         todo.close()
         done.close()
@@ -1008,6 +1062,10 @@ priv fn with_workers(home: str, scratch: str, programs: host.macos.StorePrograms
         seven.join_ok()
         eight.join_ok()
         nine.join_ok()
+        ten.join_ok()
+        eleven.join_ok()
+        twelve.join_ok()
+        thirteen.join_ok()
         watcher.join_ok()
     }
     done.release()
@@ -1016,7 +1074,7 @@ priv fn with_workers(home: str, scratch: str, programs: host.macos.StorePrograms
 }
 
 /// The whole app: the window on this thread, and its workers beside it. `programs` ask the App Store. Answers how the process ends.
-pub fn show(given: [str], home: str, scratch: str, programs: host.macos.StorePrograms) -> u8 needs { Dates, Extras, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Trash, ui.WindowHost, ui.desktop.Host, Updates } {
+pub fn show(given: [str], home: str, scratch: str, programs: host.macos.StorePrograms) -> u8 needs { Dates, Extras, std.sys.Fs, std.sys.Process, std.sys.Signals, std.tasks.Tasks, Trash, ui.WindowHost, ui.desktop.Host, Updates, Xcode } {
     let code: u8 = 0
     with_workers(home, scratch, programs, WATCH_NS) { todo, news => code = run_window(given, home, todo, news) }
     code

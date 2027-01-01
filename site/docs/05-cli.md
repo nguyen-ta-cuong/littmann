@@ -14,9 +14,9 @@ sudo ln -sf /Applications/Littmann.app/Contents/Helpers/littmann /usr/local/bin/
 littmann --version
 ```
 
-With the link, a [new version](/docs/app/#updates) of the app is a new version of the command too. Only [`store`](#store) goes online, to the App Store, and [`mcp`](/docs/agents/#mcp) when your agent uses that through it. No other command ever does.
+With the link, a [new version](/docs/app/#updates) of the app is a new version of the command too. Only [`store`](#store) goes online, to the App Store, and [`mcp`](/docs/agents/#mcp) when your agent uses that through it. No other command ever does. [`record`](#record) starts your app in a simulator, and what the app does online is up to the app.
 
-## Five commands {#commands}
+## Seven commands {#commands}
 
 ```bash
 # Measure an app, and keep everything that was found out
@@ -30,6 +30,12 @@ littmann diff base.json head.json
 
 # List the code of a project that nothing uses
 littmann dead-code .
+
+# Start a build in the simulator, and write down what runs
+littmann record MyApp.app --linkmap MyApp-LinkMap.txt --output myapp.launch.json
+
+# What runs at the start of the build that you ship, and what of it is new?
+littmann launch MyApp.xcarchive --linkmap MyApp-LinkMap.txt --recording myapp.launch.json --since old.launch.json
 
 # How large are apps in the App Store?
 littmann store search weather radar
@@ -132,6 +138,41 @@ Write a name as you have it: `LegacyBanner`, `App.LegacyBanner` from a crash, `-
 littmann dead-code . --path-prefix App/Checkout/ --patch ../checkout.patch
 ```
 
+## `record` {#record}
+
+Starts a build for the simulator a few times and writes down which of its functions run, in their order. As it is, that takes less than a minute when the simulator runs already. [What to know before](/docs/launch/#record)
+
+| Option | |
+| :--- | :--- |
+| `--linkmap PATH` | The linker map of this very build. Without that of the app itself there is no recording, because nothing that runs would have a name. Repeat it for frameworks |
+| `--output PATH` | Where the recording goes. It replaces nothing but an empty file or an earlier recording |
+| `--simulator NAME` | Its name or its UDID. Without it, the one that runs. When several run, Littmann asks for a name and takes none of them |
+| `--launches N` | How often the app starts, up to 20. Without it, 3. An app that is new in the simulator starts once more, and that start does not count. With 1, it is the one that counts |
+| `--seconds N` | How long each start goes on once the app is active, up to 60. Without it, 5 |
+| `--wait N` | How many seconds the app has until it is active, from 5 to 600. Without it, 60. A machine in CI can need more |
+| `--called NAME` | What this way to start is called, such as `signed out`, in 60 bytes at most. Only recordings of one name are compared |
+| `--env KEY=VALUE`, `--launch-arg ARG` | For the app. Repeat them for more |
+
+The build has to be a Release build for the simulator, signed to run locally, as Xcode does by itself. A simulator that was off is off again at the end, and the app stays in it with its data. Control-C stops all of it.
+
+## `launch` {#launch}
+
+Says what runs when the app starts, whose it is, what of it is new, and how many pages of code iOS reads for that. It starts nothing. Without a recording it still counts what runs before `main`, from any `.ipa`.
+
+| Option | |
+| :--- | :--- |
+| `--recording PATH` | What `record` has written. Repeat it for each way to start |
+| `--linkmap PATH` | The linker maps of the build that you look at, [one for each framework](/docs/launch/#linkmaps) too. What runs in a binary without one is only counted |
+| `--since PATH` | An earlier recording. The report says what runs now and did not run then |
+| `--project PATH` | The folder of the project. Its `CODEOWNERS` or `.littmann-owners.json` says whose each module is, by the same rules as in `summary` |
+| `--until launched`, `active` or `end` | Until when it counts. Without it, until the app is active |
+| `--order-file PATH` | Write an [order file](/docs/launch/#order-file) for the linker. It replaces nothing but an empty file or one that Littmann has written |
+| `--follows PATH` | Say whether the linker has used this order file for this build, for each binary |
+| `--budget-pages N` | End with 1 when the start reads more pages of code than that |
+| `--budget-before-main N` | End with 1 when more functions than that run before `main` |
+| `--owners PATH` | Rules in place of those in the project. Without `--project` it has to be a `.littmann-owners.json` about [modules or files of the app](/docs/inputs/#owners), since the paths in a `CODEOWNERS` say nothing then |
+| `--top-n N` | Rows in each list. Without it, 10 |
+
 ## `store` {#store}
 
 Asks the App Store, and downloads an app that the other commands can measure.
@@ -159,10 +200,11 @@ The address of your Apple Account is in every `.ipa` that comes this way, so do 
 | Code | |
 | :--- | :--- |
 | `0` | Done, and every budget was kept |
-| `1` | A budget of `diff` was broken, something new is dead with `--fail-on-new`, or `--verify` found something that should be gone |
-| `2` | Something is wrong with the command line or a file, or two states of a project cannot be compared |
+| `1` | A budget of `diff` or `launch` was broken, something new is dead with `--fail-on-new`, or `--verify` found something that should be gone |
+| `2` | Something is wrong with the command line or a file, two states of a project cannot be compared, or a budget of `launch` cannot be judged |
 | `3` | `--strict-assets`, and a catalog could not be read |
 | `4` | `store` did not get what it was asked for. The code in the answer says why: `E_STORE_TOOL`, `E_STORE_SIGN_IN`, `E_STORE_LICENSE`, `E_STORE_NO_APP` or `E_STORE_FAILED` |
+| `5` | `record` has no recording (`E_LAUNCH_FAILED`): the app did not start, ended too early or never became active, or the simulator did not do its part. The message says what may be the reason |
 | `70` | Littmann itself failed, or could not write a file |
 
 On an error, stdout has one line of JSON with a code and a message, and stderr says the same in words. With `--format markdown`, stdout stays empty then, but for `dead-code`: it says there what went wrong, since that is what the summary of a job shows. With `--format github` it is a note.
@@ -187,6 +229,12 @@ A warning means that something was left out, not that the run failed. These come
 | `W_ASSETUTIL_FAILED` | A catalog could not be looked into. Its size is right, and its images are unknown |
 | `W_BUILD_SETTING_UNRESOLVED` | A setting depends on something that only a build knows |
 | `W_DIFF_CAPABILITY_MISMATCH` | Something was not compared, because one side or both do not have it, or measured it in another way. The message says what |
+| `W_RECORDING_OTHER_BUILD` | Less than 90% of a recording is in this build, so it is time to record again. What runs in a binary without a linker map does not count here |
+| `W_RECORDING_OTHER_VERSION` | A recording is of another version than the app. What is new in this one is not in it. `0.0` and `1.0 (1)`, which nobody has set, are no version |
+| `W_RECORDING_OTHER_SYSTEM` | The recording of `--since` was made with another iOS, by its first number, or only one of the two with an iPad. Something can be new for that reason alone |
+| `W_RECORDING_UNEVEN` | The app did not do the same in all of its starts, so another recording could say something else |
+| `W_ORDER_NOT_FOLLOWED` | The linker has not used the order file for this binary. [The usual reasons](/docs/launch/#order-file) |
+| `W_LINKMAP_MISSING` | Something runs in a binary of the app that has no linker map here, or had none when that was recorded. It is counted, and nobody knows its modules and pages. [How to get one for each](/docs/launch/#linkmaps) |
 | `W_FAIRPLAY_ENCRYPTED` | The app is from the App Store. Its code is encrypted, and hardly compresses |
 
 ## Everything else {#guide}

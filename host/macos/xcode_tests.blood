@@ -108,6 +108,25 @@ test "every kind of artifact says which build it is, and the later one is known 
     }
 }
 
+test "an app is for the iPad when it is for nothing else, in every kind of artifact" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<(Vec<u64>, bool)> = [([1, 2], false), ([2, 1], false), ([1], false), ([2], true), ([2, 7], true), ([], false), ([3], false)]
+        for (kinds, expected) in cases {
+            let info = harness.bplist_with([("CFBundleExecutable", "Nimbus")], "UIDeviceFamily", kinds)
+            for app in ["/d/Nimbus.app", "/d/N.xcarchive/Products/Applications/Nimbus.app"] {
+                std.sys.Fs.make_dir_all(app)?
+                std.sys.Fs.write("$app/Info.plist", info)?
+            }
+            std.sys.Fs.write("/d/N.ipa", harness.ipa("Nimbus.app", [("Info.plist", info)], harness.ZipStyle {}))?
+            for path in ["/d/Nimbus.app", "/d/Nimbus.app/", "/d/N.xcarchive", "/d/N.ipa"] { assert "$path $kinds ${is_for_pad(path)}" == "$path $kinds $expected" }
+        }
+        // Without that key, or without anything, it is for the iPhone.
+        std.sys.Fs.write("/d/Nimbus.app/Info.plist", harness.bplist([("CFBundleExecutable", "Nimbus")]))?
+        std.sys.Fs.write("/d/broken.ipa", b"PK")?
+        for path in ["/d/Nimbus.app", "/d/broken.ipa", "/d/none.app", "/d/none.xcarchive", "/d/notes.txt", ""] { assert !is_for_pad(path) }
+    }
+}
+
 priv const DERIVED: str = "/home/Library/Developer/Xcode/DerivedData"
 
 /// The folder with the sources of the app at `path`, when Xcode knows it and no workspace has to help.
@@ -507,6 +526,7 @@ test "the project is the one that makes this very app, and the one from which it
         let archive = archived("All-aaaa", "/work/All.xcworkspace")?
         put_time("$DERIVED/All-aaaa/info.plist", 1)?
         assert project_of("/home", archive) == .Some("/work/new")
+        assert project_file_of("/home", archive) == .Some("/work/new/Nimbus.xcodeproj") && project_file_of("/home", "/downloads/Tides.ipa").is_none()
         // When neither has the id, it is the first with that name.
         assert sources_at("/work/All.xcworkspace", .Some(nimbus("2026-12-26", "com.acme.nimbus.beta", "7.4.0", "4121", 5)?)).folder == "/work/old"
         // A build for testers can have an id of its own, and the project knows it.
@@ -603,5 +623,152 @@ test "a workspace that somebody gives leads to the sources of the app on screen"
         put_workspace("/work/All.xcworkspace", ["nimbus/Nimbus.xcodeproj", "Kit"])?
         assert sources_at("/work/All.xcworkspace", .None) == own
         assert sources_at("/work/nimbus/Nimbus.xcodeproj", .None) == Sources { folder: "/work/nimbus" } && sources_at("/work/Kit", .None) == Sources { folder: "/work/Kit" }
+    }
+}
+
+/// The app `name` with this much code, as Xcode leaves it in the build folder `folder` for `configuration`, some minutes after 1970.
+priv fn put_product(folder: str, configuration: str, name: str, id: str, code: u64, minutes: i64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let app = "$DERIVED/$folder/Build/Products/$configuration/$name.app"
+    std.sys.Fs.make_dir_all(app)?
+    std.sys.Fs.write("$app/Info.plist", harness.bplist([("CFBundleExecutable", name.clone()), ("CFBundleIdentifier", id.clone()), ("CFBundleShortVersionString", "7.4.0"), ("CFBundleVersion", "4120")]))?
+    std.sys.Fs.write("$app/$name", harness.Macho { sections: [("__text", code)] }.bytes())?
+    put_time(app, minutes)?
+    app
+}
+
+test "a build for the simulator is the newest one of this app that is no Debug build" {
+    provide { std.sys.MemFs } {
+        let id = "com.example.nimbus"
+        let archive = nimbus("2026-12-25", id, "7.4.0", "4120", 90)?
+        assert simulator_build("/home", archive).is_none()
+        // For devices, in Debug under whatever name, of another app with the same name, and beside all that something that is no app.
+        let _ = put_product("Nimbus-aaaa", "Release-iphoneos", "Nimbus", id, 500, 80)?
+        for configuration in ["Debug-iphonesimulator", "Debug Staging-iphonesimulator", "StagingDebug-iphonesimulator"] { let _ = put_product("Nimbus-aaaa", configuration, "Nimbus", id, 500, 81)? }
+        let _ = put_product("Other-cccc", "Release-iphonesimulator", "Nimbus", "com.example.nimbus.lite", 500, 82)?
+        put("$DERIVED/Nimbus-aaaa/Build/Products/Release-iphonesimulator/Kit.framework/Kit", "x")?
+        put("$DERIVED/Nimbus-aaaa/Build/Products/Release-iphonesimulator/Notes.app", "x")?
+        assert simulator_build("/home", archive).is_none()
+        let old = put_product("Nimbus-aaaa", "Release-iphonesimulator", "Nimbus", id, 500, 10)?
+        assert simulator_build("/home", archive) is .Some(b) && b.app == old && b.linkmaps.is_empty() && b.build.text() == "7.4.0 (4120)" && b.made.ns == 10 * 60_000_000_000
+        // Another copy of the sources, another configuration, and an app that the project calls otherwise there.
+        let new = put_product("Nimbus-bbbb", "Staging-iphonesimulator", "Nimbus Beta", id, 600, 20)?
+        assert simulator_build("/home", archive) is .Some(b) && b.app == new
+        // One that is itself such a build leads to the newest as well.
+        assert simulator_build("/home", old) is .Some(b) && b.app == new
+        // Those that Littmann has had made count as well, whatever their configuration is called, unless Xcode did not get to their end.
+        let own = "/home/Library/Caches/Littmann/Builds/Nimbus-1"
+        let made = "$own/Build/Products/Debug for the store-iphonesimulator/Nimbus.app"
+        std.sys.Fs.make_dir_all(std.path.parent(made)?)?
+        std.sys.Fs.rename(put_product("Nimbus-dddd", "Release-iphonesimulator", "Nimbus", id, 700, 30)?, made)?
+        let map = put_map("$own/Build/Intermediates.noindex/Nimbus.build/Release-iphonesimulator", "Nimbus", 700, 30, 0)?
+        assert simulator_build("/home", archive) is .Some(b) && b.app == made && b.linkmaps == [map]
+        std.sys.Fs.make_dir_all("$own/$EARLIER")?
+        assert simulator_build("/home", archive) is .Some(b) && b.app == new
+    }
+}
+
+test "a build for the simulator has the LinkMaps of its own build, and none for devices" {
+    provide { std.sys.MemFs } {
+        let id = "com.example.nimbus"
+        let archive = nimbus("2026-12-25", id, "7.4.0", "4120", 90)?
+        let app = put_product("Nimbus-aaaa", "Release-iphonesimulator", "Nimbus", id, 500, 10)?
+        std.sys.Fs.make_dir_all("$app/Frameworks/Kit.framework")?
+        std.sys.Fs.write("$app/Frameworks/Kit.framework/Kit", harness.Macho { sections: [("__text", 30)] }.bytes())?
+        let built = "$DERIVED/Nimbus-aaaa/Build/Intermediates.noindex/Nimbus.build"
+        let own = put_map("$built/Release-iphonesimulator", "Nimbus", 500, 10, 0)?
+        let kit = put_map("$DERIVED/Nimbus-aaaa/Build/Intermediates.noindex/Kit.build/Release-iphonesimulator", "Kit", 30, 9, 0)?
+        // The same code for devices, and a later build for the simulator with other code.
+        let shipped = put_map("$built/Release-iphoneos", "Nimbus", 500, 30, 0)?
+        let _ = put_map("$built/Debug-iphonesimulator", "Nimbus", 700, 30, 0)?
+        assert simulator_build("/home", archive) is .Some(b) && b.linkmaps == [own.clone(), kit.clone()]
+        assert linkmaps_of_simulator("/home", "$app/") == [own.clone(), kit.clone()] && linkmaps_to_record("/home", "$app/") == [own.clone(), kit.clone()]
+        // What is looked for beside an app that people download has not changed.
+        assert linkmaps_for("/home", app, []) == [shipped]
+        // For a recording, the one of the executable has to be there.
+        std.sys.Fs.remove(own)?
+        assert linkmaps_of_simulator("/home", app) == [kit] && linkmaps_to_record("/home", app).is_empty()
+    }
+}
+
+/// Which builds a recording of the app at `path` can be of that was made `minutes` after 1970 with this version and number, by the last letter of the folder that each is in, and for each how many LinkMaps it has.
+priv fn recorded_in(path: str, chosen: Option<str>, version: str, number: str, minutes: i64) -> str needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    for b in recorded_builds("/home", path, chosen, .Some(version.clone()), .Some(number.clone()), std.time.Timestamp { ns: minutes * 60_000_000_000 }) {
+        let place = b.app[0..b.app.find("/Build/Products/") ?? b.app.len()].clone()
+        out.push("${place[place.len() - 1..]}${linkmaps_to_record("/home", b.app).len()}")
+    }
+    std.text.join(out, " ")
+}
+
+test "a recording can be of the builds with its version and number, first of the last one before it, and last of those that came later" {
+    provide { std.sys.MemFs } {
+        let id = "com.example.nimbus"
+        let archive = nimbus("2026-12-25", id, "7.5.0", "4200", 90)?
+        assert recorded_in(archive, .None, "7.4.0", "4120", 50) == ""
+        for (folder, code, minutes) in [("Nimbus-aaaa", 500u64, 10i64), ("Nimbus-bbbb", 600, 20), ("Nimbus-cccc", 700, 30)] {
+            let _ = put_product(folder, "Release-iphonesimulator", "Nimbus", id, code, minutes)?
+            let _ = put_map("$DERIVED/$folder/Build/Intermediates.noindex/Nimbus.build/Release-iphonesimulator", "Nimbus", code, minutes, 0)?
+        }
+        // What is made after a recording cannot be what was recorded. When nothing else is left, it is still better than nothing.
+        for (minutes, expected) in [(15i64, "a1 c1 b1"), (20, "b1 a1 c1"), (25, "b1 a1 c1"), (99, "c1 b1 a1"), (5, "c1 b1 a1")] { assert "$minutes ${recorded_in(archive, .None, "7.4.0", "4120", minutes)}" == "$minutes $expected" }
+        // Another version or number is another build, whatever the app on screen says about itself.
+        for (version, number) in [("7.5.0", "4200"), ("7.4.0", "4121"), ("7.4.1", "4120")] { assert recorded_in(archive, .None, version, number, 99) == "" }
+        // Without the LinkMap of its program, nobody knows more by it.
+        std.sys.Fs.remove("$DERIVED/Nimbus-cccc/Build/Intermediates.noindex/Nimbus.build/Release-iphonesimulator/Nimbus.build/Nimbus-LinkMap-normal-arm64.txt")?
+        assert recorded_in(archive, .None, "7.4.0", "4120", 99) == "c0 b1 a1"
+        // The one that somebody has chosen lies where Xcode keeps none, and comes first, unless it is another app or another build.
+        let far = "/elsewhere/sim"
+        std.sys.Fs.make_dir_all("$far/Build/Products")?
+        std.sys.Fs.rename("$DERIVED/Nimbus-aaaa/Build/Products/Release-iphonesimulator", "$far/Build/Products/Release-iphonesimulator")?
+        std.sys.Fs.rename("$DERIVED/Nimbus-aaaa/Build/Intermediates.noindex", "$far/Build/Intermediates.noindex")?
+        let chosen = Option<str>.Some("$far/Build/Products/Release-iphonesimulator/Nimbus.app/")
+        assert recorded_in(archive, chosen, "7.4.0", "4120", 99) == "m1 c0 b1" && recorded_in(archive, .Some("/elsewhere/gone.app"), "7.4.0", "4120", 99) == "c0 b1"
+        let lite = nimbus("2026-12-26", "com.example.nimbus.lite", "7.4.0", "4120", 95)?
+        assert recorded_in(lite, chosen, "7.4.0", "4120", 99) == ""
+        // One that says no version is none of those that do.
+        assert recorded_builds("/home", archive, chosen, .None, .None, std.time.Timestamp { ns: 0 }).is_empty()
+    }
+}
+
+/// What every such command ends with.
+priv const REST: str = "-configuration Release -destination 'generic/platform=iOS Simulator' LD_GENERATE_MAP_FILE=YES ARCHS=arm64 COMPILER_INDEX_STORE_ENABLE=NO"
+
+test "the command that makes a build for the simulator names what Xcode has opened" {
+    provide { std.sys.MemFs } {
+        // Nobody knows more than the name.
+        assert simulator_build_command("/home", "/downloads/Tides.ipa") == "xcodebuild build -scheme Tides $REST"
+        put_app("/work/my apps", "Nimbus", "com.acme.nimbus", [])?
+        let archive = archived("Nimbus-aaaa", "/work/my apps/Nimbus.xcodeproj")?
+        assert simulator_build_command("/home", archive) == "xcodebuild build -project '/work/my apps/Nimbus.xcodeproj' -scheme 'Nimbus Release' $REST"
+        // It says the same as the job for this app, but for the places that are Littmann's own.
+        for configuration in ["Release", "App Store"] {
+            put_scheme("/work/my apps/Nimbus.xcodeproj", "", "Nimbus Release", scheme_of("Nimbus", configuration))?
+            let .Some(j) = build_job("/home", archive, .None, .None) else { assert false }
+            assert j.configuration == configuration && simulator_build_command("/home", archive) == BuildJob { packages: .None, ..j.clone() }.command().replace(" -derivedDataPath ${j.folder}", "")
+        }
+        std.sys.Fs.remove_tree("/work/my apps/Nimbus.xcodeproj/xcshareddata")?
+        put_workspace("/work/All.xcworkspace", ["my apps/Nimbus.xcodeproj"])?
+        assert simulator_build_command("/home", archived("Nimbus-aaaa", "/work/All.xcworkspace")?) == "xcodebuild build -workspace /work/All.xcworkspace -scheme 'Nimbus Release' $REST"
+        // Of a package there is no project that could be named.
+        std.sys.Fs.make_dir_all("/work/shiny")?
+        assert simulator_build_command("/home", archived("Nimbus-aaaa", "/work/shiny")?) == "xcodebuild build -scheme 'Nimbus Release' $REST"
+    }
+}
+
+test "a name cannot break out of the command, or make two lines of it" {
+    provide { std.sys.MemFs } {
+        for (scheme, said) in [("Nimbus'; rm -rf ~", " -scheme 'Nimbus'\\''; rm -rf ~'"), ("$$(date) `x`", " -scheme '$$(date) `x`'"), ("Nimbus\nrm -rf ~", ""), ("Nimbus\t", ""), ("-version", ""), ("", "")] {
+            let archive = "/home/Library/Developer/Xcode/Archives/2026-12-25/N.xcarchive"
+            std.sys.Fs.make_dir_all(archive)?
+            std.sys.Fs.write("$archive/Info.plist", harness.bplist([("SchemeName", scheme.clone())]))?
+            assert simulator_build_command("/home", archive) == "xcodebuild build$said $REST"
+        }
+        // The same goes for a configuration, which the file of a scheme can call anything.
+        put_app("/work", "Nimbus", "com.acme.nimbus", [])?
+        let archive = archived("Nimbus-aaaa", "/work/Nimbus.xcodeproj")?
+        for (configuration, said) in [("Release\nrm -rf ~", "Release"), ("-exportArchive", "Release"), ("Beta; x", "'Beta; x'")] {
+            put_scheme("/work/Nimbus.xcodeproj", "", "Nimbus Release", scheme_of("Nimbus", configuration))?
+            assert simulator_build_command("/home", archive) == "xcodebuild build -project /work/Nimbus.xcodeproj -scheme 'Nimbus Release' ${REST.replace("Release", said)}"
+        }
     }
 }

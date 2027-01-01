@@ -1,8 +1,8 @@
 # Formats
 
-`littmann` prints JSON, and it saves snapshots, patches and a list beside each patch. This page describes these documents member by member, with all codes and limits, and the files that people write for the program. Read it before you parse the output or change a type in [`core/ir`](../core/ir).
+`littmann` prints JSON, and it saves snapshots, recordings of launches, order files, patches and a list beside each patch. This page describes these documents member by member, with all codes and limits, and the files that people write for the program. Read it before you parse the output or change a type in [`core/ir`](../core/ir).
 
-[Findings](findings.md) explains the rules behind the numbers, [Dead code](dead-code.md) how code is judged, and the [user docs](https://littmann.dev/docs/cli/) the options. `littmann agent-guide` prints the part that agents need.
+[Findings](findings.md) explains the rules behind the numbers, [Dead code](dead-code.md) how code is judged, [Launches](launch.md) how a launch is counted, and the [user docs](https://littmann.dev/docs/cli/) the options. `littmann agent-guide` prints the part that agents need.
 
 Each document is a struct with a derived JSON encoder, so its fields have one order in the code, the JSON and the tables below.
 
@@ -13,6 +13,8 @@ Each document is a struct with a derived JSON encoder, so its fields have one or
 | `diff` | [`DiffReport`](../core/ir/diff.blood) | [diff.blood](../core/engine/diff.blood) |
 | `dead-code` | [`DeadCodeReport`](../core/ir/dead.blood) | [dead_code.blood](../core/engine/dead_code.blood), [the command](../apps/cli/dead_code.blood) |
 | List beside a patch | [`Removed`](../core/ir/dead.blood) | [the command](../apps/cli/dead_code.blood) |
+| `record`, and the recording that it saves | [`RecordReport`, `Recording`](../core/ir/launch.blood) | [the command](../apps/cli/record.blood), [launch.blood](../core/engine/launch.blood) |
+| `launch` | [`LaunchReport`](../core/ir/launch.blood) | [launch.blood](../core/engine/launch.blood), [the command](../apps/cli/launch.blood) |
 | `store search`, `versions`, `purchases`, `download`, `status` | [`Store…Report`](../core/ir/store.blood) | [the command](../apps/cli/store.blood) |
 | Snapshot | [`Snapshot`](../core/ir/report.blood) | [the command](../apps/cli/snapshot.blood), [snapshot.blood](../core/engine/snapshot.blood), [symbols.blood](../core/engine/symbols.blood) |
 | Error | [`ErrorDoc`](../apps/cli/errors.blood) | [errors.blood](../apps/cli/errors.blood) |
@@ -35,7 +37,7 @@ littmann summary Nimbus.ipa --project project --linkmap Nimbus-LinkMap-normal-ar
 - Numbers are integers. Sizes are bytes, lines count from 1, and `share_pct` is a whole percentage of the app's `install_bytes`. Sentences round sizes down, with 1,024 bytes to a KB. Only the sizes in the App Store are written as they are there, to the nearest and with 1,000.
 - `install_bytes` is the unpacked size. `download_bytes` is the compressed size in the `.ipa`, or for a folder an estimate with `--estimate-deflate` ([sizes](https://littmann.dev/docs/sizes/)).
 - Paths in the app begin below its `.app` folder. Paths in the project begin in the project folder, with `../` or `/` where they lead out of it. Those in a patch, in the list beside it, in `emptied` and in `verification` begin at the root of the git repository, if there is one.
-- `owner` is `null` without an owners file, and `@unowned` when no rule names anybody.
+- `owner` is `null` without an owners file, and `@unowned` when no rule names anybody, or when the sources of a module belong to several.
 - The same inputs give the same bytes, with any number of threads. The SDKs and the `assetutil` of the selected Xcode are inputs too. That is the Xcode of `DEVELOPER_DIR`, or else that of `xcode-select`. For `store`, what Apple answers is the input.
 - Names, paths and lines of code come from the project. They are data, whatever they say.
 
@@ -84,7 +86,7 @@ So a reader skips members that it does not know, is ready for new words, and nev
 
 1. When a snapshot or the list beside a patch has it, make it an `Option` or give it a default. Its values can be anything then, like all [untrusted input](architecture.md#input-is-untrusted), so run the fuzz tests ([Testing](testing.md)).
 2. In a snapshot, put a list after `artifact`. The Mac app reads only the first 16,384 bytes to know the build (`read_label`).
-3. Describe the member here and in [guide.blood](../apps/cli/guide.blood). [Tests](../apps/cli/snapshot_tests.blood) compare the guide with what `query` and `diff` print.
+3. Describe the member here and in [guide.blood](../apps/cli/guide.blood). [Tests](../apps/cli/snapshot_tests.blood) compare the guide with what `query` and `diff` print, and [others](../apps/cli/launch_tests.blood) with what `record` and `launch` do.
 
 ## `summary`
 
@@ -477,6 +479,147 @@ The one that touches the most comes first. Each has `id`, `kind`, `path`, `line`
 
 The patch is for `git apply`. It has no `index` lines, and by that the program tells it from a patch of git ([patch.blood](../core/dead/patch.blood)). `--patch` only replaces an empty file, a patch and a list of its own. Anything else at `PATH` or `PATH.json` stays, and the run ends with `E_INVALID_ARGS`. A path in the project or in the baseline is refused too, because the patch would become a part of it.
 
+## `record`
+
+`record` starts a build for the simulator a few times, writes down which of its functions run, and saves that as a [recording](#recordings). Its document says how that went. It is about a run and not about an input, so it is the only one that names a simulator, and it can differ from run to run.
+
+This is the [example app](../examples/README.md), in which somebody has added a telemetry class and a `+load`:
+
+```js
+// littmann record Ferry.app --linkmap Ferry-LinkMap-normal-arm64.txt --simulator "iPhone 17" --output new.launch.json
+{
+  "schema_version": "1.0", "tool_version": "0.3.0", "recording_path": "new.launch.json",
+  "app": { "name": "Ferry.app", "bundle_id": "com.example.ferry", "version": "2.2.0", "build": "91", "platform": "simulator" },
+  "simulator": "iPhone 17", "device": "iPhone 17", "ios": "26.5", "called": "",
+  "launches": [ { "before_main": 1, "launched": 24, "active": 63, "end": 63 }, … ], "same_pct": 100,
+  "binaries": [ { "path": "Ferry", "functions": 104, "left_alone": 0, "named": true, "unnamed_ran": 0 } ],
+  "warnings": []
+}
+```
+
+| Member | Meaning |
+| :--- | :--- |
+| `recording_path` | Where the recording is, as `--output` has it |
+| `app{}` | `name` (of the file), `bundle_id?`, `version?`, `build?`, `platform` |
+| `simulator`, `device`, `ios`, `called` | Its name, its model, the version of its iOS, and what `--called` said, or an empty string |
+| `launches[]` | For each launch, how many functions had run `before_main`, when the app had `launched`, when it was `active`, and at the `end` |
+| `same_pct` | How many of the functions that ran in any launch ran in every one |
+| `binaries[]` | `path`, `functions` (watched), `left_alone` (places among them that are data), `named` (whether a LinkMap gave its functions names), `unnamed_ran` (how many ran without one, in the launch with the most) |
+| `warnings[]` | `W_LINKMAP_MISSING`, `W_RECORDING_UNEVEN`, and those about LinkMaps |
+
+An app that was never in the simulator starts once more than `launches` has rows, because the first start does not count ([Launches](launch.md#the-simulator)).
+
+## `launch`
+
+`launch` says what the start of a build comes to. Without a recording that is only `before_main{}`, from the headers of its binaries.
+
+The same app, compared with a recording from before that change:
+
+```js
+// littmann launch Ferry.app --linkmap Ferry-LinkMap-normal-arm64.txt --recording new.launch.json --since old.launch.json
+{
+  "schema_version": "1.0", "tool_version": "0.3.0", "app": { "name": "Ferry.app", … }, "until": "active",
+  "before_main": { "initializers": 0, "load_methods": 1, "own_libraries": [], "own_libraries_total": 0, "old_fixups": [] },
+  "recordings": [ { "path": "new.launch.json", "called": "", "version": "2.2.0", "build": "91", "ios": "26.5", "device": "iPhone 17", "launches": 3, "same_pct": 100, "functions": 63, "unmapped": 0, "found": 63, "found_pct": 100, "pages": 2, "pages_in_order": 1 } ],
+  "unmapped": [], "unmapped_total": 0, "recording": 0,
+  "totals": { "functions": 104, "ran": 63, "code_bytes": 9084, "pages_total": 2, "pages": 2, "pages_in_order": 1 },
+  "phases": [ { "phase": "before_main", "functions": 1, "pages": 1 }, { "phase": "launched", "functions": 23, "pages": 1 }, { "phase": "active", "functions": 39, "pages": 0 } ],
+  "binaries": [ { "path": "Ferry", "functions": 104, "ran": 63, "code_bytes": 9084, "pages_total": 2, "pages": 2, "pages_in_order": 1 } ], "binaries_total": 1,
+  "modules": [ { "name": "Ferry", "binary": "Ferry", "owner": null, "ran": 60, "before_main": 1, "code_bytes": 7848, "pages": 2 }, … ], "modules_total": 2,
+  "since": {
+    "path": "old.launch.json", "called": "", "version": "2.1.0", "build": "88", "ios": "26.5", "device": "iPhone 17", "functions_before": 48, "functions": 63, "added": 16, "gone": 1,
+    "modules": [ { "name": "Ferry", "binary": "Ferry", "owner": null, "added": 16, "code_bytes": 3616 } ], "modules_total": 1,
+    "files": [ { "module": "Ferry", "binary": "Ferry", "object": "FerryApp.o", "whole_module": false, "owner": null, "added": 15 }, … ], "files_total": 2,
+    "new_functions": [ { "module": "Ferry", "binary": "Ferry", "object": "FYPromoBanner.o", "name": "+[FYPromoBanner load]" }, … ], "not_compared": []
+  },
+  "order_file": null, "follows": null, "budgets": [], "budget_violations": [], "warnings": []
+}
+```
+
+| Member | Meaning |
+| :--- | :--- |
+| `app{}` | As in `record` |
+| `until` | `launched`, `active` or `end`. `totals`, `phases`, `binaries`, `modules`, `since` and the pages of a recording count what runs until then, and all else is about the whole launch |
+| `before_main{}` | What the headers say of all that iOS loads with the app: `initializers`, `load_methods`, `own_libraries[]` and `own_libraries_total` (frameworks of the app that load first), `old_fixups[]` (binaries whose pointers all have to be put right at the start, as the linker does it for iOS 13.3 or older, and for simulators before iOS 15) |
+| `recordings[]` | For each `--recording`: `path`, `called`, the `version?` and `build?` of the app that was recorded, the `ios` and the `device` of the simulator, `launches`, `same_pct`, how many `functions` it needs, how many of these are `unmapped`, how many of all others were `found` in this build and as `found_pct`, and its `pages` and `pages_in_order`. A recording that has nothing but `unmapped` functions has a `found_pct` of 0, and then nobody knows whether it is one of this build. When the others are a tenth of it or less, they say nothing about the rest either |
+| `unmapped[]`, `unmapped_total` | The functions of each recording that nobody can look up, because a LinkMap is missing, by binary: below. No row in `binaries` or `modules` has any of them, and `totals` and `phases` neither |
+| `recording?` | Which of these all below is about, by its position in `recordings`: the one that reads the most pages. `null` without a recording |
+| `totals{}?` | `functions` in the LinkMaps, those that `ran`, their `code_bytes`, all pages of code (`pages_total`), those that are read (`pages`), and those that would be read with an order file (`pages_in_order`). `null` without a recording |
+| `phases[]` | `before_main`, `launched`, `active`, `end`: what runs, and which pages are read, for the first time in each |
+| `binaries[]`, `binaries_total` | The same numbers for each binary with a LinkMap, the one with the most pages first |
+| `modules[]`, `modules_total` | `name`, `binary`, `owner?`, `ran`, `before_main` (how many of these run before `main`), `code_bytes`, `pages`. Two modules can share a page |
+| `since{}?` | What is new since `--since`, below. `null` without one |
+| `order_file{}?` | What `--order-file` has written: `path`, `names`, `with_object` (those with their object file in front), `left_out` (functions that no line can name) |
+| `follows{}?` | About `--follows`: `path`, its `names`, how many were `found` and as `found_pct`, and `binaries[]`, each that has some of them: `path`, `found`, `in_place` (how many of these are where the file puts them), `followed` (whether the linker has used the file there) |
+| `budgets[]`, `budget_violations[]` | As in `diff` |
+| `warnings[]` | Below |
+
+With several recordings, each is about one way to start the app. The order file is for all of them together.
+
+| Member of `unmapped[]` | Meaning |
+| :--- | :--- |
+| `recording`, `binary` | The position in `recordings`, and the path of the binary in the app |
+| `owner?` | Whose the binary is: by a rule about it, or else as the module that is called like it |
+| `has_linkmap` | Whether its LinkMap is here. Then it was missing when that was recorded, and only another recording can have the names |
+| `functions` | How many of its functions run until the recording ends |
+| `before_main?`, `launched?`, `active?` | How many of these had run by then. `null` for functions without a name, and `before_main` also when the recording does not say where `main` begins |
+
+What ran until a mark is `totals.ran` and the numbers of that mark in the rows about the same recording. A framework that came built never has a LinkMap, so some of its functions stay in here for good.
+
+| Member of `since{}` | Meaning |
+| :--- | :--- |
+| `path`, `called`, `version?`, `build?`, `ios`, `device` | The earlier recording, the build that it is of, and the simulator |
+| `functions_before`, `functions` | How many functions the start needed then and needs now |
+| `added`, `gone` | How many of these did not run then, and how many ran then and do not now. One that has moved to another file or framework is neither |
+| `modules[]`, `modules_total` | Where the new ones are: `name`, `binary`, `owner?`, `added`, `code_bytes` |
+| `files[]`, `files_total` | The object files that they are from: `module?`, `binary`, `object`, `whole_module`, `owner?`, `added`. Each is one source file, unless `whole_module` says that it is all of a module. With `--project`, `owner` is that of the source file, and otherwise that of the module. Xcode makes a single object file of a Swift package, and then only the names in `new_functions` say more |
+| `new_functions[]` | The new ones themselves, in the order in which they run: `module?`, `binary`, `object`, `name` as the linker has it. `added` counts all of them |
+| `not_compared[]` | Binaries that had no LinkMap when one of the two was recorded, or both. Nobody knows what of them is new, and no number here has anything of them |
+
+`module` is `null` for what the recording has and this build does not, or when its binary has no LinkMap here.
+
+| Budget | Kept when | Needs |
+| :--- | :--- | :--- |
+| `--budget-pages N` | `totals.pages` is at most N | Recordings of which 10% at most is `unmapped`, and 90% of the rest is in this build |
+| `--budget-before-main N` | At most N functions run before `main`, in any of the recordings. Those that are `unmapped` count as well, but for those without a name, since nobody knows when they ran | The same, and that they say where `main` begins |
+
+A budget that needs what is not there is `E_INVALID_ARGS`. It never counts as kept.
+
+## Recordings
+
+`record --output PATH` writes one, and `launch` reads it with `--recording` and `--since`. It has names and no addresses, so it can be read beside another build.
+
+```js
+{
+  "schema_version": "1.0", "tool_version": "0.3.0", "called": "", "bundle_id": "com.example.nimbus", "version": "7.4.0", "build": "4120", "ios": "26.5", "device": "iPhone 17",
+  "launches": [ { "main": 94, "launched": 384, "active": 1240, "ran": [0, 1, 2, …] }, … ],
+  "binaries": [ { "path": "Nimbus", "functions": 24912, "left_alone": 13, "named": true, "unnamed_ran": 0 }, … ],
+  "functions": [ { "binary": 0, "object": "WeatherStore.o", "name": "_$s6Nimbus12WeatherStoreC5startyyF", "bytes": 164, "nth": 0 }, … ]
+}
+```
+
+| Member | Meaning |
+| :--- | :--- |
+| `launches[]` | `ran` has positions in `functions`, in the order in which each ran for the first time. `main`, `launched` and `active` say how many of them had run by then |
+| `binaries[]` | As in `record` |
+| `functions[]` | Every function that ran in any launch: `binary` (a position in `binaries`), `object` (its object file, `Store.o` or `libKit.a(Store.o)`), `name` as the linker has it, `bytes`, and `nth`: how many with this name, object file and size lie in front of it, which is 0 for nearly all |
+
+What it is of stands in front of the lists, so its first 4,096 bytes are enough to choose one of many (`read_label` in [recording.blood](../core/parsers/recording.blood)).
+
+## Order files
+
+`launch --order-file PATH` writes one for Apple's linker. Its first line says what it is, the second what it is about, and each other line has a name, with its object file in front when several functions have it:
+
+```text
+# littmann:order 1
+# com.example.nimbus 7.4.0 (4120), 3 launches, 2862 functions
+_main
+_$s6Nimbus12WeatherStoreC5startyyF
+CocoaLumberjack.o:___copy_helper_block_e8_32s
+```
+
+`--follows` reads any order file, also one that another tool has written, as the linker of Xcode 27.3 does ([Launches](launch.md#what-the-linker-does-with-an-order-file)).
+
 ## `store`
 
 ```js
@@ -513,7 +656,7 @@ The patch is for `git apply`. It has no `index` lines, and by that the program t
 
 ### As tools
 
-`littmann mcp` hands these documents to agents, one for each call of a tool, over the [Model Context Protocol](https://modelcontextprotocol.io/). Its tools are `summary`, `query`, `diff`, `dead_code`, `store_search`, `store_status`, `store_versions`, `store_download` and `guide`, and their arguments are the options of the commands with `_` for `-`. An error is the document below, with `isError`. Unlike the exit code 1 of a command, a broken budget is no error of the tool: the report says it. A new tool or argument can come at any time, and the others stay as they are.
+`littmann mcp` hands these documents to agents, one for each call of a tool, over the [Model Context Protocol](https://modelcontextprotocol.io/). Its tools are `summary`, `query`, `diff`, `dead_code`, `launch`, `record`, `store_search`, `store_status`, `store_versions`, `store_download` and `guide`, and their arguments are the options of the commands with `_` for `-`. An error is the document below, with `isError`. Unlike the exit code 1 of a command, a broken budget is no error of the tool: the report says it. A new tool or argument can come at any time, and the others stay as they are.
 
 ## Markdown and notes for GitHub
 
@@ -603,18 +746,19 @@ A run that fails prints this in place of its document. stderr says the same as `
 
 | Code | Exit code | When |
 | :--- | :--- | :--- |
-| `E_INVALID_ARGS` | 2 | Options or inputs that do not fit, such as a file for `--project`. An output path that is taken or has no folder. A question or a budget for which the snapshot has no data. A name for `--only`, `--also`, `--keep` or `--settle` that the project does not declare. A baseline that cannot be compared with the project. An `.xcarchive` with several apps |
-| `E_FILE_NOT_FOUND` | 2 | An input does not exist or cannot be read. A file for `--linkmap`, `--resolved`, `--owners` or `--decisions` has another content, or in `dead-code` a list of decisions in the project is broken. An `.xcarchive` has no app |
+| `E_INVALID_ARGS` | 2 | Options or inputs that do not fit, such as a file for `--project`. An output path that is taken or has no folder. A question or a budget for which the snapshot has no data. A name for `--only`, `--also`, `--keep` or `--settle` that the project does not declare. A baseline that cannot be compared with the project. An `.xcarchive` with several apps. For `record`, a build that cannot be recorded, or no simulator that could be meant |
+| `E_FILE_NOT_FOUND` | 2 | An input does not exist or cannot be read. A file for `--linkmap`, `--resolved`, `--owners`, `--decisions`, `--recording`, `--since` or `--follows` has another content, or in `dead-code` a list of decisions in the project is broken. An `.xcarchive` has no app |
 | `E_ZIP_CORRUPT` | 2 | The `.ipa` is damaged, exceeds a limit, or does not have exactly one `Payload/*.app` |
 | `E_SNAPSHOT_SCHEMA_MISMATCH` | 2 | The file is no snapshot, or this version cannot read it, or its symbol file is damaged or of another one |
-| `E_BUDGET_EXCEEDED` | 1 | `diff` broke a budget. Only stderr has this code |
+| `E_BUDGET_EXCEEDED` | 1 | `diff` or `launch` broke a budget. Only stderr has this code |
 | `E_ASSETUTIL_STRICT_FAIL` | 3 | With `--strict-assets`: `assetutil` is missing, failed or took too long |
 | `E_STORE_TOOL` | 4 | `ipatool` is not on this Mac, or is too old |
 | `E_STORE_SIGN_IN` | 4 | No Apple Account is signed in, Apple wants that once more, or macOS keeps the keychain shut |
 | `E_STORE_LICENSE` | 4 | The account does not have the app. A free one comes with `--purchase` |
 | `E_STORE_NO_APP` | 4 | The App Store of the account does not have the app |
 | `E_STORE_FAILED` | 4 | The App Store cannot be reached, took too long, or said something else. Or another `ipatool` was still at work after a minute |
-| `E_INTERNAL` | 70 | The program failed, or could not write its output, a snapshot or a patch |
+| `E_LAUNCH_FAILED` | 5 | `record`: the app could not be started, it ended too early, or it was not active in time (`--wait`). Or Xcode or the simulator did not do what they were asked for |
+| `E_INTERNAL` | 70 | The program failed, or could not write its output or a file that was asked for |
 
 After exit code 1, stdout has the usual document, and `budget_violations`, `gate.failed` or `verification.passed` says why.
 
@@ -628,20 +772,26 @@ A warning never changes the exit code. [findings.blood](../core/ir/findings.bloo
 | :--- | :--- | :--- |
 | `W_ASSETUTIL_FAILED`, `W_ASSETUTIL_TIMEOUT` | `assetutil` is missing, failed, or took too long for a catalog | The assets of that catalog, and findings about them. Its size is right |
 | `W_BUILD_SETTING_UNRESOLVED` | Only a build knows the value of a setting | A finding about it for these targets |
-| `W_COMPANION_SKIPPED` | A `Package.resolved`, owners file or list of decisions in the project cannot be read | Its versions or owners, or all of `dead_code` |
+| `W_COMPANION_SKIPPED` | A `Package.resolved`, owners file or list of decisions in the project cannot be read. In `launch`, only an owners file | Its versions or owners, or all of `dead_code` |
 | `W_DECISION_GONE` | Only in `dead-code`: a decision is about something that is gone, in use, or not one entry alone | What it would have done |
 | `W_DIFF_CAPABILITY_MISMATCH` | Only in `diff`: the two sides cannot be compared in something | What the message names |
 | `W_FAIRPLAY_ENCRYPTED` | The code is encrypted, and hardly compresses | Nothing. `download_bytes` is high |
 | `W_INFO_PLIST_UNREADABLE` | The app has no `Info.plist` that parses | `bundle_id`, `version`, `build`, `min_os_version` |
-| `W_LINKMAP_ARCH_MISMATCH`, `W_LINKMAP_UNMATCHED` | A LinkMap is for another architecture, or of another build, of no binary in the app, or of one that has a LinkMap already | Its modules and symbols |
+| `W_LINKMAP_ARCH_MISMATCH`, `W_LINKMAP_UNMATCHED` | A LinkMap is for another architecture, or of another build, of no binary in the app, or of one that has a LinkMap already. Beside others, one of an object file is left out without a word: Xcode writes it when it makes a single one of a package | Its modules and symbols |
 | `W_LINKMAP_MALFORMED` | Some lines of a LinkMap cannot be read | The symbols on them |
+| `W_LINKMAP_MISSING` | Only in `record` and `launch`: something ran in binaries that have no LinkMap here, or had none when that was recorded. Or one is loaded at the start and has none, and no recording says whether anything runs in it | Its modules and its pages. How much ran is in `unmapped`, and for `record` in `unnamed_ran`. No budget can be judged when that is more than 10% |
 | `W_MACHO_MALFORMED` | A binary has a damaged header, or the main executable is no Mach-O file | That binary, and findings about it |
+| `W_ORDER_NOT_FOLLOWED` | Only in `launch`: the linker has not used the order file for a binary that has ten functions of it or more | Nothing. The order is not there |
 | `W_OUTSIDE_PAYLOAD` | The `.ipa` has files beside the app | These files, in every size |
 | `W_PBXPROJ_PARSE_PARTIAL` | An Xcode project or a `Package.swift` cannot be read, or not all of it. A project in the format that is new in Xcode 27 (`project.xcproj`) cannot be read yet | Certainty. Nothing unused is `high` |
 | `W_PROJECT_APP_UNKNOWN` | The project makes several apps, and the opened one is not among them | A limit to that app. Findings are about all of them |
 | `W_PROJECT_DYNAMIC_REFS` | Code asks for resources by a variable, or builds names that fit some | Certainty about these resources |
 | `W_PROJECT_LIBRARIES_MISSING` | The code of libraries that the app uses is not here. Each of them can ask for a file or an image of the app by its name | Certainty. No unused image and no unused file is `high`. `--packages` names a folder that has them |
-| `W_PROJECT_PARTIAL` | A part of the app, or a source that its code needs, is not in the folder, nothing there says what the app is made of, or something in it cannot be read. In `dead-code`, also what a comparison does not see | Certainty. No unused file is `high`. When something cannot be read, or nothing says what the app is made of, no code is either. When a part is elsewhere, that holds only for code that it could use |
+| `W_PROJECT_PARTIAL` | A part of the app, or a source that its code needs, is not in the folder, nothing there says what the app is made of, or something in it cannot be read. In `dead-code`, also what a comparison does not see. In `launch`, only that no Xcode project there says what a module is made of | Certainty. No unused file is `high`. When something cannot be read, or nothing says what the app is made of, no code is either. When a part is elsewhere, that holds only for code that it could use. In `launch`, whose the code is |
+| `W_RECORDING_OTHER_BUILD` | Only in `launch`: less than 90% of what can be looked up of a recording is in this build, and that is more than a tenth of it. A LinkMap that is missing is no reason for it | What it says is about another build. No budget can be judged with it |
+| `W_RECORDING_OTHER_SYSTEM` | Only in `launch`: the recording of `--since` was made with another iOS, by its first number, or only one of the two with an iPad. Nothing is said when one of them has no `device` | Nothing. But what is new or gone can be so for that reason alone |
+| `W_RECORDING_OTHER_VERSION` | Only in `launch`: a recording is of another version than the app, and enough of it is in this build all the same. `7.4` and `7.4.0` are one version, and the number of the build does not count. `0`, `0.0` and `1.0 (1)` are versions that nobody has set, as in a project whose numbers only a job in CI knows, and are never another one | What is new in this version at the start, or left it. Budgets are held |
+| `W_RECORDING_UNEVEN` | The launches of a recording differ in more than 10% of their functions | Nothing. But another recording could say something else |
 
 ## Files that people write
 
@@ -659,6 +809,7 @@ A warning never changes the exit code. [findings.blood](../core/ir/findings.bloo
 
 - A rule has an `owner` and exactly one of `path` (files of the project), `module` (by name) and `bundle` (files of the app).
 - Among rules of one kind, the last that matches decides. `bundle` and `path` go before `module`, wherever they stand. In `CODEOWNERS`, the first owner on a line stands for all, and a line without one takes ownership away.
+- Of a module, the rule about its name goes first, and then whose its sources are: the one owner of all of them that have one. Those of another app of the project that makes a module of the same name, as for the Mac, do not count. In `launch`, which looks for a file in the project only with `--project PATH`, a rule about the binary that it is in comes after that.
 - Patterns are those of `.gitignore`, but for a `!` in front, which changes nothing here, and case-sensitive on every disk ([glob.blood](../core/parsers/glob.blood)). `docs/*` stops at the files directly in `docs`. Only a pattern that begins with `../` matches what lies outside of the project.
 
 ### Decisions about dead code
@@ -696,7 +847,7 @@ A name can be an id, or be written as the list has it, without its type, without
 
 ### Its own files in a project
 
-A snapshot names every asset, and a scan must not take that for a use. So it skips what the program wrote or was told, wherever that lies ([own.blood](../core/parsers/own.blood)): JSON with `schema_version` and `tool_version` in its first 256 bytes, symbol files, its patches and Markdown pages, the two lists above, the program itself, and copies of the scripts of its skill.
+A snapshot names every asset, and a scan must not take that for a use. So it skips what the program wrote or was told, wherever that lies ([own.blood](../core/parsers/own.blood)): JSON with `schema_version` and `tool_version` in its first 256 bytes, which recordings have too, order files that begin with `# littmann:order `, symbol files, its patches and Markdown pages, the two lists above, the program itself, and copies of the scripts of its skill.
 
 ## Limits
 
@@ -708,6 +859,10 @@ A snapshot names every asset, and a scan must not take that for a use. So it ski
 | Load commands of a slice | 8 MB | `W_MACHO_MALFORMED` |
 | Asset catalog | 15 seconds in `assetutil` | `W_ASSETUTIL_TIMEOUT` |
 | LinkMap | 4,000,000 object files | `E_FILE_NOT_FOUND` |
+| Recording | 256 MB, 100 launches, 4,000,000 functions, 10,000 binaries | `E_FILE_NOT_FOUND` |
+| Order file for `--follows` | 64 MB | `E_FILE_NOT_FOUND` |
+| An app that is recorded | 60 seconds until it is active, or `--wait`, and 10 minutes for its simulator to start | `E_LAUNCH_FAILED` |
+| Options of `record` | 1 to 20 launches, 1 to 60 seconds, 5 to 600 for `--wait`, and 60 bytes for `--called` | `E_INVALID_ARGS` |
 | Project, with what is read along | 1,000,000 files and folders | `W_PROJECT_PARTIAL` |
 | File that is searched for names | 256 MB | `W_PROJECT_PARTIAL` |
 | Texts within texts in such a file, as in a page that is a text of code, and tags within tags of a script | 1,000,000 steps, and 64 more for each byte of the file | It counts as a lookup by variable in `W_PROJECT_DYNAMIC_REFS`, and no unused image or file is `high` |
@@ -722,6 +877,7 @@ A snapshot names every asset, and a scan must not take that for a use. So it ski
 | Output | Limit |
 | :--- | :--- |
 | `summary`, `diff` | 10 rows, or `--top-n`, with 3 paths of each kind. `summary` with 10 or fewer: 16,384 bytes |
+| `launch` | 10 rows, or `--top-n`, in each list but `recordings`, `phases` and `budgets`. `since.new_functions` has 1,000 at most |
 | `query`, `dead-code` | 25 rows, or 1 to 200 with `--limit`. `query` repeats 10 warnings |
 | `summary` and `remediation` of a finding, `message` of a warning | 160 bytes. Some messages of `dead-code` are longer |
 | Values of `artifact`, and names in `top_owners` | 256 bytes |

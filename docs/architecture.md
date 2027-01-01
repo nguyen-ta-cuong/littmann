@@ -16,6 +16,8 @@ flowchart TB
     ui --> engine
     wasm["wasm<br/>tests/wasm"] --> engine
     engine --> dead["dead<br/>core/dead"]
+    engine --> launch["launch<br/>core/launch"]
+    launch --> parsers
     dead --> parsers["parsers<br/>core/parsers"]
     parsers --> ir["ir<br/>core/ir"]
 ```
@@ -27,11 +29,12 @@ An arrow leads from a package to one that it uses. Arrows that follow from other
 | `ir` | The data model, and the services through which bytes come in |
 | `parsers` | A reader for each format, of apps and of projects |
 | `dead` | Finds the code that nothing uses, and takes it out of the text of files |
-| `engine` | Runs an analysis, judges it by rules, answers queries, compares two builds |
-| `host.macos` | Files on disk, Apple's `assetutil`, what Xcode keeps in its folders, and the programs that ask the App Store |
+| `launch` | Says what an app runs when it starts, which pages of code that reads, and in which order a linker should put it |
+| `engine` | Runs an analysis, judges it by rules, answers queries, compares two builds, and says how one starts |
+| `host.macos` | Files on disk, Apple's `assetutil`, what Xcode keeps in its folders and builds for a recording, simulators, and the programs that ask the App Store |
 | `littmann` | Options, output and exit codes, and the same as tools for agents (`littmann mcp`) |
 | `viewer` | The window: its state, its messages, and how it is drawn |
-| `viewer.mac` | What the window orders: workers, dialogs, the Trash, updates |
+| `viewer.mac` | What the window orders: workers, dialogs, the Trash, recordings, updates |
 
 [workspace.blood](../workspace.blood) lists these packages and those for tests, benches and the website. The manifest of each, `package.blood`, names the packages that it may use. The compiler does not enforce this inside a workspace: a call from `ir` into `parsers` passes `blood check`. When a change refers to another package for the first time, run `blood map core/ir --deps`, which prints what a package really uses.
 
@@ -39,7 +42,7 @@ An arrow leads from a package to one that it uses. Arrows that follow from other
 
 ## Why the core is pure
 
-The four packages in `core` open no file, start no program, and read no clock and no environment. So the same parsers run over a file on disk, over bytes that a test made up, and as WebAssembly. Whatever comes from outside comes through a service, an interface that the caller fills in with a layer:
+The five packages in `core` open no file, start no program, and read no clock and no environment. So the same parsers run over a file on disk, over bytes that a test made up, and as WebAssembly. Whatever comes from outside comes through a service, an interface that the caller fills in with a layer:
 
 | Service | Layers in the programs | Layers in tests |
 | :--- | :--- | :--- |
@@ -101,7 +104,7 @@ flowchart LR
     judge --> analysis["ir.Analysis"]
 ```
 
-The other commands take shorter ways. `query` answers from a snapshot alone. `diff` compares two analyses, each from a snapshot or from an app that it analyzes first. `dead-code` reads the project as in step 4, without an app. `store` runs no engine at all, but for opening what it has downloaded.
+The other commands take shorter ways. `query` answers from a snapshot alone. `diff` compares two analyses, each from a snapshot or from an app that it analyzes first. `dead-code` reads the project as in step 4, without an app. `launch` reads the headers of the app, its LinkMaps and recordings, and of a project only what its targets are made of and who owns that. `record` starts a build in a simulator to make one of these ([Launches](launch.md#from-an-app-to-an-answer)). `store` runs no engine at all, but for opening what it has downloaded.
 
 ### Many threads, the same bytes
 
@@ -126,7 +129,7 @@ The installed Xcode counts as input. Its `assetutil` says what is in a catalog, 
 
 The app runs a job in a `race` with a channel that closes when nobody wants the result anymore (`attend` in [workers.blood](../apps/mac/workers.blood)). Whichever ends first cancels the other. The layers for the disk ask before each read whether their task was cancelled (`go_on` in [disk.blood](../host/macos/disk.blood)), and fail if so. In the app, `assetutil` ends with its task as well (`Stoppable` in [stoppable.blood](../host/macos/stoppable.blood)), since the standard library would wait until it is done. A failure like that passes up through the engine as any other does, and `defer` closes files and removes copies on the way. The search for dead code has all of the code in memory and would go on for many seconds, so it asks as well, between its steps (`go_on` in [find.blood](../core/dead/find.blood)). That is all that the core does about it. [The Mac app](mac-app.md#the-life-of-an-analysis) explains the states of a job.
 
-The command stops with its process, and no `defer` runs when a signal ends that. Only `store` and `mcp` clean up first, because `ipatool` would go on without them ([The App Store](app-store.md#ending-early)). A snapshot takes its place only when it is complete, so an interrupted run leaves the old one ([snapshot.blood](../apps/cli/snapshot.blood)). Copies of asset catalogs stay in `dev.littmann.catalogs` in the temporary folder, until a run that comes an hour later or more removes them (`make_room` in [assetutil.blood](../host/macos/assetutil.blood)).
+The command stops with its process, and no `defer` runs when a signal ends that. Only `store`, `record` and `mcp` clean up first, because `ipatool` or an app in the simulator would go on without them ([The App Store](app-store.md#ending-early)). A snapshot takes its place only when it is complete, so an interrupted run leaves the old one ([snapshot.blood](../apps/cli/snapshot.blood)). Copies of asset catalogs stay in `dev.littmann.catalogs` in the temporary folder, until a run that comes an hour later or more removes them (`make_room` in [assetutil.blood](../host/macos/assetutil.blood)).
 
 ## The central types
 
@@ -137,12 +140,13 @@ The command stops with its process, and no `defer` runs when a signal ends that.
 | `Analysis` | All that one run found: files, binaries, modules, assets, owners, findings, warnings, dead code |
 | `Snapshot` | An `Analysis` on disk, with the versions of the schema and of the tool. Symbols lie in a second file |
 | `AnalysisReport`, `QueryReport`, `DiffReport`, `DeadCodeReport` | What the commands print: a page. Most lists that are cut have a total beside them. Warnings and owners have none |
+| `Recording`, `LaunchScan` | What ran in a few launches of a build, and what that says about this build or another one. `LaunchReport` is a page of it |
 | `Finding` | One thing worth fixing: its `Rule`, `Severity`, `Confidence` and bytes, and paths in the app and in the project. `FindingRow` is the same with fewer paths |
 | `Kind`, `Filter`, `SortKey` | What `query` can ask |
 | `Capability` | How far a parser got: all, a part, nothing to read, no input, or no tool |
 | `DeadCode`, `CodeDoubt` | A declaration that nothing uses, and a place that makes declarations uncertain |
 
-`Analysis` is the hub. The engine makes one from a `Request`, and `summarize`, `answer` and `compare` all work from one. So whatever a report is to say has to be in there first. Three things follow:
+`Analysis` is the hub. The engine makes one from a `Request`, and `summarize`, `answer` and `compare` all work from one. So whatever these reports are to say has to be in there first. Only `launch` works without one, from a `LaunchScan`. Three things follow:
 
 - A new field is in every snapshot from then on. It has to be an `Option` or have a default, or older snapshots can no longer be read ([Formats](formats.md#snapshots-of-other-versions)).
 - The id of a finding is a hash of its rule and of what it is about (`finding_id`). It has no size in it, so `diff` recognizes a problem in the next build.
@@ -205,6 +209,8 @@ Who chose a file decides whether it can stop a run. One that somebody named has 
 | A file that people give beside the app | `Job` in [job.blood](../host/macos/job.blood), `Request` in [analyze.blood](../core/engine/analyze.blood), [args.blood](../apps/cli/args.blood), `InputKind` in [inputs.blood](../apps/ui/inputs.blood) | [Files that people write](formats.md#files-that-people-write) | [run_tests](../apps/cli/run_tests.blood), [window_tests](../apps/ui/window_tests.blood) |
 | A reason to doubt dead code | `DoubtKind` and `WaitsFor` in [dead.blood](../core/ir/dead.blood), [find.blood](../core/dead/find.blood) | [Why something is not certain](dead-code.md#why-something-is-not-certain) | [Listed there](dead-code.md#tests) |
 | What a patch takes out | [plan.blood](../core/dead/plan.blood), [cut.blood](../core/dead/cut.blood) | [Taking code out](dead-code.md#taking-code-out) | [cut_tests](../core/dead/cut_tests.blood), [dead_code_along_tests](../core/engine/dead_code_along_tests.blood) |
+| What the start of an app comes to | [`core/launch`](../core/launch), [launch.blood in `engine`](../core/engine/launch.blood), [launch.blood in `ir`](../core/ir/launch.blood) | [Launches](launch.md#how-it-is-counted) | [launch_tests](../core/engine/launch_tests.blood), and those in [`core/launch`](../core/launch) |
+| What is recorded in a simulator, and built for that | [recorder.c](../host/macos/recorder.c), [record.blood](../host/macos/record.blood), [simulator.blood](../host/macos/simulator.blood), [build.blood](../host/macos/build.blood) | [The recorder](launch.md#the-recorder), [the simulator](launch.md#the-simulator) | [record_tests](../host/macos/record_tests.blood), [recorder_tests](../host/macos/recorder_tests.blood), [build_tests](../host/macos/build_tests.blood) |
 | A color | [look.blood](../apps/ui/look.blood) | [The look](mac-app.md#the-look) | [look_tests](../apps/ui/look_tests.blood) |
 | A screen or a button | `Msg` and `update` in [state.blood](../apps/ui/state.blood), [draw.blood](../apps/ui/draw.blood), a scene in [bench/ui](../bench/ui/main.blood) | [Seeing a change](mac-app.md#seeing-a-change-without-a-window) | [window_tests](../apps/ui/window_tests.blood) |
 | What the App Store is asked, or a tool for agents | [store.blood](../core/parsers/store.blood) reads, [store.blood](../host/macos/store.blood) asks, [tools.blood](../apps/cli/tools.blood) offers | [The App Store](app-store.md) | [store_tests](../host/macos/store_tests.blood), [store_tests](../apps/mac/store_tests.blood), [tools_tests](../apps/cli/tools_tests.blood) |

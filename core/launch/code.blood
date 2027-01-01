@@ -1,0 +1,140 @@
+/// The code of a binary: its functions in the order in which they lie there, as the LinkMap of the build has them.
+namespace launch
+
+/// A function: a row of the LinkMap in the section `__text` that has bytes. One that the linker folded into another has none, and is no
+/// function anymore.
+@derive(Copy, Eq, Show)
+pub struct Function {
+    /// Where it begins, counted from the first byte of `__text`.
+    pub at: u64,
+    pub bytes: u64,
+    /// Where its name is in the text of the LinkMap.
+    pub name_at: u64,
+    pub name_len: u32,
+    /// The number of its object file.
+    pub object: u32,
+}
+
+/// The name of `f` as the linker has it. `text` is that of the LinkMap, and need not be UTF-8.
+pub fn Function.name(f: Function, text: [u8]) -> [u8] from { text } {
+    let len = f.name_len.to_u64()
+    if f.name_at > text.len() || len > text.len() - f.name_at { return text[0..0] }
+    let name = text[f.name_at..f.name_at + len]
+    // A LinkMap that went through a computer with Windows ends its lines with two characters.
+    if name.ends_with(b"\r") { name[0..name.len() - 1] } else { name }
+}
+
+/// The code of one binary of the app.
+pub struct Code {
+    /// The path of the binary in the app.
+    pub path: str,
+    /// Where `__text` begins before the system moves it, and how long it is.
+    pub address: u64,
+    pub bytes: u64,
+    /// In the order of their addresses. None of them reaches into the next one.
+    pub functions: Vec<Function>,
+    /// The rows in `__text` that have no bytes. Each is another name for the function that it lies in: that of one that the linker has folded into it, since both have the same code, or an alias, or
+    /// a second place to enter it.
+    priv other_names: Vec<Function>,
+    /// The paths of the object files that the binary was linked from, by number.
+    pub objects: Vec<str>,
+    /// The functions whose names somebody asked for ([[Question.look]]), and those that have such a name as another one.
+    priv known: Vec<Known>,
+    priv also_known: Vec<Known>,
+}
+
+/// The position of the section with the code in `map`.
+priv fn code_section(map: parsers.linkmap.LinkMap) -> Option<u64> {
+    let first = map.sections.find_index { s => s.name == ir.CODE && s.segment == "__TEXT" }
+    if first.is_some() { first } else { map.sections.find_index { s => s.name == ir.CODE } }
+}
+
+/// The code of the binary at `path`, which `map` describes. `.None` when it says that there are more than `most` bytes of it.
+pub fn code_of(path: str, move map: parsers.linkmap.LinkMap, most: u64) -> Option<Code> {
+    let out = Code { path: path.clone(), address: 0, bytes: 0, functions: [], other_names: [], objects: [], known: [], also_known: [] }
+    if code_section(map) is .Some(section) {
+        out.address = map.sections[section].address
+        out.bytes = map.sections[section].bytes
+        if out.bytes > most { return .None }
+        for part in map.live { add_rows(part, section, mut out) }
+        settle(mut out.functions)
+    }
+    let parsers.linkmap.LinkMap { objects, .. } = move map
+    out.objects = objects
+    .Some(out)
+}
+
+/// Adds those of `rows` to `out` that are in its code, which is the section `section`.
+priv fn add_rows(rows: ir.SymbolRow.SoA, section: u64, mut out: Code) {
+    let r = rows.view_of()
+    for i in 0..rows.len() {
+        if r.section[i] != section || r.address[i] < out.address { continue }
+        let at = r.address[i] - out.address
+        if at >= out.bytes { continue }
+        let f = Function { at, bytes: std.num.min(r.bytes[i], out.bytes - at), name_at: r.name_at[i], name_len: r.name_len[i], object: r.object[i] }
+        if f.bytes > 0 { out.functions.push(f) } else { out.other_names.push(f) }
+    }
+}
+
+/// Puts `all` in the order of their addresses, and lets each end where the next one begins at the latest. Every linker writes them like that.
+/// In a file that somebody has changed, a page could count for thousands of functions otherwise.
+priv fn settle(mut all: Vec<Function>) {
+    let is_sorted = true
+    for i in 1..all.len() { is_sorted = is_sorted && all[i - 1].at <= all[i].at }
+    if !is_sorted { all.sort_by { a, b => a.at.cmp(b.at).then(a.name_at.cmp(b.name_at)) } }
+    let kept: u64 = 0
+    for i in 0..all.len() {
+        let f = all[i]
+        if kept > 0 {
+            let before = all[kept - 1]
+            if before.at == f.at { continue }
+            all[kept - 1].bytes = std.num.min(before.bytes, f.at - before.at)
+        }
+        all[kept] = f
+        kept += 1
+    }
+    all.truncate(kept)
+}
+
+/// The position of the function that begins at `address`.
+pub fn Code.starting_at(c: Code, address: u64) -> Option<u64> {
+    if address < c.address { return .None }
+    let at = address - c.address
+    let i = c.functions.view_of().partition_point { f => f.at < at }
+    if i < c.functions.len() && c.functions[i].at == at { .Some(i) } else { .None }
+}
+
+/// How many of `starts` are no line of the LinkMap. They are where the functions of a binary begin, as that says itself, counted from the first byte of `__text` and in their order. All of them have a line, if only
+/// one without bytes, when both are of one build. An order file moves functions and leaves every size as it was, so nothing else tells its two builds apart.
+pub fn Code.lacks(c: Code, starts: [u64]) -> u64 {
+    let (i, out): (u64, u64) = (0, 0)
+    let others: Set<u64> = Set.new()
+    for f in c.other_names { let _ = others.insert(f.at) }
+    for at in starts {
+        while i < c.functions.len() && c.functions[i].at < at { i += 1 }
+        if (i == c.functions.len() || c.functions[i].at != at) && !others.contains(at) { out += 1 }
+    }
+    out
+}
+
+/// The object file at `path` the way an order file names it: `Store.o`, or `libKit.a(Store.o)` for one in a library, and `Kit(Store.o)` for one in a
+/// static framework. Some linkers write a processor or a number behind the library, `libKit.a[arm64][3](Store.o)`, and no order file has these.
+priv fn object_name(path: str) -> str {
+    let leaf = std.path.file_name(path) ?? path.clone()
+    if !leaf.ends_with(")") { return leaf }
+    let text: [u8] = leaf
+    // The first bracket, or the one behind `.a` when a name before that has brackets too.
+    let end = leaf.len()
+    for i in 0..leaf.len() {
+        if !(text[i] is '(' | '[') { continue }
+        if text[0..i].ends_with(b".a") {
+            end = i
+            break
+        }
+        end = std.num.min(end, i)
+    }
+    let inside = end
+    while inside < leaf.len() && text[inside] == '[' { inside = std.text.find_byte_in(leaf, inside, leaf.len(), ']') + 1 }
+    if inside >= leaf.len() { return leaf }
+    "${leaf[0..end]}${leaf[inside..]}"
+}
