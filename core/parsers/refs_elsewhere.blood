@@ -8,42 +8,48 @@ priv fn is_of_word(c: u8) -> bool { std.text.is_ascii_alnum(c) || c == '_' }
 /// Whether the word from `from` to `end` is one of its own: `sdkBundlePath` and `Paths.bundles` are others.
 priv fn is_apart(data: [u8], from: u64, end: u64) -> bool { !(from > 0 && is_of_word(data[from - 1]) || end < data.len() && is_of_word(data[end])) }
 
-/// Where `word` stands in `data` and in no comment, as [[is_in_comment]] says it, and with `alone` only where it stands by itself. However often it is in a line, that is read once.
+/// Where `word` stands in `data` and in no comment, and with `alone` only where it stands by itself.
 priv fn uses_of(data: [u8], word: str, alone: bool) -> Vec<u64> {
-    let out: Vec<u64> = []
-    // Where the line begins that `i` is on, up to where that was looked for, and its comments, once somebody has asked.
-    let (line, seen, comments): (u64, u64, Option<Vec<(u64, u64)>>) = (0, 0, .None)
+    let (out, line): (Vec<u64>, Line) = ([], Line {})
     let i = std.bytes.find(data, 0, data.len(), word)
     while i < data.len() {
-        if data[seen..i].rfind_byte('\n') is .Some(n) {
-            line = seen + n + 1
-            comments = .None
-        }
-        seen = i
-        if !alone || is_apart(data, i, i + word.len()) {
-            if comments.is_none() {
-                let end = data.find_byte(line, std.num.min(data.len(), line + 2 * MAX_NAME), '\n')
-                let all = comments_in(data, line, end)
-                let first = skip_space(data, line)
-                if first < end && data[first..].starts_with(b"* ") { all.push((first, data.find_byte(data.find_byte(first, end, '('), end, '{') + 1)) }
-                comments = .Some(all)
-            }
-            if i - line > MAX_NAME || !(comments is .Some(all) && all.view_of().any({ c => c.0 <= i && i < c.1 })) { out.push(i) }
-        }
+        if (!alone || is_apart(data, i, i + word.len())) && !is_in_comment(data, i, mut line) { out.push(i) }
         i = std.bytes.find(data, i + word.len(), data.len(), word)
     }
     out
 }
 
+/// A line of code, or a part of it, with its comments. However often somebody asks about a place in there, it is read once.
+pub struct Line {
+    from: u64 = 0,
+    /// Behind the last sign of it that was read, or 0 as long as none was.
+    end: u64 = 0,
+    /// Each with the position behind it.
+    comments: Vec<(u64, u64)> = [],
+}
+
 /// Whether what stands at `at` is in a comment: `// The bundlePath of old builds.`, also behind code, or ` * The bundlePath of old builds.` in a longer one. Nobody looks for the beginning of a line that is longer than this.
-priv fn is_in_comment(data: [u8], at: u64) -> bool {
-    let (from, first) = (at, at - std.num.min(at, MAX_NAME))
-    while from > first && data[from - 1] != '\n' { from -= 1 }
-    if from > 0 && data[from - 1] != '\n' { return false }
-    // Where the line ends, so do its texts, `"https://$host/$bundlePath"`.
-    let (line, end) = (data[skip_space(data, from)..at], data.find_byte(at, std.num.min(data.len(), at + MAX_NAME), '\n'))
-    // `* files() { ... }` is a function of JavaScript.
-    code_end(data, from, end, at) <= at || line.starts_with(b"* ") && line.find_byte(line.find_byte(0, line.len(), '('), line.len(), '{') == line.len()
+/// In `line` stays what was found out about the line.
+priv fn is_in_comment(data: [u8], at: u64, mut line: Line) -> bool {
+    if at < line.from || at >= line.end {
+        let (from, first) = (at, at - std.num.min(at, MAX_NAME))
+        while from > first && data[from - 1] != '\n' { from -= 1 }
+        line.comments.clear()
+        if from > 0 && data[from - 1] != '\n' {
+            // Whatever follows on this line is as far from its beginning.
+            line.from = at
+            line.end = std.num.max(data.find_byte(at, data.len(), '\n'), at + 1)
+            return false
+        }
+        // Where the line ends, so do its texts, `"https://$$host/$$bundlePath"`.
+        line.from = from
+        line.end = std.num.max(data.find_byte(from, std.num.min(data.len(), from + 2 * MAX_NAME), '\n'), at + 1)
+        line.comments = comments_in(data, from, line.end)
+        // `* files() { ... }` is a function of JavaScript.
+        let star = skip_space(data, from)
+        if star < line.end && data[star..].starts_with(b"* ") { line.comments.push((star, data.find_byte(data.find_byte(star, line.end, '('), line.end, '{') + 1)) }
+    }
+    at - line.from <= MAX_NAME && line.comments.view_of().any({ c => c.0 <= at && at < c.1 })
 }
 
 /// What asks for an image or a file of the app by a name that comes first: Kotlin and Java as Objective-C calls it, C# as Xamarin and .NET MAUI do, and then react-native-file-access, react-native-blob-util,
@@ -468,7 +474,12 @@ priv fn taken_in(data: [u8]) -> Map<str, (str, str)> {
                 } else { break }
             }
             names.push((here, there))
-            if quote is .Some(q) && whole_text(data, q) is .Some((library, _)) { for (name, original) in names { if !name.is_empty() { out.insert(name.clone(), (std.text.from_utf8_lossy(library), original.clone())) } } }
+            if quote is .Some(q) && whole_text(data, q) is .Some((library, close)) {
+                // `const Photo = require('react-native').Image`
+                let dot = skip_space(data, close) + 1
+                let part: str = if dot < data.len() && data[dot - 1] == ')' && data[dot] == '.' { std.text.from_utf8_lossy(data[dot + 1..parsers.lexer.word_end(data, dot + 1)]) } else { "" }
+                for (name, original) in names { if !name.is_empty() { out.insert(name.clone(), (std.text.from_utf8_lossy(library), if original.is_empty() { part.clone() } else { original.clone() })) } }
+            }
         }
     }
     out
@@ -684,8 +695,8 @@ priv fn says_all(data: [u8], at: u64) -> bool { end_of(data, at) is .Some(close)
 priv fn is_unknown(data: [u8], g: Given, own: Map<str, bool>) -> bool {
     let .Some(value) = g.value else { return false }
     if value == data.len() { return true }
-    // What is in the object says itself what it is, unless it takes in another one.
-    if data[value] == '{' { return !says_all(data, value) }
+    // What is in the object says itself what it is, unless it takes in another one, or is a table in which somebody looks something up: `{light, dark}[theme]`.
+    if data[value] == '{' { return !says_all(data, value) || end_of(data, value) is .Some(behind) && behind < data.len() && data[behind] is '[' | '.' }
     let close = parsers.lexer.word_end(data, value)
     let is_name: bool = close > value && !std.text.is_ascii_digit(data[value]) && !is_among(data[value..close], NO_NAME)
     if is_name && ends_there(data, close) { return own.lookup_bytes(data[value..close]) != .Some(true) }
