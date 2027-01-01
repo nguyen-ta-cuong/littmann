@@ -42,6 +42,27 @@ async function visit(browser) {
   /** Whether it becomes so within some seconds. A busy Mac takes its time, and so does a server far away. */
   const soon = async (so, end = Date.now() + 8000) => { while (Date.now() < end) { if (await so()) return true; await sleep(60) } return false }
 
+  /** Waits for the app in the page. Answers its frame, whether it `offers` a button with a name, and what clicks on one. */
+  async function app(page) {
+    await to(page, '#window')
+    await page.waitForSelector('#window.on iframe', { timeout: 15000 })
+    const frame = await (await page.$('#window iframe')).contentFrame()
+    const offers = name => soon(() => frame.evaluate(name => [...document.querySelectorAll('button')].some(b => (b.getAttribute('aria-label') ?? b.textContent) === name), name))
+    const press = async name => {
+      const at = await frame.evaluate(name => { const b = [...document.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') ?? b.textContent) === name)?.getBoundingClientRect(); return b && [b.x + b.width / 2, b.y + b.height / 2] }, name)
+      const box = await (await page.$('#window')).boundingBox()
+      if (at) await page.mouse.click(box.x + at[0], box.y + at[1])
+      return !!at
+    }
+    return { frame, offers, press }
+  }
+
+  /** Goes through the tabs above the window, which has to stay where it is, however long the sentence about a tab is. */
+  async function tabs(page, is) {
+    const tops = await page.evaluate(() => [...document.querySelectorAll('.live [data-tab]')].map(b => { b.click(); return Math.round(document.querySelector('#window').getBoundingClientRect().top) }))
+    is(`the window moves from tab to tab (${tops.join(', ')})`, tops.length === 7 && new Set(tops).size === 1)
+  }
+
   /** Goes through the builds with the keys: what it says about each has to be in view, and no pulse may run through it. */
   async function pulse(page, is) {
     await to(page, '#builds')
@@ -100,9 +121,7 @@ async function visit(browser) {
       is('it does not stop listening', await text(page, '#listen') === 'Listen')
     }),
     part('app', {}, async (page, is) => {
-      await to(page, '#window')
-      await page.waitForSelector('#window.on iframe', { timeout: 15000 })
-      const frame = await (await page.$('#window iframe')).contentFrame()
+      const { frame, offers, press } = await app(page)
       is('it does not say that the app runs', /not a picture/.test((await text(page, '.live h2')).replace(/\s+/g, ' ')))
       is('the app shows no picture', await frame.$eval('#labels', c => c.width > 900))
       // The part under the pointer gets a white line, above the names on the map. Everything above a text is drawn in a second go, which Safari's WebGPU loses.
@@ -118,12 +137,6 @@ async function visit(browser) {
       await sleep(500)
       is('a tab of the page does not lead', /knows/.test(await text(page, '#tab-says')))
       const box = await (await page.$('#window')).boundingBox()
-      const press = async name => {
-        const at = await frame.evaluate(name => { const b = [...document.querySelectorAll('button')].find(b => (b.getAttribute('aria-label') ?? b.textContent) === name)?.getBoundingClientRect(); return b && [b.x + b.width / 2, b.y + b.height / 2] }, name)
-        if (at) await page.mouse.click(box.x + at[0], box.y + at[1])
-        return !!at
-      }
-      const offers = name => soon(() => frame.evaluate(name => [...document.querySelectorAll('button')].some(b => (b.getAttribute('aria-label') ?? b.textContent) === name), name))
       // A tab of the app itself.
       await press('Binaries')
       is('a tab of the app does not lead', await soon(() => page.$eval('.live [data-tab="3"]', e => e.getAttribute('aria-pressed') === 'true')))
@@ -148,6 +161,28 @@ async function visit(browser) {
       await page.click('#theme')
       is('the app does not turn light', await soon(() => frame.evaluate(() => document.documentElement.dataset.theme === 'light')))
     }),
+    part('launch', { width: 1280, calm: true }, async (page, is) => {
+      const { frame, offers, press } = await app(page)
+      const says = what => soon(async () => what.test(await text(page, '#tab-says')))
+      const loads = () => frame.evaluate(() => performance.getEntriesByType('resource').filter(e => /launch\.json/.test(e.name)).length)
+      is('how the app starts is loaded before anybody wants to see it', await loads() === 0)
+      // On a slow line, and while nothing in the window moves, the answer has to bring its own picture.
+      await frame.evaluate(() => { const real = window.fetch; window.fetch = async (...a) => { await new Promise(r => setTimeout(r, 900)); return real(...a) } })
+      await page.click('.live [data-tab="6"]')
+      is('the tab about the start does not lead', await says(/starts/) && await offers('Save order file'))
+      is('it does not say what is new at the start', await offers('New 119') && await press('New 119'))
+      // What takes a Mac, the page says in a sentence, and the window goes on.
+      is('it does not say who saves an order file', await press('Save order file') && await says(/saves the file/))
+      is('there is no way to another recording', await press('Record again') && await offers('Record launch'))
+      is('it does not say who records', await press('Record launch') && await says(/simulator/) && await offers('Record launch'))
+      is('it does not say who builds', await press('Build and record') && await says(/Xcode/) && await offers('Build and record'))
+      is('it does not say who shows a simulator', await press('Show simulator') && await says(/shows the simulator/) && await offers('Show simulator'))
+      is('there is no way back to the pages', await press('Cancel') && await offers('Save order file'))
+      await page.click('.live [data-tab="0"]')
+      await page.click('.live [data-tab="6"]')
+      is('how the app starts is loaded twice', await offers('Save order file') && await loads() === 1)
+      await tabs(page, is)
+    }),
     part('body without a graphics chip', {}, async (page, is) => {
       await page.waitForSelector('.table.ready', { timeout: 8000 })
       await page.$eval('#body', c => { c.getContext('webgl2').getExtension('WEBGL_lose_context').loseContext() })
@@ -164,6 +199,8 @@ async function visit(browser) {
       is('a loop does not play', await soon(() => page.$eval('#changes video', v => !v.paused && v.currentTime > 0)))
       await to(page, '#store')
       is('there is no picture of the App Store', await soon(() => page.$eval('#store img', e => e.complete && e.naturalWidth > 0)))
+      await to(page, '#launch')
+      is('there is no picture of a launch', await soon(() => page.$eval('#launch img', e => e.complete && `${e.naturalWidth} ${e.naturalHeight}` === `${e.getAttribute('width')} ${e.getAttribute('height')}`)))
       await to(page, '.terminal')
       await page.click('#t-measure')
       is('the terminal does not change', await page.$eval('#p-measure', e => !e.hidden && /1,639,025/.test(e.textContent)))
@@ -174,6 +211,7 @@ async function visit(browser) {
       is('nothing is copied', /^littmann diff/.test(await page.evaluate(() => window.copied.at(-1))) && await text(page, '#copy') === 'Copied')
       await page.click('.questions details:nth-of-type(3) summary')
       is('a question does not open', await page.$eval('.questions details:nth-of-type(3)', e => e.open))
+      await tabs(page, is)
     }),
     plays && part('film', {}, async (page, is) => {
       await page.click('#play')
@@ -189,6 +227,15 @@ async function visit(browser) {
       await page.tap('.live [data-tab="1"]')
       is('it says on a phone that this is no picture', await page.evaluate(() => getComputedStyle(document.querySelector('.live h2 .runs')).display === 'none'))
       is('a phone gets no picture of the changes', await soon(() => page.$eval('#still', e => /changes/.test(e.src) && e.complete && e.naturalWidth > 0)) && !(await page.$('#window iframe')))
+      // One for each tab, by day and by night, and all of one size.
+      for (const light of ['', '-light']) {
+        if (light) await page.click('#theme')
+        for (const [i, name] of ['map', 'changes', 'history', 'binaries', 'symbols', 'code', 'launch'].entries()) {
+          await page.tap(`.live [data-tab="${i}"]`)
+          is(`a phone gets no picture called ${name}${light}`, await soon(() => page.$eval('#still', (e, file) => e.src.endsWith(file) && e.complete && e.naturalWidth === 2480 && e.naturalHeight === 1560, `/${name}${light}.webp`)))
+        }
+      }
+      await tabs(page, is)
     }),
     part('calm', { calm: true }, async (page, is) => {
       await page.waitForSelector('.table.ready', { timeout: 8000 })
@@ -204,6 +251,7 @@ async function visit(browser) {
       await pulse(page, is)
     }),
     part('small phone', { width: 320, height: 640, phone: true, calm: true }, async (page, is) => {
+      await tabs(page, is)
       is('the name and the links overlap', await page.evaluate(() => { const name = document.createRange(); name.selectNodeContents(document.querySelector('.top .brand')); return name.getBoundingClientRect().right <= document.querySelector('.top nav').getBoundingClientRect().left }))
       await pulse(page, is)
     }),

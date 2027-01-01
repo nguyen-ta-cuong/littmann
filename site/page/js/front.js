@@ -167,8 +167,8 @@ table()
 // The app itself, once somebody comes near it. ------------------------------------------------------
 {
   const box = $('#window'), img = $('#still'), says = $('#tab-says'), tabs = $$('.live [data-tab]')
-  const names = ['map', 'changes', 'history', 'binaries', 'symbols', 'code']
-  const words = ['Every file, module and image, as large as it is. Red can go.', 'What 7.4.0 has gained and lost since 7.3.2.', 'Every build of the app that this Mac knows.', 'Code, link data and local symbols of every binary.', 'What the linker put in, down to the function.', 'Swift and Objective-C that nothing uses. Tick it, and Remove code takes it out.']
+  const names = ['map', 'changes', 'history', 'binaries', 'symbols', 'code', 'launch']
+  const words = ['Every file, module and image, as large as it is. Red can go.', 'What 7.4.0 has gained and lost since 7.3.2.', 'Every build of the app that this Mac knows.', 'Code, link data and local symbols of every binary.', 'What the linker put in, down to the function.', 'Swift and Objective-C that nothing uses. Tick it, and Remove code takes it out.', 'What runs when the app starts, whose it is, and what of it is new since 7.3.2.']
   let frame, tab = 0
   const tell = message => frame?.contentWindow?.postMessage({ littmann: message }, location.origin)
   const picture = () => { img.src = `media/${names[tab]}${isLight() ? '-light' : ''}.webp` }
@@ -185,7 +185,7 @@ table()
     if (m.ready) { box.classList.add('on'); if (tab) tell({ tab }) }
     if (m.failed) { frame.remove(); frame = null; box.closest('.live').classList.add('pictures') }
     if (m.tab !== undefined) show(m.tab)
-    if (m.wish) says.textContent = { copy: 'Copied. Give it to your agent.', open: 'On your Mac, this opens an app of yours.', finder: 'On your Mac, this shows the file in the Finder.', other: 'This page has only 7.4.0 and 7.3.2. Your Mac compares any two.' }[m.wish] ?? ''
+    if (m.wish) says.textContent = { copy: 'Copied. Give it to your agent.', open: 'On your Mac, this opens an app of yours.', finder: 'On your Mac, this shows the file in the Finder.', other: 'This page has only 7.4.0 and 7.3.2. Your Mac compares any two.', record: 'On your Mac, this starts your app in a simulator.', build: 'On your Mac, this has Xcode build your app first.', show: 'On your Mac, this shows the simulator.', save: 'On your Mac, this saves the file for the linker.', forget: 'On your Mac, this forgets where the file for the linker is.' }[m.wish] ?? ''
   })
   // It needs the width of a window. On a phone there are pictures of it.
   new IntersectionObserver(([e], watch) => {

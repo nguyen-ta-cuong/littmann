@@ -4,9 +4,11 @@
 #   prepare        builds everything below build/film: a copy of the app of its own, the tools, and the Mac of
 #                  somebody who makes an app named Nimbus. Nothing in it is real
 #   icons          puts the icon of the app into site/page/assets
-#   data           has `littmann` measure both builds, for the app in the page: site/page/demo/data
+#   data           has `littmann` measure both builds, for the app in the page, and writes how it starts: site/page/demo/data
 #   take [TAKE …]  films takes, or all of them. A take is a script in shoot/takes
-#   stills         photographs the six tabs, dark and light, for whoever gets pictures instead of the app, and draws the App Store
+#   stills         photographs all tabs but Launch, dark and light, for whoever gets pictures instead of the app, and does `drawings`
+#   drawings       draws the tab Launch and the App Store, and writes the launch for the app in the page. That opens no window, and
+#                  takes nothing of the other steps
 #   frames         makes pictures of the takes, 60 for each second, which the film is cut from (2 GB)
 #   film           renders the film and the loops into site/page/media (two minutes, with eight browsers: FILM_WORKERS=4 on
 #                  a Mac that has other work)
@@ -64,6 +66,20 @@ for path in sys.argv[1:]:
 PY
 }
 
+# No window opens for what is made up from end to end.
+drawings() {
+  mkdir -p $tools $work/stills
+  blood $store build bench.ui.main -o $tools/uibench
+  $tools/uibench shots $work/stills dark store 88-store-versions-site
+  cwebp -quiet -q 86 -m 6 -sharp_yuv $work/stills/dark-88-store-versions-site.png -o site/page/media/store.webp
+  # Nobody has recorded this launch, which the app in the page shows as well. All the small squares take less room when nothing is lost.
+  $tools/uibench launch site/page/demo/data/launch.json
+  for look in dark light; do $tools/uibench shots $work/stills $look launch 121-launch-site; done
+  for to from in launch dark-121-launch-site launch-light light-121-launch-site launch-clip dark-121-launch-site-clip; do
+    cwebp -quiet -lossless -z 9 -m 6 $work/stills/$from.png -o site/page/media/$to.webp
+  done
+}
+
 case ${1:-} in
 prepare)
   mkdir -p $tools $work/sample $work/takes
@@ -99,7 +115,8 @@ snapshot, root = sys.argv[1:]
 paths = {p["path"] for d in json.load(open(snapshot))["dead_code"]["all"] for p in d["places"]}
 print(json.dumps({p: open(f"{root}/{p}").read() for p in sorted(paths)}, indent=1))
 PY
-  ;;
+  # Nobody can start an app that does not exist, so how it starts is made up as well.
+  $tools/uibench launch $root/site/page/demo/data/launch.json ;;
 take)
   shift
   takes=("$@"); [[ $# -eq 0 ]] && takes=(open zoom finding trash code owners changes history symbols sides archive)
@@ -138,7 +155,7 @@ stills)
   for look in Dark Light; do
     begin $latest
     { print "size 1240 780\nplace 640 790\nwait 1500\nshot $work/stills/map-$look.png"
-      for name at in changes 515 history 583 binaries 649 symbols 719 code 782; do
+      for name at in changes 486 history 553 binaries 617 symbols 686 code 746; do
         print "click $at 26 200\nwait 500\nmove 640 790 100\nwait 1800\nshot $work/stills/$name-$look.png"
       done } > $work/stills.txt
     $tools/stage $(pid) - $work/stills.txt
@@ -148,10 +165,9 @@ stills)
     cwebp -quiet -q 86 -m 6 -sharp_yuv $work/stills/$name-Dark.png -o site/page/media/$name.webp &
     cwebp -quiet -q 86 -m 6 -sharp_yuv $work/stills/$name-Light.png -o site/page/media/$name-light.webp &
   done
-  # Its apps are made up, and no window opens for them.
-  $tools/uibench shots $work/stills dark store 88-store-versions-site
-  cwebp -quiet -q 86 -m 6 -sharp_yuv $work/stills/dark-88-store-versions-site.png -o site/page/media/store.webp
+  drawings
   wait ;;
+drawings) drawings ;;
 frames)
   # While a window is filmed, macOS puts a sign over its buttons. This is how they look without it.
   begin; $tools/stage $(pid) - =(print "size 1240 780\nplace 640 790\nwait 1500\nshot $work/window.png"); kill $(pid)
