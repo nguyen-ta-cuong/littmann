@@ -92,7 +92,7 @@ The report says how many functions run now and did not run in the earlier record
 
 A file is nearly always one source file. Of a Swift package, Xcode makes a single object file, so everything new in there counts as one, and the names of the functions say the rest.
 
-Make both recordings in the same kind of simulator. With another iOS, or on an iPad and then on an iPhone, an app runs other code, and Littmann warns you.
+Make both recordings in the same kind of simulator. With another iOS, or on an iPad and then on an iPhone, an app runs other code, and Littmann warns you. Two recordings of one build can differ in a few functions as well, such as those of work in the background. So look for a handful of new ones in the change before you blame it.
 
 An SDK, a `+load` or a singleton is added quickly, and nobody notices that it runs at every start from then on. Keep the `.launch.json` of each release, for example among the artifacts of its build.
 
@@ -115,6 +115,7 @@ littmann launch MyApp.xcarchive --linkmap MyApp-LinkMap-normal-arm64.txt \
 In Xcode, set **Order File** (`ORDER_FILE`) to `$(SRCROOT)/MyApp.order` in the target of the app, for Release. Then look whether the next build has followed it. The linker never says when it has not:
 
 - **A setting of the project does not reach a Swift package** that becomes a framework. `ORDER_FILE=…` behind `xcodebuild` reaches everything, with the whole path of the file.
+- **Of a framework without a linker map, nobody knows it.** With the linker map of the app alone, the answer is about the app alone, and says so. Give [all of them](#linkmaps).
 - **It gets old.** In one app, a quarter of the gain was gone after a month, and half of it after three. Record again for each release.
 
 You can commit the file. Littmann knows its own order files and recordings, and does not take the names in them for a use of your code.

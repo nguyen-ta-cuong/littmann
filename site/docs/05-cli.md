@@ -231,8 +231,9 @@ A warning means that something was left out, not that the run failed. These come
 | `W_DIFF_CAPABILITY_MISMATCH` | Something was not compared, because one side or both do not have it, or measured it in another way. The message says what |
 | `W_RECORDING_OTHER_BUILD` | Less than 90% of a recording is in this build, so it is time to record again. What runs in a binary without a linker map does not count here |
 | `W_RECORDING_OTHER_VERSION` | A recording is of another version than the app. What is new in this one is not in it. `0.0` and `1.0 (1)`, which nobody has set, are no version |
+| `W_RECORDING_OTHER_APP` | The recording of `--since` is of another app, by its bundle id, and has less than half in common with this one. Nearly all looks new then |
 | `W_RECORDING_OTHER_SYSTEM` | The recording of `--since` was made with another iOS, by its first number, or only one of the two with an iPad. Something can be new for that reason alone |
-| `W_RECORDING_UNEVEN` | The app did not do the same in all of its starts, so another recording could say something else |
+| `W_RECORDING_UNEVEN` | The app did not do the same in all of its starts, so another recording could say something else, and something can be new by chance |
 | `W_ORDER_NOT_FOLLOWED` | The linker has not used the order file for this binary. [The usual reasons](/docs/launch/#order-file) |
 | `W_LINKMAP_MISSING` | Something runs in a binary of the app that has no linker map here, or had none when that was recorded. It is counted, and nobody knows its modules and pages. [How to get one for each](/docs/launch/#linkmaps) |
 | `W_FAIRPLAY_ENCRYPTED` | The app is from the App Store. Its code is encrypted, and hardly compresses |

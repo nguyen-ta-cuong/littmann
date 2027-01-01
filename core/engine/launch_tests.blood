@@ -380,6 +380,33 @@ test "a recording of another version is a warning, once and with both versions" 
     }
 }
 
+test "an earlier recording of another app, or one whose launches differ, is compared with a warning" {
+    provide { std.tasks.PoolTasks } {
+        let now = given("now.launch.json", std.bytes.of_str(std.json.encode(cold())))
+        // Another app has next to nothing in common with this one, but for `_main`.
+        let other = recorded([[1, 30, 31, 32]])
+        other.bundle_id = .Some("com.example.ferry")
+        let said = "W_RECORDING_OTHER_APP ferry.launch.json is of com.example.ferry, and now.launch.json of com.example.nimbus: another app runs other code"
+        assert launch_warnings(compared([now.clone()], given("old/ferry.launch.json", std.bytes.of_str(std.json.encode(other))), .None)?) == [said]
+        // A beta has an id of its own and runs the same code. And a version in which much is new is the same app.
+        for (numbers, id) in [([0u64, 100, 1, 9, 13, 104, 17, 21].to_vec(), "com.example.nimbus.beta"), ([0u64, 1, 30, 31].to_vec(), "com.example.nimbus.beta"), ([1u64, 30, 31, 32].to_vec(), "com.example.nimbus"), ([1u64, 30, 31, 32].to_vec(), "")] {
+            let old = recorded([numbers.clone()])
+            old.bundle_id = if id.is_empty() { .None } else { .Some(id.clone()) }
+            assert launch_warnings(compared([now.clone()], given("old.json", std.bytes.of_str(std.json.encode(old))), .None)?).is_empty()
+        }
+        // What is new since a start that was another one each time can be there by chance.
+        let uneven = given("old/was.launch.json", std.bytes.of_str(std.json.encode(recorded([[0, 100, 1, 9, 13, 104, 17, 21], [0, 100, 1, 9, 13, 104]]))))
+        let differs = "W_RECORDING_UNEVEN was.launch.json: only 75% of the functions that ran in one of its launches ran in all of them"
+        assert launch_warnings(compared([now], uneven, .None)?) == [differs.clone()]
+        // One file as both is one warning.
+        assert launch_warnings(compared([uneven.clone()], uneven, .None)?) == [differs]
+        let (name, far) = (std.text.repeat("now", 20), recorded([[1, 30, 31, 32]]))
+        far.bundle_id = .Some(std.text.repeat("com.example.", 40))
+        let odd = compared([file_about(cold(), name)], file_about(far, name), .None)?
+        assert odd.warnings.len() == 1 && odd.warnings[0].message.len() <= MAX_TEXT
+    }
+}
+
 /// An order file with the functions `numbers` of the executable and those of the framework from 100 on.
 priv fn an_order(numbers: [u64]) -> Companion {
     given("orders/Nimbus.order", std.bytes.of_str(std.text.join([if n == 1 { "_main" } else if n < 100 { "_app$n" } else { "_kit${n - 100}" } for n in numbers], "\n")))
@@ -392,7 +419,7 @@ test "a binary that the linker has not used an order file for is a warning, when
         let kit = [100 + i for i in 2u64..12]
         front.append_copy(kit)
         let s = nimbus_launch(both_maps(), [], .None, .Some(an_order(front)))?
-        assert s.follows == .Some(ir.Followed { path: "orders/Nimbus.order", names: 22, found: 22, found_pct: 100, binaries: [ir.FollowedBinary { path: "Nimbus", found: 12, in_place: 12, followed: true }, ir.FollowedBinary { path: KIT.clone(), found: 10, in_place: 8, followed: true }] })
+        assert s.follows == .Some(ir.Followed { path: "orders/Nimbus.order", names: 22, found: 22, found_pct: 100, binaries_total: 2, binaries: [ir.FollowedBinary { path: "Nimbus", found: 12, in_place: 12, followed: true }, ir.FollowedBinary { path: KIT.clone(), found: 10, in_place: 8, followed: true }] })
         assert s.warnings.is_empty()
         let last = nimbus_launch(both_maps(), [], .None, .Some(an_order([i for i in 30u64..40])))?
         assert launch_warnings(last) == ["W_ORDER_NOT_FOLLOWED Nimbus: the linker did not use Nimbus.order (0 of 10 functions in place). A setting of a project does not reach packages"]
@@ -515,7 +542,7 @@ test "what runs before main is added up from the headers of all that is loaded" 
         files.push(("libs/c.dylib", linked_with(image_with(harness.CPU_ARM64, harness.IOS_SIMULATOR, 20, 0), ["@executable_path/Nimbus"], false)))
         files.push(("Frameworks/Later.framework/Later", image_with(harness.CPU_ARM64, harness.IOS_SIMULATOR, 100, 100)))
         let b = nimbus_launch_in(files, [], [], .None, .None)?.before_main
-        assert b == ir.BeforeMain { initializers: 30, load_methods: 5, own_libraries: [KIT.clone(), "libs/c.dylib"], own_libraries_total: 2, old_fixups: [KIT.clone()] }
+        assert b == ir.BeforeMain { initializers: 30, load_methods: 5, own_libraries: [KIT.clone(), "libs/c.dylib"], own_libraries_total: 2, old_fixups: [KIT.clone()], old_fixups_total: 1 }
     }
 }
 
@@ -530,12 +557,13 @@ test "a report is about one mark, and shows a page of each list" {
         s.before_main.own_libraries = ["a", "b", "c"]
         s.before_main.own_libraries_total = 3
         s.before_main.old_fixups = ["Nimbus", "a"]
+        s.before_main.old_fixups_total = 2
         let r = reported(s, .Active, Page { rows: 1 }, LaunchBudgets {})?
         assert r.schema_version == ir.SCHEMA_VERSION && r.tool_version == "0.0.0" && r.until == .Active && r.app == s.app && r.warnings == s.warnings
         assert r.totals == .Some(s.marks[1].totals) && r.phases == s.marks[1].phases
         assert [b.path.clone() for b in r.binaries] == ["Nimbus"] && r.binaries_total == 2 && [m.name.clone() for m in r.modules] == ["Nimbus"] && r.modules_total == 2
-        assert r.before_main.own_libraries == ["a"] && r.before_main.own_libraries_total == 3 && r.before_main.old_fixups == ["Nimbus"]
-        assert r.follows is .Some(f) && f.binaries.len() == 1 && f.found == 2
+        assert r.before_main.own_libraries == ["a"] && r.before_main.own_libraries_total == 3 && r.before_main.old_fixups == ["Nimbus"] && r.before_main.old_fixups_total == 2
+        assert r.follows is .Some(f) && f.binaries.len() == 1 && f.binaries_total == 2 && f.found == 2
         assert r.budgets.is_empty() && r.budget_violations.is_empty() && r.order_file.is_none()
         // The pages of each recording are those until the mark of the report.
         for (mark, pages) in [(ir.LaunchMark.Launched, [3u64, 1]), (.Active, [6, 2]), (.End, [7, 2])] {
@@ -578,9 +606,9 @@ test "a report says which recording its numbers are about" {
 }
 
 test "a report has as many warnings as rows, and those that all else depends on first" {
-    let all = [ir.Warning { code: c.clone(), message: "" } for c in [ir.W_LINKMAP_MISSING, ir.W_MACHO_MALFORMED, ir.W_LINKMAP_UNMATCHED, ir.W_ORDER_NOT_FOLLOWED, ir.W_LINKMAP_MISSING, ir.W_RECORDING_UNEVEN, ir.W_RECORDING_OTHER_SYSTEM, ir.W_RECORDING_OTHER_BUILD, ir.W_RECORDING_OTHER_VERSION]]
-    let weighed = [ir.W_ORDER_NOT_FOLLOWED, ir.W_RECORDING_OTHER_SYSTEM, ir.W_RECORDING_OTHER_BUILD, ir.W_RECORDING_OTHER_VERSION, ir.W_MACHO_MALFORMED, ir.W_RECORDING_UNEVEN, ir.W_LINKMAP_MISSING, ir.W_LINKMAP_UNMATCHED, ir.W_LINKMAP_MISSING]
-    for rows in [0u64, 1, 3, 6, 9, 100] { assert [x.code.clone() for x in weightiest(all, rows)] == weighed[0..std.num.min(rows, 9)] }
+    let all = [ir.Warning { code: c.clone(), message: "" } for c in [ir.W_LINKMAP_MISSING, ir.W_MACHO_MALFORMED, ir.W_LINKMAP_UNMATCHED, ir.W_ORDER_NOT_FOLLOWED, ir.W_LINKMAP_MISSING, ir.W_RECORDING_UNEVEN, ir.W_RECORDING_OTHER_SYSTEM, ir.W_RECORDING_OTHER_BUILD, ir.W_RECORDING_OTHER_VERSION, ir.W_RECORDING_OTHER_APP]]
+    let weighed = [ir.W_ORDER_NOT_FOLLOWED, ir.W_RECORDING_OTHER_SYSTEM, ir.W_RECORDING_OTHER_BUILD, ir.W_RECORDING_OTHER_VERSION, ir.W_RECORDING_OTHER_APP, ir.W_MACHO_MALFORMED, ir.W_RECORDING_UNEVEN, ir.W_LINKMAP_MISSING, ir.W_LINKMAP_UNMATCHED, ir.W_LINKMAP_MISSING]
+    for rows in [0u64, 1, 3, 6, 10, 100] { assert [x.code.clone() for x in weightiest(all, rows)] == weighed[0..std.num.min(rows, 10)] }
 }
 
 /// What is known about the launch of Nimbus with `recordings`, and what is new in it since the recording `earlier`.
