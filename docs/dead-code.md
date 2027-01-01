@@ -125,7 +125,7 @@ What is left for `high` is Swift that only Swift can say: structures, enums, pro
 | A macro of Swift can use it | What a macro writes is in no file. [`signs.blood`](../core/dead/signs.blood) works out what it can see and which names it can make. | `build`, or `missing` for a macro that is not here |
 | Code outside of the project can use it | It is `public` in a package or framework that others get, or the repository is a submodule. | `reading` |
 | iOS has the same name | A type in the SDK, or a method that no header declares ([`private.blood`](../core/dead/private.blood)). | `reading` |
-| A comment or a file speaks for it | `Needed for the old server` above it, its name in a file of an unknown kind, or a link to it in the documentation. A name in a `README.md` counts only for what goes by its name. That is `medium` anyway, and is not `clear` then. | `reading` |
+| A comment or a file speaks for it | `Needed for the old server` above it ([which code a comment is about](#which-code-a-comment-is-about)), its name in a file of an unknown kind, or a link to it in the documentation. A name in a `README.md` counts only for what goes by its name. That is `medium` anyway, and is not `clear` then. | `reading` |
 | A saved file can have one | It conforms to `NSCoding`, and a version of the app may have saved an object. | `name` |
 | The linker has other code only because of it | A static library is linked file by file, and a category needs a named neighbor. | `reading` |
 | Only a preview shows it, or only tests use it | Somebody may still work on it, and tests have to go first. | `later`, `tests` |
@@ -137,6 +137,33 @@ Rarer reasons, such as operators, series of numbers and plug-in bundles, are in 
 Two more words are `needs`, when only an entry that has to go along is uncertain, and `answers`, when a person has answered every doubt.
 
 The word comes from the sentence: `waits_for` in `find.blood` compares the text of `check` with constants such as `SAVED_ONE`, `WORKED_ON`, `FETCH_IT` and `A_BUILD_SAYS`. A reason whose sentence has none of them waits for `reading`. So test both for a new reason.
+
+### Which code a comment is about
+
+`PLEAS` in `find.blood` has the phrases with which people ask for code to stay, and `BANS` those that forbid to take it out. `note_on` says which code such a comment is about:
+
+| Where it stands | What it speaks for |
+| :--- | :--- |
+| In the lines of a declaration or above it, also with empty lines or an `#if` between the two | That one |
+| Right above several that follow each other | All of them, up to an empty line, a comment of their own, or the end of the branch of an `#if` that the list begins in. Documentation is about the first one alone, and so is what says `this method` or names only that one. A name of one word counts when it is written as code, `close()`. Each extension needs a comment of its own |
+| In a heading, `// MARK:`, `#pragma mark` or one that somebody has drawn, or right above or below one | All up to the next heading of its level or a higher one, or to the end of the type or the branch around it. Right above a declaration, a comment is about that, also below a heading. One that stands alone there, with empty lines around it, counts only when it is a ban |
+| Above an `#if`, or behind it on its line | All up to the `#endif`. At an `#else`, all in that branch |
+| Above an extension, or behind the bracket that opens an extension or a type | All that is in it |
+| Anywhere in a type or outside of all, with `these`, `below` or `following` in it, but not in documentation in `/** */` | All below it there. With `the texts above are needed by the server` or `do not remove the texts above`, all above it, but not with `on iOS 17 and above` or `see the note above` |
+| Above everything else in a file | The whole file. An `#if` can come first when it is around all of the file and has no other branch. Below that, and below a header in `/* */` whose lines have no star in front, a heading, documentation and what stands right above some code are about that code. In `/* */`, most files say what they are: `RemindersView.swift`, `Used by the list`, `Manages the keys required by the kiosk`. What `PLEAS` has counts there only when it is about the file, `This header is needed by the kiosk`, or begins its sentence, `Needed by the kiosk` (`speaks_for`). Compatibility counts wherever a line has it, here and in a heading: `Legacy macros for backwards compatibility`. In a license in `/* */`, only a ban counts, and none about its notice or header. In lines with `//`, that goes only for those with a word of law in them, so `// This notice may not be removed` counts |
+
+The more a comment is about, the less it says about each of them (`asks`):
+
+- `Used by the table view` above an extension or in a heading only says what stands there. The same goes for headings such as `Reminders`, `Debugger` and `Save for later` (`TELLING`), unless they say why something is there: `For the debugger`. So it is when a phrase stands in the middle, `Constants required by the picker`, and not behind a name, `Tickets (needed by the kiosk)`. Such a heading counts for the next declaration alone, and for none in an extension that it stands above.
+- What is said above a type in use, or above everything that stands below, `these texts`, reaches the members of a type only when it forbids to take out code: `Do not remove`, `Do not remove or rename cases`, and not `Do not remove the view yourself` or `Default rows should not be removed`. A comment that stands alone below a heading, or in the middle of a file that no target compiles, counts only then as well.
+- `The banner should be removed when it is old` can be about a banner or about the code for it. Right above a declaration it counts. Anywhere else, only a `TODO`, `this` alone or a word for code says enough: `this can be removed when …`, `these functions can be deleted when …`, and not `these rows can be deleted when …` (`is_about_code`).
+- `These` has to be what the comment asks for. `Remove these once the kiosk is gone` is about all below it, and `Remove this once nobody needs these` about the next declaration (`is_about_them`). What `PLEAS` has counts in lines with `//` wherever `these` stands.
+- For a list and in a heading, a phrase counts only in whole words. `Required for the kiosk` asks for something, and `Required formats` does not (`has_phrase`).
+- A mark for a tool, such as `littmann:keep`, is about the next declaration, and above the imports about the whole file.
+
+A comment only takes certainty away: which lines a removal cuts out does not depend on it.
+
+A phrase has to ask for something. `Can be removed when the kiosk is gone` does, and so does `Once the kiosk is gone, this can be removed`. `The banner is removed when somebody taps it` says what the code does (`can_go_later`), and `Users can't delete these rows` is about users (`forbids`). `Themes that cannot be deleted` counts right above a declaration, above an extension and at the top of a file, as it always did, and not in a heading or for a list. Before you add one, look at how the comments of real projects use it: `not to be removed` looks like a ban, and nearly always stands in the license of OpenSSL.
 
 ### What keeps code
 

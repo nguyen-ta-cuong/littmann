@@ -101,7 +101,7 @@ blood test core/parsers -k fuzz --list       # the targets
 | :--- | :--- |
 | `core/parsers` | Archives, binaries, property lists, LinkMaps, symbol files, Xcode projects, package manifests, asset catalogs, lock files, the index of git, code in Swift and C, recordings of launches, what the recorder writes, order files, answers of the App Store |
 | `core/engine` | Snapshots, scripts, whole projects from which dead code is taken out, and all that `launch` can be given |
-| `core/dead` | Names and macros in code, compiled modules, the lines that a removal takes out |
+| `core/dead` | Names and macros in code, comments that ask for something, compiled modules, the lines that a removal takes out |
 | `core/launch` | LinkMaps and recordings that do not fit each other |
 | `host/macos` | Lists of simulators, and the log of a build |
 | `apps/ui` | Two builds with any names and numbers, put beside each other, pictures of apps, and all that can happen on the tab Launch, in any order |

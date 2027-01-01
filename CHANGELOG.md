@@ -25,6 +25,15 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ### Fixed
 
+- **A comment that asks for code to stay now counts for all of the code that it is about.** Before, some of that could be `high` all the same, and a patch or one click took it out:
+  - Right above several declarations with no empty line between them, `// Do not remove` is about all of them. Each extension still needs a comment of its own.
+  - A heading, `// MARK: - Do not remove` or `#pragma mark - Do not remove`, is about everything up to the next heading of its level, or the end of the type or of the branch of an `#if`. One that only says what stands there, such as `Used by the table view`, `Reminders` or `Save for later`, counts for the next declaration alone.
+  - Above an `#if` or behind it on its line, a comment is about everything up to the `#endif`, and at an `#else` about that branch.
+  - Above an extension, or behind the bracket that opens an extension or a type, it is about all that is in there, also in the types inside of it. Above a type that is in use, `Do not remove` and the like are about its members as well.
+  - Above everything else in a file, it is about the whole file also in `/* */`, below an `#if` around all of it, and behind the mark that some editors put in front of a file. A word such as `permission` no longer makes it a license.
+- **More comments ask for something:** `for backward compatibility` as well as `backwards compatibility`, `for compatibility`, `still needed`, `needed until`, `needed because`, `unused, but …`, `don't touch`, `never remove this`, `must not remove`, `do not rename, move or remove`, and what can go later, such as `Remove this once the kiosk is gone`, `Once the kiosk is gone, this can be removed`, `Can be removed after …` or `TODO: Remove in version 5`. `Don’t remove` counts with the apostrophe that many programs write, and so does `Do not remove any of these.` with nothing behind `these`.
+- A source that no target compiles is no longer `clear` when it says at its top why it is there, or when a comment in it forbids to remove something. The comment is the reason then.
+- A comment that asks for something behind a million slashes on one line no longer keeps the search for dead code busy for many seconds.
 - An app whose target is called otherwise than the app, such as `MyApp-iOS` for `MyApp`, has its owner. With a linker map, its own module and the bytes of it were `@unowned`, whatever the `CODEOWNERS` said. So was the executable of an app beside which the project makes another one of that name, as for the Mac, that belongs to another team.
 - **⌘⌫ moves a file to the Trash only on the map.** On the tabs **Binaries** and **Symbols**, it moved the file of the finding that was open on the map behind them, which nobody could see there.
 - "Nothing changed its size" stays between the sidebars. In a window of 900 to 1,119 points, it lay over the left one, and in the smallest ones its beginning was cut off.

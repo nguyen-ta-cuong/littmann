@@ -158,6 +158,7 @@ test "dead code: what stays keeps what it is in" {
             ("import Foundation\n// littmann:keep\nstruct Whole {}\nextension Whole { func far() {} }\nstruct Half {}\n// littmann:keep\nextension Half { func kept() {} }\nextension Half { func gone() {} }\n", "clear Half.gone()"),
             // Above what a file imports, it is about the file, and for Periphery about the import.
             ("// littmann:keep the next version needs it\nimport Foundation\nstruct A {}\nstruct B { func c() {} }\n", ""), ("// periphery:ignore\nimport Foundation\nstruct A {}\n", "medium A"),
+            ("/*\n * Kiosk helpers\n * periphery:ignore\n */\nimport Foundation\nstruct A {}\nstruct B {}\n", "medium A; medium B"), ("/* sourcery: AutoMockable */\nimport Foundation\nstruct A {}\n", "medium A"),
         ] { assert "$src: ${dead_swift("$src\nfunc live() {}\n")?}" == "$src: $expected" }
         // The same above what a source of Objective-C takes in, however much that is, and whatever stands around it.
         for front in ["// littmann:keep\n#import <UIKit/UIKit.h>\n", "/* littmann:keep */\n#import \"LGApp.h\"\n\n#import <UIKit/UIKit.h>\n", "// Copyright 2015\n// littmann:keep\n\n#  include \"LGApp.h\"\n", "// littmann:keep\n#if DEBUG\n#import <UIKit/UIKit.h>\n#endif\n", "// littmann:keep\n@import UIKit;\n"] {
@@ -185,6 +186,13 @@ test "dead code: a source that no target compiles stays as soon as somebody want
             mine.push(("Attic/Later.swift", text(later.replace("ABOVE", above).replace("BESIDE", beside))))
             let r = provide { ir.ProjectSource.Memory(mine) } { find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions { keep: if keep.is_empty() { [] } else { [ir.Kept { name: keep.clone() }] } })? }
             assert "$above$beside$keep: ${listed_as(r)}" == "$above$beside$keep: $expected" && (r.strangers.is_empty() || keep == "Nobody.Later")
+        }
+        // A ban counts behind a condition at the top and within one as well, and a license asks for nothing.
+        for (source, expected) in [("#if DEBUG // Do not remove\nstruct Later {}\n#endif\n", "medium"), ("#if DEBUG\n// Do not remove\n#else\nstruct Later {}\n#endif\n", "medium"), ("#if DEBUG // The table view\nstruct Later {}\n#endif\n", "clear"), ("// Copyright (c) 2015 Nimbus\n// This notice may not be removed\nimport Foundation\nstruct Later {}\n", "clear")] {
+            let mine = files.clone()
+            mine.push(("Attic/Later.swift", text(source)))
+            let r = provide { ir.ProjectSource.Memory(mine) } { find_dead(Request { project: .Some("./A"), platforms: "/P" }, Options {}, ir.Decisions { keep: [] })? }
+            assert "$source ${listed_as(r)}" == "$source ${if expected == "clear" { "clear Attic/Later.swift; clear Gone; clear Needed; medium LGOld" } else { "clear Gone; clear Needed; medium Attic/Later.swift; medium LGOld" }}"
         }
         // The code of a class can be in such a file, and what somebody wrote about it in its header.
         for (mark, expected) in [("", "clear Attic/LGOld.m; clear Gone; clear LGOld; clear Needed"), ("// littmann:keep\n", "clear Gone; clear Needed")] {
@@ -537,7 +545,241 @@ test "dead code: a comment further above, and one about all that follows" {
         assert dead_swift("// Licensed as required by law.\n\nfunc live() {}\n\n// Do not remove, the demo has it.\n\nfunc a() {}\nfunc b() {}\n")? == "clear b(); medium a()"
         assert dead_swift("func live() { Texts() }\nstruct Texts {\n // Do not delete the texts below.\n static let a = \"a\"\n static let b = \"b\"\n}\nstruct Other { static let c = \"c\" }\nfunc d() -> Other { Other() }\n")? == "clear Other; clear d(); medium Texts.a; medium Texts.b"
         // A comment can be about what stands above it as well, but only in its own type.
-        assert dead_swift("func live() { Texts() }\nstruct Texts {\n static let a = \"a\"\n\n static let b = \"b\"\n // The texts above are used by the old server.\n}\nstruct Other { static let c = \"c\" }\nfunc d() -> Other { Other() }\n")? == "clear Other; clear d(); medium Texts.a; medium Texts.b"
+        for said in ["The texts above are used by the old server.", "Do not remove the texts above.", "The texts above should stay."] {
+            assert "$said ${dead_swift("func live() { Texts() }\nstruct Texts {\n static let a = \"a\"\n\n static let b = \"b\"\n // $said\n}\nstruct Other { static let c = \"c\" }\nfunc d() -> Other { Other() }\n")?}" == "$said clear Other; clear d(); medium Texts.a; medium Texts.b"
+        }
+        // On `iOS 17 and above`, nothing stands above the comment, and `these` are those below it. One can also point both ways.
+        for (said, a) in [("Do not remove these on iOS 17 and above.", "clear"), ("Do not remove any of these, see the note above.", "clear"), ("Do not remove any of these, explained above.", "clear"), ("Do not remove these, they have to stay above the footer.", "clear"), ("Do not remove these, the texts above need them.", "medium")] {
+            assert "$said ${dead_swift("func live() { Texts() }\nstruct Texts {\n static let a = \"a\"\n\n // $said\n static let b = \"b\"\n\n static let c = \"c\"\n}\n")?}" == "$said $a Texts.a; medium Texts.b; medium Texts.c"
+        }
+        // A heading says who calls the next one, with a line free below it or not, and a comment that goes on behind some code can say it as well.
+        for free in ["\n", ""] { assert below("// MARK: - Called by the server\n${free}func a() {}\n\nfunc b() {}\n")? == "clear b(); medium a()" }
+        assert below("let size = \"9\" // in points,\n               // needed by the server\n\nfunc a() {}\n\nfunc b() {}\n")? == "clear b(); medium a(); medium size"
+    }
+}
+
+/// The same as `dead_swift` for `code` that stands below something else, since what a file begins with is about all of it.
+priv fn below(code: str) -> str needs { std.tasks.Tasks } fails { Error } { dead_swift("func live() {}\n\n$code")? }
+
+test "dead code: a comment above a list is about all of it" {
+    provide { std.tasks.PoolTasks } {
+        for (code, expected) in [
+            ("// Do not remove, the kiosk has it.\nfunc a() {}\nfunc b() {}\n", "medium a(); medium b()"), ("/* Do not remove, the kiosk has it. */\nfunc a() {}\nfunc b() {}\n", "medium a(); medium b()"),
+            // Whatever each of them begins with, in brackets over several lines, and with an order for a tool below the comment or in front of one of them.
+            ("// Do not remove, the kiosk has it.\n@discardableResult func a() -> Int { 1 }\n@discardableResult func b() -> Int { 2 }\n", "medium a(); medium b()"), ("// Do not remove, the kiosk has it.\nlet a = \"1\"\nprivate let b = \"2\"\nfunc c() {}\n", "medium a; medium b; medium c()"),
+            ("/* Do not remove,\n   the kiosk has it. */\nfunc a() {}\nfunc b() {}\n", "medium a(); medium b()"), ("// Do not remove, the kiosk has it.\n// swiftlint:disable:next identifier_name\nfunc a() {}\nfunc b() {}\n", "medium a(); medium b()"),
+            ("// Needed by the server\n// swiftlint:disable all\nlet a = \"1\"\nlet b = \"2\"\n// swiftlint:disable:next identifier_name\nlet c = \"3\"\n", "medium a; medium b; medium c"),
+            // Up to a line that is free.
+            ("// Needed by the server\nlet a = \"a\"\nlet b = \"b\"\nlet c = \"c\"\n\nlet d = \"d\"\n", "clear d; medium a; medium b; medium c"),
+            // Up to a comment that is about the next one, and a line for the compiler is none.
+            ("// Needed by the server\nlet a = \"a\"\nlet b = \"b\"\n// The deck.\nlet c = \"c\"\n", "clear c; medium a; medium b"), ("// Needed by the server\nlet a = \"a\"\nlet b = \"b\"\n#if DEBUG\nlet c = \"c\"\n#endif\nlet d = \"d\"\n", "medium a; medium b; medium c; medium d"),
+            // Several of them on one line, functions with a body, and the first one with a text of its own.
+            ("// Needed by the server\nlet a = \"a\"; let b = \"b\"\nlet c = \"c\"\n", "medium a; medium b; medium c"), ("// Called by the kiosk\nfunc a() {\n    print(1)\n}\nfunc b() {\n    print(2)\n}\n", "medium a(); medium b()"),
+            ("// Needed by the server\n/// The first.\nlet a = \"a\"\nlet b = \"b\"\n", "medium a; medium b"),
+            // With a condition around the second, and code between them that somebody has put away.
+            ("// Do not remove, the kiosk has it.\nfunc a() {}\n#if DEBUG\nfunc b() {}\n#endif\n\nfunc c() {}\n", "clear c(); medium a(); medium b()"), ("// Do not remove, the kiosk has it.\nfunc a() {}\n// func old() {}\nfunc b() {}\n", "medium a(); medium b()"),
+            // One that has the name of the first one is about that, unless it names another one as well, and so are documentation and what says `this method`. What asks for nothing changes nothing.
+            ("// The main gangway, needed by the server\nlet mainGangway = \"a\"\nlet b = \"b\"\n", "clear b; medium mainGangway"), ("// The kiosk needs openGangway and closeGangway, do not remove.\nfunc openGangway() {}\nfunc b() {}\nfunc closeGangway() {}\n", "medium b(); medium closeGangway(); medium openGangway()"),
+            ("// Do not remove openGate() and close().\nfunc openGate() {}\nfunc close() {}\n", "medium close(); medium openGate()"), ("// The kiosk calls `openGate` and `close`, do not remove.\nfunc openGate() {}\nfunc close() {}\n", "medium close(); medium openGate()"), ("// Do not remove openGate(), it has to close late.\nfunc openGate() {}\nfunc close() {}\n", "clear close(); medium openGate()"),
+            ("// Do not remove close().\nfunc close() {}\nfunc b() {}\n", "clear b(); medium close()"),
+            ("// Do not remove this method, the kiosk calls it.\nfunc a() {}\nfunc b() {}\n", "clear b(); medium a()"),
+            // Also with an order for a tool in between. And words between two lines of signs are a heading.
+            ("// Do not remove this method\n// swiftlint:disable all\nfunc a() {}\nfunc b() {}\n", "clear b(); medium a()"), ("/// Do not remove\n// swiftlint:disable all\nfunc a() {}\nfunc b() {}\n", "clear b(); medium a()"), ("// Do not remove these\n// swiftlint:disable all\nfunc a() {}\nfunc b() {}\n", "medium a(); medium b()"),
+            // What is `intentionally` so is mostly what the code does.
+            ("// This one is intentionally not thread-safe, since the kiosk has one thread.\nfunc a() {}\nfunc b() {}\n", "clear b(); medium a()"), ("// These two are intentionally unused.\nfunc a() {}\nfunc b() {}\n", "medium a(); medium b()"), ("// Intentionally left empty.\nfunc a() {}\nfunc b() {}\n", "medium a(); medium b()"),
+            ("// -------\n// Used by the table view\n// -------\nfunc a() {}\nfunc b() {}\n", "clear b(); medium a()"), ("// -------\n// Do not remove\n// -------\nfunc a() {}\nfunc b() {}\n", "medium a(); medium b()"), ("// TODO: Remove them once the kiosk is gone.\nlet a = \"1\"\nlet b = \"2\"\n", "medium a; medium b"),
+            ("// Names of piers\nlet a = \"a\"\nlet b = \"b\"\n", "clear a; clear b"), ("/// Needed by the server\nlet a = \"a\"\nlet b = \"b\"\n", "clear b; medium a"),
+            // What the app is about is no reason to keep all of a list, and a heading that says it is none either.
+            ("// Reminders\nlet a = \"1\"\nlet b = \"2\"\n", "clear b; medium a"), ("// The title must stay visible.\nlet a = \"1\"\nlet b = \"2\"\n", "clear b; medium a"), ("// ---- Debugger ----\nlet a = \"1\"\nlet b = \"2\"\n", "clear b; medium a"),
+            // Two comments can be on one line.
+            ("/* Old */ // Do not remove\nfunc a() {}\n\nfunc b() {}\n", "clear b(); medium a()"), ("/* Do not remove */ /* old */\nfunc a() {}\n\nfunc b() {}\n", "clear b(); medium a()"), ("/* old *//* do not remove */\nfunc a() {}\n\nfunc b() {}\n", "clear b(); medium a()"), ("func a() {\n    /* old /* one *// do not remove */\n}\n\nfunc b() {}\n", "clear b(); medium a()"), ("func a() {\n    /* old *//* one /* two */ do not remove */\n}\n\nfunc b() {}\n", "clear b(); medium a()"), ("/* Old */ // Do not remove\nfunc a() {}\nfunc b() {}\n", "medium a(); medium b()"),
+            // So is what goes on behind the code above, and a mark for a tool, whatever else it says.
+            ("let a = \"a\" // in points,\n            // needed by the server\nlet b = \"b\"\n", "clear b; medium a"), ("// littmann:keep for the debugger\nlet a = \"a\"\nlet b = \"b\"\n", "clear b"),
+        ] { assert "$code${below(code)?}" == "$code$expected" }
+        // What is said above an extension is about all that is in it, also with a line free below that, and in the second line. Another extension is another matter, unless it says so.
+        assert dead_swift("func live() { Row() }\nstruct Row {}\n\n// Used by the list.\n// Do not remove.\n\nextension Row { func a() {}\n func b() {} }\nextension Row { func c() {} }\n")? == "clear Row.c(); medium Row.a(); medium Row.b()"
+        // It says so in any form, at the end of a long line, and below a comment about something else.
+        for said in ["// Do not remove any of these.", "// Don\u{2019}t remove any of these.", "// These extensions are for the big screens in the old ferries of the company, and for the kiosk: do not remove.", "// These texts are needed by the server.\nlet one = \"1\"\n\n// These are needed by the kiosk."] {
+            assert "$said ${dead_swift("func live() { Row(); one }\nstruct Row {}\n\n$said\nextension Row { func a() {} }\n\nextension Row { func b() {} }\n")?}" == "$said medium Row.a(); medium Row.b()"
+        }
+        // At the top of a file, what says nothing about all of it can be about the extension right below.
+        for (front, expected) in [("// MARK: - Kiosk\n/* Reminder: see NIM-41 */", "medium"), ("// MARK: - Kiosk\n// Do not remove the license check", "medium"), ("// swiftlint:disable all\n/** Do not remove */", "medium"), ("/* Copyright (c) 2015 Nimbus\n   This notice may not be removed. */", "clear"), ("/**\n * Copyright (c) 2015 Nimbus\n * Unless required by applicable law.\n */", "clear"), ("/* Reminders */\n", "clear")] {
+            assert "$front ${dead_swift("$front\nextension Row { func a() {} }\n\nfunc live() { Row() }\nstruct Row {}\n")?}" == "$front $expected Row.a()"
+        }
+        // Above something else, `these` are no extensions.
+        assert dead_swift("func live() { Row() }\n\n// These texts are needed by the server.\nstruct Row {}\n\nextension Row { func a() {} }\n")? == "clear Row.a()"
+        // A header has one text for several methods, and so can the code have.
+        assert dead_objc("@interface LGApp : NSObject\n// Called by the kiosk\n- (void)a;\n- (void)b;\n\n- (void)c;\n@end\n", "@implementation LGApp\n- (void)a { }\n- (void)b { }\n- (void)c { }\n@end\n")? == "clear -[LGApp c]; medium -[LGApp a]; medium -[LGApp b]"
+        assert dead_objc("@interface LGApp : NSObject\n@end\n", "@implementation LGApp\n// Called by the kiosk\n- (void)a { }\n- (void)b { }\n\n- (void)c { }\n@end\n")? == "clear -[LGApp c]; medium -[LGApp a]; medium -[LGApp b]"
+    }
+}
+
+test "dead code: a comment about what is in a type or an extension is about all of that" {
+    provide { std.tasks.PoolTasks } {
+        let (texts, row, deep) = ("func live() { Texts.used; Texts.In.used }\n\n", "func live() { Row() }\nstruct Row {}\n\n", "func live() { Row(); Row.In.used }\nstruct Row {}\n\n")
+        let (two, inner) = ("    static let used = \"1\"\n    static let old = \"2\"\n", "    enum In {\n        static let used = \"1\"\n        static let old = \"2\"\n    }\n")
+        for (code, expected) in [
+            // What an extension is there for, in a type in it as well, and in any form behind its bracket.
+            ("$deep// Needed by the old server.\nextension Row {\n$inner    func a() {}\n}\n", "medium Row.In.old; medium Row.a()"), ("${deep}extension Row { // Needed by the old server.\n$inner\n    func a() {}\n}\n", "medium Row.In.old; medium Row.a()"),
+            ("${row}extension Row { // For the old server,\n                // do not remove.\n    func a() {}\n\n    func b() {}\n}\n", "medium Row.a(); medium Row.b()"), ("${row}extension Row { /* For the old server,\n                   do not remove. */\n    func a() {}\n}\n", "medium Row.a()"),
+            ("${row}extension Row // Do not remove, the old server has it.\n{\n    func a() {}\n}\n", "medium Row.a()"), ("${texts}enum Texts { // Do not remove, the old server has them.\n$two$inner}\n", "medium Texts.In.old; medium Texts.old"),
+            ("${texts}enum Texts { // These are used by the old server.\n$two$inner}\n", "medium Texts.In.old; medium Texts.old"),
+            // Behind something else on that line, it is about that.
+            ("func live() { Texts.used }\n\nenum Texts { static let used = \"1\" // Do not remove, the old server has it.\n    static let old = \"2\"\n}\n", "clear Texts.old"),
+            // Who uses the type says nothing about what is in it, and neither does what stands behind the bracket of another one.
+            ("${texts}@available(iOS 17, *)\n// These texts are used by the old server.\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old"), ("${texts}@available(iOS 17, *)\n// Needed by the old server.\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old"),
+            ("${row}extension Row { // Used by the list\n    func a() {}\n}\n", "clear Row.a()"), ("${row}extension Row { // Rows that cannot be deleted\n    func a() {}\n}\n", "clear Row.a()"), ("${texts}enum Texts {\n$two    enum In { // Do not remove, the old server has them.\n        static let used = \"1\"\n        static let old = \"2\"\n    }\n}\n", "clear Texts.old; medium Texts.In.old"),
+            // The letters of `these` count behind a bracket as they always did, and the words of an address say nothing.
+            ("${texts}enum Texts { // Synthese used by the old server\n$two}\n", "medium Texts.old"), ("${row}// Adapted from https://nimbus.example/backwards-compatibility-in-swift/\nextension Row {\n    func a() {}\n}\n", "clear Row.a()"),
+            // What an extension is about is no reason to keep all of it, and neither is what the code in it does.
+            ("${row}// MARK: - Reminders\nextension Row {\n    func a() {}\n\n    func b() {}\n}\n", "clear Row.a(); clear Row.b()"), ("${row}// ------------\n// Reminders\n// ------------\nextension Row {\n    func a() {}\n}\n", "clear Row.a()"), ("${row}// The spinner should be removed when the list is there.\nextension Row {\n    func a() {}\n}\n", "clear Row.a()"), ("${row}// TODO: The old rows should be removed when the kiosk is gone.\nextension Row {\n    func a() {}\n}\n", "medium Row.a()"),
+            ("${row}// These rows can be deleted when the crew edits.\nextension Row {\n    func a() {}\n}\n", "clear Row.a()"), ("${row}// These functions can be deleted when the kiosk is gone.\nextension Row {\n    func a() {}\n}\n", "medium Row.a()"), ("${row}// Do not add or remove rows while the list moves.\nextension Row {\n    func a() {}\n}\n", "clear Row.a()"),
+            // A line between signs in a comment is one like others, and a heading of its own is a heading.
+            ("${row}/*\n ==== Loaded at runtime ====\n */\nextension Row {\n    func a() {}\n}\n", "medium Row.a()"), ("${row}/**\n * --- This cannot be deleted ---\n */\nextension Row {\n    func a() {}\n}\n", "medium Row.a()"), ("${row}// ---- Loaded at runtime ----\nextension Row {\n    func a() {}\n}\n", "clear Row.a()"),
+            ("${row}//  Copyright (c) 2015 Nimbus\n//  An acknowledgment is required.\n\nextension Row {\n    func a() {}\n}\n", "clear Row.a()"), ("${row}//  Copyright (c) 2015 Nimbus\n//  An acknowledgment is required.\nextension Row {\n    func a() {}\n}\n", "clear Row.a()"),
+            ("${row}// The author disclaims copyright.\n// Kiosk helpers must not be removed.\nextension Row {\n    func a() {}\n}\n", "medium Row.a()"),
+            // A long line can come to something else at its end, and a form feed is a blank as well.
+            ("${row}// As a workaround, this property exposes the field of the search bar, so that its background color can be set manually.\nextension Row {\n    func a() {}\n}\n", "clear Row.a()"), ("${row}// As a workaround, this property exposes the field of the search bar, so that its background color can be set. Do not remove it.\nextension Row {\n    func a() {}\n}\n", "medium Row.a()"),
+            // What ends a line with `these` goes on in the next one, and only a ban is about all below it.
+            ("${row}extension Row {\n    /// We intentionally skip these\n    /// rows.\n    func a() {}\n\n    func b() {}\n}\n", "clear Row.b(); medium Row.a()"), ("${row}extension Row {\n    // Do not remove these\n\n    func a() {}\n\n    func b() {}\n}\n", "medium Row.a(); medium Row.b()"),
+            // Comments behind each other and in each other, on several lines.
+            ("func a() {\n    /* one *//* two /* three\n    // */ Do not remove */\n}\n", "medium a()"),
+            ("${row}extension Row {\u{c}// Do not remove these methods\n    func a() {}\n}\n", "medium Row.a()"), ("${row}//\u{c}* The older kiosk runs the migration once every time a ship calls and invokes it at runtime.\nextension Row {\n    func a() {}\n}\n", "medium Row.a()"),
+            // What is said of a notice above a type is about that, and so is what a user cannot do.
+            ("$texts// Do not remove until further notice.\nenum Texts {\n$two$inner}\n", "medium Texts.In.old; medium Texts.old"), ("$texts// This notice may not be removed.\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old"), ("$texts// Notice: do not remove.\nenum Texts {\n$two$inner}\n", "medium Texts.In.old; medium Texts.old"),
+            ("$texts/// Texts that cannot be deleted by the crew.\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old"), ("$texts/// Do not remove the view from the list yourself.\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old"), ("$texts// The values are saved, so don't remove or rename cases.\nenum Texts {\n$two$inner}\n", "medium Texts.In.old; medium Texts.old"), ("$texts/// Default texts should not be removed.\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old"), ("$texts// Must not be renamed or removed.\nenum Texts {\n$two$inner}\n", "medium Texts.In.old; medium Texts.old"), ("$texts/// Do not add or remove rows while the list scrolls.\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old"),
+            ("$texts/// This view should not be removed from the list while it moves.\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old"), ("$texts// This enum must not be removed.\nenum Texts {\n$two$inner}\n", "medium Texts.In.old; medium Texts.old"),
+            ("$texts/// These texts won't be deleted offline.\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old"),
+            // From outside, only a ban reaches what is in a type: above it, above several, or above all that comes below.
+            ("$texts// Do not remove, the old server has them.\nenum Texts {\n$two$inner}\n", "medium Texts.In.old; medium Texts.old"), ("$texts// Needed by the old server.\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old"),
+            ("$texts// Do not remove, the old server has them.\nenum More {}\nenum Texts {\n$two$inner}\n", "medium More; medium Texts.In.old; medium Texts.old"), ("$texts// Do not delete the texts below.\n\nenum More {}\n\nenum Texts {\n$two$inner}\n", "medium More; medium Texts.In.old; medium Texts.old"),
+            ("$texts// The texts below are needed by the old server.\n\nenum More {}\n\nenum Texts {\n$two$inner}\n", "clear Texts.In.old; clear Texts.old; medium More"), ("${texts}enum Texts {\n    // Do not delete the texts below.\n$two$inner}\n", "medium Texts.In.old; medium Texts.old"),
+            ("${texts}enum Texts {\n$two$inner}\n\n// The texts above must not be deleted.\n", "medium Texts.In.old; medium Texts.old"),
+        ] { assert "$code${dead_swift(code)?}" == "$code$expected" }
+        // A class of Objective-C has no bracket.
+        for (header, code) in [("// Do not remove, the kiosk calls them.\n@interface LGApp : NSObject", "@implementation LGApp"), ("@interface LGApp : NSObject // Do not remove, the kiosk calls them.", "@implementation LGApp"), ("@interface LGApp : NSObject", "@implementation LGApp // Needed by the kiosk.")] {
+            assert "$header $code ${dead_objc("#import <UIKit/UIKit.h>\n\n$header\n- (void)a;\n\n- (void)b;\n@end\n", "$code\n- (void)a { }\n\n- (void)b { }\n@end\n")?}" == "$header $code medium -[LGApp a]; medium -[LGApp b]"
+        }
+        assert dead_objc("#import <UIKit/UIKit.h>\n\n// Used by the kiosk.\n@interface LGApp : NSObject // Used by the kiosk.\n\n- (void)a;\n@end\n", "@implementation LGApp // Used by the kiosk.\n- (void)a { }\n@end\n")? == "clear -[LGApp a]"
+    }
+}
+
+test "dead code: a heading that asks for code to stay is about all that stands below it" {
+    provide { std.tasks.PoolTasks } {
+        let two = "\n\nfunc a() {}\n\nstruct B { func b() {} }\n\n"
+        for (code, expected) in [
+            ("// MARK: - Called by the kiosk, do not remove$two// MARK: - Others\n\nfunc c() {}\n", "clear c(); medium B; medium a()"),
+            // One that is a part of it does not end it, and one that is not does.
+            ("// MARK: - Do not remove$two// MARK: Others\n\nfunc c() {}\n", "medium B; medium a(); medium c()"), ("// MARK: Do not remove$two// MARK: Others\n\nfunc c() {}\n", "clear c(); medium B; medium a()"), ("// MARK: Do not remove$two// MARK: - Others\n\nfunc c() {}\n", "clear c(); medium B; medium a()"),
+            // A part of another one can ask for something by itself, and then only that stays.
+            ("// MARK: - Kiosk\n\nfunc c() {}\n\n// MARK: Do not remove${two}", "clear c(); medium B; medium a()"),
+            // What stands below the heading in the same comment is about all of it too, but not what stands right above something.
+            ("// MARK: - Kiosk\n// Do not remove, the crew calls it.$two", "medium B; medium a()"), ("// MARK: - Kiosk\n// Do not remove, the crew calls it.\nfunc a() {}\n\nfunc b() {}\n", "clear b(); medium a()"), ("/* MARK: - Kiosk */\n/*\n   Do not remove, the crew calls it.\n*/$two", "medium B; medium a()"),
+            // Right below another one, it has a level of its own.
+            ("// MARK: - Kiosk\n// MARK: Do not remove$two// MARK: Others\n\nfunc c() {}\n", "clear c(); medium B; medium a()"), ("// MARK: - Do not remove\n// MARK: Kiosk$two// MARK: Others\n\nfunc c() {}\n", "medium B; medium a(); medium c()"), ("// MARK: - Do not remove\n// MARK: - Kiosk$two", "clear B; medium a()"),
+            ("// MARK: - Do not remove\n// MARK: - Kiosk\n#if DEBUG\nfunc a() {}\n#endif\n", "clear a()"), ("// MARK: - Do not remove\n// MARK: Kiosk\n#if DEBUG\nfunc a() {}\n\nfunc b() {}\n#endif\n", "medium a(); medium b()"), ("// MARK: - Do not remove\n// MARK: - Kiosk\nextension String { func a() {} }\n", "clear String.a()"),
+            // One in a branch of a condition ends with that, and does not end the one around it.
+            ("#if DEBUG\n// MARK: - Do not remove these$two#endif\n\nfunc c() {}\n", "clear c(); medium B; medium a()"),
+            ("#if DEBUG\n// MARK: - Do not remove$two#endif\n\nfunc c() {}\n", "clear c(); medium B; medium a()"), ("#if DEBUG\n// MARK: - Do not remove$two#else\nfunc c() {}\n#endif\n", "clear c(); medium B; medium a()"), ("// MARK: - Do not remove$two#if DEBUG\n// MARK: - Others\n#endif\n\nfunc c() {}\n", "medium B; medium a(); medium c()"),
+            // One that somebody has drawn, up to the next one in any form.
+            ("// ----- Do not remove -----$two// ----- Others -----\n\nfunc c() {}\n", "clear c(); medium B; medium a()"), ("//-----------------\n// Do not remove\n//-----------------$two// MARK: Others\n\nfunc c() {}\n", "clear c(); medium B; medium a()"),
+            // With an order for a tool below it, and with one in the middle. A drawn one ends no `MARK`.
+            ("// ----- Do not remove -----\n// swiftlint:disable all$two// ----- Others -----\n\nfunc c() {}\n", "clear c(); medium B; medium a()"), ("// ----- Kiosk -----\n// swiftlint:disable all\n// Do not remove, the crew calls it.\n// swiftlint:disable a$two// ----- Others -----\n\nfunc c() {}\n", "clear c(); medium B; medium a()"),
+            ("// MARK: Do not remove$two// ----- Others -----\n\nfunc c() {}\n", "medium B; medium a(); medium c()"),
+            // What stands right above a heading is about all of that too. So is a ban that stands alone below it, and anything else there is about the next one.
+            ("// Needed by the crew.\n// MARK: - Kiosk$two", "medium B; medium a()"), ("// MARK: - Kiosk\n\n// Do not remove, the crew calls them.$two", "medium B; medium a()"), ("// MARK: - Kiosk\n\n// Needed by the crew.$two", "clear B; medium a()"), ("// MARK: - Kiosk\n\n// Do not remove, the crew calls it.\nfunc a() {}\n\nfunc b() {}\n", "clear b(); medium a()"),
+            ("// MARK: - Kiosk\n\nfunc a() {}\n\n// Do not remove, the crew calls it.\n\nfunc b() {}\n\nfunc c() {}\n", "clear a(); clear c(); medium b()"),
+            // Who uses something, and what the app is about, a heading says of all kinds of code. It counts for the next one, as any comment does.
+            ("// MARK: - Used by the table view$two", "clear B; medium a()"), ("// MARK: - Reminders$two", "clear B; medium a()"), ("// MARK: - Piers$two", "clear B; clear a()"), ("// MARK: - Unused buttons$two", "clear B; clear a()"), ("// MARK: - For cells used by the table view$two", "clear B; medium a()"), ("// MARK: - Save for later$two", "clear B; medium a()"), ("// MARK: - Required formats$two", "clear B; medium a()"), ("// MARK: - Focused inputs$two", "clear B; medium a()"), ("// MARK: - Undo not removed rows$two", "clear B; medium a()"), ("// MARK: - Mark for later$two", "clear B; medium a()"), ("// MARK: - Cells that must stay visible$two", "clear B; medium a()"), ("// MARK: - What the list must not touch$two", "clear B; clear a()"), ("// MARK: - Debugger$two", "clear B; medium a()"), ("// MARK: - Switch the language at runtime$two", "clear B; medium a()"),
+            ("// MARK: - Media kept forever$two", "clear B; medium a()"), ("// MARK: - Constants required by the picker$two", "clear B; medium a()"), ("// MARK: - Entered by hand$two", "clear B; medium a()"), ("// MARK: - Orders in the future$two", "clear B; medium a()"),
+            // Why it is there is another matter.
+            ("// MARK: - For the debugger$two", "medium B; medium a()"), ("// MARK: - For later$two", "medium B; medium a()"), ("// MARK: - We must not touch it$two", "medium B; medium a()"), ("// MARK: - Kept for the old kiosk$two", "medium B; medium a()"), ("// MARK: - Tickets (needed by the kiosk)$two", "medium B; medium a()"),
+        ] { assert "$code${below(code)?}" == "$code$expected" }
+        // It ends with the type that it is in, and what is in a type below it belongs to it.
+        assert dead_swift("func live() { Row(); Bar() }\nstruct Row {\n    // MARK: - Do not remove\n\n    func a() {}\n\n    func b() {}\n}\n\nstruct Bar { func c() {} }\n")? == "clear Bar.c(); medium Row.a(); medium Row.b()"
+        assert dead_swift("func live() { Row(); Bar() }\n\n// MARK: - Do not remove\n\nstruct Row {\n    func a() {}\n\n    // MARK: - Others\n\n    func b() {}\n}\n\nextension Row { func d() {} }\n\n// MARK: - Others\n\nstruct Bar { func c() {} }\n")? == "clear Bar.c(); medium Row.a(); medium Row.b(); medium Row.d()"
+        // The same in Objective-C, where one heading can have two lines.
+        for mark in ["#pragma mark - Do not remove", "#pragma mark Never remove, the kiosk calls it.", "#pragma mark -\n#pragma mark Do not remove", "// MARK: - Do not remove"] {
+            assert "$mark ${dead_objc("@interface LGApp : NSObject\n@end\n", "@implementation LGApp\n- (void)z { }\n\n$mark\n\n- (void)a { }\n\n- (void)b { }\n\n#pragma mark - Others\n\n- (void)c { }\n@end\n")?}" == "$mark clear -[LGApp c]; clear -[LGApp z]; medium -[LGApp a]; medium -[LGApp b]"
+        }
+    }
+}
+
+test "dead code: a comment above a condition is about all that is in it" {
+    provide { std.tasks.PoolTasks } {
+        for (code, expected) in [
+            ("// Do not remove, the kiosk has it.\n#if os(iOS)\nfunc a() {}\n\nfunc b() {}\n#endif\nfunc c() {}\n", "clear c(); medium a(); medium b()"), ("/* Do not remove, the kiosk has it. */\n\n#if os(iOS)\nfunc a() {}\n#endif\n", "medium a()"),
+            ("#if DEBUG // needed for the debugger\nfunc a() {}\n\nfunc b() {}\n#endif\nfunc c() {}\n", "clear c(); medium a(); medium b()"),
+            ("#if DEBUG /* old */ // do not remove\nfunc a() {}\n\nfunc b() {}\n#endif\nfunc c() {}\n", "clear c(); medium a(); medium b()"),
+            // Behind another branch or above it, it is about that one, and behind the end about all of it again.
+            ("#if os(macOS)\nfunc a() {}\n#else // needed for the debugger\nfunc b() {}\n\nfunc c() {}\n#endif\nfunc d() {}\n", "clear a(); clear d(); medium b(); medium c()"), ("#if os(macOS)\nfunc a() {}\n#elseif DEBUG // needed for the debugger\nfunc b() {}\n\nfunc c() {}\n#else\nfunc d() {}\n#endif\n", "clear a(); clear d(); medium b(); medium c()"),
+            ("#if os(macOS)\nfunc a() {}\n\n// Needed for the debugger.\n#else\nfunc b() {}\n\nfunc c() {}\n#endif\n", "clear a(); medium b(); medium c()"), ("#if DEBUG\nfunc a() {}\n\nfunc b() {}\n#endif // needed for the debugger\n\nfunc c() {}\n", "clear c(); medium a(); medium b()"),
+            // A list ends where its branch does, and so does a comment at the end of one. One that begins in front of a condition goes on behind that.
+            ("#if DEBUG\n// Needed for the debugger.\nfunc a() {}\n#else\nfunc b() {}\n#endif\nfunc c() {}\n", "clear b(); clear c(); medium a()"), ("#if DEBUG\nfunc a() {}\n// Needed for the debugger.\n#endif\n\nfunc b() {}\n", "clear a(); clear b()"),
+            ("// Needed for the debugger.\nfunc a() {}\n#if DEBUG\nfunc b() {}\n#else\nfunc c() {}\n#endif\nfunc d() {}\n", "medium a(); medium b(); medium c(); medium d()"),
+            // With all branches, and with other conditions in it.
+            ("// Do not remove, the kiosk has it.\n#if DEBUG\nfunc a() {}\n#else\nfunc b() {}\n#if os(iOS)\nfunc c() {}\n#endif\nfunc d() {}\n#endif\n\nfunc e() {}\n", "clear e(); medium a(); medium b(); medium c(); medium d()"),
+            ("#if DEBUG\n// Do not remove, the kiosk has it.\n#if os(iOS)\nfunc a() {}\n#endif\nfunc b() {}\n#endif\n", "clear b(); medium a()"),
+            // Who calls it, a heading says only of what comes next, which can stand in there.
+            ("// MARK: - Called by the server\n\n#if DEBUG\nfunc a() {}\n\nfunc b() {}\n#endif\n", "clear b(); medium a()"),
+            // What it says about an import is about that, a comment can say nothing about whether something has to stay, and a mark for a tool is about the next one.
+            ("// Do not remove, the kiosk has it.\n#if canImport(UIKit)\nimport UIKit\n#endif\nfunc a() {}\n", "clear a()"), ("// For the phone.\n#if os(iOS)\nfunc a() {}\n#endif\n", "clear a()"), ("// littmann:keep for the debugger\n#if DEBUG\nfunc a() {}\n\nfunc b() {}\n#endif\n", "clear b()"),
+        ] { assert "$code${below(code)?}" == "$code$expected" }
+        // What stands above any other order for the compiler says why that is there, also when there is a condition further down.
+        for (begin, end, expected) in [("#ifdef LG_KIOSK", "#endif", "clear -[LGApp c]; clear -[LGApp d]; medium -[LGApp a]; medium -[LGApp b]"), ("#pragma clang diagnostic push\n#pragma clang diagnostic ignored \"-Wformat\"", "#pragma clang diagnostic pop", "clear -[LGApp a]; clear -[LGApp b]; clear -[LGApp c]; clear -[LGApp d]")] {
+            assert "$begin ${dead_objc("@interface LGApp : NSObject\n@end\n", "@implementation LGApp\n// Required for texts from the server.\n$begin\n- (void)a { }\n\n- (void)b { }\n$end\n- (void)c { }\n\n#ifdef LG_SHIP\n- (void)d { }\n#endif\n@end\n")?}" == "$begin $expected"
+        }
+        // In C, a condition can go on in the next line, and what stands behind any condition can do so too.
+        for begin in ["#if '\"' == 34 // needed for the debugger", "#if LG_KIOSK && \\\n    LG_OLD // needed for the debugger", "#if LG_KIOSK /* the old one,\n                needed for the debugger */"] {
+            assert "$begin ${dead_objc("@interface LGApp : NSObject\n@end\n", "@implementation LGApp\n$begin\n- (void)a { }\n\n- (void)b { }\n#endif\n- (void)c { }\n@end\n")?}" == "$begin clear -[LGApp c]; medium -[LGApp a]; medium -[LGApp b]"
+        }
+    }
+}
+
+test "dead code: comments about several things, and what a file begins with, in every form" {
+    provide { std.tasks.PoolTasks } {
+        let two = "func a() {}\n\nfunc b() {}\n"
+        for (said, expected) in [
+            ("// Do not remove any of these.", "medium a(); medium b()"), ("// The kiosk calls these, do not remove!", "medium a(); medium b()"), ("/* Do not remove any of these. */", "medium a(); medium b()"), ("/*\n * Do not remove the functions below.\n */", "medium a(); medium b()"),
+            // Documentation in brackets is about the next one, whatever it says, `theses` are no `these`, and this one is about the next as well.
+            ("/** Needed for the values that are the following. */", "clear b(); medium a()"), ("/* These rows are used in the list of crossings. */", "clear b(); medium a()"), ("/*\n// These are used by the kiosk.\n*/", "medium a(); medium b()"), ("/*\n// Old */ // These are used by the kiosk.", "medium a(); medium b()"),
+            ("// Do not remove, it has all theses.", "clear b(); medium a()"),
+            // What becomes of the rows on the screen says nothing about the code far below.
+            ("// These rows can be deleted when the crew edits.", "clear b(); medium a()"), ("// Needed because we look at these.", "clear b(); medium a()"), ("// TODO: Remove this once nobody needs these.", "clear b(); medium a()"), ("// The following are there for backward compatibility.", "medium a(); medium b()"), ("// Once the kiosk is gone, these can be deleted.", "medium a(); medium b()"),
+            ("// These functions can be deleted when the kiosk is gone.", "medium a(); medium b()"),
+        ] { assert "$said ${below("$said\n$two")?}" == "$said $expected" }
+        // Above everything else, a comment is about all of the file in both forms, but for a license.
+        for said in [
+            "// Do not remove, the kiosk calls it.", "/* Do not remove, the kiosk calls it. */", "/*\n   The kiosk.\n   Do not remove.\n*/",
+            // A word that a license can have as well makes none, and what is said below one, or in the same brackets, is about the file.
+            "// Do not remove, the kiosk asks for the permission here.", "// Needed for the agreement with the harbor.", "// Needed for the kiosk, which has a flaw.", "// Do not remove, the law asks for it.", "// Copyright (c) 2015 Nimbus\n// Do not remove, the kiosk calls it.",
+            "/*\n   Copyright (c) 2015 Nimbus\n\n   Do not remove, the kiosk calls it.\n*/", "/* Copyright (c) 2015 Nimbus */\n// Needed by the kiosk.",
+            // Below a header that has a comment in it, or two on one line.
+            "/*\n * Prices /* in cents */ of the kiosk.\n */\n// Do not remove, the kiosk calls it.", "/* Kiosk */ /*\n * Nimbus\n */\n// Do not remove, the kiosk calls it.", "/* Kiosk */ import UIKit\n// Do not remove, the kiosk calls it.", "// Do not remove, for files such as Copy*right*.txt",
+            // Behind the sign that some programs put in front of a file, in the form of documentation, and wherever it speaks of the file.
+            "\u{feff}// Do not remove, the kiosk calls it.", "/* The kiosk. */ // Do not remove it.", "/** Needed by the kiosk. */\nimport UIKit\n", "/* Kept for the old kiosk. */", "/* Note: needed by the kiosk. */", "/*\n * The kiosk.\n * This header is still needed by the old one.\n */", "/*\n// Used by the kiosk.\n*/\nimport UIKit\n", "/*\n// Copyright (c) 2015 Nimbus\n// Used by the kiosk.\n*/\nimport UIKit\n", "#if canImport(UIKit)\n#endif\n// Do not remove, the kiosk calls it.\nimport UIKit\n",
+        ] { assert "$said ${dead_swift("$said\n${two}func live() {}\n")?}" == "$said medium a(); medium b()" }
+        for said in [
+            // In brackets, most files say what they are. And what stands in a condition that ends further up than the file is about what is in there.
+            "/* Required format: yyyy-MM-dd */\nimport UIKit\n", "/*\n * Gets the size of what goes, just in case it's needed.\n */", "/* Manages the keys required by the kiosk. */\nimport UIKit\n", "/* Parses the header required by the server. */\nimport UIKit\n", "//\n//  PermissionReminderView.swift\n//  Nimbus\n//\n", "//\r\n//  PermissionReminderView.swift \r\n//  Nimbus\r\n//\r\n", "/*\n** 2001-09-15\n**\n** The author disclaims copyright to this source code. What this leaves out should not be\n** referenced by programs of others.\n*/\nimport UIKit\n",
+            "// The banner should be removed when it is old.\nimport UIKit\n", "import UIKit\n\n/// These rows can't be deleted by the crew.", "/*\n   Abstract:\n   A view that is used in the list of crossings.\n*/", "/*\n   RemindersView.swift\n   Nimbus\n*/", "/*\n   The views used in the following screens.\n*/\nimport UIKit\n", "#if canImport(Harbor)\n// Needed for the harbor.\nimport Harbor\n#endif\n", "/*\n   Copyright (c) 2015 Nimbus\n   DO NOT REMOVE THIS HEADER.\n*/", "/*\n   Copyright (c) 2015 Nimbus\n   Do not remove this license.\n*/",
+            "/*\n   Copyright (c) 2015 Nimbus\n   This name must not be used in advertising.\n*/", "// Unless required by applicable law or agreed to in writing, there is no warranty.", "/*\n   Copyright (c) 2015 Nimbus\n   This notice must not be removed.\n*/",
+        ] { assert "$said ${dead_swift("$said\n${two}func live() {}\n")?}" == "$said clear a(); clear b()" }
+        // The sign in front of a file hides nothing, and what counted because of it still does.
+        assert dead_swift("\u{feff}/** Do not remove */\nstruct A {}\n\nfunc b() {}\n\nfunc live() {}\n")? == "clear b(); medium A"
+        assert dead_swift("\u{feff}// The kiosk\n// Do not remove the license check\n\nfunc a() {}\n\nfunc live() {}\n")? == "medium a()"
+        assert dead_swift("\u{feff}#if DEBUG // Do not remove\nfunc a() {}\n\nfunc b() {}\n#endif\n\nfunc c() {}\n\nfunc live() {}\n")? == "clear c(); medium a(); medium b()"
+        // Around all of the file, a condition changes nothing, but with two branches or a heading in it that says where something counts. Documentation of the first one is about that alone.
+        for (code, expected) in [
+            ("#if os(iOS)\n// Do not remove, the kiosk calls it.\nimport UIKit\n\n${two}func live() {}\n#endif // iOS\n", "medium a(); medium b()"), ("#if os(iOS)\n// Do not remove, the kiosk calls it.\nfunc a() {}\n\n#else\nfunc b() {}\n\nfunc live() {}\n#endif\n", "clear b(); medium a()"),
+            ("#if os(iOS)\n// MARK: - Do not remove\nfunc a() {}\n\n// MARK: - Others\nfunc b() {}\n\nfunc live() {}\n#endif\n", "clear b(); medium a()"), ("#if os(iOS)\n/// Needed by the kiosk.\n${two}func live() {}\n#endif\n", "clear b(); medium a()"),
+            ("#if DEBUG\n#else // matching endif\n// Do not remove\nfunc a() {}\n\n#endif\nfunc b() {}\n\nfunc live() {}\n", "clear b(); medium a()"), ("/* The kiosk */ /* do not remove */ func a() {}\n\nfunc b() {}\n\nfunc live() {}\n", "clear b(); medium a()"), ("/* The kiosk */ func a() { // Do not remove\n}\n\nfunc b() {}\n\nfunc live() {}\n", "clear b(); medium a()"),
+            // Below a header in brackets, a heading, documentation and what stands right above something are about that.
+            ("/*\n   Kiosk.swift\n*/\n\n// MARK: - Do not remove\n\nfunc a() {}\n\n// MARK: - Others\n\nfunc b() {}\n\nfunc live() {}\n", "clear b(); medium a()"), ("/*\n   Kiosk.swift\n*/\n\n/// Needed by the kiosk.\n${two}func live() {}\n", "clear b(); medium a()"),
+            ("/*\n   Kiosk.swift\n*/\n// Do not remove\nfunc a() {}\nfunc b() {}\nfunc live() {}\n", "medium a(); medium b()"), ("/**\n// Do not remove\n*/\n${two}func live() {}\n", "medium a(); medium b()"),
+            ("/*\n   Kiosk.swift\n*/\n\n// Needed by the kiosk.\n${two}func live() {}\n", "clear b(); medium a()"), ("/*\n   Kiosk.swift\n*/\n\n// Needed by the kiosk.\n\n${two}func live() {}\n", "medium a(); medium b()"),
+            ("/** Needed by the kiosk. */\n${two}func live() {}\n", "clear b(); medium a()"), ("/** Needed by the kiosk. */\n\n${two}func live() {}\n", "clear b(); medium a()"),
+        ] { assert "$code${dead_swift(code)?}" == "$code$expected" }
     }
 }
 
