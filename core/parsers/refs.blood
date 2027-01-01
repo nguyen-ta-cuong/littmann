@@ -2102,6 +2102,10 @@ priv struct Frame {
     empty: bool = true,
     /// `??` is in the argument, so a literal in it is only one of the answers.
     fallback: bool = false,
+    /// A call in the argument makes a text of something that nobody can read, `String(name ?? "")`, and so far no text was added to that.
+    doubtful: bool = false,
+    /// This call stands behind a text that has a `*` for whatever comes out of it: `"flag_" + String(code ?? "de")`.
+    covered: bool = false,
     /// It is `name:` of `.init(`, which asks for an image only when `bundle:` comes behind it.
     waits: bool = false,
     /// There was such a one, and nobody can read it.
@@ -2222,13 +2226,13 @@ priv fn makes_text(word: [u8]) -> bool { word.eq(b"String") || word.eq(b"NSStrin
 /// Whether the texts that `word` gets are in a file of their own, which is searched as well.
 priv fn is_translated(word: [u8]) -> bool { word.starts_with(b"NSLocalizedString") || word.eq(b"LocalizedStringKey") || word.eq(b"LocalizedStringResource") }
 
-/// Whether the key of a translation is written down: `NSLocalizedString("banner", comment: "")`. Without a translation, the key comes back as it is, and then a variable can be any name.
+/// Whether the key of a translation is written down, `NSLocalizedString("banner", comment: "")`, or enough of it: `"banner_" + code`. Without a translation, the key comes back as it is, and then a variable can be any name.
 priv fn has_key(next: parsers.lexer.Token, rest: parsers.lexer.Lexer) -> bool {
     let ahead = rest
     if next.mark != '(' { return false }
     let key = ahead.next()
     if key.mark == '@' { key = ahead.next() }
-    key.kind == .Text && !key.computed
+    key.kind == .Text && !key.computed && (key.to - key.from >= MIN_WEIGHT || ahead.next().mark is ',' | ')')
 }
 
 /// What the constant that begins with `t` is called, `logo` for `Names.Tabs.logo`, when that is all of it. What an object says, as in
@@ -2260,7 +2264,7 @@ priv fn end_argument(src: [u8], mut s: Scan, mut out: Found) {
     let f = s.frames[last - 1]
     // Without anything behind its label, it is a function that somebody hands on: `names.compactMap(UIImage.init(named:))`.
     let pending = f.pending
-    if f.lookup is .Some(kind) && (f.empty || f.open || !f.settled || f.fallback || f.lists_all) {
+    if f.lookup is .Some(kind) && (f.empty || f.open || !f.settled || f.fallback || f.doubtful || f.lists_all) {
         if f.waits { pending = true } else if f.implied && f.first {
             // `Text(.init(name))` makes a text of it.
             let place = place_in_call(src, s)
@@ -2268,7 +2272,7 @@ priv fn end_argument(src: [u8], mut s: Scan, mut out: Found) {
             if place is .Some(x) { out.given.push(x) }
         } else { out.blind.push(kind) }
     }
-    s.frames[last - 1] = Frame { callee_from: f.callee_from, callee_to: f.callee_to, square: f.square, first: false, later: f.later, implied: f.implied, pending }
+    s.frames[last - 1] = Frame { callee_from: f.callee_from, callee_to: f.callee_to, square: f.square, first: false, later: f.later, implied: f.implied, pending, covered: f.covered }
 }
 
 /// What the call around the innermost one calls the argument that this is in, `icon` of `Row(icon: .init(name))` and of `Row(icon: [.init(name)])`, or `Row(` when it has no label. In
@@ -2307,7 +2311,29 @@ priv fn open_all(src: [u8], mut s: Scan) {
     while i > 0 {
         i -= 1
         s.frames[i].open = true
-        if !makes_text(src[s.frames[i].callee_from..s.frames[i].callee_to]) { return }
+        if !goes_out(src, s.frames[i]) { return }
+    }
+}
+
+/// Whether what the argument in `f` says becomes a part of the argument around the call: `UIImage(named: String(name))`. In `String(format: "%@_%@", kind, "on")` the format says what comes out, and not what is put into it.
+priv fn goes_out(src: [u8], f: Frame) -> bool { !f.later && (f.implied || makes_text(src[f.callee_from..f.callee_to])) }
+
+/// Notes that nobody knows what comes out of the innermost argument, whatever texts are in it, for each argument around it that this becomes a part of: `UIImage(named: String(name ?? "none"))`.
+priv fn doubt(src: [u8], mut s: Scan) {
+    let i = s.frames.len()
+    while i > 1 && s.deeper == 0 && goes_out(src, s.frames[i - 1]) && !s.frames[i - 1].covered {
+        i -= 1
+        s.frames[i - 1].doubtful = true
+    }
+}
+
+/// Takes that back in each of them: a text was added, and that says what comes out of it looks like.
+priv fn be_sure(src: [u8], mut s: Scan) {
+    let i = s.frames.len()
+    while i > 0 && s.deeper == 0 {
+        i -= 1
+        s.frames[i].doubtful = false
+        if !goes_out(src, s.frames[i]) { return }
     }
 }
 
@@ -2321,8 +2347,7 @@ priv fn settle(src: [u8], goes_on: bool, mut s: Scan) {
         s.frames[i].settled = true
         s.frames[i].by_text = true
         s.frames[i].goes_on = goes_on
-        // In `String(format: "%@_%@", kind, "on")` the format says what comes out, and not what is put into it.
-        if s.frames[i].later || !(s.frames[i].implied || makes_text(src[s.frames[i].callee_from..s.frames[i].callee_to])) { return }
+        if !goes_out(src, s.frames[i]) { return }
     }
 }
 
@@ -2333,8 +2358,7 @@ priv fn sought(src: [u8], s: Scan) -> Option<Lookup> {
     while i > 0 {
         i -= 1
         if s.frames[i].lookup.is_some() { return s.frames[i].lookup }
-        // What is put into a format says less than the format.
-        if s.frames[i].later || !makes_text(src[s.frames[i].callee_from..s.frames[i].callee_to]) { return .None }
+        if !goes_out(src, s.frames[i]) { return .None }
     }
     .None
 }
@@ -2849,7 +2873,12 @@ priv fn read_mark(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
         '(' | '[' => {
             if s.deeper == 0 && s.frames.len() > 0 {
                 let f = s.frames[s.frames.len() - 1]
-                if f.empty { begin_argument(src, mut s) } else if f.lookup.is_some() && (before.mark == '+' && !f.goes_on || before.mark is ':' | '?' && before.to != t.from) { open_up(mut s) }
+                // `dark ? "night" : (name)`, and `@(name)` of Objective-C. In `names?[0]`, the sign belongs to the name.
+                let (is_boxed, front): (bool, parsers.lexer.Token) = (before.mark == '@', if before.mark == '@' { earlier } else { before })
+                if f.empty { begin_argument(src, mut s) } else if front.mark == '+' && !f.goes_on || front.mark is ':' | '?' && (is_boxed || front.to != t.from) {
+                    open_up(mut s)
+                    doubt(src, mut s)
+                }
             }
             if s.frames.len() == MAX_FRAMES {
                 s.deeper += 1
@@ -2863,7 +2892,8 @@ priv fn read_mark(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
             // In an extension of `Image`, `self.init(name)` and `Self(name)` are calls of that.
             let own: bool = s.in_image && (typed && (is_word(src, first, b"self") || is_word(src, first, b"Self")) || named && !makes && is_word(src, before, b"Self"))
             let callee = if typed && !own && is_type(src[first.from..first.to]) { first } else { before }
-            s.frames.push(Frame { callee_from: if named { callee.from } else { 0 }, callee_to: if named { callee.to } else { 0 }, square, implied: makes && !typed || own })
+            let covered: bool = named && (if makes { first.mark } else { earlier.mark }) == '+' && s.frames.len() > 0 && s.frames[s.frames.len() - 1].goes_on
+            s.frames.push(Frame { callee_from: if named { callee.from } else { 0 }, callee_to: if named { callee.to } else { 0 }, square, implied: makes && !typed || own, covered })
         },
         ')' | ']' => {
             if s.deeper > 0 {
@@ -2880,23 +2910,32 @@ priv fn read_mark(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
         _ => {
             if s.frames.len() == 0 || s.deeper > 0 { return }
             let last = s.frames.len() - 1
-            if t.mark == '.' && s.frames[last].empty {
+            let begins: bool = s.frames[last].empty
+            if t.mark == '.' && begins {
                 // `.hero` names a member of a type the compiler knows.
                 begin_argument(src, mut s)
                 s.frames[last].settled = true
                 s.frames[last].dotted = true
             }
-            // So does each answer of `dark ? .night : .day`. In `item?.icon`, the dot leads to a variable.
-            if t.mark == '.' && chooses(before, earlier, .Swift) && s.frames[last].lookup.is_some() {
+            // So does each answer of `dark ? .night : .day`, and none that is made there, `dark ? .init(name) : "day"`. In `item?.icon`, the dot leads to a variable.
+            if t.mark == '.' && !begins && chooses(before, earlier, .Swift) && sought(src, s).is_some() {
+                if is_word(src, next, b"init") { open_all(src, mut s) }
                 s.frames[last].settled = true
                 s.frames[last].dotted = true
             }
             // What a closure gives back can be anything, whatever texts it has in it: `names.first { $0 != "hero" }`.
-            if t.mark == '{' && s.frames[last].lookup.is_some() { s.frames[last].open = true }
+            if t.mark == '{' {
+                open_up(mut s)
+                doubt(src, mut s)
+            }
             // `name ?? "none"`, and `name ?: @"none"` of Clang.
-            if t.mark == '?' && (next.mark == ':' || next.mark == '?' && next.from == t.to) { s.frames[last].fallback = true }
-            // Another answer begins, and no text of it was read.
+            if t.mark == '?' && (next.mark == ':' || next.mark == '?' && next.from == t.to) {
+                s.frames[last].fallback = true
+                doubt(src, mut s)
+            }
+            // Another answer begins, and no text of it was read. What is added to this one says nothing about those before it.
             if t.mark is '?' | ':' {
+                if s.frames[last].doubtful { s.frames[last].open = true }
                 s.frames[last].by_text = false
                 s.frames[last].goes_on = false
             }
@@ -3313,6 +3352,8 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     let is_any: bool = readings.view_of().any({ x => can_be_any(x, goal) })
     // Unless its other half says something, on the other side of a `+`.
     if looking && is_any && !goes_on && !(added && s.frames[s.frames.len() - 1].goes_on) { open_all(src, mut s) }
+    // `String(name ?? "") + "_big"`
+    if added && !is_any { be_sure(src, mut s) }
     if shape.len() > MAX_NAME || enough == 0 || (enough < MIN_WEIGHT && !looking) { return }
     settle(src, shape[shape.len() - 1] == '*', mut s)
     // `"Flag_\\(code)".lowercased()` is another name.
