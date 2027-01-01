@@ -34,7 +34,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - More calls count as lookups by a variable, so that nothing they can ask for is certain:
   - `{uri: name}` of React Native for films as well as for images, also as `{width: 24, uri}` or with a comment in front of it, `<Image src={name} />`, and what a script gives to react-native-video, lottie-react-native, expo-image and react-native-skia.
   - `LottieAnimationView(dotLottieName: name)` and `DotLottieAnimation(fileName: name)`. What Lottie finds by a name, as in `LottieAnimation.named(name)`, can also be a data set of a catalog.
-  - `loadGif(asset: name)`, `SelectedMarker("Pier", image: name, …)` of iOS 27, `path(forAuxiliaryExecutable: name)`, and `UIImage.FromFile(name)` of C#.
+  - `loadGif(asset: name)`, `SelectedMarker("Pier", image: name, …)` of iOS 27, `path(forAuxiliaryExecutable: name)`, `UIImage.FromFile(name)` of C#, and `SKTexture.textureWithImageNamed(name)` of Kotlin.
   - `CTFontManagerRegisterFontsWithAssetNames(names, …)`, `MDLTexture(cubeWithImagesNamed: names)` and `SKTextureAtlas.preloadTextureAtlasesNamed(names)`, also when the names in the list are written down.
   - In Kotlin, calls without the bundle in front of them, `with(NSBundle.mainBundle) { pathForResource(name, "json") }`, and functions that are handed on, `names.map(UIImage::imageNamed)`.
   - In Kotlin, C# and JavaScript, `imageNamed("$name.png")`, since iOS finds the image `map` of a catalog by the name `map.png`, and a name with a capital, such as the property in `FromBundle(FileName)` or the constant in `{uri: LOGO}`, unless the same file says once and for all which text that is.
