@@ -8,7 +8,7 @@ command lines in the same state, and somebody types the same into both to sign i
 Run it when a new ipatool is out: what differs then is what `core/parsers/store.blood` and `apps/mac/signin.m` have to learn. What Apple itself answers is not tried here, nor what macOS says when it
 keeps the keychain shut or there is no network.
 
-It needs Go, and fetches the sources from GitHub unless FOLDER has them. That takes a minute the first time. Everything is in build/judge/ipatool-VERSION.
+It needs Go, and fetches the sources from GitHub unless FOLDER has them. That takes a minute the first time. Everything is in build/ipatool-VERSION.
 """
 import os
 import pathlib
@@ -47,10 +47,12 @@ SIGN_INS = [['robin@example.com', 'wrong'], ['robin@example.com', 'right', '1234
 
 def built(version, source):
     """The real commands with the made-up store behind them."""
-    folder = ROOT / 'build/judge' / f'ipatool-{version}'
+    folder = ROOT / 'build' / f'ipatool-{version}'
     program = folder / 'made-up'
     if program.exists() and program.stat().st_mtime > max(p.stat().st_mtime for p in (HERE / 'made_up_store.go', pathlib.Path(__file__))):
         return program
+    if not shutil.which('go'):
+        sys.exit('store.py: there is no Go here, which builds the real ipatool: brew install go')
     shutil.rmtree(folder, ignore_errors=True)
     folder.parent.mkdir(parents=True, exist_ok=True)
     if source:
