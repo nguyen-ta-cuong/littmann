@@ -1,8 +1,8 @@
 ---
 name: The app
 title: The *app.*
-about: The six tabs of Littmann for Mac, apps from the App Store, its search, its sidebars and its keys.
-lead: Six tabs for one build. What is in it, what changed, how it got there, what the linker put in, and which code nothing uses.
+about: The seven tabs of Littmann for Mac, apps from the App Store, its search, its sidebars and its keys.
+lead: Seven tabs for one build. What is in it, what changed, how it got there, what the linker put in, which code nothing uses, and what runs at the start.
 ---
 ## Map {#map}
 
@@ -61,6 +61,21 @@ A build stays in the history when its archive is gone. For versions that you nev
 
 Nothing goes that you have not ticked, but for two things that go along with it: an Xcode preview that shows it, and a `static` function of C that nothing else uses. Littmann names them once they are gone. **Remove code** takes it out of the files. **Undo** in the message, and after that **Put back** above the list or <kbd>⌘Z</kbd>, brings it back, until you refresh, add a file or open something else. Build the app and run its tests before you commit. [How sure is it, and what to watch out for?](/docs/dead-code/)
 
+## Launch {#launch}
+
+**Launch** says what runs until somebody can use the app: how many functions, of which modules and teams, what of it is new since the version before, and what runs before `main`. For that it takes a recording.
+
+- **Record launch** starts a build for the simulator three times and writes down what runs. When Xcode has none, or only one of an earlier version, **Build and record** has it make one, with the command in sight before you click.
+- **Show simulator** opens the simulator that is chosen. Sign in there before you record, if people use the app signed in. A simulator that does not have it yet has it after the first recording. When iOS asks something while the app is recorded, that button is red: answer it there, and the recording goes on.
+- **Launched**, **Active** and **End** above the pages say until when it counts.
+- Each square is a page of code, the 16 KB that iOS reads at once. Red is read and could go with an [order file](/docs/launch/#order-file), blue stays, and gray is not read.
+- **New** beside the pages lists the source files that something new comes from, the one with the most first. Click a file to see which of its functions are new, in the order in which they run. A file with **whole module** below its name is all of a Swift package, because Xcode makes one object file of it.
+- **Save order file** writes the file for the linker, and says which setting takes it. With the next build, the tab says whether the linker has followed it.
+
+**Your archive needs no linker maps for this.** When they are [missing](/docs/launch/#linkmaps), the tab shows the pages of the build for the simulator, which has all of its own, and says so. **Add LinkMap** beside that sentence takes those of the archive, and then the pages are those that people download. If some are still missing after that, the tab names them.
+
+Littmann keeps the last 50 recordings and the last one of each version, and compares a new one with that of the version before. While the tab is open, the left sidebar has the recording that it shows, with **Show** for the Finder. Below that is the order file that you saved before this build was made. The × beside it has Littmann forget it, and the file itself stays. When you open another app in the middle of a recording, the recording stops, and a message says so. [How it works, and what it cannot see](/docs/launch/)
+
 ## The App Store {#store}
 
 How large are other apps, and how large was yours a year ago? **App Store** on the start screen and in the menu **File** has the answer. Type a name, or paste a link from the App Store. Each app is listed with the size that the App Store shows, and that takes no account.
@@ -110,14 +125,15 @@ Some copies cannot replace themselves, and say why: one that still runs from the
 
 | | |
 | :--- | :--- |
-| <kbd>⌘1</kbd> to <kbd>⌘6</kbd> | Map, Changes, History, Binaries, Symbols, Code |
+| <kbd>⌘1</kbd> to <kbd>⌘7</kbd> | Map, Changes, History, Binaries, Symbols, Code, Launch |
 | <kbd>⌘O</kbd> | Open an app |
 | <kbd>⇧⌘O</kbd> | Look in the App Store |
 | <kbd>⌘R</kbd> | Analyze the same files again |
 | <kbd>⌘F</kbd> | Find a file, a module or an image; on the tabs Symbols and Code, a symbol or a piece of code; in the App Store, an app |
-| <kbd>esc</kbd> | Out of a folder, a search, a finding or the App Store; while an app is analyzed, stop that |
-| <kbd>↑</kbd> <kbd>↓</kbd> | The next finding, change, build, piece of code or app in the App Store |
-| <kbd>←</kbd> <kbd>→</kbd> | In the History, the build before or after |
+| <kbd>esc</kbd> | Out of a folder, a search, a finding or the App Store; while an app is analyzed, stop that; on the tab Launch, stop a recording |
+| <kbd>↑</kbd> <kbd>↓</kbd> | The next finding, change, build, piece of code, simulator or app in the App Store |
+| <kbd>←</kbd> <kbd>→</kbd> | In the History, the build before or after; on the tab Launch, until when it counts |
+| <kbd>⌘S</kbd> | On the tab Launch, save the order file |
 | <kbd>space</kbd> | On the tab Code, tick what is on the right |
 | <kbd>⌘⌫</kbd> | On the map, move what the finding is about to the Trash |
 | <kbd>⌘Z</kbd> | Take that back; on the tab Code, put back the code that went last |

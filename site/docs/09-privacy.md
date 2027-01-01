@@ -27,14 +27,16 @@ Two things go online, and each only when you want it.
 - **What we learn:** nothing. No part of this passes our website.
 - **What comes back** is an `.ipa` with the address of your Apple Account in it, as Apple makes it for you. Keep that in mind before you give the file to somebody, or let an agent look into it.
 
-No other command than `store` goes online, and `mcp` only when your agent uses that through it. Nothing in Littmann opens a connection to the App Store itself: macOS has `curl`, and that and ipatool do. That is not a promise you have to believe. This looks for functions that open a connection among those that the command wants from macOS, and finds none:
+**Your own app, when its launch is recorded.** [Littmann starts it in a simulator](/docs/launch/#record), as Xcode does when you click **Run**, and it goes online as it always does. The recording has the names of its functions, and stays on your Mac. **Build and record** has Xcode build your project after a click: its scripts run, and packages that are missing are fetched, as in any build.
+
+No other command than `store` goes online by itself, and `mcp` only when your agent uses that through it. Nothing in Littmann opens a connection to the App Store itself: macOS has `curl`, and that and ipatool do. That is not a promise you have to believe. This looks for functions that open a connection among those that the command wants from macOS, and finds none:
 
 ```bash
 nm -u /Applications/Littmann.app/Contents/Helpers/littmann \
   | grep -iE "socket|connect|urlsession|getaddrinfo|nw_"
 ```
 
-Two names in the whole list lead further: `_posix_spawnp` starts other programs, which are Apple’s `assetutil` and, for `store`, those two, and `_dlsym` finds a function by its name. So here is a stronger test. macOS refuses every connection to the command and to all that it starts, and the report is the same:
+Two names in the whole list lead further: `_posix_spawnp` starts other programs, which are Apple’s `assetutil`, for `record` Apple’s compiler and `simctl`, for `store` those two, and for both a shell that says whether `nohup` is at work, and `_dlsym` finds a function by its name. So here is a stronger test. macOS refuses every connection to the command and to all that it starts, and the report is the same:
 
 ```bash
 sandbox-exec -p '(version 1)(allow default)(deny network*)' \
@@ -47,7 +49,7 @@ It also stays that way. Littmann is written in [Blood](https://blood-lang.org/),
     caps: [.Fs, .Env, .Process, .Scheduler]
 ```
 
-What the compiler does not check is Objective-C, the language of macOS: the library of Blood that opens the window, and three small files of our own. One of these gives the app its menus, dropped files and dates. [One](https://github.com/nguyen-ta-cuong/littmann/blob/main/apps/mac/update.m) asks for new versions, and knows no address but that of this website. And [one](https://github.com/nguyen-ta-cuong/littmann/blob/main/apps/mac/signin.m) is the sheet in which you sign in, and hands what you type to ipatool. All sources are [public](https://github.com/nguyen-ta-cuong/littmann), so you can read them. To see every address that is written into the app:
+What the compiler does not check is Objective-C and C, the languages of macOS: the library of Blood that opens the window, and four files of our own. One of these gives the app its menus, dropped files and dates. [One](https://github.com/nguyen-ta-cuong/littmann/blob/main/apps/mac/update.m) asks for new versions, and knows no address but that of this website. And [one](https://github.com/nguyen-ta-cuong/littmann/blob/main/apps/mac/signin.m) is the sheet in which you sign in, and hands what you type to ipatool. The [fourth](https://github.com/nguyen-ta-cuong/littmann/blob/main/host/macos/recorder.c) is a part of your app while its launch is recorded in a simulator. It writes down in a file which functions run. All sources are [public](https://github.com/nguyen-ta-cuong/littmann), so you can read them. To see every address that is written into the app:
 
 ```bash
 strings /Applications/Littmann.app/Contents/MacOS/Littmann | grep "://"
@@ -57,7 +59,7 @@ Beside this website, there are the App Store, and the pages of ipatool and Homeb
 
 ## What it reads {#reads}
 
-The apps and folders that you open, the packages and files in other folders that your project refers to, and what Xcode leaves on your Mac: archives, and the build folders in `DerivedData`. When your project is one folder of a git repository, the code in the rest of that repository is read as well, because it may use yours. What iOS has by itself is read in the SDK of your Xcode. The command never writes to any of them. The app does only when you click [Move to Trash](/docs/app/#trash) or [Remove code](/docs/dead-code/#app).
+The apps and folders that you open, the packages and files in other folders that your project refers to, and what Xcode leaves on your Mac: archives, and the build folders in `DerivedData`. When your project is one folder of a git repository, the code in the rest of that repository is read as well, because it may use yours. What iOS has by itself is read in the SDK of your Xcode. The command changes nothing in there, and writes a file only where you tell it to. The app changes something there only when you click [Move to Trash](/docs/app/#trash) or [Remove code](/docs/dead-code/#app), or save an [order file](/docs/launch/#order-file).
 
 ## What it keeps {#keeps}
 
@@ -65,11 +67,12 @@ All of it is in `~/Library/Application Support/Littmann`:
 
 | | |
 | :--- | :--- |
-| `recent.json` | Paths of the last 20 apps and archives that were open, what was given with them, and what you chose: new archives, linker maps, sidebars, new versions |
+| `recent.json` | Paths of the last 20 apps and archives that were open, what was given with them, where you saved order files, and what you chose: new archives, linker maps, sidebars, a simulator, new versions |
 | `sizes.json` | The size of up to 1,000 builds, for the history |
 | `store.json` | Whose App Store you look at, and what earlier versions of apps are called. Nothing about your account |
 | `store/` | The apps that you downloaded from the App Store, until you delete them |
 | `builds/` | A snapshot of the last 50 builds, and of the last build of every release |
+| `launches/` | The last 50 recordings of launches, and the last one of every release: the names of the functions that ran |
 
 A snapshot has names, paths, sizes and findings. Your files are not in it, but it has the names of classes and methods that nothing uses, and can quote the line of code that is the reason for something, such as `"icon_\(id)"`. You can delete any of these files. Littmann then forgets what was in it, your choices included.
 
@@ -79,7 +82,11 @@ A new version of Littmann waits in a temporary folder of macOS until it takes th
 
 Only one `ipatool` may run at a time. The app and the command keep to that with an empty file, `~/Library/Caches/littmann-ipatool.lock`.
 
-The command keeps nothing else, unless you say `--save-snapshot`, `--patch` or `store download`. For Apple’s `assetutil`, it copies each asset catalog into your temporary folder and deletes the copy right after. When somebody stops a run in the middle, the copy stays there until a run at least an hour later removes it. The scripts of the skill keep their builds and a copy of the repository, and [say where](/docs/agents/#dead-code).
+**Build and record** keeps what Xcode builds in `~/Library/Caches/Littmann/Builds`, so that the next time is quicker, and because the tab **Launch** can need it: when your archive has no linker maps, it shows the pages of that build. That can be some gigabytes for a large app. What nobody has used for 30 days goes when the app starts, and with the next build. You can delete all of it at any time.
+
+The app has Apple’s `swift-demangle` make the names of new functions readable. For that moment, they are in a temporary file that only you can read.
+
+The command keeps nothing else, unless you say `--save-snapshot`, `--patch`, `--order-file`, `record --output` or `store download`. While a launch is recorded, its files are in a temporary folder that only you can read, and they are gone at the end. For Apple’s `assetutil`, it copies each asset catalog into your temporary folder and deletes the copy right after. When somebody stops a run in the middle, the copy stays there until a run at least an hour later removes it. The scripts of the skill keep their builds and a copy of the repository, and [say where](/docs/agents/#dead-code).
 
 ## Notifications {#notifications}
 

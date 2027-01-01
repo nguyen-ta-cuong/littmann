@@ -5,6 +5,7 @@
 | [A size gate](#a-size-gate) | fails a pull request that makes the app grow | two builds |
 | [A gate for dead code](#a-gate-for-dead-code) | fails a pull request that adds code which nothing uses, or takes away the last use of some | no build, a few seconds |
 | [A job that takes dead code out](#a-job-that-takes-dead-code-out) | takes out what is certain once a week, proves it, and opens a pull request | Xcode, and rights to open one |
+| [A gate for the launch](https://littmann.dev/docs/launch/#ci) | fails a pull request that has the app run too much before anybody can use it, and says what runs. That page has the whole job | a build for the simulator, and a few minutes in one |
 | [An agent for the rest](#an-agent-for-the-rest) | goes through what is not certain | the same, and an agent |
 
 **`littmann` on the runner.** It needs a Mac with Apple silicon and macOS 15 or later. Homebrew installs the program and this skill, which then lies in `/Applications/Littmann.app/Contents/Resources/skill`:

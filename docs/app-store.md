@@ -42,10 +42,10 @@ Two questions wait for no file. Whose account it is only has to be read, and to 
 
 A worker races each question against a channel, as [any other job](architecture.md#stopping-in-the-middle). When somebody stops a download or closes the window, `ipatool` ends with everything it has started, and the folder in which the app was arriving is deleted. A download that still waits in the queue only leaves it.
 
-`ipatool` is in a group of processes of its own, so that all of it can be ended. Control-C in a terminal does not reach it there, and neither does the signal with which an agent ends its server. So the command and the server listen for signals themselves while something is at work ([ending.blood](../apps/cli/ending.blood)). They end it, clean up, and then end by the same signal, so that a script sees that and stops as well. Under `nohup`, a download goes on when the terminal closes. [stop.py](../tests/ci/stop.py) tries all of that with the real program in five seconds:
+`ipatool` is in a group of processes of its own, so that all of it can be ended. Control-C in a terminal does not reach it there, and neither does the signal with which an agent ends its server. So the command and the server listen for signals themselves while something is at work ([ending.blood](../apps/cli/ending.blood)). They end it, clean up, and then end by the same signal, so that a script sees that and stops as well. A terminal that closes sends one to the command, also when its streams go to files, and to the server of an agent in that terminal. Under `nohup`, a download goes on. [stop.py](../tests/ci/stop.py) tries all of that with the real program in some seconds:
 
 ```sh
-python3 tests/ci/stop.py    # 8 tried, 0 failed
+python3 tests/ci/stop.py    # 18 tried, 0 failed. Nine of these end a recording of a launch
 ```
 
 ## Signing in

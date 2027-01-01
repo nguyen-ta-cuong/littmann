@@ -1,0 +1,145 @@
+/// How what the recorder saw gets its names.
+namespace launch
+
+priv const HOME: str = "/Users/me/Library/Developer/CoreSimulator/Devices/4F1/data/Containers/Bundle/Application/9A/Nimbus.app"
+
+/// An app with a main executable, a framework with a LinkMap and one without, and something that is never loaded.
+priv fn nimbus_app() -> Subject { Subject { binaries: ["Frameworks/Closed.framework/Closed", "Frameworks/Kit.framework/Kit", "Nimbus", "Plugins/Later"], executable: "Nimbus" } }
+
+/// Which of `binaries` is at the path `image` behind [[HOME]].
+priv fn at_home(binaries: [str], image: str) -> Option<u64> { binaries.find_index { b => image == "$HOME/$b" } }
+
+/// One launch. `images` are paths in the app with where `__text` begins in their file, and `hits` an image and how far behind that.
+priv fn seen(images: [(str, u64)], hits: [(u32, u64)], launched: Option<u64>, active: Option<u64>) -> parsers.hits.Hits {
+    parsers.hits.Hits {
+        images: [parsers.hits.Image { path: "$HOME/${i.0}", base: 0, text: i.1, text_bytes: 4_096, functions: 40, left_alone: 2 } for i in images],
+        hits: [parsers.hits.Hit { image: h.0, offset: h.1 } for h in hits],
+        launched,
+        active,
+    }
+}
+
+/// The recording of `runs` with the LinkMaps `builds`.
+priv fn named(runs: [parsers.hits.Hits], builds: [(str, Vec<u8>)]) -> Recorded needs { std.tasks.Tasks } fails { parsers.linkmap.Error } {
+    let codes: Vec<Code> = []
+    for (path, text) in builds { codes.push(read(path, text)?) }
+    record(nimbus_app(), runs, codes, { image => at_home(nimbus_app().binaries, image) }) { c, f => f.name(builds[c].1) }
+}
+
+/// What ran in the launch `l` of `r`: its marks, and the name of each function with the number of its binary.
+priv fn ran_in(r: Recorded, l: u64) -> str {
+    let x = r.launches[l]
+    "${x.main} ${x.launched} ${x.active}: ${std.text.join(["${r.functions[n].binary}${r.functions[n].name}" for n in x.ran], " ")}"
+}
+
+priv fn both_maps() -> Vec<(str, Vec<u8>)> {
+    let app = map_of([("/b/main.o", 8, "_main"), ("/b/A.o", 8, "_a"), ("/b/A.o", 0, "_folded"), ("/b/A.o", 16, "_b")])
+    let kit = map_of([("/k/libKit.a[3](Load.o)", 8, "+[Kit load]"), ("/k/K.o", 8, "_k")])
+    [("Nimbus", app.bytes()), ("Frameworks/Kit.framework/Kit", kit.bytes())]
+}
+
+test "what the recorder saw gets the names of the LinkMaps, and the marks count what has one" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let images = [("Nimbus", 0x1_0000_4000u64), ("Frameworks/Kit.framework/Kit", 0x1_0000_4000)]
+        // The fourth hit is in the middle of a function, and nothing begins there.
+        let one = seen(images, [(1, 0), (0, 0), (0, 16), (0, 20), (1, 8), (0, 8)], .Some(4), .Some(5))
+        let two = seen(images, [(1, 0), (1, 8), (0, 0), (0, 16)], .Some(3), .Some(4))
+        let r = named([one, two], both_maps())?
+        assert [ran_in(r, i) for i in 0u64..2] == ["1 3 4: 0+[Kit load] 1_main 1_b 0_k 1_a", "2 3 4: 0+[Kit load] 0_k 1_main 1_b"]
+        // Each function is there once, in the order in which they came up, and with its object file as an order file has it.
+        assert r.launches[1].ran == [0, 3, 1, 2]
+        assert ["${f.object} ${f.name} ${f.bytes}" for f in r.functions] == ["libKit.a(Load.o) +[Kit load] 8", "main.o _main 8", "A.o _b 16", "K.o _k 8", "A.o _a 8"]
+        assert r.binaries == [
+            ir.RecordedBinary { path: "Frameworks/Kit.framework/Kit", functions: 40, left_alone: 2, named: true, unnamed_ran: 0 },
+            ir.RecordedBinary { path: "Nimbus", functions: 40, left_alone: 2, named: true, unnamed_ran: 0 },
+        ]
+    }
+}
+
+test "of a binary without a LinkMap, only the number of functions that ran is known" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let images = [("Nimbus", 0x1_0000_4000u64), ("Frameworks/Closed.framework/Closed", 0x4000)]
+        let (first, second, third) = (seen(images, [(1, 0), (0, 0), (1, 4), (0, 8), (1, 4)], .Some(3), .Some(5)), seen(images, [(1, 4), (0, 0)], .Some(1), .Some(1)), seen([("Nimbus", 0x1_0000_4000)], [(0, 8)], .Some(0), .Some(0)))
+        let r = named([first, second, third], both_maps())?
+        // The place that is there twice counts once, and a launch with fewer of them changes nothing.
+        assert r.binaries == [
+            ir.RecordedBinary { path: "Frameworks/Closed.framework/Closed", functions: 40, left_alone: 2, named: false, unnamed_ran: 2 },
+            ir.RecordedBinary { path: "Nimbus", functions: 40, left_alone: 2, named: true, unnamed_ran: 0 },
+        ]
+        assert [ran_in(r, i) for i in 0u64..3] == ["0 1 2: 1_main 1_a", "0 0 0: 1_main", "0 0 0: 1_a"]
+        // Without any LinkMap, there is a recording that says no more than that.
+        let blind = named([seen(images, [(1, 0), (0, 0)], .Some(1), .Some(2))], [])?
+        assert blind.functions.is_empty() && ran_in(blind, 0) == "0 0 0: " && [b.unnamed_ran for b in blind.binaries] == [1, 1]
+    }
+}
+
+test "a function whose name is no text, or not one line, has none in a recording" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let text = map_of([("/b/C\x01Bridge.o", 8, "_main"), ("/b/A.o", 8, "_a\x01b"), ("/b/A.o", 8, "_xyz"), ("/b/A.o", 8, "_ok")]).bytes()
+        let at = std.bytes.find(text, 0, text.len(), "_xyz")
+        text[at + 1] = 0xff
+        let r = named([seen([("Nimbus", 0x1_0000_4000)], [(0, 8), (0, 0), (0, 16), (0, 24)], .Some(2), .Some(4))], [("Nimbus", text)])?
+        // They ran, and count as functions without a name. An object file with such a name fits nothing, and its function is found all the same when it has a name of its own.
+        assert ran_in(r, 0) == "0 1 2: 0_main 0_ok" && r.binaries[0].unnamed_ran == 2 && r.functions[0].object == "C\u{FFFD}Bridge.o"
+    }
+}
+
+test "a name that no order file can say is in a recording, and is found and new like any other" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // As Kotlin calls its functions. The linker takes what is behind a `#` for a comment.
+        let sweep = "_kfun:com.example.Radar#sweep(kotlin.Int){}"
+        let builds = [("Nimbus", map_of([("/b/main.o", 8, "_main"), ("/b/libShared.a(shared.o)", 8, sweep.clone())]).bytes())]
+        let seen_there = named([seen([("Nimbus", 0x1_0000_4000)], [(0, 0), (0, 8)], .Some(1), .Some(2))], builds)?
+        assert ran_in(seen_there, 0) == "0 1 2: 0_main 0$sweep" && seen_there.binaries[0].unnamed_ran == 0
+        let r = ir.Recording { binaries: seen_there.binaries.clone(), functions: seen_there.functions.clone(), launches: seen_there.launches.clone(), ..recording([], [], []) }
+        let a = answered([r.clone()], .None, builds)?
+        assert a.recordings[0].found == 2 && a.marks[1].totals.ran == 2 && [l.name.clone() for l in a.order] == ["_main"] && a.order_left_out == 1
+        let before = r.clone()
+        before.launches[0] = ir.RecordedLaunch { main: 0, launched: 1, active: 1, ran: [0] }
+        assert [f.name.clone() for f in since_of(before, r, builds)?[1].new_functions] == [sweep]
+    }
+}
+
+test "main is where the main executable begins, and not a function of a framework that is called like that" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let builds = [("Nimbus", map_of([("main.o", 8, "_start"), ("A.o", 8, "_a")]).bytes()), ("Frameworks/Kit.framework/Kit", map_of([("K.o", 8, "_main")]).bytes())]
+        let r = named([seen([("Nimbus", 0x1_0000_4000), ("Frameworks/Kit.framework/Kit", 0x1_0000_4000)], [(0, 0), (1, 0), (0, 8)], .Some(2), .Some(3))], builds)?
+        assert ran_in(r, 0) == "0 2 3: 1_start 0_main 1_a"
+    }
+}
+
+test "marks that the launch never came to, or that somebody has mixed up, still come one after the other" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let images = [("Nimbus", 0x1_0000_4000u64)]
+        let hits = [(0u32, 8u64), (0, 0), (0, 16)]
+        for (launched, active, marks) in [(Option<u64>.None, Option<u64>.None, "1 3 3"), (.Some(2), .None, "1 2 3"), (.None, .Some(2), "1 2 2"), (.Some(3), .Some(2), "1 2 2"), (.Some(0), .Some(0), "1 1 1"), (.Some(9), .Some(99), "1 3 3")] {
+            assert ran_in(named([seen(images, hits, launched, active)], both_maps())?, 0) == "$marks: 0_a 0_main 0_b"
+        }
+    }
+}
+
+test "hits that lead nowhere are passed over" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = named([seen([("Nimbus", std.u64.MAX), ("Nimbus", 0x1_0000_4000), ("Gone", 0)], [(0, 5), (7, 0), (2, 0), (1, std.u64.MAX), (1, 0), (1, 0)], .Some(1), .Some(1))], both_maps())?
+        assert ran_in(r, 0) == "0 0 0: 0_main" && r.binaries.len() == 1
+        assert named([], both_maps())?.launches.is_empty()
+    }
+}
+
+test "of several functions with one name in one object file, the recording knows which one ran" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // What runs are the third helper that is called `_same`, and something on the page of the second one.
+        let text = package_of(4)
+        let r = named([seen([("Nimbus", 0x1_0000_4000)], [(0, 2 * 16_384), (0, 16_384 + 8)], .Some(2), .Some(2))], [("Nimbus", text.clone())])?
+        assert [f.nth for f in r.functions] == [2, 0]
+        assert placed(ir.Recording { launches: r.launches, functions: r.functions, ..recording(["Nimbus"], [], []) }, [("Nimbus", text)])? == "2: Nimbus+32768 Nimbus+16392"
+        // Only those of the same object file count, whatever folder that is in, and those that never run count as well.
+        let mixed = map_of([("/a/Store.o", 8, "_same"), ("Kit.o", 8, "_same"), ("/b/Store.o", 8, "_same"), ("Kit.o", 8, "_other"), ("Kit.o", 0, "_same"), ("/b/Store.o", 8, "_same"), ("Kit.o", 8, "_same")]).bytes()
+        let m = named([seen([("Nimbus", 0x1_0000_4000)], [(0, 40), (0, 32), (0, 24), (0, 8)], .Some(4), .Some(4))], [("Nimbus", mixed)])?
+        assert ["${f.object}:${f.name} ${f.nth}" for f in m.functions] == ["Kit.o:_same 1", "Store.o:_same 2", "Kit.o:_other 0", "Kit.o:_same 0"]
+        // Two that have as many bytes as others in front of them, and one whose size nothing else has.
+        let sizes = map_of([("Kit.o", 8, "_same"), ("Kit.o", 12, "_same"), ("Kit.o", 8, "_same"), ("Kit.o", 16, "_same"), ("Kit.o", 12, "_same")]).bytes()
+        let n = named([seen([("Nimbus", 0x1_0000_4000)], [(0, 20), (0, 28), (0, 44)], .Some(3), .Some(3))], [("Nimbus", sizes)])?
+        assert ["${f.bytes} ${f.nth}" for f in n.functions] == ["8 1", "16 0", "12 1"]
+    }
+}

@@ -349,6 +349,34 @@ uint64_t littmann_mac_day(uint64_t seconds, uint8_t *into, uint64_t room) {
     }
 }
 
+// Writes when `seconds` after 1970 was to `into`, for the name of a file: "2026-12-31 21.04.05". That is the time of this Mac, with the same digits and the
+// same calendar in every country. Answers its length.
+uint64_t littmann_mac_stamp(uint64_t seconds, uint8_t *into, uint64_t room) {
+    @autoreleasepool {
+        NSDateFormatter *format = [NSDateFormatter new];
+        format.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+        format.dateFormat = @"yyyy-MM-dd HH.mm.ss";
+        NSData *text = [[format stringFromDate:[NSDate dateWithTimeIntervalSince1970:(double)seconds]] dataUsingEncoding:NSUTF8StringEncoding];
+        if (text.length > room) return 0;
+        memcpy(into, text.bytes, text.length);
+        return text.length;
+    }
+}
+
+// What keeps the Mac awake, and this app at its full speed, while somebody waits for work that takes minutes.
+static id<NSObject> g_work;
+
+// Begins with that, or ends it. macOS slows down an app whose window nobody sees, and sends a Mac to sleep that nobody touches.
+void littmann_mac_stay_awake(uint64_t yes) {
+    if (yes != 0 && g_work == nil) g_work = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated reason:@"Recording how an app starts"];
+    if (yes == 0 && g_work != nil) {
+        [NSProcessInfo.processInfo endActivity:g_work];
+        g_work = nil;
+    }
+}
+
+uint64_t littmann_mac_test_awake(void) { return g_work != nil ? 1 : 0; }
+
 // Moves the file or folder at `path` to the Trash, and writes to `into` where it is then. Answers the length of that, or 0
 // when it is still where it was.
 uint64_t littmann_mac_throw_away(const uint8_t *path, uint64_t len, uint8_t *into, uint64_t room) {

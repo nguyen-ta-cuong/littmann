@@ -1,0 +1,130 @@
+/// The order in which functions should lie, and what a launch reads when they do.
+namespace launch
+
+/// The lines of an order file, one after the other.
+priv fn said(lines: [ir.OrderLine]) -> str { std.text.join([if l.object is .Some(o) { "$o:${l.name}" } else { l.name.clone() } for l in lines], " ") }
+
+test "one recording is its order, with the object file where several have the name" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let app = map_of([("A.o", 8, "_a"), ("libKit.a[2](B.o)", 8, "_same"), ("C.o", 8, "_same"), ("C.o", 8, "_c"), ("C.o", 0, "_a"), ("A.o", 8, "_never")]).bytes()
+        let r = launched(["Nimbus"], [(0, "C.o", "_c", 8), (0, "libKit.a(B.o)", "_same", 8), (0, "Gone.o", "_gone", 8), (0, "A.o", "_a", 8)])
+        assert said(answered([r.clone()], .None, [("Nimbus", app.clone())])?.order) == "_c libKit.a(B.o):_same _a"
+        // One file is for all binaries, so a function of that name in another one counts as well, whether it runs or not. One that was folded has no bytes, and is none.
+        let kit = map_of([("K.o", 8, "_a"), ("K.o", 0, "_c")]).bytes()
+        assert said(answered([r], .None, [("Nimbus", app), ("Frameworks/Kit.framework/Kit", kit)])?.order) == "_c libKit.a(B.o):_same A.o:_a"
+    }
+}
+
+test "an object file in an order is the one of this build" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let builds = [("Nimbus", map_of([("New.o", 8, "_a")]).bytes()), ("Frameworks/Kit.framework/Kit", map_of([("K.o", 8, "_a")]).bytes())]
+        assert said(answered([launched(["Nimbus"], [(0, "Old.o", "_a", 8)])], .None, builds)?.order) == "New.o:_a"
+    }
+}
+
+test "what every way to start needs comes first, and then the rest of each" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let builds = [("Nimbus", map_of([("A.o", 8, "_$i") for i in 0..9]).bytes())]
+        let first = numbered(9, [(0, 0, 0, [5, 1, 2, 3])])
+        let second = numbered(9, [(0, 0, 0, [3, 4, 0, 1])])
+        let third = numbered(9, [(0, 0, 0, [1, 8, 3, 4, 2])])
+        assert said(answered([first.clone(), second.clone()], .None, builds)?.order) == "_1 _3 _5 _2 _4 _0"
+        assert said(answered([first.clone(), second.clone(), third], .None, builds)?.order) == "_1 _3 _5 _2 _4 _0 _8"
+        // A way of which nothing is here shares nothing with the others.
+        let other = launched(["Kit"], [(0, "K.o", "_k", 8)])
+        assert said(answered([first, other, second], .None, builds)?.order) == "_5 _1 _2 _3 _4 _0"
+    }
+}
+
+test "what every way needs are functions, and not lines that name one for each" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // The same package is in the app and in a framework, and one line names its function in both. Each way needs another one of them, so neither is what all need.
+        let builds = [("Nimbus", map_of([("A.o", 8, "_a"), ("Kit.o", 8, "_same")]).bytes()), ("Frameworks/Maps.framework/Maps", map_of([("Kit.o", 8, "_same"), ("M.o", 8, "_m")]).bytes())]
+        let paths: Vec<str> = ["Nimbus", "Frameworks/Maps.framework/Maps"]
+        let first = launched(paths, [(0, "Kit.o", "_same", 8), (0, "A.o", "_a", 8)])
+        let second = launched(paths, [(0, "A.o", "_a", 8), (1, "Kit.o", "_same", 8), (1, "M.o", "_m", 8)])
+        assert said(answered([first, second], .None, builds)?.order) == "_a Kit.o:_same _m"
+        // Two helpers of one name run in the first launch, and one line stands for both. The second launch has neither.
+        let package = [("Nimbus", map_of([("Kit.o", 8, "_same"), ("Kit.o", 8, "_same"), ("Kit.o", 8, "_x"), ("Kit.o", 8, "_y")]).bytes())]
+        let twice = telling(launched(["Nimbus"], [(0, "Kit.o", "_same", 8), (0, "Kit.o", "_same", 8), (0, "Kit.o", "_x", 8)]), [0, 1])
+        let p = answered([twice, launched(["Nimbus"], [(0, "Kit.o", "_y", 8), (0, "Kit.o", "_x", 8)])], .None, package)?
+        assert said(p.order) == "_x Kit.o:_same _y" && p.order_left_out == 0
+    }
+}
+
+test "names that cannot stand in an order file are left out and counted, and their functions stay where they are" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // `_x#y` begins a comment for the linker, and `\u{FFFD}.o` was no text. Its other function needs no object file in front.
+        let names = ["_a", "_x#y", " _space", "_end ", "_b", "_tab\tbed", "_c"]
+        let app = map_of([(if n == "_b" { "\u{FFFD}.o" } else { "A.o" }, 4_096, n.clone()) for n in names])
+        app.symbols.push(("__text", 1, 4_096, "_b"))
+        app.symbols.push(("__text", 2, 4_096, "_d"))
+        let r = launched(["Nimbus"], [(0, if n == "_b" { "\u{FFFD}.o" } else { "A.o" }, n.clone(), 4_096) for n in names])
+        r.functions.push(ir.RecordedFunction { binary: 0, object: "\u{FFFD}.o", name: "_d", bytes: 4_096 })
+        r.launches[0].ran.push(7)
+        r.launches[0].active = 8
+        let a = answered([r.clone()], .None, [("Nimbus", app.bytes())])?
+        assert said(a.order) == "_a _c _d" && a.order_left_out == 5
+        // Two ways to start that need them are no reason to count them twice.
+        assert answered([r.clone(), r.clone()], .None, [("Nimbus", app.bytes())])?.order_left_out == 5
+        // `_a`, `_c` and `_d` are the first three of the first page, and the five that nobody can name follow in their order: one there, four behind.
+        assert a.marks[1].ways == [(3, 2)] && a.marks[1].maps[0].used_in_order == [16_384, 16_384, 0]
+    }
+}
+
+test "a name that the linker would take for something else is left out" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // It would look for `_x` in the object file `Store.o`.
+        let a = answered([launched(["Nimbus"], [(0, "A.o", "Store.o:_x", 8), (0, "A.o", "-[Shop open:with:]", 8)])], .None, [("Nimbus", map_of([("A.o", 8, "Store.o:_x"), ("A.o", 8, "-[Shop open:with:]")]).bytes())])?
+        assert a.order == [ir.OrderLine { object: .None, name: "-[Shop open:with:]" }] && a.order_left_out == 1
+    }
+}
+
+/// Where the functions of the binary that `m` is about begin with the order that `r` comes to.
+priv fn laid(r: ir.Recording, m: harness.LinkMap) -> Vec<u64> needs { std.tasks.Tasks } fails { parsers.linkmap.Error } { laid_in(r, m.bytes())? }
+
+priv fn laid_in(r: ir.Recording, text: Vec<u8>) -> Vec<u64> needs { std.tasks.Tasks } fails { parsers.linkmap.Error } {
+    let q = ask([r.clone()], .None)
+    let codes: Vec<Code> = [read("Nimbus", text)?]
+    q.look(mut codes[0], text)
+    number_objects(mut codes, mut q.objects)
+    let by_path: Map<str, u64> = Map.new()
+    by_path.insert("Nimbus", 0)
+    order_of([here(q.ways[0], codes, by_path)], codes, has_many(codes, q.names.len()), q.names.keys_view(), q.objects.keys_view()).at[0].clone()
+}
+
+test "in an order, what is named comes first, each at an address that 4 divides, and the rest keeps its order" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let m = map_of([("A.o", 6, "_a"), ("A.o", 8, "_b"), ("A.o", 1, "_c"), ("A.o", 12, "_d"), ("A.o", 4, "_e")])
+        assert laid(launched(["Nimbus"], [(0, "A.o", "_d", 12), (0, "A.o", "_c", 1), (0, "A.o", "_a", 6)]), m)? == [16, 24, 12, 0, 32]
+        assert laid(launched(["Nimbus"], [(0, "A.o", "_gone", 12)]), m)? == [0, 8, 16, 20, 32]
+        // The order is that of the launch, and not the one in which the recording lists its functions.
+        assert laid(recording(["Nimbus"], [(0, "A.o", "_b", 8), (0, "A.o", "_e", 4)], [(0, 0, 2, [1, 0])]), m)? == [12, 4, 20, 24, 0]
+        // Code that does not begin at such an address, as only a file that somebody has changed can say. The first function ends where the next one begins then, after 3 bytes.
+        let text = std.text.from_utf8_lossy(m.bytes()).replace("0x100004000", "0x100004003")
+        assert laid_in(launched(["Nimbus"], [(0, "A.o", "_b", 8)]), std.bytes.of_str(text))? == [9, 1, 13, 17, 29]
+    }
+}
+
+test "a line moves every function that it names" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // The package has three helpers of one name. One of them runs, and the linker brings all three.
+        let m = map_of([("Kit.o", 16, "_x"), ("Kit.o", 8, "_same"), ("Kit.o", 16, "_y"), ("Kit.o", 12, "_same"), ("Kit.o", 4, "_same"), ("B.o", 4, "_same")])
+        assert laid(telling(launched(["Nimbus"], [(0, "Kit.o", "_same", 12), (0, "Kit.o", "_y", 16)]), [1]), m)? == [40, 0, 24, 8, 20, 56]
+    }
+}
+
+test "a name alone also moves the function into which the linker has folded one of that name" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // The `_x` of B.o has the same code as `_b`, so only a row without bytes is left of it, at the address of `_b`. The one of C.o is another function.
+        let functions = [("A.o", 16u64, "_a"), ("B.o", 0, "_x"), ("B.o", 8, "_b"), ("C.o", 12, "_c"), ("C.o", 4, "_x")]
+        assert laid(launched(["Nimbus"], [(0, "C.o", "_x", 4)]), map_of(functions))? == [12, 0, 28, 8]
+        // The first line that leads to a function counts, and that is not always the one with its own name.
+        assert laid(launched(["Nimbus"], [(0, "C.o", "_c", 12), (0, "C.o", "_x", 4), (0, "A.o", "_a", 16), (0, "B.o", "_b", 8)]), map_of(functions))? == [24, 12, 0, 20]
+        assert laid(launched(["Nimbus"], [(0, "B.o", "_b", 8), (0, "C.o", "_c", 12), (0, "C.o", "_x", 4)]), map_of(functions))? == [24, 0, 8, 20]
+        // With an object file in front, the linker looks for nothing that was folded.
+        let more = map_of(functions)
+        more.symbols.push(("__text", 1, 4, "_x"))
+        assert laid(launched(["Nimbus"], [(0, "C.o", "_x", 4)]), more)? == [4, 20, 28, 0, 40]
+    }
+}

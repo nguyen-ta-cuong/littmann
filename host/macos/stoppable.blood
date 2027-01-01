@@ -8,6 +8,11 @@ priv const LOOK_NS: u64 = 1_000_000_000
 /// waits until the program is done. So a job that nobody wants anymore would have to wait for `assetutil`, and with the job the app that somebody
 /// quits, for up to [[ASSETUTIL_SECONDS]] seconds.
 ///
+/// What a program has started is found by its process group. `xcodebuild` puts its compilers, the scripts of a project and `git` into groups of their own, and all of these would go on
+/// without it, so for `xcodebuild` they are looked for ([[end_family]]).
+///
+/// Each of them ends when nobody reads what it says, also when this program does not.
+///
 /// What a program writes to a file goes there through a pipe, as it comes. `ipatool` tells the disk after each word to keep it for good, which holds up a
 /// download, and it cannot say that to a pipe.
 pub layer Stoppable: std.sys.Process needs { std.sys.Fs, std.sys.Process } {
@@ -15,10 +20,11 @@ pub layer Stoppable: std.sys.Process needs { std.sys.Fs, std.sys.Process } {
         // What stands in for the system in a test has no program that could be ended.
         if !std.sys.allows_native_spawn() { return std.sys.Process.run_status(cmd)? }
         let file: Option<str> = if cmd.stdout is .File { path, append: false } { .Some(path.clone()) } else { .None }
-        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: if file.is_some() { .Capture } else { cmd.stdout.clone() }, stderr: cmd.stderr.clone(), own_group: true, reset_sigpipe: false })?
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: if file.is_some() { .Capture } else { cmd.stdout.clone() }, stderr: cmd.stderr.clone(), own_group: true, reset_sigpipe: true })?
         let why: Option<std.sys.IoError> = if file is .Some(path) { write_down(mut child, path, cmd.timeout_ns) } else { .None }
         loop {
             if why is .Some(e) {
+                if (std.path.file_name(cmd.program) ?? "") == "xcodebuild" { end_family(mut child, FAREWELL_NS) }
                 std.sys.IoChild.abort(move child)
                 fail e
             }
@@ -34,6 +40,105 @@ pub layer Stoppable: std.sys.Process needs { std.sys.Fs, std.sys.Process } {
     fn kill(pid: u64, sig: i32) fails { std.os.Errno } { std.sys.Process.kill(pid, sig)? }
     fn ignore_sigpipe() { std.sys.Process.ignore_sigpipe() }
     fn exit(code: u8) { std.sys.Process.exit(code) }
+}
+
+/// A process of this Mac.
+@derive(Eq, Show)
+priv struct Running {
+    id: u64,
+    /// Who has started it, or 1 when that one has ended.
+    parent: u64,
+    /// When it began. Numbers are used again, and this tells two with the same one apart.
+    since: str,
+    /// The path of its program.
+    program: str,
+}
+
+/// All processes, or none when nobody can say.
+priv fn processes() -> Vec<Running> needs { std.sys.Process } {
+    let cmd = std.sys.command("/bin/ps")
+    for a in ["-axo", "pid=,ppid=,lstart=,comm="] { std.sys.arg(mut cmd, a) }
+    // In another language, the time has other words, and another number of them.
+    cmd.env = .Some(["LC_ALL=C"])
+    std.sys.timeout(mut cmd, 10_000_000_000)
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(out) => read_processes(out.stdout),
+        .Err(_) => [],
+    }
+}
+
+/// The lines of `ps`: `62562 62547 Thu Dec 31 22:05:12 2026 /usr/bin/xcodebuild`.
+priv fn read_processes(text: str) -> Vec<Running> {
+    let out: Vec<Running> = []
+    for line in text.lines() {
+        let words = std.text.split_whitespace(line)
+        if words.len() < 8 { continue }
+        let (id, parent) = (std.text.parse_u64(words[0]) ?? 0, std.text.parse_u64(words[1]) ?? 0)
+        if id > 1 { out.push(Running { id, parent, since: std.text.join(words.slice(2, 7), " "), program: std.text.join(words.slice(7, words.len()), " ") }) }
+    }
+    out
+}
+
+/// Those of `known` that are among `all`, with what they have started, and what that has started.
+priv fn family_in(all: [Running], known: [Running]) -> Vec<Running> {
+    let out = [p.clone() for p in all if known.any({ k => k.id == p.id && k.since == p.since })]
+    let at: u64 = 0
+    while at < out.len() {
+        let id = out[at].id
+        for p in all { if p.parent == id && !out.view_of().any({ o => o.id == p.id }) { out.push(p.clone()) } }
+        at += 1
+    }
+    out
+}
+
+/// `known` as they are by now: without those that have ended, and with what the others have started since. When nobody can say, they are as they were.
+priv fn family_now(known: [Running]) -> Vec<Running> needs { std.sys.Process } {
+    let all = processes()
+    if all.is_empty() { known.to_vec() } else { family_in(all, known) }
+}
+
+/// How long `xcodebuild` has to end by itself, and how often the programs that it has started are asked in that time. Most of the time it needs a moment. While it fetches packages it does not
+/// listen, and when a `git` ends it starts another one. A script that does not listen gets no more time than this.
+priv const FAREWELL_NS: u64 = 5_000_000_000
+priv const FAREWELLS: u64 = 5
+
+/// How often somebody looks for processes that others have started while these were being stopped.
+priv const MOST_ROUNDS: u64 = 16
+
+/// Stops a process where it is, which it cannot refuse, so that it starts nothing else.
+priv const SIGSTOP: i32 = 17
+
+/// Whether the program at `path` is the service that does the work of a build. It would end at once and leave behind what it has started, so only Xcode asks it to end.
+priv fn is_service(path: str) -> bool { path.ends_with("/SWBBuildService") || path.ends_with("/XCBBuildService") }
+
+/// Ends `child` and everything that it has started, in whichever process group that is. First all of them are asked to, as by Control-C in a terminal. Then Xcode puts its state in order, and
+/// `git` throws away what it has fetched by half. Whatever is still there after `most_ns` is ended by force.
+priv fn end_family(mut child: std.sys.IoChild, most_ns: u64) needs { std.sys.Process } {
+    // Whoever cleans up does not hear that nobody waits for them anymore, and so this waits.
+    defer {
+        let id = std.sys.IoChild.pid(child).to_u64()
+        let all = processes()
+        let first = [p.clone() for p in all if p.id == id]
+        let family = family_in(all, first)
+        // Also when nobody could say what there is.
+        std.sys.Process.kill(id, std.sys.Signal.Int.number()) ?? ()
+        for _ in 0..FAREWELLS {
+            for p in family { if p.id != id && !is_service(p.program) { std.sys.Process.kill(p.id, std.sys.Signal.Int.number()) ?? () } }
+            if (try std.sys.IoChild.wait_within(mut child, most_ns / FAREWELLS)) is .Ok(.Some(_)) { break }
+            family = family_now(family)
+        }
+        let left: Vec<Running> = []
+        for _ in 0..MOST_ROUNDS {
+            let now = family_now(family)
+            let is_known = now.view_of().all { p => left.view_of().any({ k => k.id == p.id }) }
+            left = now
+            // All of them stand still, and so there will be no more of them.
+            if is_known { break }
+            for p in left { std.sys.Process.kill(p.id, SIGSTOP) ?? () }
+            family = left.clone()
+        }
+        for p in left { std.sys.Process.kill(p.id, std.sys.SIGKILL) ?? () }
+    }
 }
 
 /// Writes what `child` says to the file at `path`, until it has nothing more to say. Answers why that came to an early end: nobody waits for it

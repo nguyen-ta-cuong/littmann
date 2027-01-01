@@ -1,0 +1,397 @@
+/// Launches of apps that do not exist, for the pictures of the tab Launch and for timing it. Nobody has recorded them: they are counted
+/// from made-up functions by the same rules as real ones, so that all of their numbers agree.
+namespace bench.ui
+
+/// A module of a made-up binary: how many bytes of code it has, whose it is, and how many of its functions run before `main`, until the app
+/// has launched, until it is active, and after that.
+priv struct Part {
+    name: str,
+    bytes: u64,
+    owner: str,
+    runs: [u64; 4],
+}
+
+/// A function that runs: where it is, how long it is, which module of its binary it is from, and in which step it runs.
+@derive(Copy)
+priv struct Run {
+    at: u64,
+    bytes: u64,
+    module: u64,
+    step: u64,
+    /// The file that it came with since the earlier recording, by its place in [[Made.news]] from 1 on, or 0 for one that ran then too.
+    news: u64 = 0,
+    /// Its place in the order.
+    turn: u64 = 0,
+    ordered_at: u64 = 0,
+}
+
+/// Functions of one file that did not run in the earlier recording.
+priv struct News {
+    module: str,
+    file: str,
+    step: u64,
+    count: u64,
+}
+
+/// A binary with everything that runs in it.
+priv struct Made {
+    path: str,
+    parts: Vec<Part>,
+    functions: u64 = 0,
+    text: u64 = 0,
+    runs: Vec<Run> = [],
+    news: Vec<News> = [],
+}
+
+/// Where the code of every made-up binary begins.
+priv const TEXT_AT: u64 = 0x1_0000_5a40
+
+/// A number below `n` that looks like any other, and is always the same for `seed`.
+priv fn chance(seed: u64, n: u64) -> u64 { std.hash.mix64(seed) % std.num.max(n, 1) }
+
+/// The binary at `path` with these modules, of which `news` was not there before. What runs lies in files here and there, as in an app that nobody has ordered.
+priv fn made(path: str, move parts: Vec<Part>, seed: u64, news: [News]) -> Made {
+    let m = Made { path: path.clone(), parts: [], news: news.to_vec() }
+    let at = TEXT_AT
+    for i in 0..parts.len() {
+        let p = parts[i]
+        let sizes: Vec<u64> = []
+        let left = p.bytes
+        while left > 0 {
+            let bytes = std.num.min(4 * (4 + chance(seed * 31 + i * 7_919 + sizes.len(), 150)), left)
+            sizes.push(bytes)
+            left -= bytes
+        }
+        let starts: Vec<u64> = []
+        for bytes in sizes {
+            starts.push(at)
+            at += bytes
+        }
+        m.functions += sizes.len()
+        let taken = [false for _ in sizes]
+        for step in 0u64..4 {
+            let before = m.runs.len()
+            // A file has a few functions that run, side by side but for those that do not.
+            let (left, file) = (std.num.min(p.runs[step], sizes.len() / 5), 0u64)
+            while left > 0 {
+                let from = chance(seed * 1_009 + i * 104_729 + step * 131 + file * 17, sizes.len())
+                for k in 0..std.num.min(left, 3 + chance(seed + file * 13 + step, 9)) {
+                    let n = (from + k * 2) % sizes.len()
+                    if taken[n] { continue }
+                    taken[n] = true
+                    left -= 1
+                    m.runs.push(Run { at: starts[n], bytes: sizes[n], module: i, step })
+                }
+                file += 1
+            }
+            for n in 0..news.len() {
+                if news[n].module != p.name || news[n].step != step { continue }
+                for _ in 0..news[n].count {
+                    if before >= m.runs.len() { break }
+                    m.runs[before].news = n + 1
+                    before += 1
+                }
+            }
+        }
+    }
+    m.parts = parts
+    m.text = at - TEXT_AT
+    // In a step, whatever comes first.
+    for r in mut m.runs { r.turn = r.step * 1_000_000 + chance(seed * 7 + r.at, 1_000_000) }
+    m.runs.sort_by { a, b => a.turn.cmp(b.turn).then(a.at.cmp(b.at)) }
+    let next = TEXT_AT
+    for r in mut m.runs {
+        r.ordered_at = next
+        next += (r.bytes + 3) / 4 * 4
+    }
+    m
+}
+
+/// The bytes on each page of `m` that belong to what runs until `step`, with an order file or without one.
+priv fn used_until(m: Made, step: u64, ordered: bool) -> Vec<u32> {
+    let first = TEXT_AT / ir.PAGE_BYTES
+    let out = [0u32 for _ in first..(TEXT_AT + m.text - 1) / ir.PAGE_BYTES + 1]
+    for r in m.runs {
+        if r.step > step { continue }
+        let from = if ordered { r.ordered_at } else { r.at }
+        let end = from + r.bytes
+        while from < end {
+            let page = from / ir.PAGE_BYTES
+            let here = std.num.min(end, (page + 1) * ir.PAGE_BYTES) - from
+            out[page - first] += here.to_u32()
+            from += here
+        }
+    }
+    out
+}
+
+priv fn read_pages(used: [u32]) -> u64 { [x for x in used if x > 0].len() }
+
+/// How many functions ran in the earlier recording until the end of each step, and do not anymore.
+priv const GONE: [u64; 4] = [1, 6, 14, 19]
+
+/// What the linker calls the function `r` of `m`.
+priv fn linker_name(m: Made, r: Run) -> str { "_$$s${m.parts[r.module].name.len()}${m.parts[r.module].name}${r.at}yyF" }
+
+/// What the functions of a source in Swift are called that run first, and those of a library in Objective-C. `$F` is the type that the file is called after.
+priv const SWIFT_NAMES: [str; 17] = [
+    "type metadata accessor for $$F", "static $$F.shared.getter", "one-time initialization function for shared", "$$F.init(session:)", "$$F.start()", "closure #1 in $$F.start()", "partial apply for closure #1 in $$F.start()",
+    "$$F.state.setter", "$$F.observe(_:onChange:)", "closure #1 in $$F.observe(_:onChange:)", "lazy protocol witness table accessor for type $$F and conformance $$F", "protocol witness for Observer.update(_:) in conformance $$F", "$$F.makeRequest(for:since:)",
+    "specialized Array.append(_:)", "outlined destroy of URL?", "$$F.show(animated:)", "@objc $$F.applicationDidBecomeActive(_:)",
+]
+priv const OBJC_NAMES: [str; 10] = ["+[$$F load]", "+[$$F shared]", "-[$$F init]", "-[$$F startWithOptions:]", "-[$$F setQueue:]", "-[$$F logEvent:withParameters:]", "-[$$F deviceIdentifier]", "-[$$F readKeychainForKey:accessGroup:]", "-[$$F(Lifecycle) applicationDidFinishLaunching:]", "-[$$F flush]"]
+
+/// Libraries in Objective-C among the modules.
+priv const OBJC: [str; 2] = ["AppsFlyer", "FirebaseAnalytics"]
+
+/// The name of the `nth` new function in the file `file`, as people read it.
+priv fn written_name(file: str, nth: u64) -> str {
+    if OBJC.to_vec().contains(file) { return if nth < OBJC_NAMES.len() { OBJC_NAMES[nth].replace("$$F", file) } else { "__${file.len() + 9}-[$file flush]_block_invoke_${nth - OBJC_NAMES.len() + 2}" } }
+    if nth < SWIFT_NAMES.len() { SWIFT_NAMES[nth].replace("$$F", file) } else { "closure #${nth - SWIFT_NAMES.len() + 1} in $file.configure(with:)" }
+}
+
+/// What the new functions of `scan` are called for people, as `xcrun swift-demangle` would say it. All that is new until an earlier mark is new until the end as well.
+priv fn written_names(scan: ir.LaunchScan) -> Vec<str> {
+    let out: Vec<str> = []
+    if scan.marks.is_empty() { return out }
+    let .Some(x) = scan.marks[scan.marks.len() - 1].since else { return out }
+    let seen: Map<str, u64> = Map.new()
+    for f in x.new_functions {
+        let key = "${f.binary}/${f.object}"
+        let nth = seen.lookup(key) ?? 0
+        seen.insert(key, nth + 1)
+        out.push(written_name(viewer.source_name(f.object), nth))
+    }
+    out
+}
+
+/// What the launch of `all` has until the end of `step` that it did not have in 7.3.2, counted from the same functions.
+priv fn since_before(all: [Made], step: u64, ran: u64) -> ir.LaunchSince {
+    let (modules, files): (Vec<ir.NewAtLaunch>, Vec<ir.NewInFile>) = ([], [])
+    let (at, file_at): (Map<str, u64>, Map<str, u64>) = (Map.new(), Map.new())
+    let added: u64 = 0
+    // The new ones with their binary, which are named in the order in which they run.
+    let named: Vec<(u64, u64, u64, ir.NewFunction)> = []
+    for i in 0..all.len() {
+        let m = all[i]
+        for r in m.runs {
+            if r.news == 0 || r.step > step { continue }
+            added += 1
+            named.push((r.turn, i, r.at, ir.NewFunction { module: .Some(m.parts[r.module].name.clone()), binary: m.path.clone(), object: "${m.news[r.news - 1].file}.o", name: linker_name(m, r) }))
+            let (name, object) = (m.parts[r.module].name.clone(), "${m.news[r.news - 1].file}.o")
+            let next = modules.len()
+            let k = at.ensure("${m.path}/$name", next)
+            if k == next { modules.push(ir.NewAtLaunch { name: name.clone(), binary: m.path.clone(), owner: if m.parts[r.module].owner.is_empty() { .None } else { .Some(m.parts[r.module].owner.clone()) }, added: 0, code_bytes: 0 }) }
+            modules[k].added += 1
+            modules[k].code_bytes += r.bytes
+            let place = files.len()
+            let f = file_at.ensure("${m.path}/$name/$object", place)
+            if f == place { files.push(ir.NewInFile { module: .Some(name.clone()), binary: m.path.clone(), whole_module: object == "$name.o", object, added: 0 }) }
+            files[f].added += 1
+        }
+    }
+    modules.sort_by { a, b => b.added.cmp(a.added).then(b.code_bytes.cmp(a.code_bytes)).then(a.name.cmp(b.name)) }
+    files.sort_by { a, b => b.added.cmp(a.added).then(a.object.cmp(b.object)) }
+    named.sort_by { a, b => a.0.cmp(b.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)) }
+    named.truncate(1_000)
+    ir.LaunchSince {
+        path: "nimbus-7.3.2.launch.json", called: "", version: .Some("7.3.2"), build: .Some("4087"), ios: "26.5", device: "iPhone 17 Pro", functions_before: ran - added + GONE[step], functions: ran, added, gone: GONE[step],
+        modules_total: modules.len(), modules, files_total: files.len(), files, new_functions: [f.3.clone() for f in named],
+    }
+}
+
+/// The launch of `all` until the end of `step`.
+priv fn scan_until(all: [Made], step: u64, now_ordered: bool) -> ir.MarkScan {
+    let rows: Vec<(ir.LaunchBinary, ir.PageMap)> = []
+    let modules: Vec<ir.LaunchModule> = []
+    let totals = ir.LaunchTotals { functions: 0, ran: 0, code_bytes: 0, pages_total: 0, pages: 0, pages_in_order: 0 }
+    let phases: Vec<ir.PhaseRow> = []
+    for m in all {
+        let map = ir.PageMap { used: used_until(m, step, now_ordered), used_in_order: used_until(m, step, true) }
+        let runs = [r for r in m.runs if r.step <= step]
+        let bytes: u64 = 0
+        for r in runs { bytes += r.bytes }
+        let b = ir.LaunchBinary { path: m.path.clone(), functions: m.functions, ran: runs.len(), code_bytes: bytes, pages_total: map.used.len(), pages: read_pages(map.used), pages_in_order: read_pages(map.used_in_order) }
+        totals = ir.LaunchTotals { functions: totals.functions + b.functions, ran: totals.ran + b.ran, code_bytes: totals.code_bytes + b.code_bytes, pages_total: totals.pages_total + b.pages_total, pages: totals.pages + b.pages, pages_in_order: totals.pages_in_order + b.pages_in_order }
+        for i in 0..m.parts.len() {
+            let own = [r for r in runs if r.module == i]
+            if own.is_empty() { continue }
+            let (size, early, pages): (u64, u64, Set<u64>) = (0, 0, Set.new())
+            for r in own {
+                size += r.bytes
+                if r.step == 0 { early += 1 }
+                let at = if now_ordered { r.ordered_at } else { r.at }
+                for page in at / ir.PAGE_BYTES..(at + r.bytes - 1) / ir.PAGE_BYTES + 1 { let _ = pages.insert(page) }
+            }
+            modules.push(ir.LaunchModule { name: m.parts[i].name.clone(), binary: m.path.clone(), owner: if m.parts[i].owner.is_empty() { .None } else { .Some(m.parts[i].owner.clone()) }, ran: own.len(), before_main: early, code_bytes: size, pages: pages.len() })
+        }
+        rows.push((b, map))
+    }
+    let before: u64 = 0
+    for x in 0..step + 1 {
+        let (functions, pages) = (0u64, 0u64)
+        for m in all {
+            functions += [r.at for r in m.runs if r.step == x].len()
+            pages += read_pages(used_until(m, x, now_ordered))
+        }
+        phases.push(ir.PhaseRow { phase: [ir.LaunchPhase.BeforeMain, .Launched, .Active, .End][x], functions, pages: pages - before })
+        before = pages
+    }
+    rows.sort_by { x, y => y.0.pages.cmp(x.0.pages).then(x.0.path.cmp(y.0.path)) }
+    modules.sort_by { x, y => y.pages.cmp(x.pages).then(y.ran.cmp(x.ran)).then(x.name.cmp(y.name)) }
+    ir.MarkScan { mark: ir.LAUNCH_MARKS[step - 1], recording: 0, totals, phases, binaries: [r.0.clone() for r in rows], maps: [r.1.clone() for r in rows], modules, ways: [(totals.pages, totals.pages_in_order)], since: .Some(since_before(all, step, totals.ran)) }
+}
+
+/// What is known about the launch of `all`, beside a recording of 7.3.2. With `now_ordered`, the linker has already put everything in order.
+priv fn launch_of(name: str, all: [Made], now_ordered: bool) -> ir.LaunchScan {
+    let marks = [scan_until(all, step, now_ordered) for step in 1u64..4]
+    let ran = marks[2].totals.ran
+    let order: Vec<ir.OrderLine> = []
+    for m in all { for r in m.runs { order.push(ir.OrderLine { object: .None, name: linker_name(m, r) }) } }
+    ir.LaunchScan {
+        app: ir.LaunchApp { name: name.clone(), bundle_id: .Some("com.example.nimbus"), version: .Some("7.4.0"), build: .Some("4120"), platform: .Device },
+        before_main: ir.BeforeMain { initializers: 12, load_methods: 3, own_libraries: [m.path.clone() for m in all if m.path.contains("/")], own_libraries_total: [m.functions for m in all if m.path.contains("/")].len(), old_fixups: [] },
+        recordings: [ir.RecordingRow { path: "nimbus.launch.json", called: "", version: .None, build: .None, ios: "26.5", device: "iPhone 17 Pro", launches: 3, same_pct: 98, functions: ran + 4, found: ran, found_pct: ir.share_pct(ran, ran + 4), pages: marks[1].totals.pages, pages_in_order: marks[1].totals.pages_in_order }],
+        marks, order, order_left_out: 0, follows: .None, warnings: [],
+    }
+}
+
+/// What runs of the modules of Nimbus when it starts.
+priv const RUNS: [(str, [u64; 4]); 14] = [
+    ("NimbusCore", [6, 96, 214, 60]), ("Forecast", [0, 14, 118, 74]), ("FirebaseAnalytics", [22, 88, 41, 12]), ("Sentry", [31, 74, 18, 6]), ("DesignSystem", [0, 22, 87, 19]), ("SQLite", [0, 48, 39, 22]), ("MapLayer", [0, 6, 52, 48]),
+    ("AppsFlyer", [9, 37, 11, 4]), ("Settings", [0, 19, 23, 8]), ("Alamofire", [0, 16, 27, 31]), ("Radar", [0, 0, 18, 57]), ("Kingfisher", [0, 4, 21, 16]), ("Alerts", [0, 7, 9, 2]), ("Localization", [2, 6, 5, 0]),
+]
+
+/// What of that is new since 7.3.2. The app writes a file for each of its own sources, and Xcode makes one piece of a package.
+/// AppsFlyer came with this version ([[OLD_MODULES]]), so all of it that runs is new.
+priv const NEWS: [(str, str, u64, u64); 14] = [
+    ("NimbusCore", "SessionStore", 1, 9), ("NimbusCore", "PromoBanner", 2, 17), ("Forecast", "RainAlert", 2, 11), ("Forecast", "HourlyStrip", 2, 4), ("FirebaseAnalytics", "FirebaseAnalytics", 0, 3), ("FirebaseAnalytics", "FirebaseAnalytics", 1, 5),
+    ("AppsFlyer", "AppsFlyer", 0, 9), ("AppsFlyer", "AppsFlyer", 1, 37), ("AppsFlyer", "AppsFlyer", 2, 11), ("AppsFlyer", "AppsFlyer", 3, 4),
+    ("DesignSystem", "GradientCard", 2, 6), ("NimbusKit", "RadarTile", 2, 7), ("Radar", "RadarPlayer", 3, 12), ("NimbusCore", "ReviewPrompt", 3, 2),
+]
+
+priv fn part(name: str, bytes: u64, owner: str, runs: [u64; 4]) -> Part { Part { name: name.clone(), bytes, owner: owner.clone(), runs } }
+
+/// The binaries of Nimbus, as large as in the other pictures, when it runs `tenths` of what it usually does.
+priv fn nimbus_binaries(tenths: u64) -> Vec<Made> {
+    let parts: Vec<Part> = []
+    for (module, bytes, owner) in MODULES {
+        let runs: [u64; 4] = [0, 0, 0, 0]
+        for (name, r) in RUNS { if name == module { for i in 0u64..4 { runs[i] = r[i] * tenths / 10 } } }
+        parts.push(part(module, bytes, owner, runs))
+    }
+    let news = [News { module: n.0.clone(), file: n.1.clone(), step: n.2, count: n.3 * tenths / 10 } for n in NEWS]
+    [
+        made("Nimbus", parts, 3, news), made("Frameworks/Realm.framework/Realm", [part("Realm", 3_920_000, "@platform", [18, 64, 47, 21])], 5, news),
+        made("Frameworks/NimbusKit.framework/NimbusKit", [part("NimbusKit", 2_030_000, "@platform", [0, 41, 92, 30])], 7, news), made("Frameworks/Turf.framework/Turf", [part("Turf", 518_000, "@maps", [0, 0, 9, 14])], 9, news),
+    ]
+}
+
+/// How Nimbus starts.
+priv fn nimbus_launch() -> ir.LaunchScan {
+    let out = launch_of("Nimbus.ipa", nimbus_binaries(10), false)
+    out.before_main.old_fixups = ["Frameworks/Turf.framework/Turf"]
+    out
+}
+
+/// What the website is told about the launch of Nimbus. The recordings are a few minutes younger than the builds that they are of, which
+/// `site/page/demo/data/history.txt` has.
+priv fn site_sheet() -> viewer.Sheet {
+    let scan = nimbus_launch()
+    viewer.Sheet { names: written_names(scan), scan, when: "Today at 11:32", earlier: "Dec 18 at 16:52", file: "/Littmann/launches/Nimbus 7.4.0 (4120) 2026-12-26 11.32.08.launch.json" }
+}
+
+/// The same as a file for its live window.
+priv fn site_launch() -> str {
+    let x = site_sheet()
+    // The order has a line for each function that runs. A page on the web cannot save it, and only has to know that there is one.
+    x.scan.order.truncate(1)
+    "${std.json.encode(x)}\n"
+}
+
+/// `scan` without an earlier recording, as somebody sees it who records for the first time.
+priv fn first_launch(scan: ir.LaunchScan) -> ir.LaunchScan { ir.LaunchScan { marks: [ir.MarkScan { since: .None, ..m.clone() } for m in scan.marks], ..scan.clone() } }
+
+/// `scan` beside an earlier recording in which the same functions ran.
+priv fn same_launch(scan: ir.LaunchScan) -> ir.LaunchScan {
+    let out = scan.clone()
+    for m in mut out.marks { if m.since is .Some(x) { m.since = .Some(ir.LaunchSince { functions_before: x.functions, added: 0, gone: 0, modules: [], modules_total: 0, files: [], files_total: 0, new_functions: [], ..x.clone() }) } }
+    out
+}
+
+/// What the recording in `whole` has of the binary at `path` for somebody without a LinkMap of that.
+priv fn without_its_map(whole: ir.LaunchScan, path: str) -> ir.Unmapped {
+    let ran: Vec<u64> = []
+    for m in whole.marks { ran.push(if m.binaries.view_of().find_index({ b => b.path == path }) is .Some(i) { m.binaries[i].ran } else { 0 }) }
+    ir.Unmapped { recording: 0, binary: path.clone(), functions: ran[2], launched: .Some(ran[0]), active: .Some(ran[1]) }
+}
+
+/// The same when somebody has given the LinkMap of the executable and not that of NimbusKit. What runs there counts nowhere, and of what is new there only the files are known.
+priv fn nimbus_without_a_map() -> ir.LaunchScan { nimbus_lacking("Frameworks/NimbusKit.framework/NimbusKit") }
+
+/// The same when Turf has none anywhere, as a framework that somebody else has built. So a recording has no names for what runs there.
+priv fn nimbus_without_names() -> ir.LaunchScan {
+    let out = nimbus_lacking("Frameworks/Turf.framework/Turf")
+    let x = out.unmapped[0].clone()
+    out.warnings = [ir.Warning { code: ir.W_LINKMAP_MISSING, message: "nimbus.launch.json: ${x.functions} of its ${out.recordings[0].functions} functions have no names. Turf had no LinkMap when that was recorded, and has none here" }]
+    out.unmapped = [ir.Unmapped { launched: .None, active: .None, ..x }]
+    out
+}
+
+/// The launch of Nimbus for somebody who has no LinkMap of the binary at `kit`.
+priv fn nimbus_lacking(kit: str) -> ir.LaunchScan {
+    let mapped: Vec<Made> = []
+    for m in move nimbus_binaries(10) { if m.path != kit { mapped.push(m) } }
+    let (whole, out) = (nimbus_launch(), launch_of("Nimbus.ipa", mapped, false))
+    for i in 0..out.marks.len() {
+        let .Some(x) = whole.marks[i].since else { continue }
+        let modules = [m.clone() for m in x.modules if m.binary != kit]
+        out.marks[i].since = .Some(ir.LaunchSince { modules_total: modules.len(), modules, files: [if f.binary == kit { ir.NewInFile { module: .None, ..f.clone() } } else { f.clone() } for f in x.files], new_functions: [if f.binary == kit { ir.NewFunction { module: .None, ..f.clone() } } else { f.clone() } for f in x.new_functions], ..x.clone() })
+    }
+    let (all, found) = (whole.recordings[0].functions, out.recordings[0].found)
+    out.recordings[0].functions = all
+    out.unmapped = [without_its_map(whole, kit)]
+    out.recordings[0].unmapped = out.unmapped[0].functions
+    out.recordings[0].found_pct = ir.share_pct(found, all - out.unmapped[0].functions)
+    out.warnings = [ir.Warning { code: ir.W_LINKMAP_MISSING, message: "$kit is loaded at the start and has no LinkMap here, so nobody knows what a launch reads of it" }]
+    out
+}
+
+/// The same with a recording for each of three ways to start it, of which the first one reads the most. The earlier recording is of the second one.
+priv fn nimbus_ways() -> ir.LaunchScan {
+    let out = nimbus_launch()
+    out.recordings[0].called = "signed in"
+    for (called, tenths) in [("signed out", 7u64), ("from a link", 4)] {
+        let other = launch_of("Nimbus.ipa", nimbus_binaries(tenths), false)
+        for i in 0..out.marks.len() {
+            out.marks[i].ways.push((other.marks[i].totals.pages, other.marks[i].totals.pages_in_order))
+            if called == "signed out" && other.marks[i].since is .Some(x) { out.marks[i].since = .Some(ir.LaunchSince { called: called.clone(), ..x.clone() }) }
+        }
+        out.recordings.push(ir.RecordingRow { path: "${called.replace(" ", "-")}.launch.json", called: called.clone(), ..other.recordings[0].clone() })
+    }
+    out.warnings = [ir.Warning { code: ir.W_RECORDING_UNEVEN, message: "The launches of from-a-link.launch.json differ in 14% of their functions. A recording is worth more when the app does the same each time" }]
+    out
+}
+
+/// The same when none of its binaries has a LinkMap here, as in an archive whose project asks for none. The recording knows how much ran in each of them, and nobody knows where that is.
+priv fn nimbus_without_maps() -> ir.LaunchScan {
+    let whole = nimbus_launch()
+    let unmapped = [without_its_map(whole, b.path) for b in whole.marks[2].binaries]
+    let row = ir.RecordingRow { unmapped: whole.marks[2].totals.ran, found: 0, found_pct: 0, pages: 0, pages_in_order: 0, ..whole.recordings[0].clone() }
+    let marks = [ir.MarkScan { totals: ir.LaunchTotals { functions: 0, ran: 0, code_bytes: 0, pages_total: 0, pages: 0, pages_in_order: 0 }, phases: [], binaries: [], maps: [], modules: [], ways: [(0, 0)], since: .None, ..m.clone() } for m in whole.marks]
+    ir.LaunchScan { recordings: [row], marks, order: [], unmapped, ..whole.clone() }
+}
+
+/// An app with `count` binaries and about `pages` pages of code, of which one in ten is read.
+priv fn large_launch(count: u64, pages: u64) -> ir.LaunchScan {
+    let all: Vec<Made> = []
+    for i in 0..count {
+        // The first one has half of it, and each of the others less than the one before.
+        let own = if i == 0 { pages / 2 } else { pages * (count - i) / (count * std.num.max(count - 1, 1)) }
+        let each = std.num.max(own * ir.PAGE_BYTES / 4, 40_000)
+        // A tenth of what runs until the app is active is new, with four functions in each file.
+        let news = [News { module: "Feature$i${["Core", "Views", "Store", "Net"][k % 4]}", file: "Screen$k", step: 2, count: 4 } for k in 0..own / 60]
+        all.push(made(if i == 0 { "Nimbus" } else { "Frameworks/Feature$i.framework/Feature$i" }, [part("Feature$i${["Core", "Views", "Store", "Net"][k]}", each, "@team-${(i + k) % 7}", [own / 300, own / 60, own / 24, own / 50]) for k in 0u64..4], 20 + i, news))
+    }
+    launch_of("Nimbus.ipa", all, false)
+}

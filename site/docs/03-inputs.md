@@ -15,6 +15,8 @@ lead: An app is enough. Each file that you add answers one more question.
 | `Package.resolved` | Which Swift package a module comes from, for `littmann query --kind module` |
 | An owners file | Who owns what, and how much of it could go |
 | An earlier build | What changed |
+| A recording of a launch, `.launch.json` | [What runs when the app starts](/docs/launch/). Littmann makes one with a click |
+| An [order file](/docs/launch/#order-file) | Whether the linker has used it for this build |
 
 An app that is out comes from the [App Store](/docs/app/#store), your own as well as others, and so does an earlier version of it.
 
@@ -67,7 +69,7 @@ To say more, put a file named `.littmann-owners.json` in the project folder. It 
 | `module` | Modules, by name. Without a linker map, each binary is one: the app, a framework, an extension or a watch app |
 | `bundle` | Files of the app |
 
-What no rule matches belongs to `@unowned`. Every byte of the app is counted once.
+What no rule matches belongs to `@unowned`. Every byte of the app is counted once. A module whose sources belong to several teams is `@unowned` as well, unless a rule names it. With its linker map, each team still gets the bytes of its own sources.
 
 When the project has owners, a package in a repository of its own belongs to whom its own `CODEOWNERS` names. To decide that in the project, begin the path with `../`, as in `../DesignKit`.
 

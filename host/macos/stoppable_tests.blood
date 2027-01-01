@@ -140,6 +140,118 @@ test "a program ends as soon as nobody waits for it anymore, and so does what it
     }
 }
 
+/// Writes a program in Perl to `path`. A shell cannot stand in for Xcode here: when the tests run in the background of another one, it does not hear Control-C.
+priv fn put_program(path: str, text: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    std.sys.write_text(path, "#!/usr/bin/perl\nuse strict;\nsub put { my ($$to, $$text) = @_; open(my $$f, '>', \"$$to.new\") or die; print $$f $$text; close $$f; rename \"$$to.new\", $$to }\n$text")?
+    let cmd = std.sys.command("/bin/chmod")
+    for a in ["755", path.clone()] { std.sys.arg(mut cmd, a) }
+    let _ = std.sys.Process.run(cmd)?
+}
+
+/// A script of a project as Xcode starts one: in a process group of its own, and with a program that it has started itself. Both numbers go to the file at `ids`.
+priv fn starts_script(ids: str) -> str { "my $$script = fork; if (!$$script) { setpgrp(0, 0); my $$child = fork; if (!$$child) { exec '/bin/sleep', 60 } put('$ids', \"$$$$ $$child\"); waitpid $$child, 0; exit }\n" }
+
+/// Whether both processes in the file at `ids` are gone.
+priv fn are_gone(ids: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let all = [std.text.parse_u64(w) ?? 0 for w in (std.sys.Fs.read_text(ids) ?? "").split(" ")]
+    all.len() == 2 && all[0] > 1 && all[1] > 1 && is_gone(all[0]) && is_gone(all[1])
+}
+
+test "Xcode is asked to end, and so is what it has started in groups of its own" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        put_program("$at/xcodebuild", "${starts_script("$at/ids")}$$SIG{INT} = sub { put('$at/end', 'tidy'); exit 75 };\nsleep 1 while 1;\n")?
+        for to_file in [false, true] {
+            let cmd = std.sys.command("$at/xcodebuild")
+            let from = std.perf.now_ns()
+            let ended = race {
+                runs_to_its_end(if to_file { into_file(cmd, "$at/said") } else { cmd }),
+                is_written("$at/ids"),
+            }
+            assert !ended && std.perf.now_ns() - from < 30_000_000_000 && std.sys.Fs.read_text("$at/end")? == "tidy" && are_gone("$at/ids")
+            for name in ["ids", "end"] { std.sys.Fs.remove("$at/$name")? }
+        }
+        // Another program is ended at once, as before, without a word.
+        std.sys.Fs.rename("$at/xcodebuild", "$at/other")?
+        let _ = race {
+            runs_to_its_end(std.sys.command("$at/other")),
+            is_written("$at/ids"),
+        }
+        assert !std.sys.Fs.exists("$at/end")?
+        // This one was not looked for.
+        for w in std.sys.Fs.read_text("$at/ids")?.split(" ") { std.sys.Process.kill(std.text.parse_u64(w)?, std.sys.SIGKILL) ?? () }
+    }
+}
+
+test "a program that Xcode starts anew while it ends is asked as well" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        // As it does while it fetches a package: it goes on until `git` has failed twice, and counts how often it was told to end itself.
+        put_program("$at/xcodebuild", """
+            my $$told = 0;
+            $$SIG{INT} = sub { $$told++ };
+            for my $$n (1, 2) {
+                my $$git = fork;
+                if (!$$git) { setpgrp(0, 0); $$SIG{INT} = sub { exit 1 }; put("$at/git", $$$$) if $$n == 1; sleep 1 for 1..60; exit 0 }
+                1 while waitpid($$git, 0) != $$git && kill(0, $$git);
+                die "it was not asked" if $$? >> 8 != 1;
+            }
+            put("$at/end", $$told);
+        """)?
+        let from = std.perf.now_ns()
+        let _ = race {
+            runs_to_its_end(std.sys.command("$at/xcodebuild")),
+            is_written("$at/git"),
+        }
+        assert std.sys.Fs.read_text("$at/end")? == "1" && std.perf.now_ns() - from < 30_000_000_000
+    }
+}
+
+test "what does not listen is ended by force, wherever it is, and nothing else" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let other = std.text.parse_u64(std.sys.Process.run(shell("sleep 60 > /dev/null 2>&1 & echo $$!", "", 60))?.stdout.trim())?
+        put_program("$at/deaf", "$$SIG{INT} = $$SIG{TERM} = 'IGNORE';\n${starts_script("$at/ids")}sleep 1 while 1;\n")?
+        let child = std.sys.spawn_io(std.sys.command("$at/deaf"), std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: false })?
+        let _ = is_written("$at/ids")
+        let id = std.sys.IoChild.pid(child).to_u64()
+        let from = std.perf.now_ns()
+        end_family(mut child, 300_000_000)
+        let took = std.perf.now_ns() - from
+        std.sys.IoChild.abort(move child)
+        let goes_on = (try std.sys.Process.kill(other, 0)).is_ok()
+        std.sys.Process.kill(other, std.sys.SIGKILL) ?? ()
+        assert took >= 300_000_000 && took < 30_000_000_000 && goes_on && is_gone(id) && are_gone("$at/ids")
+    }
+}
+
+test "the family of a process is what it has started, and what that has started" {
+    let all = read_processes("""
+            1     0 Sat Nov 14 14:32:53 2026     /sbin/launchd
+          500     1 Thu Dec 31 22:05:12 2026     /Applications/Littmann.app/Contents/MacOS/Littmann
+          600   500 Thu Dec 31 22:05:13 2026     /usr/bin/xcodebuild
+          601   600 Thu Dec 31 22:05:14 2026     /Applications/Xcode 27.app/Contents/SWBBuildService
+          602   601 Thu Dec 31 22:05:15 2026     /bin/sh
+          603   602 Thu Dec 31 22:05:16 2026     sleep
+          700   500 Thu Dec 31 22:05:12 2026     /usr/bin/xcrun
+          701   701 Thu Dec 31 22:05:12 2026     itself
+        no line of a process
+    """)
+    assert all.len() == 7 && all[2] == Running { id: 601, parent: 600, since: "Thu Dec 31 22:05:14 2026", program: "/Applications/Xcode 27.app/Contents/SWBBuildService" }
+    assert [p.id for p in family_in(all, [all[1].clone()])] == [600u64, 601, 602, 603] && [p.id for p in family_in(all, [all[4].clone(), all[6].clone()])] == [603u64, 701]
+    // Another one has the number by now.
+    assert family_in(all, [Running { since: "Thu Dec 31 09:00:00 2026", ..all[1].clone() }]).is_empty() && family_in([], all).is_empty()
+    // When nobody can say what there is, what was known goes on.
+    provide { std.sys.Process.Test } { assert processes().is_empty() && family_now(all) == all }
+    assert is_service(all[2].program) && is_service("/x/XCBBuildService") && !is_service("/bin/sh") && !is_service("/work/MyBuildService")
+}
+
 test "what stands in for the system in a test does so here as well" {
     provide { std.sys.MemFs, std.tasks.PoolTasks, ir.ArtifactSource.Memory(app()), FakeXcrun(prints("[$$SIZE]")) } {
         provide { Stoppable } { assert asked(15)? == (.Ok("[5000]"), 0) }

@@ -11,23 +11,51 @@ priv const JOBS: [str; 2] = ["dead-code.yml", "remove-dead-code.yml"]
 priv const PROVER: str = "skills/littmann/scripts/prove.py"
 priv const WITNESS: str = "skills/littmann/scripts/witness.c"
 
-/// The arguments of every call of the program in `text`, up to where the shell takes over.
-priv fn calls_in(text: str) -> Vec<str> {
+/// The words of `line` as a shell tells them apart, with their quotes. What another command answers between quotes is one word.
+priv fn shell_words(line: str) -> Vec<str> {
     let out: Vec<str> = []
+    let (from, quote): (u64, u8) = (0, ' ')
+    for i in 0..=line.len() {
+        let b: u8 = if i < line.len() { line.byte(i) } else { ' ' }
+        if quote != ' ' && i < line.len() {
+            if b == quote { quote = ' ' }
+        } else if b is '"' | '\'' {
+            quote = b
+        } else if b is ' ' | '\t' {
+            if i > from { out.push(line[from..i].clone()) }
+            from = i + 1
+        }
+    }
+    out
+}
+
+/// The arguments of every call of the program in `text`, up to where the shell takes over.
+priv fn calls_in(text: str) -> Vec<Vec<str>> {
+    let out: Vec<Vec<str>> = []
     // In a script a call can take several lines, and in a sentence it is between backticks.
     for line in text.replace("\\\n", " ").replace("`", "\n").lines() {
-        let words = std.text.split_whitespace(line)
+        let words = shell_words(line)
         if words.len() < 2 || words[0] != "littmann" { continue }
         let call: Vec<str> = []
         for word in words[1..] {
-            // What another command answers comes last.
+            // What another command answers comes last, unless it is between quotes.
             if word is ">" | ">>" | "|" | "||" | "&&" || word.starts_with("$$(") { break }
             // The linker maps, however many a script has found.
-            if !word.starts_with("$${") { call.push(word.replace("\"", "")) }
+            if !word.contains("[@]") { call.push(word.replace("\"", "").replace("'", "")) }
         }
         // A sentence about the command is no call of it.
         if call.len() == 1 && call[0] is "dead-code" | "store" | "mcp" { continue }
-        out.push(std.text.join(call, " "))
+        out.push(call)
+    }
+    out
+}
+
+/// Which of `calls` the program does not take, each with what it says. There are no such files here and no App Store, and that is all that may be wrong.
+priv fn not_taken(calls: [Vec<str>]) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let out: Vec<str> = []
+    for call in calls {
+        let r = respond(call)
+        if r.code != 0 && !r.err.contains("E_FILE_NOT_FOUND") && !r.err.contains("E_STORE_") { out.push("${std.text.join(call, " ")}: ${r.err.lines()[0]}") }
     }
     out
 }
@@ -37,16 +65,11 @@ test "every call of the program in the skill is one that it takes" {
         for file in SKILL_FILES {
             let calls = calls_in(std.sys.Fs.read_text(file)?.replace("$$LEVEL", "medium"))
             assert calls.len() > 0
-            let wrong: Vec<str> = []
-            provide { TestHost } {
+            let wrong = provide { TestHost } {
                 // Where the script keeps what it makes.
                 std.sys.Fs.make_dir_all("$$out")?
-                std.sys.Fs.make_dir_all("/tmp/store")?
-                for call in calls {
-                    // There are no such files here and no App Store, and that is all that may be wrong.
-                    let r = run(call)
-                    if r.code != 0 && !r.err.contains("E_FILE_NOT_FOUND") && !r.err.contains("E_STORE_") { wrong.push("$call: ${r.err}") }
-                }
+                for folder in ["/tmp/store", "/tmp/launch"] { std.sys.Fs.make_dir_all(folder)? }
+                not_taken(calls)
             }
             assert std.text.join(wrong, "\n") == ""
         }
@@ -54,7 +77,30 @@ test "every call of the program in the skill is one that it takes" {
 }
 
 test "the calls in a text are found wherever they stand" {
-    assert calls_in("Run `littmann agent-guide` or\n```bash\nlittmann diff a.json b.json --top-n 3 > c.md || code=$$?\n  littmann summary \"$$out/x.ipa\" $${maps[@]} \\\n  --quiet\nlittmann dead-code . $$(cat x)\n```\nlittmann\nno littmann here") == ["agent-guide", "diff a.json b.json --top-n 3", "summary $$out/x.ipa --quiet", "dead-code ."]
+    let found = calls_in("Run `littmann agent-guide` or\n```bash\nlittmann diff a.json b.json --top-n 3 > c.md || code=$$?\n  littmann summary \"$$out/x.ipa\" $${maps[@]} \\\n  --quiet\nlittmann dead-code . $$(cat x)\n```\nlittmann\nno littmann here\nlittmann record A.app --linkmap \"$$(find a -name 'b c')\" \"$${maps[@]}\" --simulator 'iPhone 17'")
+    assert [std.text.join(c, "|") for c in found] == ["agent-guide", "diff|a.json|b.json|--top-n|3", "summary|$$out/x.ipa|--quiet", "dead-code|.", "record|A.app|--linkmap|$$(find a -name b c)|--simulator|iPhone 17"]
+}
+
+test "every call that the website has people copy is one that the program takes" {
+    provide { std.sys.SystemFs } {
+        let (wrong, seen): (Vec<str>, u64) = ([], 0)
+        for page in std.sys.Fs.list("site/docs")? {
+            // Only the blocks are to copy. In a sentence, a call can be a part of one.
+            let blocks = std.sys.Fs.read_text("site/docs/${page.name}")?.split("\n```")
+            let text = std.text.join([blocks[i].clone() for i in 0..blocks.len() if i % 2 == 1], "\n")
+            // The disk here has nothing beside the folder that people work in.
+            for (from, to) in [(" ../", " /tmp/"), ("$$LEVEL", "medium"), ("$$app", "MyApp.app")] { text = text.replace(from, to) }
+            let calls = calls_in(text)
+            seen += calls.len()
+            provide { TestHost } {
+                // The folders that some of them name.
+                for folder in ["/tmp", "App/Checkout"] { std.sys.Fs.make_dir_all(folder)? }
+                std.sys.write_text("App/Checkout/Cart.swift", "struct Cart {}\n")?
+                for why in not_taken(calls) { wrong.push("${page.name}: $why") }
+            }
+        }
+        assert std.text.join(wrong, "\n") == "" && seen > 25
+    }
 }
 
 test "agents can load the skill" {
@@ -73,7 +119,7 @@ test "agents can load the skill" {
 test "the skill and the website say how long the guide is" {
     provide { std.sys.SystemFs } {
         let lines = provide { TestHost } { run("agent-guide").out.lines().len() }
-        for page in [SKILL_FILES[0].clone(), "site/docs/06-agents.md"] { assert "$page ${std.sys.Fs.read_text(page)?.contains("in about ${(lines + 50) / 100 * 100} lines")}" == "$page true" }
+        for page in [SKILL_FILES[0].clone(), "site/docs/06-agents.md"] { assert "$page ${std.sys.Fs.read_text(page)?.contains("in about ${engine.grouped((lines + 50) / 100 * 100)} lines")}" == "$page true" }
     }
 }
 

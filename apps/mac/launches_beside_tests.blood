@@ -1,0 +1,656 @@
+/// What the tab Launch goes by when the app on screen has no LinkMap for what ran, and what else it can ask for beside a recording: to see a simulator, and to forget an order file. The scripts are those of `launches_tests.blood`.
+namespace viewer.mac
+
+/// How many functions the framework of Nimbus has, each as large as one of the app.
+priv const KIT_FUNCTIONS: u64 = 32
+
+priv const KIT: str = "Frameworks/Kit.framework/Kit"
+
+/// The LinkMap of a build in which the functions of the app are in this order.
+priv fn map_in(order: [u64]) -> Vec<u8> { harness.LinkMap { path: "/b/Nimbus.app/Nimbus", objects: ["/b/Nimbus.build/Objects-normal/arm64/Home.o"], symbols: [("__text", 1u64, QUARTER, part(n)) for n in order] }.bytes() }
+
+/// Puts the framework into the app at `app`, which loads it at its start when `loads`, and its LinkMap to `map`.
+priv fn add_kit(app: str, map: str, platform: u32, loads: bool) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let code = harness.Macho { platform, sections: [("__text", KIT_FUNCTIONS * QUARTER)], text_bytes: KIT_FUNCTIONS * QUARTER + 4_096 }
+    put("$app/$KIT", code.bytes())?
+    if loads { put("$app/Nimbus", harness.Macho { platform, sections: [("__text", FUNCTIONS * QUARTER)], text_bytes: FUNCTIONS * QUARTER + 4_096, libraries: [(.Load, "@rpath/Kit.framework/Kit")] }.bytes())? }
+    put(map, harness.LinkMap { path: "/b/Nimbus.app/$KIT", objects: ["/b/Kit.build/Objects-normal/arm64/Kit.o"], symbols: [("__text", 1u64, QUARTER, "_kit$n") for n in 0..KIT_FUNCTIONS] }.bytes())?
+}
+
+priv fn shipped_kit(home: str) -> str { shipped_map(home).replace("Nimbus.build", "Kit.build").replace("Nimbus-LinkMap", "Kit-LinkMap") }
+priv fn built_kit(b: host.macos.SimulatorBuild) -> str { b.linkmaps[0].replace("Nimbus.build", "Kit.build").replace("Nimbus-LinkMap", "Kit-LinkMap") }
+
+/// An archive of Nimbus 7.5.0 with a framework that loads first, and a build of 7.4.0 for the simulator. Each has the LinkMaps of both binaries.
+priv fn two_builds(home: str) -> (viewer.Inputs, host.macos.SimulatorBuild) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let archive = ship(home, "Nimbus 1", "7.5.0", "4200", FUNCTIONS)?
+    add_kit("$archive/Products/Applications/Nimbus.app", shipped_kit(home), harness.IOS, true)?
+    let build = build_into(derived(home), ID, FUNCTIONS)?
+    add_kit(build.app, built_kit(build), harness.IOS_SIMULATOR, false)?
+    // The framework has changed the time of the app.
+    (viewer.Inputs { artifact: .Some(archive), finds_maps: true }, host.macos.SimulatorBuild { made: host.macos.changed(build.app), ..build })
+}
+
+/// A recording of 7.4.0 in which `own` functions of the app ran, and then `kit` of the framework.
+priv fn recorded_both(own: u64, kit: u64) -> ir.Recording {
+    let r = recorded("7.4.0", "4120", "", [n for n in 0..own])
+    let functions = r.functions.clone()
+    for n in 0..kit { functions.push(ir.RecordedFunction { binary: 1, object: "Kit.o", name: "_kit$n", bytes: QUARTER }) }
+    let all = own + kit
+    let one = ir.RecordedLaunch { main: 2, launched: own, active: all, ran: [i for i in 0..all] }
+    ir.Recording { launches: [one], binaries: [r.binaries[0].clone(), ir.RecordedBinary { path: KIT, functions: KIT_FUNCTIONS, left_alone: 0, named: true }], functions, ..r }
+}
+
+/// What is on screen after a look at the app of `i`: the build that stands in for it, and how many functions of each binary run until the app is active. Or why there is nothing.
+priv fn shown_for(home: str, i: viewer.Inputs, known: OnScreen) -> str needs { Dates, std.sys.Fs, std.tasks.Tasks } {
+    match look_at(home, 1, i, known) {
+        .HaveLaunch { scan, stand_in, .. } => {
+            // Whatever stands in for its code, this is the app on screen, with its own headers.
+            assert ir.version_text(scan.app.version, scan.app.build) == host.macos.build_at(i.artifact ?? "").text() && scan.before_main.own_libraries_total == 1
+            let ran = ["${std.path.file_name(b.path) ?? ""} ${b.ran}" for b in scan.marks[1].binaries if b.ran > 0]
+            ran.sort()
+            "${if stand_in.is_empty() { "itself" } else { stand_in }}: ${std.text.join(ran, ", ")}"
+        },
+        .NoLaunch { why, .. } => why,
+        _ => "something else",
+    }
+}
+
+test "the build that was recorded stands in for an app without a LinkMap for more than one in ten of the functions that ran" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let (i, build) = two_builds(home)?
+        let _ = put_take(home, "one.json", recorded_both(8, 3), 0)?
+        let both = "Kit 3, Nimbus 8"
+        assert shown_for(home, i, OnScreen {}) == "itself: $both"
+        // The usual project: the target of the app has the setting, and none of its frameworks.
+        std.sys.Fs.remove(shipped_kit(home))?
+        assert shown_for(home, i, OnScreen {}) == "7.4.0 (4120): $both"
+        // Or nobody has the setting, or nobody has said yes to what Xcode has.
+        std.sys.Fs.remove(shipped_map(home))?
+        assert shown_for(home, i, OnScreen {}) == "7.4.0 (4120): $both" && shown_for(home, viewer.Inputs { finds_maps: false, ..i.clone() }, OnScreen {}) == "7.4.0 (4120): $both"
+        // Its framework has none either, and still it knows more.
+        std.sys.Fs.rename(built_kit(build), "$home/kit.txt")?
+        assert shown_for(home, i, OnScreen {}) == "7.4.0 (4120): Nimbus 8"
+        // Then it knows no more than an app that has its own.
+        std.sys.Fs.write(shipped_map(home), nimbus_map(FUNCTIONS))?
+        assert shown_for(home, i, OnScreen {}) == "itself: Nimbus 8"
+        // Without the LinkMap of its program it says next to nothing, and neither does a build that is gone.
+        std.sys.Fs.rename("$home/kit.txt", built_kit(build))?
+        assert shown_for(home, i, OnScreen {}) == "7.4.0 (4120): $both"
+        std.sys.Fs.rename(build.linkmaps[0], "$home/own.txt")?
+        assert shown_for(home, i, OnScreen {}) == "itself: Nimbus 8"
+        std.sys.Fs.rename("$home/own.txt", build.linkmaps[0])?
+        std.sys.Fs.remove_tree(build.app)?
+        assert shown_for(home, i, OnScreen {}) == "itself: Nimbus 8"
+    }
+}
+
+/// The build that stands in for the app of `i`, and whose each of its modules is.
+priv fn owners_shown(home: str, i: viewer.Inputs) -> str needs { Dates, std.sys.Fs, std.tasks.Tasks } {
+    let .HaveLaunch { scan, stand_in, .. } = look_at(home, 1, i, OnScreen {}) else { return "nothing" }
+    let owned = ["${m.name} ${m.owner ?? "-"}" for m in scan.marks[1].modules]
+    owned.sort()
+    "$stand_in: ${std.text.join(owned, ", ")}"
+}
+
+test "the project of the app says whose the code of the build is that stands in for it, and without its folder all else is still there" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let (i, _) = two_builds(home)?
+        for map in [shipped_map(home), shipped_kit(home)] { std.sys.Fs.remove(map)? }
+        let _ = put_take(home, "one.json", recorded_both(8, 3), 0)?
+        let target = harness.XcodeTarget { name: "Nimbus", folders: [("App", ["Info.plist"])], settings: [("PRODUCT_BUNDLE_IDENTIFIER", ID.clone())] }
+        put("$home/work/Nimbus.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes())?
+        for (path, text) in [("App/Home.swift", "@main struct A {}"), (".github/CODEOWNERS", "* @app")] { put("$home/work/$path", std.bytes.of_str(text))? }
+        assert owners_shown(home, viewer.Inputs { project: .Some("$home/work"), ..i.clone() }) == "7.4.0 (4120): Kit @unowned, Nimbus @app"
+        // Nobody has given the project, or its folder has gone since then.
+        for project in [Option<str>.None, .Some("$home/gone")] { assert owners_shown(home, viewer.Inputs { project: project.clone(), ..i.clone() }) == "7.4.0 (4120): Kit -, Nimbus -" }
+    }
+}
+
+/// Where most of what is new in the launch of the app of `i` comes from: a module and a file, each with its owner.
+priv fn news_owned(home: str, i: viewer.Inputs) -> str needs { Dates, std.sys.Fs, std.tasks.Tasks } {
+    let .HaveLaunch { scan, .. } = look_at(home, 1, i, OnScreen {}) else { return "nothing" }
+    let .Some(s) = scan.marks[2].since else { return "nothing new" }
+    "${s.modules[0].name} ${s.modules[0].owner ?? "-"}, ${s.files[0].object} ${s.files[0].owner ?? "-"}"
+}
+
+test "a new file belongs to whoever has its source, also when its module has several teams" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        // This archive has its LinkMap, so nothing stands in for it.
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        for (name, number, count) in [("old.json", "4098", 3u64), ("new.json", "4120", 5)] { let _ = put_take(home, name, recorded("7.4.0", number, "", [n for n in 0..count]), 0)? }
+        let target = harness.XcodeTarget { name: "Nimbus", folders: [("App", ["Info.plist"])], settings: [("PRODUCT_BUNDLE_IDENTIFIER", ID.clone())] }
+        put("$home/work/Nimbus.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes())?
+        for (path, text) in [("App/Home.swift", "@main struct A {}"), ("App/Map.swift", "struct B {}"), (".github/CODEOWNERS", "/App/Home.swift @home\n/App/Map.swift @maps\n")] { put("$home/work/$path", std.bytes.of_str(text))? }
+        let i = viewer.Inputs { artifact: .Some(archive), finds_maps: true }
+        for (project, owned) in [("$home/work", "Nimbus @unowned, Home.o @home"), ("$home/gone", "Nimbus -, Home.o -")] { assert news_owned(home, viewer.Inputs { project: .Some(project.clone()), ..i.clone() }) == owned }
+    }
+}
+
+test "one function in ten without a LinkMap is no reason to look at another build, and one more is" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let (i, _) = two_builds(home)?
+        std.sys.Fs.remove(shipped_kit(home))?
+        for (own, kit, expected) in [(18u64, 2u64, "itself: Nimbus 18"), (17, 2, "7.4.0 (4120): Kit 2, Nimbus 17"), (19, 0, "itself: Nimbus 19")] {
+            let _ = put_take(home, "one.json", recorded_both(own, kit), 0)?
+            assert shown_for(home, i, OnScreen {}) == expected
+        }
+    }
+}
+
+test "what has no name in the recording is no reason to look at another build" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let (i, build) = two_builds(home)?
+        // Kit is a library that came without a LinkMap, and most of what runs is in there. A smaller one has its LinkMap for the simulator alone.
+        std.sys.Fs.remove(shipped_kit(home))?
+        let tiny = "Frameworks/Tiny.framework/Tiny"
+        for (app, platform) in [("${i.artifact ?? ""}/Products/Applications/Nimbus.app", harness.IOS), (build.app.clone(), harness.IOS_SIMULATOR)] { put("$app/$tiny", harness.Macho { platform, sections: [("__text", QUARTER)] }.bytes())? }
+        put(build.linkmaps[0].replace("Nimbus.build", "Tiny.build").replace("Nimbus-LinkMap", "Tiny-LinkMap"), harness.LinkMap { path: "/b/Nimbus.app/$tiny", objects: ["/b/T.o"], symbols: [("__text", 1u64, QUARTER, "_tiny")] }.bytes())?
+        let r = recorded_both(18, 1)
+        let functions = r.functions.clone()
+        functions[18] = ir.RecordedFunction { binary: 2, object: "T.o", name: "_tiny", bytes: QUARTER }
+        let nameless = ir.RecordedBinary { path: KIT, functions: KIT_FUNCTIONS, left_alone: 0, named: false, unnamed_ran: 30 }
+        let _ = put_take(home, "one.json", ir.Recording { functions, binaries: [r.binaries[0].clone(), nameless, ir.RecordedBinary { path: tiny, functions: 1, left_alone: 0, named: true }], ..r }, 0)?
+        assert shown_for(home, i, OnScreen {}) == "itself: Nimbus 18"
+    }
+}
+
+test "only the build that was recorded stands in, wherever it is" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let (i, build) = two_builds(home)?
+        for map in [shipped_map(home), shipped_kit(home)] { std.sys.Fs.remove(map)? }
+        let file = put_take(home, "one.json", ir.Recording { build: .Some("4121"), ..recorded_both(8, 3) }, 0)?
+        // Another number is another build, and the version of the app on screen does not matter.
+        assert shown_for(home, i, OnScreen {}) == "itself: "
+        std.sys.write_text(file, std.json.encode(recorded_both(8, 3)))?
+        assert shown_for(home, i, OnScreen {}) == "7.4.0 (4120): Kit 3, Nimbus 8"
+        // Somebody has built it with a command of their own, and has chosen what came out of that.
+        let far = "$home/sim/Build"
+        std.sys.Fs.make_dir_all("$far/Products")?
+        std.sys.Fs.rename("${derived(home)}/Build/Products/Release-iphonesimulator", "$far/Products/Release-iphonesimulator")?
+        std.sys.Fs.rename("${derived(home)}/Build/Intermediates.noindex", "$far/Intermediates.noindex")?
+        let app = "$far/Products/Release-iphonesimulator/Nimbus.app"
+        assert shown_for(home, i, OnScreen {}) == "itself: " && shown_for(home, i, OnScreen { chosen: .Some(app.clone()) }) == "7.4.0 (4120): Kit 3, Nimbus 8"
+        // Whoever has given a recording means that one, and the build of it counts.
+        std.sys.Fs.rename(file, "$home/ci.launch.json")?
+        assert shown_for(home, viewer.Inputs { recordings: ["$home/ci.launch.json"], ..i.clone() }, OnScreen { chosen: .Some(app.clone()) }) == "7.4.0 (4120): Kit 3, Nimbus 8"
+        // Without any recording there is nothing to show of either.
+        assert look_at(home, 1, i, OnScreen { chosen: .Some(app.clone()) }) is .HaveLaunch { scan, stand_in, .. } && scan.marks.is_empty() && stand_in.is_empty()
+        // That very build is on screen. Nothing stands in for it, and Xcode still has its LinkMaps.
+        assert look_at(home, 1, viewer.Inputs { artifact: .Some("$app/"), recordings: ["$home/ci.launch.json"] }, OnScreen { chosen: .Some(app) }) is .HaveLaunch { scan, stand_in, .. } && stand_in.is_empty() && scan.marks[1].totals.ran == 11 && build.linkmaps.len() == 1
+    }
+}
+
+test "of several builds with the numbers of a recording, the one stands in that has what ran, and not the one that was made or chosen last" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let (i, build) = two_builds(home)?
+        for map in [shipped_map(home), shipped_kit(home)] { std.sys.Fs.remove(map)? }
+        let _ = put_take(home, "one.json", recorded_both(8, 3), 0)?
+        let other = build_into("$home/Library/Caches/Littmann/Builds/Nimbus-01234567", ID, FUNCTIONS)?
+        let lite = harness.LinkMap { path: "/b/Nimbus.app/Nimbus", objects: ["/b/Home.o"], symbols: [("__text", 1u64, QUARTER, if n < 5 { part(n) } else { "_lite$n" }) for n in 0..FUNCTIONS] }.bytes()
+        // Another scheme of the same project, in which most of the app is called otherwise, and which has no framework. Or the same app, made without the LinkMap of its framework.
+        for (map, has_kit, alone) in [(lite, false, "Nimbus 5"), (nimbus_map(FUNCTIONS), true, "Nimbus 8")] {
+            std.sys.Fs.write(other.linkmaps[0], map)?
+            if has_kit { add_kit(other.app, "$home/kit.txt", harness.IOS_SIMULATOR, false)? }
+            for (made, later) in [(200u64, 100u64), (100, 200)] {
+                set_time(build.app, Dates.now() - made)?
+                set_time(other.app, Dates.now() - later)?
+                for chosen in [Option<str>.None, .Some(other.app.clone())] { assert shown_for(home, i, OnScreen { chosen: chosen.clone() }) == "7.4.0 (4120): Kit 3, Nimbus 8" }
+            }
+            // As long as there is no better one, it still says more than nothing.
+            std.sys.Fs.rename(build.app, "$home/away")?
+            assert shown_for(home, i, OnScreen {}) == "7.4.0 (4120): $alone"
+            std.sys.Fs.rename("$home/away", build.app)?
+        }
+    }
+}
+
+test "when the LinkMap of this build is gone, the build that was recorded is still there" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let (i, build) = two_builds(home)?
+        let known = OnScreen { maps: [shipped_map(home), shipped_kit(home)] }
+        // Xcode has made the next archive, and there is only one place for the LinkMaps of both.
+        for map in known.maps { std.sys.Fs.write(map, nimbus_map(FUNCTIONS + 8))? }
+        assert shown_for(home, i, known).starts_with("Xcode has written the LinkMap of another build over the one of this build")
+        let _ = put_take(home, "one.json", recorded_both(8, 3), 0)?
+        assert shown_for(home, i, known) == "7.4.0 (4120): Kit 3, Nimbus 8"
+        // Xcode is just writing the next one of that build as well.
+        provide { Rewriting(built_kit(build)) } { assert shown_for(home, i, known).starts_with("Xcode has written the LinkMap of another build over the one of this build") }
+        for map in known.maps { std.sys.Fs.remove(map)? }
+        std.sys.Fs.remove_tree(build.app)?
+        assert shown_for(home, i, known).starts_with("the LinkMap of this build is gone")
+    }
+}
+
+/// The codes of the warnings of a look at the app of `i`, but for the one that its recording is of another version, and how many functions of the order file are in their places in each binary that has some.
+priv fn said_about(home: str, i: viewer.Inputs) -> (Vec<str>, Vec<str>) needs { Dates, std.sys.Fs, std.tasks.Tasks } {
+    if look_at(home, 1, i, OnScreen {}) is .HaveLaunch { scan, .. } { ([w.code.clone() for w in scan.warnings if w.code != ir.W_RECORDING_OTHER_VERSION], if scan.follows is .Some(f) { ["${b.path} ${b.in_place} of ${b.found}" for b in f.binaries] } else { ["nobody asks"] }) } else { ([], []) }
+}
+
+test "the app on screen says itself whether it follows the order file, as far as it can, and what is wrong with its files" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let (i, build) = two_builds(home)?
+        let _ = put_take(home, "one.json", recorded_both(8, 3), 0)?
+        // The build for the simulator was linked with this file, and the archive was not.
+        let first = [n for n in 20u64..32]
+        std.sys.write_text("$home/Nimbus.order", "# littmann:order 1\n${std.text.join([part(n) for n in first], "\n")}\n")?
+        let order = first.clone()
+        for n in 0..FUNCTIONS { if !first.contains(n) { order.push(n) } }
+        std.sys.Fs.write(build.linkmaps[0], map_in(order))?
+        let given = viewer.Inputs { order_file: .Some("$home/Nimbus.order"), ..i.clone() }
+        std.sys.Fs.remove(shipped_kit(home))?
+        assert said_about(home, given) == ([ir.W_ORDER_NOT_FOLLOWED], ["Nimbus 0 of 12"])
+        // Nobody can ask an app without any LinkMap, so it is the other build that says it.
+        std.sys.Fs.remove(shipped_map(home))?
+        assert said_about(home, given) == ([], ["Nimbus 12 of 12"])
+        // The file that was saved here counts for what was made after that, whichever build it is.
+        let made = seconds(build.made)
+        for (saved, expected) in [(made - 1, "Nimbus 12 of 12"), (made, "nobody asks")] {
+            assert note_order(home, .Some(ID), "$home/Nimbus.order", saved) && said_about(home, i).1 == [expected.clone()]
+        }
+        // The archive was made before the file, and its LinkMap is there. Then only the other build can have followed it.
+        std.sys.Fs.write(shipped_map(home), nimbus_map(FUNCTIONS))?
+        assert note_order(home, .Some(ID), "$home/Nimbus.order", made - 1)
+        set_time("${i.artifact ?? ""}/Products/Applications/Nimbus.app", made - 100)?
+        assert said_about(home, i).1 == ["Nimbus 12 of 12"]
+        // A LinkMap that the user has given is of another build, and that is for them to know. So is the second one that Xcode writes for the simulator, which is for Macs with Intel.
+        let intel = harness.LinkMap { path: "/b/Nimbus.app/Nimbus", arch: "x86_64", objects: ["/b/Nimbus.build/Objects-normal/x86_64/Home.o"], symbols: [("__text", 1u64, QUARTER, part(n)) for n in 0..FUNCTIONS] }
+        for (map, code) in [(nimbus_map(FUNCTIONS + 4), ir.W_LINKMAP_UNMATCHED), (intel.bytes(), ir.W_LINKMAP_ARCH_MISMATCH)] {
+            std.sys.Fs.write("$home/own.txt", map)?
+            assert said_about(home, viewer.Inputs { linkmaps: ["$home/own.txt"], finds_maps: false, ..i.clone() }).0 == [code.clone()]
+        }
+    }
+}
+
+/// What the window learns about the recording beside its pages: whether it was just made, whether it is older than the app, and its file.
+priv fn about_take(home: str, i: viewer.Inputs, known: OnScreen) -> str needs { Dates, std.sys.Fs, std.tasks.Tasks } {
+    let .HaveLaunch { just_made, is_older, file, .. } = look_at(home, 1, i, known) else { return "nothing" }
+    "${if just_made { "just made" } else { "from before" }}${if is_older { ", older than the app" } else { "" }}, ${std.path.file_name(file) ?? "not ours"}"
+}
+
+test "the window knows whether another recording could say something else, and where this one lies" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let i = viewer.Inputs { artifact: .Some(archive.clone()), finds_maps: true }
+        assert about_take(home, i, OnScreen {}) == "from before, not ours"
+        let one = put_take(home, "one.json", recorded("7.4.0", "4120", "", RUN), 100)?
+        let app = "$archive/Products/Applications/Nimbus.app"
+        for (made, taken, expected) in [
+            (200u64, false, "from before, one.json"), (200, true, "just made, one.json"), (50, false, "from before, older than the app, one.json"),
+            // Xcode has built the app again since then, in the same place.
+            (50, true, "from before, older than the app, one.json"),
+        ] {
+            set_time(app, Dates.now() - made)?
+            assert "$made $taken ${about_take(home, i, OnScreen { taken: if taken { .Some(one.clone()) } else { .None } })}" == "$made $taken $expected"
+        }
+        // Another one that was made for something else is not this one.
+        assert about_take(home, i, OnScreen { taken: .Some("${launches_folder(home)}/two.json") }) == "from before, older than the app, one.json"
+        // One that the user has given is theirs, wherever it is.
+        assert about_take(home, viewer.Inputs { recordings: [one.clone()], ..i.clone() }, OnScreen { taken: .Some(one.clone()) }) == "from before, older than the app, not ours"
+        // Without a LinkMap of the app, the pages are those of the build for the simulator, and Xcode can have made that one again as well.
+        std.sys.Fs.rename(shipped_map(home), "$home/map.txt")?
+        set_time(app, Dates.now() - 200)?
+        let build = build_into(derived(home), ID, FUNCTIONS)?
+        for (made, expected) in [(150u64, "just made, one.json"), (50, "from before, older than the app, one.json")] {
+            set_time(build.app, Dates.now() - made)?
+            assert "$made ${about_take(home, i, OnScreen { taken: .Some(one.clone()) })}" == "$made $expected"
+        }
+        std.sys.Fs.remove_tree(build.app)?
+        // An app from the App Store or a server has the time at which it came here.
+        let ipa = "$home/Nimbus.ipa"
+        std.sys.Fs.write(ipa, harness.ipa("Nimbus.app", [("Info.plist", info_of(ID, "7.4.0", "4120")), ("Nimbus", nimbus_code(FUNCTIONS, harness.IOS))], harness.ZipStyle {}))?
+        assert about_take(home, viewer.Inputs { artifact: .Some(ipa) }, OnScreen {}) == "from before, one.json"
+    }
+}
+
+test "the names of new functions are those until the end first, in their order, and then each that is only new until an earlier mark" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        // Of eight functions, four run until the app has launched and seven until it is active. In the earlier recording, three of these came later.
+        let old = recorded("7.3.1", "4098", "", [0, 1, 40, 41, 13, 9, 42, 5])
+        let _ = put_take(home, "old.json", old, 9_000)?
+        let _ = put_take(home, "new.json", recorded("7.4.0", "4120", "", [0, 1, 5, 9, 50, 13, 51, 52]), 100)?
+        let .HaveLaunch { scan, .. } = look_at(home, 1, viewer.Inputs { artifact: .Some(archive), finds_maps: true }, OnScreen {}) else { assert false }
+        let by_mark = [std.text.join([f.name.clone() for f in (if m.since is .Some(s) { s.new_functions.clone() } else { [] })], " ") for m in scan.marks]
+        assert by_mark == ["_part5 _part9", "_part5 _part50 _part51", "_part50 _part51 _part52"]
+        assert viewer.new_names(scan) == ["_part50", "_part51", "_part52", "_part5", "_part9"]
+        // Without an earlier recording there is nothing new.
+        assert viewer.new_names(ir.LaunchScan { marks: [], ..scan }).is_empty()
+    }
+}
+
+/// The names that come with a look at the app of `i`, made readable where that can be.
+priv fn names_for(home: str, i: viewer.Inputs) -> str needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Xcode } {
+    let (stop, news) = (std.sync.Channel.new<()>(1), std.sync.Channel.unbounded<News>())
+    defer stop.release()
+    defer news.release()
+    if go_out(home, home, .Look { turn: 1, inputs: i.clone(), known: OnScreen {} }, stop, news) is .Told(.HaveLaunch { names, .. }) { std.text.join(names, ", ") } else { "nothing" }
+}
+
+test "names are made readable by the tools of Xcode, and without an Xcode nobody asks for that" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let i = viewer.Inputs { artifact: .Some(ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?), finds_maps: true }
+        let at = set_stage(home)?
+        let _ = put_take(home, "new.json", recorded("7.4.0", "4120", "", [0, 1, 5, 9]), 100)?
+        provide { OnStage(home.clone()) } {
+            // Nothing is new without an earlier recording.
+            assert (provide { Workshop(home.clone()) } { names_for(home, i) }) == "" && !there("$at/named")
+            let _ = put_take(home, "old.json", recorded("7.3.1", "4098", "", [0, 1]), 9_000)?
+            // `xcrun` would open a dialog of the system on such a Mac.
+            assert names_for(home, i) == "_part5, _part9" && !there("$at/named")
+            assert (provide { Workshop(home.clone()) } { names_for(home, i) }) == "the part 5, the part 9" && there("$at/named")
+        }
+    }
+}
+
+/// The names of the new functions as the tab shows them.
+priv fn names_shown(d: Desk) -> Vec<str> { if d.state.sheet() is .Some(x) { x.names.clone() } else { [] } }
+
+@timeout(ms: 180_000)
+test "from an archive without any LinkMap to a whole answer: one click builds and records, and the tab is about that build" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.5.0", "4200", FUNCTIONS)?
+        std.sys.Fs.remove(shipped_map(home))?
+        let at = set_both(home)?
+        let _ = put_take(home, "old.json", recorded("7.3.1", "4098", "", [0, 5, 1, 9]), 9_000)?
+        provide { OnStage(home.clone()), Xcode.OfThisMac(.Some("$home/Xcode")) } {
+            with_app(home) { mut d, mut r, todo, news =>
+                open_launch(mut d, mut r, todo, news, archive)
+                // Of the earlier version, no build is there.
+                assert d.state.sheet() is .Some(x) && x.stand_in.is_empty() && !x.just_made && x.scan.marks[1].totals.pages == 0
+                let command = d.state.build_plan() ?? viewer.BuildPlan { project: "", scheme: "", command: "" }
+                build_and_record(mut d, command.command)
+                finish(mut d, mut r, todo, news)
+                assert failure_shown(d).is_empty() && numbers_shown(d.state) == "7 on 6, 2 in order" && is_quiet(home)
+                assert d.state.sheet() is .Some(x) && x.stand_in == "7.4.0 (4120)" && x.just_made && !x.is_older && x.file == kept_recordings(home)[0].path && x.scan.app.version == .Some("7.5.0")
+                // What is new has names that people can read. The last two ran before as well, but later.
+                assert names_shown(d) == ["the part 13", "the part 17", "the part 21", "the part 60", "the part 9", "_main"] && (std.sys.Fs.read_text("$at/named") ?? "") == "_part13\n_part17\n_part21\n_part60\n_part9\n_main\n"
+                // The recording says with what it was made.
+                assert (try parsers.recording.read(std.sys.Fs.read(kept_recordings(home)[0].path) ?? [])) is .Ok(kept) && kept.device == "iPhone 17" && kept.ios == "26.5"
+                std.sys.write_text("$at/broken", "swift-demangle") ?? ()
+                tell(mut d, mut r, .LookAgain)
+                finish(mut d, mut r, todo, news)
+                assert names_shown(d) == ["_part13", "_part17", "_part21", "_part60", "_part9", "_main"] && numbers_shown(d.state) == "7 on 6, 2 in order"
+            }
+            // It is still there with the next start of the app, and nobody has just made anything.
+            with_app(home) { mut d, mut r, todo, news =>
+                open_launch(mut d, mut r, todo, news, archive)
+                assert numbers_shown(d.state) == "7 on 6, 2 in order" && d.state.sheet() is .Some(x) && x.stand_in == "7.4.0 (4120)" && !x.just_made
+            }
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "the build that stands in for an app is there again when somebody stops the next one, whatever was looked at meanwhile" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.5.0", "4200", FUNCTIONS)?
+        std.sys.Fs.remove(shipped_map(home))?
+        let at = set_both(home)?
+        provide { OnStage(home.clone()), Xcode.OfThisMac(.Some("$home/Xcode")) } {
+            with_app(home) { mut d, mut r, todo, news =>
+                open_launch(mut d, mut r, todo, news, archive)
+                tell(mut d, mut r, .BuildAndRecord)
+                finish(mut d, mut r, todo, news)
+                assert numbers_shown(d.state) == "7 on 6, 2 in order" && stand_in_shown(d) == "7.4.0 (4120)"
+                std.sys.write_text("$at/slow", "") ?? ()
+                std.sys.Fs.remove("$at/builds") ?? ()
+                tell(mut d, mut r, .BuildAndRecord)
+                assert until(mut d, mut r, todo, news) { _ => there("$at/builds") }
+                // Xcode is at work where it was, so nobody can look at it.
+                tell(mut d, mut r, .LookAgain)
+                assert until(mut d, mut r, todo, news) { d => d.state.launch.recorder.due.is_none() && d.state.orders.is_empty() } && stand_in_shown(d).is_empty()
+                tell(mut d, mut r, .StopRecording)
+                finish(mut d, mut r, todo, news)
+                assert numbers_shown(d.state) == "7 on 6, 2 in order" && stand_in_shown(d) == "7.4.0 (4120)" && !d.looks_again
+            }
+        }
+    }
+}
+
+/// The build that stands in for the app on screen.
+priv fn stand_in_shown(d: Desk) -> str { if d.state.sheet() is .Some(x) { x.stand_in.clone() } else { "" } }
+
+/// What `open` was asked for.
+priv fn shown_at(at: str) -> Vec<str> needs { std.sys.Fs } { (std.sys.Fs.read_text("$at/shown") ?? "").lines() }
+
+@timeout(ms: 180_000)
+test "a simulator that somebody wants to see starts when it is off, and goes on after a recording in it" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let _ = build_into(derived(home), ID, FUNCTIONS)?
+        let at = set_both(home)?
+        let hub = "$home/Applications/DeviceHub.app"
+        std.sys.Fs.make_dir_all(hub)?
+        assert agree(home, archive, true)
+        provide { OnStage(home.clone()), Xcode.OfThisMac(.Some("$home/Xcode")) } {
+            with_app(home) { mut d, mut r, todo, news =>
+                open_launch(mut d, mut r, todo, news, archive)
+                assert shown_at(at).is_empty()
+                // Two clicks in the same moment are one.
+                std.sys.write_text("$at/hold", "boot") ?? ()
+                for _ in 0..2 { tell(mut d, mut r, .ShowSimulator) }
+                assert until(mut d, mut r, todo, news) { _ => there("$at/held") }
+                for _ in 0..3 { let _ = turn(mut d, mut r, todo, news) }
+                assert d.away.len() == 1
+                std.sys.write_text("$at/go", "") ?? ()
+                finish(mut d, mut r, todo, news)
+                assert steps_at(at) == "list list boot" && shown_at(at) == ["-a $hub devices://device/open?id=ONE"] && d.state.note.is_empty()
+                // Somebody has signed in there. The recording finds it on, and leaves it on.
+                tell(mut d, mut r, .Record)
+                finish(mut d, mut r, todo, news)
+                assert (std.sys.Fs.read_text("$at/calls") ?? "").contains("simctl launch --terminate-running-process ONE $ID") && !steps_at(at).contains("shutdown") && takes_in(home).len() == 1
+                // Why it cannot be shown is said, and what there is without it goes on.
+                std.sys.write_text("$at/broken", "open") ?? ()
+                tell(mut d, mut r, .ShowSimulator)
+                finish(mut d, mut r, todo, news)
+                assert d.state.note == "Cannot show iPhone 17: it is broken" && numbers_shown(d.state) == "7 on 6, 2 in order"
+                std.sys.Fs.remove_tree(hub) ?? ()
+                tell(mut d, mut r, .ShowSimulator)
+                finish(mut d, mut r, todo, news)
+                assert d.state.note == "This Xcode has no app that shows a simulator" && shown_at(at).len() == 2
+            }
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "whoever wants to see another simulator does not wait for the first one, and whoever closes the window waits for none" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let _ = build_into(derived(home), ID, FUNCTIONS)?
+        let at = set_both(home)?
+        std.sys.Fs.make_dir_all("$home/Applications/DeviceHub.app")?
+        let from: u64 = 0
+        provide { OnStage(home.clone()), Xcode.OfThisMac(.Some("$home/Xcode")) } {
+            with_app(home) { mut d, mut r, todo, news =>
+                open_launch(mut d, mut r, todo, news, archive)
+                std.sys.write_text("$at/hold", "boot") ?? ()
+                for n in 1u64..=2 {
+                    tell(mut d, mut r, .UseSimulator { udid: if n == 1 { "ONE" } else { "TWO" } })
+                    tell(mut d, mut r, .ShowSimulator)
+                    assert until(mut d, mut r, todo, news) { _ => (std.sys.Fs.read_text("$at/held") ?? "").lines().len() == n }
+                }
+                std.sys.write_text("$at/go", "") ?? ()
+                finish(mut d, mut r, todo, news)
+                assert shown_at(at) == ["-a $home/Applications/DeviceHub.app devices://device/open?id=TWO"] && d.state.note.is_empty()
+                for name in ["go", "held"] { std.sys.Fs.remove("$at/$name") ?? () }
+                tell(mut d, mut r, .ShowSimulator)
+                assert until(mut d, mut r, todo, news) { _ => there("$at/held") }
+                from = std.perf.now_ns()
+            }
+            assert std.perf.now_ns() - from < AT_ONCE_NS && shown_at(at).len() == 1
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "a simulator that somebody has had shown in the middle of a recording goes on after it, however that ends, and the recording is none the worse for it" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let _ = build_into(derived(home), ID, FUNCTIONS)?
+        let at = set_both(home)?
+        std.sys.Fs.make_dir_all("$home/Applications/DeviceHub.app")?
+        assert agree(home, archive, true)
+        provide { OnStage(home.clone()), Xcode.OfThisMac(.Some("$home/Xcode")) } {
+            with_app(home) { mut d, mut r, todo, news =>
+                open_launch(mut d, mut r, todo, news, archive)
+                for stops in [true, false] {
+                    std.sys.write_text("$at/state", "Shutdown") ?? ()
+                    for name in ["calls", "shown", "installed"] { std.sys.Fs.remove("$at/$name") ?? () }
+                    // As with an app that iOS asks something about.
+                    assert record_until(mut d, mut r, todo, news, at, "install")
+                    tell(mut d, mut r, .ShowSimulator)
+                    assert until(mut d, mut r, todo, news) { _ => shown_at(at).len() == 1 } && at_work(d) == 1
+                    // The recording has started it, and nobody starts it twice.
+                    assert steps_at(at).ends_with("list clang list boot bootstatus get_app_container install list")
+                    if stops { tell(mut d, mut r, .StopRecording) } else { std.sys.write_text("$at/go", "") ?? () }
+                    finish(mut d, mut r, todo, news)
+                    // They still look at it, and nothing else is left.
+                    assert !steps_at(at).contains("shutdown")
+                    std.sys.write_text("$at/state", "Shutdown") ?? ()
+                    assert is_quiet(home) && takes_in(home).len() == (if stops { 0 } else { 1 })
+                }
+                assert numbers_shown(d.state) == "7 on 6, 2 in order"
+            }
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "an order file is forgotten with a click, and stays where it is" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        assert agree(home, archive, true)
+        let _ = put_take(home, "one.json", recorded("7.4.0", "4120", "", RUN), 0)?
+        let (file, long_ago) = ("$home/work/Nimbus.order", seconds(host.macos.built(archive)) - 100)
+        std.sys.write_text(file, "# littmann:order 1\n_main\n")?
+        for app in [ID.clone(), "com.example.tides"] { assert note_order(home, .Some(app.clone()), file, long_ago) }
+        with_app(home) { mut d, mut r, todo, news =>
+            open_launch(mut d, mut r, todo, news, archive)
+            assert followed_shown(d) == file
+            tell(mut d, mut r, .ForgetOrder)
+            finish(mut d, mut r, todo, news)
+            assert followed_shown(d).is_empty() && numbers_shown(d.state) == "7 on 6, 2 in order" && there(file) && [o.app.clone() for o in read_memory(home).orders] == ["com.example.tides"]
+            // Another look is on its way in that moment, and still knows the file.
+            assert note_order(home, .Some(ID), file, long_ago)
+            tell(mut d, mut r, .LookAgain)
+            perform(mut d, mut r, todo)
+            assert d.state.launch.recorder.due.is_some()
+            let turns = d.state.launch.recorder.turns
+            tell(mut d, mut r, .ForgetOrder)
+            finish(mut d, mut r, todo, news)
+            assert followed_shown(d).is_empty() && d.state.launch.recorder.turns == turns + 1 && !d.looks_again
+        }
+        // With nothing to forget, all is as it was. So it is for an app that nobody can tell from others.
+        let before = read_memory(home)
+        for id in [Option<str>.Some(ID), .None] { forget_order(home, id) }
+        assert read_memory(home) == before
+    }
+}
+
+test "a build setting names an order file beside the project when both are in one repository" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = host.macos.real_path(dir.path())
+        for folder in ["work/apps/ios/Config", "work/apps/tools", "other"] { std.sys.Fs.make_dir_all("$at/$folder")? }
+        let ios = Option<str>.Some("$at/work/apps/ios")
+        let places: Vec<(str, str)> = [("work/Nimbus.order", "$$(SRCROOT)/../../Nimbus.order"), ("work/apps/tools/a b.order", "$$(SRCROOT)/../tools/a b.order"), ("work/apps/ios/Config/N.order", "$$(SRCROOT)/Config/N.order"), ("other/N.order", "$at/other/N.order"), ("N.order", "$at/N.order")]
+        // Nobody knows whether the folders around the project are on another Mac too.
+        for (path, within) in places {
+            std.sys.write_text("$at/$path", "")?
+            assert setting_for(ios, "$at/$path") == (if path.contains("/ios/") { within.clone() } else { "$at/$path" })
+        }
+        std.sys.Fs.make_dir_all("$at/work/.git")?
+        for (path, within) in places { assert setting_for(ios, "$at/$path") == within }
+        // A folder beside it with the same beginning, and a file that a link leads to.
+        std.sys.Fs.make_dir_all("$at/work/apps/ios two")?
+        std.sys.write_text("$at/work/apps/ios two/N.order", "")?
+        std.sys.Fs.symlink("$at/work", "$at/link")?
+        assert setting_for(ios, "$at/work/apps/ios two/N.order") == "$$(SRCROOT)/../ios two/N.order" && setting_for(.Some("$at/link/apps/ios"), "$at/link/Nimbus.order") == "$$(SRCROOT)/../../Nimbus.order"
+        // The link can also be the folder of the project itself.
+        std.sys.Fs.symlink("$at/work/apps/ios", "$at/ios")?
+        assert setting_for(.Some("$at/ios"), "$at/work/Nimbus.order") == "$$(SRCROOT)/../../Nimbus.order"
+        // The project is in a repository of its own by now, as one that others also use. There, nothing is around it.
+        std.sys.write_text("$at/work/apps/ios/.git", "gitdir: /elsewhere")?
+        assert setting_for(ios, "$at/work/Nimbus.order") == "$at/work/Nimbus.order" && setting_for(ios, "$at/work/apps/ios/Config/N.order") == "$$(SRCROOT)/Config/N.order"
+        assert setting_for(.None, "$at/work/Nimbus.order") == "$at/work/Nimbus.order"
+    }
+}
+
+test "what Xcode has built and nobody has used for a month goes when the app starts, and to look at its pages is a use" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.5.0", "4200", FUNCTIONS)?
+        std.sys.Fs.remove(shipped_map(home))?
+        let room = "$home/Library/Caches/Littmann/Builds"
+        // The last one of these is what was recorded.
+        for (name, days, ago) in [("Old-1", 31u64, 30u64), ("Recent-1", 29, 20), ("Used-1", 31, 10)] {
+            set_time(build_into("$room/$name", ID, FUNCTIONS)?.app, Dates.now() - ago)?
+            std.sys.write_text("$room/$name/littmann.txt", "Littmann has Xcode build into this folder to find out how an app starts.\n")?
+            set_time("$room/$name/littmann.txt", Dates.now() - days * 86_400)?
+        }
+        let _ = put_take(home, "one.json", recorded("7.4.0", "4120", "", RUN), 0)?
+        assert look_at(home, 1, viewer.Inputs { artifact: .Some(archive) }, OnScreen {}) is .HaveLaunch { stand_in, .. } && stand_in == "7.4.0 (4120)"
+        with_workers(home, home, programs_in(home), WATCH_NS) { _todo, _news => }
+        let left = [e.name.clone() for e in std.sys.Fs.list(room)?]
+        left.sort()
+        assert left == ["Recent-1", "Used-1"]
+    }
+}

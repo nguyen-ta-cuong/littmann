@@ -1,0 +1,110 @@
+/// Order files: the lists by which Apple's linker puts functions in an order (`-order_file`, the build setting `ORDER_FILE`). A line has a
+/// name, with the object file in front of it when several have something of that name: `Store.o:_start`, `libKit.a(Store.o):_start`.
+///
+/// They are read the way the linker of Xcode 27.3 reads them, for a phone. The linker never says that it does not understand a line. It passes over that, and the function stays
+/// where it is. So what counts here has to be what counts there. `orderfile_tests.blood` has what small programs have shown, and `tests/judge/order.py` asks the linker about files that chance
+/// has written.
+namespace parsers.orderfile
+
+/// How a file of this tool begins. The number is the version of its layout.
+pub const MARK: str = "# littmann:order 1"
+
+/// The longest order file worth reading. The one for the largest app that was tried has 230 KB.
+pub const MAX_BYTES: u64 = 67_108_864
+
+/// The processor of every phone that gets an app today.
+priv const PHONE: str = "arm64"
+
+/// All other processors that the linker knows in front of a name, `x86_64:_main`. What it does not know is a part of the name for it.
+priv const OTHERS: [str; 37] = [
+    "arm64.x1", "arm64.x2", "arm64_32", "arm64e", "arm64e.kernel", "arm64e.kernel.v1", "arm64e.kernel.v2", "arm64e.old", "arm64e.v1", "arm64e.x1", "arm64e.x1.kernel", "arm64e.x1.old", "arm64e.x2", "arm64e.x2.kernel", "arm64e.x2.old",
+    "armv4t", "armv6", "armv6m", "armv7", "armv7em", "armv7k", "armv7m", "armv7s", "armv8.1m.main", "armv8m.main", "i386", "ppc",
+    "thumbv6m", "thumbv7", "thumbv7em", "thumbv7k", "thumbv7m", "thumbv7s", "thumbv8.1m.main", "thumbv8m.main", "x86_64", "x86_64h",
+]
+
+/// Why a file is not an order file that can be read.
+@derive(Eq, Show, Copy)
+pub enum Error { TooLarge, NotText }
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .TooLarge => "it is larger than 64 MB",
+        .NotText => "it is not text",
+    }
+}
+
+/// `line` in front of its first colon and behind it, without the spaces around both, or nothing when it has none.
+priv fn at_colon(line: [u8]) -> Option<(u64, u64)> {
+    let colon = line.find_byte(0, line.len(), ':')
+    if colon == line.len() { return .None }
+    .Some((line[0..colon].trim_ascii_end().len(), line.len() - line[colon + 1..].trim_ascii_start().len()))
+}
+
+/// What `line` says to the linker of an app for a phone, or nothing.
+priv fn line_in(line: [u8]) -> Option<ir.OrderLine> {
+    let rest = line[0..line.find_byte(0, line.len(), '#')].trim_ascii()
+    if at_colon(rest) is .Some((end, from)) {
+        if OTHERS[..].any({ p => rest[0..end].eq(p) }) { return .None }
+        if rest[0..end].eq(PHONE) { rest = rest[from..] }
+    }
+    // The man page has texts in quotes for constants. No function is called like that, but the name of an object file can begin with a quote.
+    if rest.starts_with(b"\"") && rest.ends_with(b"\"") { return .None }
+    let object: Option<str> = .None
+    // The linker looks for these two letters, and not for the end of a name: `Store.obj:_start` works as well.
+    if at_colon(rest) is .Some((end, from)) && std.bytes.find(rest, 0, end, ".o") < end {
+        object = .Some(std.text.from_utf8_lossy(rest[0..end]))
+        rest = rest[from..]
+    }
+    if rest.is_empty() || rest[0] == '"' { .None } else { .Some(ir.OrderLine { object, name: std.text.from_utf8_lossy(rest) }) }
+}
+
+/// `l` as it stands in the file. No other line stands there like that.
+priv fn written(l: ir.OrderLine) -> str { if l.object is .Some(o) { "$o:${l.name}" } else { l.name.clone() } }
+
+/// The lines of `data` that count for an app on a phone, each once, in the order in which the linker takes them. Of a name that is there twice, the first place counts. Of one with
+/// its object file in front it is the last, and that decides about its function even when the name stands somewhere without the object file.
+pub fn read(data: [u8]) -> Vec<ir.OrderLine> fails { Error } {
+    if data.len() > MAX_BYTES { fail .TooLarge }
+    if data.find_byte(0, data.len(), 0) < data.len() { fail .NotText }
+    let out: Vec<ir.OrderLine> = []
+    let places: Map<str, u64> = Map.new()
+    let at: u64 = 0
+    while at < data.len() {
+        let end = data.find_byte(at, data.len(), '\n')
+        let found = line_in(data[at..end])
+        at = end + 1
+        let l = found ?? continue
+        let line = written(l)
+        if l.object.is_none() && places.contains(line) { continue }
+        // An empty name is none, so the one before is gone.
+        if places.replace(line, out.len()) is .Some(before) { out[before].name = "" }
+        out.push(l)
+    }
+    out.retain { l => !l.name.is_empty() }
+    out
+}
+
+/// Whether an order file can have `l`: a line that the linker reads as just that. An object file without `.o` in its name has no place in front of anything, a `#` ends every name, and nobody
+/// has thought of a function that is called `x86_64:start`.
+pub fn can_say(l: ir.OrderLine) -> bool {
+    let text = written(l)
+    let line: [u8] = text
+    !line.any({ b => b < ' ' }) && line_in(line) == .Some(l.clone())
+}
+
+/// An order file with `lines`. `about` says in one line what it is about, whatever is in there. What a file cannot say ([[can_say]]) is left out: it would mean something else, and names
+/// come from anybody.
+pub fn text(lines: [ir.OrderLine], about: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("$MARK\n# ")
+    let bytes: [u8] = about
+    for b in bytes { out.push_byte(if b < ' ' { ' ' } else { b }) }
+    out.push_byte('\n')
+    for l in lines {
+        if !can_say(l) { continue }
+        out.push_str(written(l))
+        out.push_byte('\n')
+    }
+    std.text.from_utf8_lossy(out)
+}

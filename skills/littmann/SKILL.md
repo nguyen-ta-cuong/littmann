@@ -1,21 +1,21 @@
 ---
 name: littmann
-description: Finds out what makes an iOS app big and what can safely go, with the local `littmann` command, and finds and removes dead code in Swift and Objective-C. Also says how large apps are in the App Store. Use whenever the size of an iOS app is the question, also when nobody names a tool - the app or its download is too big, a new build grew, two builds are to be compared, unused or duplicate images, files or packages are to be cleaned out of an Xcode project, a pull request or CI job is to fail on growth or on new dead code, or somebody asks what is inside an .ipa, .xcarchive or .app, its Assets.car or its linker map. Use it as well when unused classes, methods or files are to be found or deleted, when a legacy project is to be cleaned up, or when somebody asks whether some code is still used.
+description: Finds out what makes an iOS app big and what can safely go, with the local `littmann` command, and finds and removes dead code in Swift and Objective-C. Also says which code runs when an app starts, and how large apps are in the App Store. Use whenever the size of an iOS app is the question, also when nobody names a tool - the app or its download is too big, a new build grew, two builds are to be compared, unused or duplicate images, files or packages are to be cleaned out of an Xcode project, a pull request or CI job is to fail on growth or on new dead code, or somebody asks what is inside an .ipa, .xcarchive or .app, its Assets.car or its linker map. Use it as well when unused classes, methods or files are to be found or deleted, when a legacy project is to be cleaned up, or when somebody asks whether some code is still used, or what a change adds to the launch of an app.
 license: Apache-2.0, see LICENSE
 ---
 
 # Littmann
 
-`littmann` measures a built iOS app and reads the project it was made from. It works offline, but for `store`, which asks the App Store. Every answer is one bounded document. Add `--format markdown` to what you read yourself, which is a third to a half shorter, and leave it out to compute with the JSON.
+`littmann` measures a built iOS app and reads the project it was made from. It works offline, but for `store`, which asks the App Store. `record` starts the app in a simulator, and what that does online is up to the app. Every answer is one bounded document. Add `--format markdown` to what you read yourself, which is a third to a half shorter, and leave it out to compute with the JSON.
 
-This page is enough for most tasks. `littmann agent-guide` prints the rest of the contract in about 700 lines: every field, filter, flag and exit code. With the name of a subcommand behind it (`littmann agent-guide diff`), it is less than half of that.
+This page is enough for most tasks. `littmann agent-guide` prints the rest of the contract in about 1,000 lines: every field, filter, flag and exit code. With the name of a subcommand behind it (`littmann agent-guide diff`), it is less than half of that.
 
 Two things have a page of their own:
 
 - **Dead code:** [references/dead-code.md](references/dead-code.md). Read it before you take out any code, also a single method, and before you say that something is not used.
 - **CI:** [references/ci.md](references/ci.md), with a ready job that fails a pull request when it adds dead code, one that takes dead code out and opens a pull request, and the commands for a gate that fails when the app grows.
 
-To make an app smaller, go through **measure, decide, change, prove, report**. To explain a build that grew, measure both builds and go on at [Why a build grew](#why-a-build-grew). For apps of others, or for the version that people have now, see [The App Store](#the-app-store).
+To make an app smaller, go through **measure, decide, change, prove, report**. To explain a build that grew, measure both builds and go on at [Why a build grew](#why-a-build-grew). For what runs when the app starts, see [Launches](#launches). For apps of others, or for the version that people have now, see [The App Store](#the-app-store).
 
 ## Measure
 
@@ -100,6 +100,31 @@ Only what both sides have is compared, so give both the same companions when you
 1. **Account for the growth.** Go through the rows until they explain nearly all of the total. For a binary that grew, the modules say which code it is, and need the linker maps of both builds. For a catalog, the assets do.
 2. **Find the cause.** `git log --oneline OLD..NEW -- PATH` leads to the change behind a file, a folder of sources or a package.
 3. **Tell mistakes from features.** New duplicates and new findings are almost always mistakes, and worth fixing before a release. A new feature that costs what it costs is not.
+
+## Launches
+
+Which code runs before somebody can use the app, whose it is, and what a change has added. `littmann launch MyApp.ipa` alone says what runs before `main`. The rest needs a recording: a Release build for the simulator, with its linker map, that is started a few times.
+
+```bash
+xcodebuild build -scheme MyApp -configuration Release -destination 'generic/platform=iOS Simulator' \
+  -derivedDataPath /tmp/launch LD_GENERATE_MAP_FILE=YES
+map=$(find /tmp/launch -name MyApp-LinkMap-normal-arm64.txt)
+littmann record /tmp/launch/Build/Products/Release-iphonesimulator/MyApp.app --linkmap "$map" \
+  --simulator UDID --output /tmp/launch/new.launch.json
+littmann launch /tmp/launch/Build/Products/Release-iphonesimulator/MyApp.app --linkmap "$map" \
+  --recording /tmp/launch/new.launch.json --since /tmp/launch/old.launch.json --project . --format markdown
+```
+
+`find /tmp/launch -name '*LinkMap*arm64.txt'` lists the linker maps of all binaries: give that of each framework too, to both commands. `xcrun simctl list devices available` has the UDIDs.
+
+- **To see what a change adds,** record the build before it and the one after it, in one simulator, and give the first one with `--since`. `since.files` has the sources that something new comes from. Read them, and say which of it could wait until the app is on screen. One with `whole_module` is all of a Swift package, and there `since.new_functions` says more.
+- **A linker map that is missing is no reason to record again.** What ran in that binary is counted in `unmapped`, and is new or not like all else. Only its modules, its pages and a budget need the map.
+- **`record` installs the build in place of the app that is in that simulator,** and starts it. The data of the app stays. Ask before you use a simulator that somebody works with, or make one of your own.
+- **Leave signing alone.** With `CODE_SIGNING_ALLOWED=NO`, some apps end at once (`E_LAUNCH_FAILED`).
+- **What is recorded is the start that this simulator has.** When the app shows its welcome screens there, say so in your report.
+- **A recording is about the version that it was made with.** With `W_RECORDING_OTHER_VERSION`, what is new in this one is not in the numbers. Record again before you say what runs.
+- **An order file is worth little for most apps.** Write one (`--order-file`) only when somebody asks for it, or when 200 pages or more can go. `ORDER_FILE` in the target of the app takes it, and `--follows` says whether the next build has used it.
+- Say how many functions and pages it is, and never how much quicker: nothing here has measured time.
 
 ## The App Store
 

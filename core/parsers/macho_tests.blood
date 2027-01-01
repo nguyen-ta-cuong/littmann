@@ -249,3 +249,215 @@ test "the texts of two bytes are those in their section, for each processor and 
     for _ in 0..50 { greedy.push_bytes(greedy[at..at + 80].to_vec()) }
     assert wide_texts(greedy).len() > 0 && std.text.join(wide_texts(greedy), "").len() <= 2 * greedy.len()
 }
+
+/// How `bytes` starts as the one file of an `.ipa`, whether it is stored or deflated.
+priv fn started(bytes: Vec<u8>) -> Result<Option<Vec<Start>>, str> {
+    let all: Vec<Result<Option<Vec<Start>>, str>> = []
+    for pack in [harness.Pack.Stored, harness.Pack.Deflated] {
+        let z = harness.Zip.new(harness.ZipStyle {})
+        z.file("Payload/A.app/A", bytes, pack)
+        all.push(provide { ir.ArtifactSource.Memory(harness.Zip.finish(move z)) } {
+            try {
+                let b = parsers.bundle.open(.Ipa, "A.ipa", parsers.bundle.Limits {})?
+                .Ok(starts(b.members[0])?)
+            } catch {
+                Error.Truncated => .Err("truncated"),
+                Error.BadSlices => .Err("slices"),
+                Error.BadCommand { index } => .Err("command $index"),
+                Error.CommandsTooLarge { .. } => .Err("commands"),
+                _ => .Err("not read"),
+            }
+        })
+    }
+    assert all[0] == all[1]
+    all[0].clone()
+}
+
+/// How the only slice of `bytes` starts.
+priv fn only_start(bytes: Vec<u8>) -> Start {
+    let .Ok(.Some(all)) = started(bytes) else { assert false }
+    assert all.len() == 1
+    all[0].clone()
+}
+
+test "a binary says what has to be loaded before its first line runs" {
+    // Commands as `ld-27200` writes them, and one of a linker from 2009.
+    let s = only_start(harness.Macho {
+        libraries: [
+            (.Load, "/System/Library/Frameworks/Foundation.framework/Foundation"), (.Load, "@rpath/Radar.framework/Radar"), (.Weak, "@rpath/Maps.framework/Maps"), (.Lazy, "@rpath/Old.framework/Old"), (.Delayed, "@rpath/Share.framework/Share"),
+            (.WeakAndDelayed, "@rpath/Print.framework/Print"), (.Upward, "@rpath/App.framework/App"), (.Reexported, "@executable_path/Frameworks/libCore.dylib"), (.Load, "/usr/lib/libé.dylib"),
+        ],
+    }.bytes())
+    assert s.libraries == ["/System/Library/Frameworks/Foundation.framework/Foundation", "@rpath/Radar.framework/Radar", "@rpath/Maps.framework/Maps", "@rpath/App.framework/App", "@executable_path/Frameworks/libCore.dylib", "/usr/lib/libé.dylib"]
+    assert s.arch == ir.Arch.Arm64 && s.platform == ir.Platform.Device
+    assert only_start(harness.Macho { platform: harness.IOS_SIMULATOR }.bytes()) == Start { arch: .Arm64, platform: .Simulator, libraries: [], initializers: 0, load_methods: 0, old_fixups: false }
+    assert only_start(harness.Macho { cpu: harness.CPU_X86_64, platform_command: .VersionMinIphoneos }.bytes()).platform == ir.Platform.Simulator
+}
+
+test "initializers and +load methods are counted by the sections that list them" {
+    // For iOS 13.4 and later, the linker writes 4 bytes for each initializer, and 8 for older ones. `__objc_classlist` has all classes.
+    let new = only_start(harness.Macho { sections: [("__text", 400), ("__init_offsets", 16)], const_sections: [("__objc_classlist", 24), ("__objc_nlclslist", 16), ("__objc_catlist", 8), ("__objc_nlcatlist", 8)] }.bytes())
+    assert new.initializers == 4 && new.load_methods == 3
+    let old = only_start(harness.Macho { sections: [("__text", 400)], const_sections: [("__mod_init_func", 32), ("__mod_term_func", 8), ("__objc_nlclslist", 8)] }.bytes())
+    assert old.initializers == 4 && old.load_methods == 1
+    // One that is made of both, and one with a part of an entry.
+    let both = only_start(harness.Macho { sections: [("__init_offsets", 7)], const_sections: [("__mod_init_func", 17), ("__objc_nlcatlist", 7)] }.bytes())
+    assert both.initializers == 3 && both.load_methods == 0
+    // No section is larger than its file, whatever it says.
+    let huge = harness.Macho { sections: [("__init_offsets", std.u64.MAX), ("__mod_init_func", std.u64.MAX), ("__objc_nlclslist", std.u64.MAX)] }.bytes()
+    let s = only_start(huge)
+    assert s.initializers == huge.len() / 4 + huge.len() / 8 && s.load_methods == huge.len() / 8
+}
+
+test "a section with initializers is known by its type, whatever somebody has called it" {
+    for (name, other) in [("__mod_init_func", "__startup_calls"), ("__init_offsets", "__early_offset")] {
+        let named = harness.Macho { const_sections: [(name.clone(), 32)] }.bytes()
+        let at = std.bytes.find(named, 0, named.len(), name)
+        let count = only_start(named).initializers
+        for i in 0..other.len() { named[at + i] = other.byte(i) }
+        assert count > 0 && only_start(named).initializers == count
+        // Without the type, the name says it. The type stands behind both names, the address, the size and four more numbers.
+        let plain = harness.Macho { const_sections: [(name.clone(), 32)] }.bytes()
+        for i in 0..4u64 { plain[at + 64 + i] = 0 }
+        assert only_start(plain).initializers == count
+    }
+}
+
+/// A binary whose command with the index 4 is one of the kind `cmd` with `size` bytes, which has 16 of them in fact.
+priv fn with_short_command(cmd: u32, size: u32) -> Vec<u8> {
+    let bytes = harness.Macho { fixups: .Chained }.bytes()
+    let at = std.bytes.find(bytes, 32, bytes.len(), b"\x34\x00\x00\x80\x10\x00\x00\x00")
+    for (from, value) in [(at, cmd), (at + 4, size)] { for i in 0..4u64 { bytes[from + i] = (value >> (8 * i.to_u32()) & 0xff).to_u8() } }
+    bytes
+}
+
+test "a command that is too short for what it says is refused" {
+    // Symbols, the number of the build, encryption and the platform.
+    for cmd in [0x0bu32, 0x1b, 0x2c, 0x32] { assert inspected(with_short_command(cmd, 16)) == .Err("command 4") && started(with_short_command(cmd, 16)) == .Err("command 4") }
+    // A library has no room for its name there, or not even for where that would be. `inspect` never looks at one.
+    for cmd in [0x0cu32, 0x8000_0018, 0x8000_001f, 0x8000_0023] {
+        assert inspected(with_short_command(cmd, 16)).is_ok() && started(with_short_command(cmd, 16)) == .Err("command 4")
+        assert started(with_short_command(cmd, 8)) == .Err("command 4")
+    }
+}
+
+test "only one flag makes a library wait, and only in the new form of its command" {
+    let bytes = harness.Macho { libraries: [(.Delayed, "@rpath/Share.framework/Share")] }.bytes()
+    let at = std.bytes.find(bytes, 32, bytes.len(), b"\x00\x18\x74\x1a")
+    assert only_start(bytes).libraries == []
+    // The flags stand 12 bytes behind the mark of that form: linked weakly, exported again, upward, and all with the one that delays it.
+    for (flags, waits) in [(0u8, false), (1, false), (2, false), (4, false), (7, false), (8, true), (15, true)] {
+        bytes[at + 12] = flags
+        assert only_start(bytes).libraries.is_empty() == waits
+    }
+    // Without the mark, this is the time when somebody built it, and the name begins later than usual.
+    bytes[at] = 2
+    assert only_start(bytes).libraries == ["@rpath/Share.framework/Share"]
+}
+
+test "pointers are put right in the old way only without the new one" {
+    for (fixups, is_old) in [(harness.Fixups.Missing, false), (.Info, true), (.InfoOnly, true), (.Chained, false)] { assert only_start(harness.Macho { fixups }.bytes()).old_fixups == is_old }
+    // A tool can leave both behind, and then the new one counts.
+    let both = harness.Macho { fixups: .InfoOnly, libraries: [(.Load, "0123456789012345678901234567890")] }.bytes()
+    let at = std.bytes.find(both, 32, both.len(), b"\x0c\x00\x00\x00\x38\x00\x00\x00")
+    for i in 0..4u64 { both[at + i] = b"\x34\x00\x00\x80"[i] }
+    assert !only_start(both).old_fixups
+}
+
+test "each slice with 64 bits starts by itself" {
+    let device = harness.Macho { libraries: [(.Load, "@rpath/A")], fixups: .Chained }.bytes()
+    let simulator = harness.Macho { cpu: harness.CPU_X86_64, platform: harness.IOS_SIMULATOR, libraries: [(.Load, "@rpath/B")], fixups: .Info }.bytes()
+    for wide in [false, true] {
+        let .Ok(.Some(all)) = started(harness.universal([(harness.CPU_ARMV7, harness.macho32(harness.CPU_ARMV7, 5_000)), (harness.CPU_ARM64, device.clone()), (harness.CPU_X86_64, simulator.clone())], wide)) else { assert false }
+        assert [s.arch.name() for s in all] == ["arm64", "x86_64"] && [s.libraries[0].clone() for s in all] == ["@rpath/A", "@rpath/B"] && [s.old_fixups for s in all] == [false, true]
+    }
+    assert started(harness.macho32(harness.CPU_ARM64_32, 900)) == .Ok(.Some([]))
+    // What is no binary is no error.
+    assert started(b"APPL????") == .Ok(.None) && started(harness.filler(5_000, 3)) == .Ok(.None)
+}
+
+test "libraries behind the first read are found" {
+    let many = [(harness.Link.Load, "@rpath/Kit$i.framework/Kit$i") for i in 0u64..2_000]
+    let bytes = harness.Macho { libraries: many, text_bytes: 200_000 }.bytes()
+    assert commands_end(bytes) > FIRST_READ
+    let s = only_start(bytes)
+    assert s.libraries.len() == 2_000 && s.libraries[1_999] == "@rpath/Kit1999.framework/Kit1999"
+}
+
+/// The first library of `bytes`, when the 32 bits at `at` are `value`.
+priv fn library_with(bytes: Vec<u8>, at: u64, value: u32) -> str {
+    let bad = bytes.clone()
+    for i in 0..4u64 { bad[at + i] = (value >> (8 * i.to_u32()) & 0xff).to_u8() }
+    match started(bad) { .Ok(.Some(all)) => all[0].libraries[0].clone(), .Ok(.None) => "no binary", .Err(why) => why.clone() }
+}
+
+test "a library whose name is not in its command is refused" {
+    let good = harness.Macho { libraries: [(.Load, "@rpath/Radar.framework/Radar")] }.bytes()
+    let at = std.bytes.find(good, 32, good.len(), b"\x0c\x00\x00\x00\x38\x00\x00\x00")
+    assert at < good.len()
+    assert library_with(good, at + 8, 24) == "@rpath/Radar.framework/Radar" && library_with(good, at + 8, 28) == "th/Radar.framework/Radar"
+    // Where the head of the command is, or behind its end.
+    for value in [0u32, 8, 23, 56, 57, 0xffff_ffff] { assert library_with(good, at + 8, value) == "command 7" }
+    // A name goes to the end of its command when no 0 is there.
+    let full = harness.Macho { libraries: [(.Load, "0123456")] }.bytes()
+    let from = std.bytes.find(full, 32, full.len(), "0123456")
+    full[from + 7] = '7'
+    assert only_start(full).libraries == ["01234567"]
+}
+
+test "every truncation of a binary is refused or starts without trapping" {
+    let whole = harness.Macho { text_bytes: 1_000, data_bytes: 100, linkedit_bytes: 100, sections: [("__init_offsets", 8)], libraries: [(.Load, "@rpath/A"), (.Delayed, "@rpath/B")], fixups: .Chained }.bytes()
+    for len in 0..whole.len() {
+        let got = started(whole.view_of()[0..len].to_vec())
+        if len < 12 { assert got == .Ok(.None) } else { assert got.is_err() }
+    }
+    assert started(whole).is_ok()
+}
+
+/// Where the functions of the slice of `bytes` for `arch` begin, as the one file of an `.ipa`, stored or deflated. An empty text stands for a file that does not say it.
+priv fn listed(bytes: Vec<u8>, arch: str) -> str {
+    let all: Vec<Result<str, str>> = []
+    for pack in [harness.Pack.Stored, harness.Pack.Deflated] {
+        let z = harness.Zip.new(harness.ZipStyle {})
+        z.file("Payload/A.app/A", bytes, pack)
+        all.push(provide { ir.ArtifactSource.Memory(harness.Zip.finish(move z)) } {
+            try {
+                let b = parsers.bundle.open(.Ipa, "A.ipa", parsers.bundle.Limits {})?
+                .Ok(if function_starts(b.members[0], arch)? is .Some(found) { if found.is_empty() { "none" } else { std.text.join(["$at" for at in found], " ") } } else { "" })
+            } catch { _ => .Err("refused") }
+        })
+    }
+    assert all[0] == all[1]
+    match all[0] { .Ok(said) | .Err(said) => said.clone() }
+}
+
+test "a binary says where each of its functions begins" {
+    // One byte says how far the next one is, or two, or three.
+    let starts: Vec<u64> = [0, 4, 131, 132, 16_516, 40_000]
+    let whole = harness.Macho { sections: [("__text", 40_004), ("__stubs", 100)], function_starts: starts.clone(), text_bytes: 60_000 }.bytes()
+    assert listed(whole, "arm64") == "0 4 131 132 16516 40000"
+    // What lies behind the section is none of its functions, and a binary for another processor, one without the list and something else say nothing.
+    assert listed(harness.Macho { sections: [("__text", 132)], function_starts: starts, text_bytes: 60_000 }.bytes(), "arm64") == "0 4 131"
+    assert listed(whole, "x86_64") == "" && listed(harness.Macho { sections: [("__text", 400)] }.bytes(), "arm64") == "" && listed(b"APPL????", "arm64") == ""
+    let intel = harness.Macho { cpu: harness.CPU_X86_64, sections: [("__text", 400)], function_starts: [0, 8] }.bytes()
+    let both = harness.universal([(harness.CPU_X86_64, intel), (harness.CPU_ARM64, whole)], false)
+    assert listed(both, "x86_64") == "0 8" && listed(both, "arm64") == "0 4 131 132 16516 40000"
+}
+
+test "a list of functions that lies about itself says nothing, or as much as there is" {
+    let good = harness.Macho { sections: [("__text", 400)], function_starts: [0, 8, 200] }.bytes()
+    let at = std.bytes.find(good, 32, good.len(), b"\x26\x00\x00\x00\x10\x00\x00\x00")
+    assert at < good.len() && listed(good, "arm64") == "0 8 200"
+    for (from, value) in [(at + 8, std.u32.MAX), (at + 12, std.u32.MAX), (at + 12, 0u32)] {
+        let bad = good.clone()
+        for i in 0..4u64 { bad[from + i] = (value >> (8 * i.to_u32()) & 0xff).to_u8() }
+        assert listed(bad, "arm64") == ""
+    }
+    // Numbers without an end, and larger ones than an address can be.
+    for filler in [0xffu8, 0x80, 0x01] {
+        let odd = good.clone()
+        for i in good.len() - 8..good.len() { odd[i] = filler }
+        assert listed(odd, "arm64") != "refused"
+    }
+    for len in 0..good.len() / 64 { let _ = listed(good.view_of()[0..good.len() - len * 64].to_vec(), "arm64") }
+}

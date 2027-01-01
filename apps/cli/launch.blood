@@ -1,0 +1,391 @@
+/// `littmann launch`: what a build runs when it starts, whose code that is, what of it is new, and what an order file would spare. It reads recordings, and starts
+/// nothing. An order file is all that it writes, and only when somebody asks for one.
+namespace littmann
+
+/// Fails when options do not fit together.
+priv fn check_launch(a: LaunchArgs) -> () needs { std.sys.Fs } fails { Failure } {
+    must_be_positive("--top-n", a.top_n)?
+    if a.recording.is_empty() {
+        for (flag, is_there) in [("--since", a.since.is_some()), ("--order-file", a.order_file.is_some()), ("--budget-pages", a.budget_pages.is_some()), ("--budget-before-main", a.budget_before_main.is_some())] {
+            if is_there { fail invalid("$flag needs --recording PATH, which littmann record makes: the app itself does not say what runs when it starts") }
+        }
+    }
+    // Paths of a project mean something once there is one.
+    if a.project.is_none() && a.owners is .Some(path) { check_owners(path)? }
+    if a.order_file is .Some(path) {
+        check_place(path, "--order-file")?
+        if head_at(path, "--order-file")? is .Some(head) && !parsers.own.is_order(head) { fail invalid("--order-file: '$path' exists and was not written by this command, so it was left alone") }
+    }
+}
+
+/// Fails when the rules at `path` say nothing about modules. A CODEOWNERS is about paths in a project, and there is none here: all that runs would look as if nobody owned it.
+priv fn check_owners(path: str) -> () needs { std.sys.Fs } fails { Failure } {
+    // Whoever needs the rules says why they cannot be read.
+    let rules = try { parsers.owners.read(path, std.sys.Fs.read(path)?)? } catch { std.sys.IoError { .. } | parsers.owners.Error.NotJson | parsers.owners.Error.BadRule { .. } => return }
+    if !rules.speaks_of(.Module) && !rules.speaks_of(.Bundle) { fail invalid("--owners: '$path' has no rule about a module or a bundle, and what runs is known by these. With --project PATH, its paths say whose the sources of a module are. Or a .littmann-owners.json has such rules: {\"rules\":[{\"module\":\"PATTERN\",\"owner\":\"@team\"}]}") }
+}
+
+/// What an order file at `path` for `scan` comes to. It is written later, when nothing else can go wrong.
+priv fn order_to_write(path: str, scan: ir.LaunchScan) -> ir.WrittenOrder fails { Failure } {
+    // In place of a good one from yesterday, an empty one would do harm.
+    if scan.order.is_empty() { fail invalid("--order-file: no function that ran is in the LinkMaps of this build, so there is nothing to put in order. Give those of this very build with --linkmap") }
+    ir.WrittenOrder { path: path.clone(), names: scan.order.len(), with_object: scan.order.count({ l => l.object.is_some() }), left_out: scan.order_left_out }
+}
+
+/// `launch` alone is the name of a package here.
+priv fn launched(a: LaunchArgs) -> Reply needs { std.sys.Fs, std.tasks.Tasks } fails { Failure } {
+    let started = std.perf.now_ns()
+    check_launch(a)?
+    let job = host.macos.LaunchJob { artifact: a.app.clone(), linkmaps: a.linkmap.clone(), owners: a.owners.clone(), project: a.project.clone(), recordings: a.recording.clone(), since: a.since.clone(), follows: a.follows.clone() }
+    let scan = try { job.run()? } catch { e => fail job_failure(e, "--project") }
+    let order: Option<ir.WrittenOrder> = if a.order_file is .Some(path) { .Some(order_to_write(path, scan)?) } else { .None }
+    let report = try { engine.launch_report(scan, a.until, engine.Page { rows: a.top_n }, engine.LaunchBudgets { pages: a.budget_pages, before_main: a.budget_before_main }, order, TOOL_VERSION)? } catch {
+        engine.Unmeasured { reason } => fail invalid(reason),
+    }
+    let lines: Vec<str> = ["littmann: ${counted(a.linkmap.len(), "LinkMap")} and ${counted(a.recording.len(), "recording")} in ${(std.perf.now_ns() - started) / 1_000_000} ms"]
+    // Of rules that cannot be read, the document has a warning.
+    if a.project is .Some(path) && owns_nothing(scan) && !scan.warnings.any({ w => w.code == ir.W_COMPANION_SKIPPED }) { lines.push("littmann: there is no CODEOWNERS and no .littmann-owners.json in $path, so nobody knows whose the code is") }
+    if a.order_file is .Some(path) {
+        try { std.sys.Fs.write_atomic(path, std.bytes.of_str(engine.order_file(scan)))? } catch { e => fail unwritten("the order file", path, e) }
+        lines.push("littmann: wrote $path, which the build setting ORDER_FILE takes. Behind xcodebuild it reaches packages too: ORDER_FILE=${engine.shell_word(full_path(path))}")
+    }
+    if a.out.quiet { lines.clear() }
+    let out = match a.out.format { .Json => json_line(report), .Markdown => launch_markdown(report, scan, a.top_n) }
+    if report.budget_violations.is_empty() { return Reply { code: EXIT_OK, out, err: std.text.join(lines, "\n") } }
+    let f = Failure { code: ErrorCode.BudgetExceeded, message: std.text.join([v.message.clone() for v in report.budget_violations], "; ") }
+    lines.push(f.line())
+    Reply { code: f.code.exit(), out, err: std.text.join(lines, "\n") }
+}
+
+/// Whether something runs in `scan`, and there were no rules about whose that is.
+priv fn owns_nothing(scan: ir.LaunchScan) -> bool {
+    let owners = [u.owner.is_some() for u in scan.unmapped]
+    for m in scan.marks { for x in m.modules { owners.push(x.owner.is_some()) } }
+    owners.len() > 0 && !owners.contains(true)
+}
+
+/// The moment that a page is about.
+priv fn until_text(mark: ir.LaunchMark) -> str { match mark { .Launched => "the app has launched", .Active => "the app is active", .End => "the recording ends" } }
+
+/// `1,252 functions`
+priv fn many(n: u64, what: str) -> str { "${engine.grouped(n)} $what${if n == 1 { "" } else { "s" }}" }
+
+/// The build that an earlier recording is of, by its numbers. Many jobs give each build the same ones as `app` has, and on somebody's own Mac nobody has set them. Then only the file tells the two
+/// apart.
+priv fn before_text(s: ir.LaunchSince, app: ir.LaunchApp) -> str {
+    let numbers = ir.version_text(s.version, s.build)
+    if numbers.is_empty() || numbers == ir.version_text(app.version, app.build) || ir.is_unset_version(s.version, s.build) { "`${plain(std.path.file_name(s.path) ?? s.path)}`" } else { prose(numbers) }
+}
+
+/// A module, with the binary that it is in when that has another name. The main executable goes without saying.
+priv fn module_cell(name: str, binary: str) -> str {
+    let place = std.path.file_name(binary) ?? binary
+    if place == name || !binary.contains("/") { prose(name) } else { "${prose(name)} in ${prose(place)}" }
+}
+
+/// An object file as people call it: `Banner`, and `libKit.a(Store)` for one in a library.
+priv fn file_text(object: str) -> str { std.text.strip_suffix(object, ".o") ?? (if object.ends_with(".o)") { "${object[0..object.len() - 3]})" } else { object.clone() }) }
+
+/// What a way to start is called, for a page. A recording can come from anybody, with a name that `record` would never have taken.
+priv fn start_text(called: str) -> str { parsers.store.one_line(called, MOST_CALLED) }
+
+/// How many bytes of the name of a function a page shows. Nearly all are shorter, and the JSON has each of them in full.
+priv const MOST_OF_NAME: u64 = 200
+
+/// Says how many of `total` rows are missing when only `shown` are there.
+priv fn push_hidden(mut out: str, shown: u64, total: u64) { if total > shown { out.push("\n${engine.grouped(total - shown)} more not shown. Raise --top-n to see them.\n") } }
+
+/// What an earlier recording says, when it is about the launch that all other numbers of the page are about. With several ways to start, it can be about another one.
+priv fn since_here(m: ir.MarkScan, scan: ir.LaunchScan) -> Option<ir.LaunchSince> {
+    let .Some(s) = m.since else { return .None }
+    if scan.recordings.find_index({ r => r.called == s.called }) == .Some(m.recording) { .Some(s.clone()) } else { .None }
+}
+
+/// What of the launch that a page is about nobody can look up.
+priv struct Unseen {
+    /// The binaries whose LinkMaps are missing here, each with how many of its functions run until the moment that the page is about, the one with the most first, and how many these are together.
+    named: Vec<(ir.Unmapped, u64)> = [],
+    functions: u64 = 0,
+    /// Those of which the recording has no names, and how many functions ran in them by its end.
+    nameless: Vec<ir.Unmapped> = [],
+    without_name: u64 = 0,
+}
+
+priv fn unseen_in(m: ir.MarkScan, scan: ir.LaunchScan) -> Unseen {
+    let out = Unseen {}
+    for u in scan.unmapped {
+        if u.recording != m.recording { continue }
+        if u.is_nameless() {
+            out.without_name = std.u64.saturating_add(out.without_name, u.functions)
+            out.nameless.push(u.clone())
+        } else if u.until(m.mark) is .Some(n) && n > 0 {
+            out.functions = std.u64.saturating_add(out.functions, n)
+            out.named.push((u.clone(), n))
+        }
+    }
+    out.named.sort_by { a, b => b.1.cmp(a.1).then(a.0.binary.cmp(b.0.binary)) }
+    out
+}
+
+/// How somebody gets the LinkMaps that are missing. In one target the setting is only about that one, and nobody but its maker has that of a framework that came built.
+priv fn how_to_map(takes: str) -> str { "`LD_GENERATE_MAP_FILE=YES` behind `xcodebuild` has Xcode write a LinkMap for each framework and package that it links, and $takes. A framework that came built has none." }
+
+/// The report as a page that somebody reads in half a minute. First what runs and what of it is new, then whose it is, and what an order file would spare comes last: for
+/// most apps that is little. `scan` has what the lists of the report leave out, and `rows` is how long a list may be that only this page has.
+priv fn launch_markdown(r: ir.LaunchReport, scan: ir.LaunchScan, rows: u64) -> str {
+    let out = "# Launch of ${prose(r.app.name)} ${prose(ir.version_text(r.app.version, r.app.build))}".trim()
+    out.push("\n\n")
+    let marks = [m.clone() for m in scan.marks if m.mark == r.until]
+    let unseen = if marks.is_empty() { Unseen {} } else { unseen_in(marks[0], scan) }
+    // Of what has no LinkMap, it is known how much runs, and nothing else.
+    let is_here: bool = marks.view_of().any({ m => m.totals.ran > 0 })
+    let is_known: bool = is_here || unseen.functions > 0
+    if is_known { push_what_runs(mut out, r, scan, marks[0], unseen) } else { out.push("What runs until ${until_text(r.until)} is not known: ${why_unknown(scan, unseen)}.\n") }
+    if r.budgets.len() > 0 { out.push("\n| Budget | Limit | Actual | |\n| :--- | ---: | ---: | :--- |\n") }
+    for b in r.budgets { out.push("| `${b.budget}` | ${engine.grouped(ir.signed_size(b.limit))} | ${engine.grouped(ir.signed_size(b.actual))} | ${if b.kept { "kept" } else { "**broken**" }} |\n") }
+    if is_here { push_modules(mut out, r, scan, marks[0]) }
+    if marks.len() > 0 { push_unseen(mut out, scan, marks[0], unseen, rows) }
+    if marks.len() > 0 && r.since is .Some(s) { push_new(mut out, r, s, scan, since_here(marks[0], scan).is_some() && is_known) }
+    push_before_main(mut out, r, scan, if is_known && is_whole(marks[0], scan) { .Some(early_text(marks[0], unseen)) } else { .None })
+    if is_here { push_pages(mut out, r, marks[0], scan.recordings[marks[0].recording], unseen) }
+    if r.order_file is .Some(o) { push_order(mut out, o, scan.unmapped.len() > 0) }
+    if r.follows is .Some(f) && scan.follows is .Some(all) { push_follows(mut out, f, all) }
+    if r.recordings.len() > 0 { out.push("\n## Recordings\n\n| Recording | Build | Way to start | Launches | The same each time | In this build | Pages | With an order file |\n| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: |\n") }
+    for x in r.recordings {
+        let same: u64 = x.same_pct
+        // Of what is not here, nobody knows the pages.
+        let (now, then) = if x.found == 0 { ("-", "-") } else { (engine.grouped(x.pages), engine.grouped(x.pages_in_order)) }
+        let of = ir.version_text(x.version, x.build)
+        out.push("| ${prose(x.path)} | ${if of.is_empty() { "-" } else { prose(of) }} | ${if x.called.is_empty() { "-" } else { prose(start_text(x.called)) }} | ${x.launches} | $same% | ${here_text(x)} | $now | $then |\n")
+    }
+    if r.since is .Some(s) { push_compared(mut out, r, s) }
+    push_few_warnings(mut out, scan.warnings)
+    out
+}
+
+/// How much of the recording `x` is in the build, for a table: `100% of 813, 1,600 without a LinkMap`.
+priv fn here_text(x: ir.RecordingRow) -> str {
+    let (here, others): (u64, u64) = (pct_of(x), std.u64.saturating_sub(x.functions, x.unmapped))
+    let unseen = "${engine.grouped(x.unmapped)} without a LinkMap"
+    if x.unmapped == 0 { "$here% of ${engine.grouped(others)}" } else if others == 0 { unseen } else { "$here% of ${engine.grouped(others)}, $unseen" }
+}
+
+priv fn pct_of(x: ir.RecordingRow) -> u64 { x.found_pct }
+
+/// Which recording was compared, and with what the two were made when that differs. Where one of them does not say that, nobody knows whether it does.
+priv fn push_compared(mut out: str, r: ir.LaunchReport, s: ir.LaunchSince) {
+    out.push("\nCompared with `${plain(s.path)}`${if s.version.is_some() || s.build.is_some() { " of ${prose(ir.version_text(s.version, s.build))}" } else { "" }}.")
+    if r.recordings.find_index({ x => x.called == s.called }) is .Some(i) {
+        let now = r.recordings[i]
+        if !s.device.is_empty() && !now.device.is_empty() && (s.device != now.device || s.ios != now.ios) { out.push(" That was made with ${prose(system_text(s.ios, s.device))}, and the one of now with ${prose(system_text(now.ios, now.device))}.") }
+    }
+    out.push("\n")
+}
+
+/// A simulator by its model and its iOS: `iPhone 17 Pro and iOS 26.5`.
+priv fn system_text(ios: str, device: str) -> str { if ios.is_empty() { device.clone() } else { "$device and iOS $ios" } }
+
+/// Why nobody can say what runs until the moment that the page is about. Nobody may take that for a launch that runs nothing.
+priv fn why_unknown(scan: ir.LaunchScan, x: Unseen) -> str {
+    if scan.marks.is_empty() { return "that takes a recording, which `littmann record` makes" }
+    if x.nameless.len() > 0 { return "${many(x.without_name, "function")} had run by the end of the recording, without ${if x.without_name == 1 { "a name" } else { "names" }}, because ${binaries_text(x.nameless)} had no LinkMap then" }
+    if scan.recordings.view_of().all({ r => r.functions == 0 }) { return "no function ran in half of the launches of the recording" }
+    // Whatever nobody can look up can be of this app, so only when all of it is gone it is of another one.
+    if scan.recordings.view_of().any({ r => r.found > 0 || r.unmapped > 0 }) { "the recording has nothing that ran until then" } else { "nothing of the recording is in this build, so it is of another app" }
+}
+
+/// The names of `all` in a sentence, or the first of them.
+priv fn binaries_text(all: [ir.Unmapped]) -> str { named(["`${plain(std.path.file_name(u.binary) ?? u.binary)}`" for u in all], all.len(), ", ") }
+
+/// `62 are new since 7.3.1 (4098), and 14 others no longer run by then`: some of these can run later now. `part` says of what: `62 of them are new ...`
+priv fn news_of(s: ir.LaunchSince, app: ir.LaunchApp, part: str) -> str {
+    let before = before_text(s, app)
+    let news = if s.added == 0 { "nothing is new since $before" } else { "${engine.grouped(s.added)} $part${if s.added == 1 { "is" } else { "are" }} new since $before" }
+    if s.gone > 0 { news.push(", and ${engine.grouped(s.gone)} ${if s.gone == 1 { "other no longer runs" } else { "others no longer run" }} by then") }
+    let blind = ["`${plain(std.path.file_name(x) ?? x)}`" for x in s.not_compared]
+    if blind.len() > 0 { news.push(". Of ${named(blind, blind.len(), ", ")}, nobody knows that: ${if blind.len() == 1 { "it" } else { "they" }} had no LinkMap when one of the two was recorded") }
+    news
+}
+
+/// Whether the recording that `m` is about is one of nearly this build. Another one is only about a part of the launch.
+priv fn is_whole(m: ir.MarkScan, scan: ir.LaunchScan) -> bool { !scan.recordings[m.recording].is_worn() }
+
+/// How many functions run, how many of them nobody can look up, and how many are new.
+priv fn push_what_runs(mut out: str, r: ir.LaunchReport, scan: ir.LaunchScan, m: ir.MarkScan, x: Unseen) {
+    let way = scan.recordings[m.recording]
+    let ran = m.totals.ran
+    let all = if ran > 0 { ran } else { x.functions }
+    out.push("${many(all, "function")} run${if all == 1 { "s" } else { "" }} until ${until_text(r.until)}")
+    // Where nobody knows a page of any of them, none reads the most.
+    if scan.recordings.len() > 1 { out.push(" ${if way.called.is_empty() { "in `${plain(way.path)}`" } else { "when it starts as `${plain(start_text(way.called))}`" }}, ${if ran > 0 { "which reads the most" } else { "the first" }} of ${scan.recordings.len()} recordings") }
+    out.push(".")
+    if x.functions > 0 {
+        let places = if x.named.len() == 1 { "${binaries_text([x.named[0].0.clone()])}, which has no LinkMap here, so nobody knows its modules and pages" } else { "${engine.grouped(x.named.len())} binaries that have no LinkMap here, so nobody knows their modules and pages" }
+        out.push(if ran > 0 { " ${engine.grouped(x.functions)} more ran in $places." } else if x.functions == 1 { " It is in $places." } else { " They are in $places." })
+    }
+    // What is new is said of all of a launch, and not of the part that is here.
+    let whole = is_whole(m, scan)
+    if !whole { out.push(" That is not all of it: only ${pct_of(way)}% of what ${if way.unmapped == 0 { "the recording has" } else { "can be looked up of the recording" }} is in this build.") }
+    if ir.is_other_version(way, r.app) { out.push(" ${prose(ir.version_text(way.version, way.build))} was recorded, so what this build does differently is not in it.") }
+    if since_here(m, scan) is .Some(s) {
+        let news = news_of(s, r.app, if whole && way.unmapped == 0 || ran == 0 && s.functions == all { "of them " } else { "of the ${engine.grouped(s.functions)} in the recording until then " })
+        out.push(" ${if s.added == 0 { "N${news[1..]}" } else { news }}.")
+    }
+    out.push("\n")
+}
+
+/// Whose the functions are that run.
+priv fn push_modules(mut out: str, r: ir.LaunchReport, scan: ir.LaunchScan, m: ir.MarkScan) {
+    let news = since_here(m, scan)
+    let has_owner: bool = r.modules.view_of().any({ x => x.owner.is_some() })
+    out.push("\n| Module |${if has_owner { " Owner |" } else { "" }} Functions |${if news.is_some() { " New |" } else { "" }} Pages |\n| :--- |${if has_owner { " :--- |" } else { "" }} ---: |${if news.is_some() { " ---: |" } else { "" }} ---: |\n")
+    for x in r.modules {
+        out.push("| ${module_cell(x.name, x.binary)} |${if has_owner { " ${prose(x.owner ?? "")} |" } else { "" }} ${engine.grouped(x.ran)} |")
+        if news is .Some(s) {
+            let added = if s.modules.find_index({ y => y.name == x.name && y.binary == x.binary }) is .Some(i) { s.modules[i].added } else { 0 }
+            out.push(" ${if s.not_compared.contains(x.binary) { "-" } else { engine.grouped(added) }} |")
+        }
+        out.push(" ${engine.grouped(x.pages)} |\n")
+    }
+    push_hidden(mut out, r.modules.len(), r.modules_total)
+}
+
+/// The binaries that have no LinkMap here, or had none when it was recorded, with all that is known of them, `rows` at most, and how somebody gets what is missing.
+priv fn push_unseen(mut out: str, scan: ir.LaunchScan, m: ir.MarkScan, x: Unseen, rows: u64) {
+    let shown = std.num.min(rows, x.named.len())
+    if shown > 0 {
+        let news = since_here(m, scan)
+        let has_owner: bool = x.named.view_of().any({ u => u.0.owner.is_some() })
+        out.push("\n| Binary without a LinkMap |${if has_owner { " Owner |" } else { "" }} Functions |${if news.is_some() { " New |" } else { "" }}\n| :--- |${if has_owner { " :--- |" } else { "" }} ---: |${if news.is_some() { " ---: |" } else { "" }}\n")
+        for (u, n) in x.named.view_of()[0..shown] {
+            out.push("| ${prose(std.path.file_name(u.binary) ?? u.binary)} |${if has_owner { " ${prose(u.owner ?? "")} |" } else { "" }} ${engine.grouped(n)} |")
+            if news is .Some(s) {
+                let added: u64 = 0
+                for f in s.files { if f.binary == u.binary { added += f.added } }
+                out.push(" ${if s.not_compared.contains(u.binary) { "-" } else { engine.grouped(added) }} |")
+            }
+            out.push("\n")
+        }
+        push_hidden(mut out, shown, x.named.len())
+    }
+    // When nothing else is known, the page has said this already.
+    if x.without_name > 0 && (m.totals.ran > 0 || shown > 0) { out.push("\nBy the end of the recording, ${engine.grouped(x.without_name)} more ${if x.without_name == 1 { "function" } else { "functions" }} had run in ${binaries_text(x.nameless)}, and nobody knows which: ${if x.nameless.len() == 1 { "it" } else { "these" }} had no LinkMap when that was recorded.\n") }
+    // A few functions of a library that somebody else has built are no reason to do anything.
+    let again = x.nameless.len() > 0 && scan.recordings[m.recording].is_part()
+    if shown > 0 || again { out.push("\n${how_to_map(if again { "`--linkmap` takes them, for `littmann record` and here" } else { "`--linkmap` takes them" })}\n") }
+}
+
+/// Where that is which is new: in which files, whose they are, and what it is called. The page has said how much it is when `is_said`.
+priv fn push_new(mut out: str, r: ir.LaunchReport, s: ir.LaunchSince, scan: ir.LaunchScan, is_said: bool) {
+    if is_said && s.added == 0 { return }
+    out.push("\n## New since ${before_text(s, r.app)}\n")
+    if !is_said {
+        // The first recording of this way to start is the one that was compared.
+        let now = if r.recordings.find_index({ x => x.called == s.called }) is .Some(i) { r.recordings[i].path.clone() } else { "" }
+        out.push("\n${if s.called.is_empty() { "In `${plain(now)}`" } else { "When it starts as `${plain(start_text(s.called))}`" }}, ${news_of(s, r.app, "of ${many(s.functions, "function")} ")}.\n")
+    }
+    if s.files.len() > 0 {
+        let has_owner: bool = s.files.view_of().any({ f => f.owner.is_some() })
+        out.push("\n| File | Module |${if has_owner { " Owner |" } else { "" }} New functions |\n| :--- | :--- |${if has_owner { " :--- |" } else { "" }} ---: |\n")
+        for f in s.files {
+            let is_unseen = scan.unmapped.view_of().any { u => u.binary == f.binary && !u.has_linkmap }
+            let place = if f.module is .Some(name) { module_cell(name, f.binary) } else if is_unseen { "${prose(std.path.file_name(f.binary) ?? f.binary)} has no LinkMap here" } else { "not in this build" }
+            out.push("| ${if f.whole_module { "all of " } else { "" }}${prose(file_text(f.object))} | $place |${if has_owner { " ${prose(f.owner ?? "")} |" } else { "" }} ${engine.grouped(f.added)} |\n")
+        }
+        push_hidden(mut out, s.files.len(), s.files_total)
+        if s.files.view_of().any({ f => f.whole_module }) { out.push("\nOf a Swift package, Xcode makes a single object file, so which of its files that is only the names below can say.\n") }
+    }
+    if s.new_functions.is_empty() { return }
+    out.push("\nIn the order in which they run:\n\n")
+    for f in s.new_functions { out.push("- `${plain(parsers.store.one_line(f.name, MOST_OF_NAME))}` in ${prose(file_text(f.object))}\n") }
+    if s.added > s.new_functions.len() { out.push("- and ${engine.grouped(s.added - s.new_functions.len())} more\n") }
+}
+
+/// How many functions run before the first line of the app, or nothing when the recording does not say where that begins. What has no LinkMap counts by its name.
+priv fn early_text(m: ir.MarkScan, x: Unseen) -> str {
+    let .Some(i) = m.phases.find_index({ p => p.phase == .BeforeMain }) else { return "" }
+    let unseen: u64 = 0
+    for (u, _) in x.named { unseen += u.before_main ?? 0 }
+    let all = m.phases[i].functions + unseen
+    // Nobody knows when that ran which has no name.
+    let least = if x.nameless.len() > 0 { "At least " } else { "" }
+    "$least${many(all, "function")} ${if all == 1 { "runs" } else { "run" }} before the first line of the app${if unseen > 0 && unseen < all { ", ${engine.grouped(unseen)} of them in binaries without a LinkMap here" } else { "" }}. "
+}
+
+/// What the app does before its own first line. `early` says how many functions that are, when that is known.
+priv fn push_before_main(mut out: str, r: ir.LaunchReport, scan: ir.LaunchScan, early: Option<str>) {
+    let b = r.before_main
+    out.push("\n## Before main\n\n${early ?? ""}")
+    let hidden = std.u64.saturating_sub(b.own_libraries_total, b.own_libraries.len())
+    out.push("The headers name ${many(b.initializers, "static initializer")} and ${many(b.load_methods, "`+load` method")}, and iOS loads ${if b.own_libraries_total == 1 { "1 framework or library" } else { "${engine.grouped(b.own_libraries_total)} frameworks and libraries" }} of the app first")
+    if b.own_libraries.len() > 0 { out.push(": ${std.text.join(["`${plain(std.path.file_name(x) ?? x)}`" for x in b.own_libraries], ", ")}${if hidden > 0 { " and ${engine.grouped(hidden)} more" } else { "" }}") }
+    out.push(".\n")
+    let old = scan.before_main.old_fixups.len()
+    if old > 0 { out.push("\nAll pointers in these have to be put right first, because they were linked for an old version of iOS: ${named(["`${plain(x)}`" for x in b.old_fixups], old, ", ")}.\n") }
+}
+
+/// How many pages of code the launch reads, and how many of them an order file would spare. Nothing here says how long that takes, because nobody knows. `way` is the recording that `m` is about.
+priv fn push_pages(mut out: str, r: ir.LaunchReport, m: ir.MarkScan, way: ir.RecordingRow, x: Unseen) {
+    let t = m.totals
+    let spared = std.u64.saturating_sub(t.pages, t.pages_in_order)
+    out.push("\n## Pages of code\n\n${if way.unmapped == 0 { "What runs is on ${engine.grouped(t.pages)} of ${many(t.pages_total, "page")} of code. " } else { "What can be looked up is on ${engine.grouped(t.pages)} of ${many(t.pages_total, "page")} of code in the binaries with a LinkMap. " }}")
+    // Whoever has little to win is not asked to do anything about it. Where much of the launch is somewhere else, nobody can say that it is little.
+    out.push(if spared == 0 { "An order file would spare none of them.\n" } else if spared < ir.LITTLE_GAIN { "With an order file it would be on ${engine.grouped(t.pages_in_order)}. ${if way.is_part() { "What it would spare of the rest, nobody knows." } else { "${if spared == 1 { "1 page fewer" } else { "${engine.grouped(spared)} pages fewer" }} to read is little to win." }}\n" } else { "With an order file it would be on ${engine.grouped(t.pages_in_order)}: **${engine.grouped(spared)} pages fewer to read.**${if r.order_file.is_none() { " `--order-file PATH` writes one." } else { "" }}\n" })
+    out.push("\n| Part of the launch | Functions | Pages |\n| :--- | ---: | ---: |\n")
+    for i in 0..r.phases.len() {
+        let p = r.phases[i]
+        // Each has only what is not in the one before.
+        let from = if i == 0 { "Until" } else { "Then until" }
+        out.push("| ${match p.phase { .BeforeMain => "Before main", .Launched => "$from ${until_text(.Launched)}", .Active => "$from ${until_text(.Active)}", .End => "$from ${until_text(.End)}" }} | ${engine.grouped(p.functions)} | ${engine.grouped(p.pages)} |\n")
+    }
+    if r.binaries_total < 2 { return }
+    let ran = [b.clone() for b in r.binaries if b.ran > 0]
+    let all = m.binaries.count({ b => b.ran > 0 })
+    // Something ran in these, and nobody knows what.
+    let nameless = x.nameless.count { u => u.has_linkmap }
+    out.push("\n| Binary | Functions | Pages | With an order file |\n| :--- | ---: | ---: | ---: |\n")
+    for b in ran { out.push("| ${prose(b.path)} | ${engine.grouped(b.ran)} | ${engine.grouped(b.pages)} | ${engine.grouped(b.pages_in_order)} |\n") }
+    push_hidden(mut out, ran.len(), all)
+    if all + nameless < r.binaries_total { out.push("\nUntil then, nothing runs in ${engine.grouped(r.binaries_total - all - nameless)} more.\n") }
+}
+
+/// What nobody expects of a setting, and what does it instead.
+priv const NO_PACKAGES: str = "A setting of the project does not reach packages: for these, `ORDER_FILE=PATH` goes behind `xcodebuild`."
+
+/// The order file that this run has written, and what takes it. It is only about a part of what runs when LinkMaps are missing (`is_part`).
+priv fn push_order(mut out: str, o: ir.WrittenOrder, is_part: bool) {
+    out.push("\n## Order file\n\n`${plain(o.path)}` has ${many(o.names, "name")}${if o.with_object > 0 { ", ${engine.grouped(o.with_object)} of them with the object file in front" } else { "" }}. The build setting `ORDER_FILE` takes it, for Release. $NO_PACKAGES\n")
+    if is_part { out.push("\nWhat nobody can look up is not in it.\n") }
+    if o.left_out > 0 { out.push("\n${many(o.left_out, "function")} that ran ${if o.left_out == 1 { "has a name" } else { "have names" }} that no order file can say.\n") }
+}
+
+/// Whether the linker has used the order file that somebody asked about. `all` has every binary.
+priv fn push_follows(mut out: str, f: ir.Followed, all: ir.Followed) {
+    let (used, asked) = (all.binaries.count({ b => b.followed }), all.binaries.len())
+    out.push("\n## Does the linker follow ${prose(f.path)}?\n\n")
+    if asked == 0 {
+        out.push("Nobody can say: none of its ${many(f.names, "name")} is in the LinkMaps that are here.\n")
+        return
+    }
+    let pct: u64 = f.found_pct
+    out.push("${if used == asked { "Yes" } else if used == 0 { "No" } else { "Not everywhere" }}: it has used it for ${engine.grouped(used)} of ${if asked == 1 { "1 binary" } else { "${engine.grouped(asked)} binaries" }}. ${engine.grouped(f.found)} of its ${many(f.names, "name")} are in the LinkMaps that are here ($pct%).")
+    if used < asked { out.push(" $NO_PACKAGES") }
+    out.push("\n\n| Binary | Functions with a line | In place | |\n| :--- | ---: | ---: | :--- |\n")
+    for b in f.binaries { out.push("| ${prose(b.path)} | ${engine.grouped(b.found)} | ${engine.grouped(b.in_place)} | ${if b.followed { "used" } else { "**not used**" }} |\n") }
+    push_hidden(mut out, f.binaries.len(), asked)
+}
+
+/// How many warnings with one code a page has. An app can have a hundred frameworks, and say the same about each.
+priv const ALIKE: u64 = 3
+
+priv fn push_few_warnings(mut out: str, warnings: [ir.Warning]) {
+    let few: Vec<ir.Warning> = []
+    let times: Map<str, u64> = Map.new()
+    for w in warnings {
+        let n = (times.lookup(w.code) ?? 0) + 1
+        times.insert(w.code.clone(), n)
+        if n <= ALIKE { few.push(w.clone()) }
+    }
+    push_warnings(mut out, few)
+    times.for_each { code, n => if n > ALIKE { out.push("- `$code`: ${n - ALIKE} more like these\n") } }
+}

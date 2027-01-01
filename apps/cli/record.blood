@@ -1,0 +1,142 @@
+/// `littmann record`: starts a build for the simulator a few times, and saves which of its functions ran, and in which order. This is the only command that starts an
+/// app. What that does online is up to the app, and Littmann itself asks nobody.
+namespace littmann
+
+/// How far each number goes. More launches than these say nothing new, and an app that was active for a minute has started.
+priv const MOST_LAUNCHES: u64 = 20
+priv const MOST_SECONDS: u64 = 60
+
+/// The least and the most seconds that an app can have until it is active. Below the first, a Mac with something else to do would miss one that is well.
+priv const LEAST_WAIT: u64 = 5
+priv const MOST_WAIT: u64 = 600
+
+/// The most bytes in the name of a way to start.
+priv const MOST_CALLED: u64 = 60
+
+/// Where a recording is, for people.
+priv fn step_text(step: host.macos.RecordStep) -> str {
+    match step {
+        .Building { minutes } => if minutes == 0 { "Xcode builds the app" } else { "Xcode builds the app, for $minutes min by now" },
+        .Preparing => "looking at the build",
+        .Booting => "starting the simulator",
+        .Installing => "installing the app",
+        .Launching { launch, of } => "launch $launch of $of",
+        .Waiting { launch, of } => "launch $launch of $of is not active yet. Is iOS asking something?",
+        .Reading => "reading what ran",
+    }
+}
+
+/// Hands each step on to whoever waits for the recording.
+priv layer Reporter(news: std.sync.Channel<News>): host.macos.Progress {
+    fn say(step: host.macos.RecordStep) { let _ = news.send(.Began(step)) }
+}
+
+/// `e` as a code of the catalog.
+priv fn record_failure(e: host.macos.RecordError) -> Failure {
+    match e {
+        .Missing { input, path } => job_failure(.Missing { input, path: path.clone() }, ""),
+        .Unreadable { input, path, reason } => job_failure(.Unreadable { input, path: path.clone(), reason: reason.clone() }, ""),
+        .Unfit { reason } => invalid(reason.clone()),
+        .NoLaunch { reason } | .NotActive { reason, .. } => Failure { code: .LaunchFailed, message: reason.clone() },
+        .Stopped => Failure { code: .Internal, message: "the recording was stopped, and nothing of it is left" },
+    }
+}
+
+/// What somebody can do about an app that was not active within `wait` seconds, beside the `reason`. `command` shows the simulator, when this Xcode has an app for that.
+priv fn what_to_do(reason: str, command: str, wait: u64) -> str {
+    let more = if wait < MOST_WAIT { ". On a slow machine, --wait gives the app more than $wait seconds" } else { "" }
+    let show = if command.is_empty() { "" } else { ". To see the simulator: $command" }
+    "$reason. A simulator that runs already goes on after a recording, so start it before, and there is time to answer whatever iOS asks$more$show"
+}
+
+/// `text` as the name of a way to start. It stands in one line of every page about it.
+priv fn name_of_start(text: str) -> str fails { Failure } {
+    let name = text.trim()
+    if name.len() > MOST_CALLED { fail invalid("--called takes $MOST_CALLED bytes at most, got ${name.len()}") }
+    if std.bytes.of_str(name).view_of().any({ b => b < ' ' || b == 0x7f }) { fail invalid("--called takes a name on one line") }
+    name
+}
+
+/// What `--env` gives to the app.
+priv fn variables_in(given: [str]) -> Vec<(str, str)> fails { Failure } {
+    let out: Vec<(str, str)> = []
+    for x in given {
+        let at = x.find("=") ?? 0
+        if at == 0 { fail invalid("--env needs KEY=VALUE, got '$x'") }
+        out.push((x[0..at].clone(), x[at + 1..].clone()))
+    }
+    out
+}
+
+/// Fails unless a recording can go to `path`. The launches take a minute or more, so this is asked before them, and once more behind them.
+priv fn check_output(path: str) -> () needs { std.sys.Fs } fails { Failure } {
+    check_place(path, "--output")?
+    if head_at(path, "--output")? is .Some(head) && !parsers.own.is_recording(head) { fail invalid("--output: '$path' exists and is no recording, so it was left alone") }
+}
+
+/// Fails when nobody may write beside `path`.
+priv fn try_place(path: str) -> () needs { std.sys.Fs } fails { Failure } {
+    let trial = try { std.sys.AtomicFile.create(path, 0o644)? } catch { e => fail unwritten("the recording", path, e) }
+    trial.abort()
+}
+
+priv fn unwritten(what: str, path: str, e: std.sys.IoError) -> Failure { Failure { code: ErrorCode.Internal, message: "cannot write $what to $path: ${e.kind.message()}" } }
+
+priv fn record(a: RecordArgs, news: std.sync.Channel<News>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { Failure } {
+    let started = std.perf.now_ns()
+    in_range("--launches", a.launches, MOST_LAUNCHES)?
+    in_range("--seconds", a.seconds, MOST_SECONDS)?
+    if a.wait < LEAST_WAIT || a.wait > MOST_WAIT { fail invalid("--wait must be between $LEAST_WAIT and $MOST_WAIT, got ${a.wait}") }
+    let job = host.macos.RecordJob { app: a.app.clone(), linkmaps: a.linkmap.clone(), simulator: a.simulator.clone(), launches: a.launches, seconds: a.seconds, wait: a.wait, called: name_of_start(a.called ?? "")?, env: variables_in(a.env)?, arguments: a.launch_arg.clone() }
+    check_output(a.output)?
+    let done = try {
+        if job.nameless()? is .Some(why) { fail invalid("nothing that runs in ${a.app} would have a name without the linker map of its executable: $why. Build it with LD_GENERATE_MAP_FILE=YES behind xcodebuild, and give what that writes, such as Nimbus-LinkMap-normal-arm64.txt, with --linkmap") }
+        try_place(a.output)?
+        provide { Reporter(news) } { job.run(std.sys.temp_dir_for(std.path.host_flavor()), TOOL_VERSION)? }
+    } catch {
+        Failure { code, message } => fail Failure { code, message },
+        host.macos.RecordError.NotActive { reason, udid } => {
+            let command = host.macos.show_simulator_command(host.macos.platforms(std.sys.Env.var("DEVELOPER_DIR")), udid)
+            fail Failure { code: .LaunchFailed, message: what_to_do(reason, command, a.wait) }
+        },
+        e => fail record_failure(e),
+    }
+    let r = done.recording
+    check_output(a.output)?
+    // Whole or not at all, whoever ends this in the middle.
+    try { std.sys.Fs.write_atomic(a.output, std.bytes.of_str(json_line(r)))? } catch { e => fail unwritten("the recording", a.output, e) }
+    let report = ir.RecordReport {
+        schema_version: ir.SCHEMA_VERSION, tool_version: TOOL_VERSION, recording_path: a.output.clone(), app: done.app.clone(), simulator: done.simulator.name.clone(), device: r.device.clone(), ios: done.simulator.ios.clone(), called: r.called.clone(),
+        launches: [ir.RecordedCounts { before_main: l.main, launched: l.launched, active: l.active, end: l.ran.len() } for l in r.launches],
+        same_pct: launch.same_pct(r), binaries: r.binaries.clone(), warnings: done.warnings.clone(),
+    }
+    let err = if a.out.quiet { "" } else { "littmann: recorded ${launches_text(a.launches)} in ${(std.perf.now_ns() - started) / 1_000_000_000} s" }
+    Reply { code: EXIT_OK, out: match a.out.format { .Json => json_line(report), .Markdown => record_markdown(report) }, err }
+}
+
+priv fn launches_text(n: u64) -> str { if n == 1 { "1 launch" } else { "${engine.grouped(n)} launches" } }
+
+/// How many binaries the page of a recording lists.
+priv const LISTED_BINARIES: u64 = 10
+
+/// What was recorded, for people.
+priv fn record_markdown(r: ir.RecordReport) -> str {
+    let same: u64 = r.same_pct
+    let out = "# Recording of ${prose(r.app.name)} ${prose(ir.version_text(r.app.version, r.app.build))}".trim()
+    // Somebody can have called it anything, and its model decides what an app does there.
+    let model = if r.device.is_empty() || r.device == r.simulator { "" } else { " (${prose(r.device)})" }
+    out.push("\n\n${launches_text(r.launches.len())} in ${prose(r.simulator)}$model with iOS ${prose(r.ios)}, saved to `${plain(r.recording_path)}`.${if r.called.is_empty() { "" } else { " This way to start is called `${plain(r.called)}`." }}${if r.launches.len() > 1 { " Of the functions that ran in any of them, $same% ran in every one." } else { "" }}\n")
+    out.push("\n| Functions that had run | Before main | Launched | Active | At the end |\n| :--- | ---: | ---: | ---: | ---: |\n")
+    for i in 0..r.launches.len() {
+        let l = r.launches[i]
+        out.push("| Launch ${i + 1} | ${engine.grouped(l.before_main)} | ${engine.grouped(l.launched)} | ${engine.grouped(l.active)} | ${engine.grouped(l.end)} |\n")
+    }
+    let few = r.binaries.view_of()[0..std.num.min(LISTED_BINARIES, r.binaries.len())]
+    out.push("\n| Binary | Functions watched | Names |\n| :--- | ---: | :--- |\n")
+    for b in few { out.push("| ${prose(b.path)} | ${engine.grouped(b.functions)} | ${if b.named { "yes" } else { "no, and ${engine.grouped(b.unnamed_ran)} ran" }} |\n") }
+    if r.binaries.len() > few.len() { out.push("\n${r.binaries.len() - few.len()} more not shown. The JSON has all of them.\n") }
+    if r.binaries.view_of().any({ b => !b.named && b.unnamed_ran > 0 }) { out.push("\nWhat ran without a name never gets one. ${how_to_map("`--linkmap` takes them")}\n") }
+    out.push("\nWhat that says about a build: `littmann launch APP --linkmap LINKMAP --recording ${plain(engine.shell_word(r.recording_path))}`\n")
+    push_few_warnings(mut out, r.warnings)
+    out
+}

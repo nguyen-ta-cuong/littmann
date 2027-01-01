@@ -1,0 +1,86 @@
+/// What counts as a function of a binary, and what its object file is called. The helpers here make the builds of all tests in this package.
+namespace launch
+
+/// The LinkMap of a binary with `functions`: the object file, the bytes and the name of each, in the order in which they lie there. The first one begins with a page.
+priv fn map_of(functions: [(str, u64, str)]) -> harness.LinkMap {
+    let out = harness.LinkMap { path: "/b/Nimbus.app/Nimbus" }
+    for (object, bytes, name) in functions {
+        if !out.objects.contains(object) { out.objects.push(object.clone()) }
+        out.symbols.push(("__text", (out.objects.index_of(object) ?? 0) + 1, bytes, name.clone()))
+    }
+    out
+}
+
+priv fn read(path: str, text: [u8]) -> Code needs { std.tasks.Tasks } fails { parsers.linkmap.Error } {
+    let .Some(c) = code_of(path, parsers.linkmap.parse(text)?, 1_000_000_000) else { assert false }
+    c
+}
+
+/// The functions of `c` as `at+bytes name`.
+priv fn functions_in(c: Code, text: [u8]) -> Vec<str> { ["${f.at}+${f.bytes} ${std.text.from_utf8_lossy(f.name(text))}" for f in c.functions] }
+
+test "the functions are what lies in __text and has bytes" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let m = map_of([("/b/A.o", 100, "_main"), ("/b/A.o", 0, "_folded"), ("/b/A.o", 40, "lJTI24_0"), ("/k/libKit.a[3](Store.o)", 8, "-[Shop open:with:]")])
+        m.symbols.push(("__objc_stubs", 1, 32, "_objc_msgSend$$open"))
+        m.symbols.push(("__cstring", 1, 9, "literal string: _main"))
+        let text = m.bytes()
+        let c = read("Nimbus", text)?
+        assert functions_in(c, text) == ["0+100 _main", "100+40 lJTI24_0", "140+8 -[Shop open:with:]"]
+        assert c.path == "Nimbus" && c.address == 0x1_0000_4000 && c.bytes == 148
+        assert [object_name(c.objects[f.object.to_u64()]) for f in c.functions] == ["A.o", "A.o", "libKit.a(Store.o)"]
+        // Without code there is nothing that a launch could read.
+        let none = read("Kit", b"# Path: x\n# Arch: arm64\n# Object files:\n[  0] a.o\n# Sections:\n0x1000\t0x20\t__DATA\t__data\n# Symbols:\n0x1000\t0x20\t[  0] _x\n")?
+        assert none.functions.is_empty() && none.bytes == 0 && none.objects == ["a.o"]
+    }
+}
+
+/// A LinkMap whose section `__text` has `bytes` bytes, with the lines `rows` in it as they are.
+priv fn rows_in(bytes: str, rows: str) -> Vec<u8> { std.bytes.of_str("# Path: x\n# Arch: arm64\n# Object files:\n[  0] linker synthesized\n[  1] /b/A.o\n# Sections:\n0x1000\t0x100\t__OTHER\t__text\n0x5000\t$bytes\t__TEXT\t__text\n# Symbols:\n$rows") }
+
+test "a LinkMap that is out of order, or whose functions overlap, counts nothing twice" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // The one in another segment is no code of the app, the last one ends behind the section, and one begins where another does.
+        let text = rows_in("0x100", "0x5080\t0x40\t[  1] _late\n0x5000\t0x90\t[  1] _early\n0x5080\t0x20\t[  1] _again\n0x1000\t0x40\t[  1] _elsewhere\n0x50F0\t0xFFFFFFFFFFFFFFF0\t[  1] _last\n0x5100\t0x10\t[  1] _behind\n")
+        assert functions_in(read("Nimbus", text)?, text) == ["0+128 _early", "128+64 _late", "240+16 _last"]
+        let backwards = rows_in("0x30", "0x5020\t0x10\t[  1] _c\r\n0x5010\t0x10\t[  1] _b\r\n0x5000\t0x10\t[  1] _a\r\n")
+        assert functions_in(read("Nimbus", backwards)?, backwards) == ["0+16 _a", "16+16 _b", "32+16 _c"]
+    }
+}
+
+test "a LinkMap that says it has more code than an app can have is none" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let text = rows_in("0xFFFFFFFFFFFFFFFF", "0x5000\t0x40\t[  1] _a\n")
+        assert code_of("Nimbus", parsers.linkmap.parse(text)?, 8_589_934_592).is_none()
+        let small = rows_in("0x100", "")
+        assert code_of("Nimbus", parsers.linkmap.parse(small)?, 256).is_some() && code_of("Nimbus", parsers.linkmap.parse(small)?, 255).is_none()
+    }
+}
+
+test "a function is found by the address where it begins, and by no other" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let c = read("Nimbus", map_of([("A.o", 8, "_a"), ("A.o", 4, "_b"), ("A.o", 12, "_c")]).bytes())?
+        assert [c.starting_at(0x1_0000_4000 + at) for at in [0u64, 4, 8, 12, 16, 24]] == [.Some(0), .None, .Some(1), .Some(2), .None, .None]
+        assert c.starting_at(0) == .None && c.starting_at(std.u64.MAX) == .None
+    }
+}
+
+test "a LinkMap has a line for each function of its binary, and one of another build has not" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let c = read("Nimbus", map_of([("A.o", 8, "_a"), ("A.o", 0, "_folded"), ("A.o", 4, "_b"), ("A.o", 12, "_c")]).bytes())?
+        assert c.lacks([]) == 0 && c.lacks([0, 8, 12]) == 0 && c.lacks([8]) == 0
+        // The same functions in another order lie elsewhere, but for a few.
+        assert c.lacks([0, 12, 16]) == 1 && c.lacks([4, 16, 20]) == 3 && c.lacks([std.u64.MAX]) == 1
+        // A second way into a function has a line without bytes, somewhere in it.
+        let text = rows_in("0x20", "0x5000\t0x10\t[  1] _a\n0x5008\t0x00\t[  1] _entry\n0x5010\t0x10\t[  1] _b\n")
+        assert read("Nimbus", text)?.lacks([0, 8, 16]) == 0 && read("Nimbus", text)?.lacks([0, 4, 16]) == 1
+    }
+}
+
+test "an object file is called what an order file calls it" {
+    for (path, name) in [
+        ("/b/Nimbus.build/Objects-normal/arm64/Store.o", "Store.o"), ("libKit.a(Store.o)", "libKit.a(Store.o)"), ("/k/libKit.a[3](Store.o)", "libKit.a(Store.o)"), ("/k/libKit.a[arm64][12](b (1).o)", "libKit.a(b (1).o)"),
+        ("./Kit.framework/Kit(Store.o)", "Kit(Store.o)"), ("/k/Kit.framework/Kit[arm64][7](Store.o)", "Kit(Store.o)"), ("/k (old)/libKit (2).a[1](a[1].o)", "libKit (2).a(a[1].o)"), ("linker synthesized", "linker synthesized"),
+        ("", ""), ("a)", "a)"), ("libKit.a[3)", "libKit.a[3)"), ("libKit.a[3]", "libKit.a[3]"), ("(Store.o)", "(Store.o)"), ("é[1](ü.o)", "é(ü.o)"),
+    ] { assert "$path is ${object_name(path)}" == "$path is $name" }
+}

@@ -1,0 +1,156 @@
+/// What the recorder leaves of one launch: the file into which `host/macos/recorder.c` writes while the app runs. The app can end at any moment, and it can write into that
+/// file itself, so nothing in it is to be trusted.
+///
+/// Numbers are little-endian. The file has a head of 64 bytes, room for images of 1,088 bytes each, and room for hits of 16 bytes each. What
+/// is not written yet is zero.
+///
+/// | Head | | |
+/// | :--- | :--- | :--- |
+/// | 0 | 8 bytes | `lmhits`, 0, and the version of the layout, 1 |
+/// | 8 | u64 | Hits so far. It goes on when there is no more room |
+/// | 16 | u64 | Room for hits |
+/// | 24 | u32 | Images so far |
+/// | 28 | u32 | Room for images |
+/// | 32 | u64 | 0 until the app has launched, and then 1 more than the hits until there |
+/// | 40 | u64 | The same for the moment when it is active |
+/// | 48 | u64 | 0 when all is well, or what went wrong, a number of `kern_return_t` |
+/// | 56 | u64 | 1 once the recorder has begun |
+///
+/// | Image | | |
+/// | :--- | :--- | :--- |
+/// | 0 | u64 | The address of `__TEXT` in its file, before it was moved |
+/// | 8 | u64 | The same for the section `__text` |
+/// | 16 | u64 | Bytes of `__text` |
+/// | 24 | u32 | Functions that are watched |
+/// | 28 | u32 | Places that were left alone |
+/// | 32 | u32 | Bytes of the path |
+/// | 36 | u32 | 0 |
+/// | 40 | 1,048 bytes | The path, as the system says it |
+///
+/// | Hit | | |
+/// | :--- | :--- | :--- |
+/// | 0 | u32 | Index of the image |
+/// | 4 | u32 | 1 once this hit is written |
+/// | 8 | u64 | Where the function begins, counted from the beginning of `__text` |
+namespace parsers.hits
+
+pub const MAGIC: [u8; 8] = b"lmhits\x00\x01"
+
+pub const HEAD_BYTES: u64 = 64
+
+pub const IMAGE_BYTES: u64 = 1_088
+
+pub const HIT_BYTES: u64 = 16
+
+/// Why a file cannot be read.
+@derive(Eq, Show, Copy)
+pub enum Error { NotOfRecorder, Damaged }
+
+/// `e` in words.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .NotOfRecorder => "the recorder has not begun",
+        .Damaged => "what the recorder wrote does not add up",
+    }
+}
+
+/// How far a launch is.
+@derive(Eq, Show, Copy)
+pub struct Head {
+    /// How many functions have run.
+    pub hits: u64,
+    pub images: u64,
+    /// How many of them until the app had launched, and until it was active, once it is that far.
+    pub launched: Option<u64>,
+    pub active: Option<u64>,
+    /// What went wrong, or 0.
+    pub trouble: u64,
+    /// How much of the file has something in it.
+    pub bytes: u64,
+}
+
+/// A binary that was loaded.
+@derive(Eq, Show)
+pub struct Image {
+    pub path: str,
+    /// Where `__TEXT` and `__text` are in its file, before the system moved them.
+    pub base: u64,
+    pub text: u64,
+    pub text_bytes: u64,
+    pub functions: u64,
+    pub left_alone: u64,
+}
+
+/// A function that ran for the first time.
+@derive(Eq, Show, Copy)
+pub struct Hit {
+    pub image: u32,
+    /// Where it begins in `__text`.
+    pub offset: u64,
+}
+
+/// One launch.
+@derive(Eq, Show)
+pub struct Hits {
+    pub images: Vec<Image>,
+    pub hits: Vec<Hit>,
+    /// How many of `hits` came before the app had launched, and before it was active.
+    pub launched: Option<u64>,
+    pub active: Option<u64>,
+}
+
+/// What the recorder makes room for has an end far below these: no app loads so many binaries of its own, and the recording of a launch has 4,000,000 functions at most.
+priv const MAX_IMAGES: u64 = 100_000
+priv const MAX_HITS: u64 = 100_000_000
+
+/// The longest path that has room in an image, and where that begins.
+priv const PATH_AT: u64 = 40
+priv const MAX_PATH: u64 = IMAGE_BYTES - PATH_AT
+
+/// How many of `hits` came before the mark that is written as `raw`: 0 while the launch is not that far, and then 1 more than those hits.
+priv fn mark_of(raw: u64, hits: u64) -> Option<u64> { if raw == 0 { .None } else { .Some(std.num.min(raw - 1, hits)) } }
+
+/// Reads how far a launch is, from the first [[HEAD_BYTES]] of its file or more. The numbers of the recorder go on when there is no more room, and only what has some counts here. No app is
+/// active before it has launched, whatever it tells itself.
+pub fn head(data: [u8]) -> Head fails { Error } {
+    if data.len() < HEAD_BYTES || !data.starts_with(MAGIC) || std.bytes.load_u64_le(data, 56) == 0 { fail .NotOfRecorder }
+    let hits = std.num.min(std.bytes.load_u64_le(data, 8), std.bytes.load_u64_le(data, 16))
+    let room = std.bytes.load_u32_le(data, 28).to_u64()
+    if hits > MAX_HITS || room > MAX_IMAGES { fail .Damaged }
+    let (launched, active) = (mark_of(std.bytes.load_u64_le(data, 32), hits), mark_of(std.bytes.load_u64_le(data, 40), hits))
+    if launched is .Some(l) && active is .Some(a) && a < l { launched = active }
+    Head { hits, images: std.num.min(std.bytes.load_u32_le(data, 24).to_u64(), room), launched, active, trouble: std.bytes.load_u64_le(data, 48), bytes: HEAD_BYTES + room * IMAGE_BYTES + hits * HIT_BYTES }
+}
+
+priv fn image_in(row: [u8]) -> Image fails { Error } {
+    let long = std.bytes.load_u32_le(row, 32).to_u64()
+    if long > MAX_PATH { fail .Damaged }
+    Image {
+        path: std.text.from_utf8_lossy(row[PATH_AT..PATH_AT + long]), base: std.bytes.load_u64_le(row, 0), text: std.bytes.load_u64_le(row, 8), text_bytes: std.bytes.load_u64_le(row, 16),
+        functions: std.bytes.load_u32_le(row, 24).to_u64(), left_alone: std.bytes.load_u32_le(row, 28).to_u64(),
+    }
+}
+
+/// Reads a launch. `data` has to have as many bytes as [[Head.bytes]] says. The recorder counts a hit once it is written. A place that is counted and has none says nothing, so it is passed over, and
+/// the marks behind it count one hit less.
+pub fn read(data: [u8]) -> Hits fails { Error } {
+    let h = head(data)?
+    if data.len() < h.bytes { fail .Damaged }
+    let images: Vec<Image> = []
+    for i in 0..h.images { images.push(image_in(data[HEAD_BYTES + i * IMAGE_BYTES..HEAD_BYTES + (i + 1) * IMAGE_BYTES])?) }
+    let hits: Vec<Hit> = []
+    let (launched, active) = (h.launched, h.active)
+    let from = h.bytes - h.hits * HIT_BYTES
+    for i in 0..=h.hits {
+        if h.launched == .Some(i) { launched = .Some(hits.len()) }
+        if h.active == .Some(i) { active = .Some(hits.len()) }
+        // A mark can have all hits in front of it.
+        if i == h.hits { break }
+        let row = data[from + i * HIT_BYTES..from + (i + 1) * HIT_BYTES]
+        if std.bytes.load_u32_le(row, 4) != 1 { continue }
+        let image = std.bytes.load_u32_le(row, 0)
+        if image.to_u64() >= images.len() { fail .Damaged }
+        hits.push(Hit { image, offset: std.bytes.load_u64_le(row, 8) })
+    }
+    Hits { images, hits, launched, active }
+}

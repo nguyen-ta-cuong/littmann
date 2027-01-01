@@ -93,10 +93,10 @@ test "every tool has a schema that the protocol takes" {
     assert c.tools().len() == offers().len()
     for t in c.tools() {
         assert t.input_schema.as_str().contains("\"additionalProperties\":false")
-        if t.annotations is .Some(hints) { assert (hints.open_world_hint == .Some(true)) == t.name.starts_with("store_") && hints.destructive_hint == .Some(false) } else { assert false }
+        if t.annotations is .Some(hints) { assert (hints.open_world_hint == .Some(true)) == (t.name.starts_with("store_") || t.name == "record") && hints.destructive_hint == .Some(false) } else { assert false }
     }
-    // Only a download, a snapshot and a patch are written.
-    assert [o.name.clone() for o in offers() if o.writes] == ["summary", "dead_code", "store_download"]
+    // Only a download, a snapshot, a patch, a recording and an order file are written.
+    assert [o.name.clone() for o in offers() if o.writes] == ["summary", "dead_code", "launch", "record", "store_download"]
     // What an agent reads before it has done anything has to stay small.
     let bytes: u64 = 0
     for t in c.tools() { bytes += t.input_schema.as_str().len() + (t.description ?? "").len() }
@@ -216,5 +216,40 @@ test "questions that a script pipes in are all answered" {
         assert said.lines().len() == 5 && said.contains("\\\"bundle_id\\\":\\\"com.acme.sample\\\"") && said.contains("-32700") && said.contains("COMMAND diff")
         let failed = [l.clone() for l in said.lines() if l.contains("\"id\":3}")]
         assert failed.len() == 1 && failed[0].contains("\"isError\":true") && failed[0].contains("E_FILE_NOT_FOUND")
+    }
+}
+
+/// Serves the agent in the folder `at`, with a made-up Mac whose files are there too.
+priv fn serve_records(at: str) -> u8 needs { std.sys.Fs, std.tasks.Tasks } {
+    let env = std.sys.EnvMap.from([("TMPDIR", "$at/tmp"), ("HOME", "$at/home")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move env), Agent(at), std.sys.Signals.Test, OnToyMac(at, toy_mac()) } { serve([]) }
+}
+
+test "an agent records a launch, hears where that is, and calls off another one" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        lay_nimbus(at, nimbus())?
+        let wanted = "{\"app\":\"$at/Nimbus.app\",\"linkmap\":[\"$at/Nimbus.txt\",\"$at/Kit.txt\"],\"output\":\"$at/now.json\",\"simulator\":\"iPhone 17\",\"launches\":1,\"seconds\":3,\"called\":\"signed in\"}"
+        write_line(at, 0, "$HELLO${call_line(2, "record", wanted).replace("\"params\":{", "\"params\":{\"_meta\":{\"progressToken\":\"r\"},")}")?
+        let code: u8 = 9
+        scope {
+            let server = fork { serve_records(at) }
+            let steps = heard_until(at, "\"message\":\"launch 1 of 1\"")
+            let first = heard_until(at, "\"id\":2}")
+            // It would go on for a minute.
+            write_line(at, 1, call_line(3, "record", wanted.replace("\"seconds\":3", "\"seconds\":60"))) ?? ()
+            let runs = is_asked(at, "watching")
+            write_line(at, 2, "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":3}}\n${call_line(4, "launch", "{\"app\":\"$at/Nimbus.app\",\"linkmap\":[\"$at/Nimbus.txt\"],\"recording\":\"$at/now.json\",\"format\":\"markdown\"}")}") ?? ()
+            let last = heard_until(at, "\"id\":4}")
+            // The next one begins when nothing of the one before is left.
+            let is_clean = is_as_before(at)
+            write_line(at, 3, "") ?? ()
+            code = server.join_ok()
+            assert steps.contains("\"method\":\"notifications/progress\"") && steps.contains("\"message\":\"launch 1 of 1\"") && first.contains("\\\"called\\\":\\\"signed in\\\"") && first.contains("\\\"launches\\\":[{\\\"before_main\\\":2,")
+            assert runs && is_clean && !last.contains("\"id\":3}") && last.contains("# Launch of Nimbus.app 7.4.0 (4120)")
+        }
+        assert code == 0 && lines_in(at, "calls").count({ c => c.starts_with("launch ") }) == 2 && parsers.recording.read(std.sys.Fs.read("$at/now.json")?)?.called == "signed in"
     }
 }

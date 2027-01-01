@@ -1,0 +1,291 @@
+/// The recorder itself: the one in the program is the one in the repository, and it works. No simulator is needed for that. A script stands in for `xcrun`, and
+/// the app is a program for this Mac that says the same as an app of iOS does when it has launched and when it is active.
+namespace host.macos
+
+test "the program has the recorder that is in the repository" {
+    provide { std.sys.SystemFs } {
+        // After a change to recorder.c, recorder_text.py writes the other one again.
+        assert std.sys.Fs.read_text("host/macos/recorder.c")? == RECORDER
+    }
+}
+
+priv const NIMBUS_C: str = r#"
+#include <CoreFoundation/CoreFoundation.h>
+#include <dlfcn.h>
+#include <libkern/OSCacheControl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <unistd.h>
+#define APART __attribute__((noinline))
+static volatile int n;
+__attribute__((constructor)) static void early(void) { n++; }
+void unload_ferry(void);
+APART static void open_store(void) { n += 2; }
+APART static void say(CFStringRef what) { CFNotificationCenterPostNotification(CFNotificationCenterGetLocalCenter(), what, NULL, NULL, true); }
+APART static void show(void) { n += 3; }
+APART static void refresh(void) { n += 4; }
+APART static void never(void) { n += 5; }
+// Somebody who hooks a function keeps its first instructions somewhere else, and goes there. This Mac gets no report about the crash that comes of it.
+APART static void hook(void (*what)(void)) {
+    signal(SIGTRAP, _exit);
+    uint32_t *room = mmap(NULL, 16384, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANON | MAP_JIT, -1, 0);
+    pthread_jit_write_protect_np(0);
+    room[0] = *(uint32_t *)what;
+    room[1] = 0xd65f03c0;
+    pthread_jit_write_protect_np(1);
+    sys_icache_invalidate(room, 8);
+    ((void (*)(void))room)();
+}
+int main(int count, char **words) {
+    if (count > 1 && *words[1] == 'h') hook(open_store);
+    for (int i = 0; i < 3; i++) dlclose(dlopen("@executable_path/libNotes.dylib", RTLD_NOW));
+    open_store();
+    unload_ferry();
+    say(CFSTR("UIApplicationDidFinishLaunchingNotification"));
+    if (count > 1 && *words[1] != 'l') return 3;
+    show();
+    say(CFSTR("UIApplicationDidBecomeActiveNotification"));
+    refresh();
+    if (count > 1) { usleep(500000); hook(never); }
+    if (n == 1000) never();
+    sleep(60);
+    return 0;
+}
+"#
+
+/// A library of the app, and one with nothing among its code that anybody could run.
+priv const KIT: str = "static volatile int n;\nvoid unload_ferry(void) { n++; }\nvoid never_asked(void) { n--; }\n"
+priv const NOTES: str = "__asm__(\".text\\n.globl _notes\\n_notes:\\n .long 1, 2, 3\\n\");\n"
+
+/// Stands in for `xcrun`. It notes each call, and the number of each process that it starts. What is in the file `slow` is the step that takes a while, what is in
+/// the file `broken` one that does nothing, and what is in the file `edit` changes the source of the recorder before it is compiled.
+priv const STAND_IN: str = r#"#!/bin/sh
+home=$(dirname "$0")
+echo "$*" >> "$home/calls"
+[ "$2" = "$(cat "$home/slow")" ] && sleep 2
+[ "$2" = "$(cat "$home/broken")" ] && exit 1
+case "$1 $2" in
+    "--sdk iphonesimulator") shift 5; sed -i '' "$(cat "$home/edit")" "$5"; exec /usr/bin/xcrun clang -arch arm64 "$@" ;;
+    "simctl list") cat "$home/list.json" ;;
+    "simctl launch")
+        export DYLD_INSERT_LIBRARIES="$SIMCTL_CHILD_DYLD_INSERT_LIBRARIES" LITTMANN_HITS="$SIMCTL_CHILD_LITTMANN_HITS" LITTMANN_APP="$SIMCTL_CHILD_LITTMANN_APP"
+        shift 5
+        "$home/Nimbus.app/Nimbus" "$@" > /dev/null 2>&1 &
+        echo $! >> "$home/ids"
+        echo "com.example.nimbus: $!" ;;
+    "simctl terminate") kill -9 $(tail -1 "$home/ids") ;;
+esac
+"#
+
+/// The programs of this Mac, with `script` in place of `xcrun`.
+priv layer WithXcrun(script: str): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.Process.run_status(std.sys.Command { program: if cmd.program == XCRUN { script.clone() } else { cmd.program.clone() }, args: [if a == XCRUN { script.clone() } else { a.clone() } for a in cmd.args], ..cmd.clone() })?
+    }
+    ..
+}
+
+/// Puts the app and the script into the folder `home`. `state` is that of the simulator, and `slow` the step that takes a while.
+priv fn set_up(home: str, state: str, slow: str) -> () needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("$home/Nimbus.app")?
+    for (name, text) in [("nimbus.c", NIMBUS_C), ("kit.c", KIT), ("notes.c", NOTES), ("xcrun", STAND_IN), ("slow", slow.clone()), ("broken", ""), ("edit", ""), ("list.json", list_json([("iOS-26-5", device_json("U", "iPhone 17", state, ""))]))] { std.sys.write_text("$home/$name", text)? }
+    let clang = "/usr/bin/xcrun clang -arch arm64 -O1"
+    let made = std.sys.Process.run_status(shell("cd \"$$0\" && chmod +x xcrun && $clang -dynamiclib kit.c -o Nimbus.app/libKit.dylib -install_name @executable_path/libKit.dylib -Wl,-map,libKit.dylib.map && $clang -dynamiclib notes.c -o Nimbus.app/libNotes.dylib -Wl,-map,libNotes.dylib.map && $clang nimbus.c Nimbus.app/libKit.dylib -o Nimbus.app/Nimbus -framework CoreFoundation -Wl,-map,Nimbus.map", home, 60))?
+    assert made.stderr == "" && made.status is .Code { code: 0 }
+}
+
+/// `address` as LinkMaps have it: `0x1000002C0` in a program, and `0x000002C0` in a library.
+priv fn as_in_map(address: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_hex(address, if address >> 32 == 0 { 8 } else { 9 }, .Upper)
+    "0x${b.to_str() ?? ""}"
+}
+
+/// The names of the functions in `hits`, by the LinkMaps in the folder `home`.
+priv fn names_of(hits: parsers.hits.Hits, home: str) -> str needs { std.sys.Fs } {
+    let names: Map<str, str> = Map.new()
+    for image in hits.images {
+        let file = std.path.file_name(image.path) ?? ""
+        for line in (std.sys.Fs.read_text("$home/$file.map") ?? "").lines() {
+            let parts = line.split("\t")
+            if parts.len() == 3 && parts[2].contains("] _") && parts[1] != "0x00000000" { names.insert("$file ${parts[0]}", parts[2][(parts[2].find("] ") ?? 0) + 2..].clone()) }
+        }
+    }
+    std.text.join([names.lookup_str("${std.path.file_name(hits.images[h.image].path) ?? ""} ${as_in_map(hits.images[h.image].text + h.offset)}") ?? "?" for h in hits.hits], " ")
+}
+
+// These compile several programs, which takes a Mac with much to do a while.
+@timeout(ms: 120_000)
+test "what the recorder writes about a real program is what has run, in that order" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Stoppable, std.tasks.PoolTasks, Progress.Silent } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        // Nothing on the way may take a part of its name for something else.
+        let home = "${real_path(dir.path())}/it's a \"$$HOME\" & Fährë 船; x"
+        set_up(home, "Shutdown", "")?
+        let j = RecordJob { app: "$home/Nimbus.app", simulator: .Some("iPhone 17"), launches: 2, seconds: 1 }
+        let (_, runs) = provide { WithXcrun("$home/xcrun") } { watch_launches(j, nimbus_app(.Some("com.example.nimbus")), "$home/scratch")? }
+        for h in runs {
+            assert names_of(h, home) == "_early _main _open_store _unload_ferry _say _show _refresh"
+            // It had launched with `say`, and was active before `refresh`.
+            assert h.launched == .Some(5) && h.active == .Some(6)
+            assert [i.path.clone() for i in h.images] == ["$home/Nimbus.app/Nimbus", "$home/Nimbus.app/libKit.dylib", "$home/Nimbus.app/libNotes.dylib"]
+            // The last one came three times, and is one.
+            assert [(i.functions, i.left_alone) for i in h.images] == [(8u64, 0u64), (2, 0), (0, 1)]
+        }
+        assert runs.len() == 2 && std.sys.Fs.list("$home/scratch/$LAUNCHES")?.is_empty()
+        for id in std.sys.Fs.read_text("$home/ids")?.trim().lines() { assert is_gone(std.num.parse_u64(id)?) }
+    }
+}
+
+@timeout(ms: 120_000)
+test "a recording goes all the way from a build to the names of what has run" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Stoppable, std.tasks.PoolTasks, Progress.Silent } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = real_path(dir.path())
+        set_up(home, "Shutdown", "")?
+        // The build says that it is for the simulator, and has the same code at the same places as the program for this Mac that is started.
+        let made = std.sys.Process.run_status(shell("cd \"$$0\" && mkdir build && cp -R Nimbus.app build && cd build/Nimbus.app && for f in *; do /usr/bin/xcrun vtool -set-build-version iossim 15.0 26.5 -replace -output $$f $$f || exit 1; done", home, 30))?
+        assert made.status is .Code { code: 0 }
+        std.sys.Fs.write("$home/build/Nimbus.app/Info.plist", harness.bplist([("CFBundleExecutable", "Nimbus"), ("CFBundleIdentifier", "com.example.nimbus"), ("CFBundleShortVersionString", "7.4.0"), ("CFBundleVersion", "4120")]))?
+        let j = RecordJob { app: "$home/build/Nimbus.app/", linkmaps: ["$home/$name.map" for name in ["Nimbus", "libKit.dylib", "libNotes.dylib"]], simulator: .Some("iPhone 17"), launches: 2, seconds: 1, called: "signed in" }
+        let came = provide { WithXcrun("$home/xcrun") } { try j.run("$home/scratch", "1.2.3") }
+        let done = came?
+        let r = done.recording
+        assert [f.name.clone() for f in r.functions] == ["_early", "_main", "_open_store", "_unload_ferry", "_say", "_show", "_refresh"]
+        assert "${r.called}, ${r.tool_version}, ${r.ios}, ${done.simulator.name}, ${done.app.name}" == "signed in, 1.2.3, 26.5.1, iPhone 17, Nimbus.app" && done.warnings.is_empty()
+        for l in r.launches { assert l.main == 1 && l.launched == 5 && l.active == 6 && l.ran.len() == 7 }
+        assert r.launches.len() == 2 && [(b.path.clone(), b.functions, b.named) for b in r.binaries] == [("Nimbus", 8u64, true), ("libKit.dylib", 2, true), ("libNotes.dylib", 0, true)]
+        // And from there to what that means for the build.
+        std.sys.write_text("$home/nimbus.launch.json", std.json.encode(r))?
+        let scan = LaunchJob { artifact: j.app.clone(), linkmaps: j.linkmaps.clone(), recordings: ["$home/nimbus.launch.json"] }.run()?
+        assert [l.name.clone() for l in scan.order] == [f.name.clone() for f in r.functions] && scan.recordings[0].found == 7 && scan.marks.len() == 3
+    }
+}
+
+test "a real program that ends too early is noticed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Stoppable, std.tasks.PoolTasks, Progress.Silent } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = real_path(dir.path())
+        set_up(home, "Booted", "")?
+        // With an argument, it ends when it has launched.
+        let j = RecordJob { app: "$home/Nimbus.app", launches: 1, arguments: ["end"] }
+        let came = provide { WithXcrun("$home/xcrun") } { try watch_launches(j, nimbus_app(.Some("com.example.nimbus")), "$home/scratch") }
+        assert came is .Err(e) && e.message().starts_with("Nimbus.app ended after it had launched and before it was active, after 5 functions.")
+        assert calls_of(std.sys.Fs.read_text("$home/calls")?.lines(), "simctl shutdown") == 0
+    }
+}
+
+test "an app that the simulator does not end is ended by the system" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Stoppable, std.tasks.PoolTasks, Progress.Silent } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = real_path(dir.path())
+        set_up(home, "Booted", "")?
+        std.sys.write_text("$home/broken", "terminate")?
+        let (_, runs) = provide { WithXcrun("$home/xcrun") } { watch_launches(RecordJob { app: "$home/Nimbus.app", launches: 1, seconds: 0 }, nimbus_app(.Some("com.example.nimbus")), "$home/scratch")? }
+        assert runs.len() == 1 && is_gone(std.num.parse_u64(std.sys.Fs.read_text("$home/ids")?.trim())?)
+    }
+}
+
+@timeout(ms: 120_000)
+test "an app does the same with the recorder in it, whatever it does to ports, to threads and to its own code" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        std.sys.write_text("$at/recorder.c", RECORDER)?
+        let clang = "/usr/bin/xcrun clang -arch arm64"
+        let made = std.sys.Process.run_status(shell("$clang -O1 -DALONE tests/judge/hard.c -o \"$$0/hard\" && cd \"$$0\" && $clang -O2 -dynamiclib recorder.c -o recorder.dylib -framework CoreFoundation && ./hard", at, 60))?
+        assert made.stderr == "" && made.status is .Code { code: 0 } && made.stdout.lines().len() == 5
+        // One that is caught in a breakpoint would wait for ever.
+        let watched = std.sys.Process.run_status(shell("cd \"$$0\" && DYLD_INSERT_LIBRARIES=./recorder.dylib LITTMANN_HITS=hits LITTMANN_APP=. ./hard", at, 20))?
+        assert watched.stdout == made.stdout && watched.status is .Code { code: 0 }
+        // More than 700 functions, and the marks of an app that it is not.
+        assert how_far("$at/hits") is .Some(h) && h.trouble == 0 && h.hits > 700 && h.active.is_none()
+        // Work for the background that macOS has forgotten is done with the next that somebody asks for, and that is the recorder when nobody else does. It leaves an
+        // app alone that does not use Dispatch.
+        let asked = std.sys.Process.run_status(shell("cd \"$$0\" && ./hard asks 3 && export DYLD_INSERT_LIBRARIES=./recorder.dylib LITTMANN_APP=. && LITTMANN_HITS=one ./hard rests 5 && LITTMANN_HITS=two ./hard asks 150", at, 20))?
+        assert asked.stdout == "asks 0\nrests 0\nasks 1\n"
+    }
+}
+
+@timeout(ms: 120_000)
+test "a recorder that cannot do its work says so, and its numbers are not used" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Stoppable, std.tasks.PoolTasks, Progress.Silent } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = real_path(dir.path())
+        set_up(home, "Booted", "")?
+        // Nobody knows what was behind a breakpoint that the app has copied, at the start or when it is active. And with room for one image, there is none for the library.
+        for (edit, argument, code) in [("", "hook", 1u64), ("", "late hook", 1), ("s/IMAGES = 4096/IMAGES = 1/", "", 3)] {
+            std.sys.write_text("$home/edit", edit)?
+            let j = RecordJob { app: "$home/Nimbus.app", launches: 1, arguments: if argument.is_empty() { [] } else { [argument.clone()] } }
+            let came = provide { WithXcrun("$home/xcrun") } { try watch_launches(j, nimbus_app(.Some("com.example.nimbus")), "$home/scratch") }
+            assert came is .Err(e) && e.message() == "the recorder cannot watch Nimbus.app: error $code of the kernel"
+        }
+    }
+}
+
+/// Records Nimbus in the folder `home`, and writes down how that ended.
+priv fn record_and_tell(home: str) -> bool needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    let j = RecordJob { app: "$home/Nimbus.app", simulator: .Some("iPhone 17"), launches: 2, seconds: 60 }
+    let came = provide { WithXcrun("$home/xcrun"), Progress.Silent } { try watch_launches(j, nimbus_app(.Some("com.example.nimbus")), "$home/scratch") }
+    std.sys.write_text("$home/end", if came is .Err(e) { e.message() } else { "it is done" }) ?? ()
+    true
+}
+
+/// Waits until `simctl` was asked for `step`, and until the app is active when that is `watching`. A minute is enough for the slowest Mac.
+priv fn wait_for_step(home: str, step: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    for _ in 0..6_000 {
+        let calls = (std.sys.Fs.read_text("$home/calls") ?? "").lines()
+        if calls_of(calls, "simctl $step") > 0 { break }
+        if step == "watching" {
+            for room in std.sys.Fs.list("$home/scratch/$LAUNCHES") ?? [] { if how_far("$home/scratch/$LAUNCHES/${room.name}/launch-1.hits") is .Some(h) && h.active.is_some() { return false } }
+        }
+        let _ = try std.tasks.sleep(std.time.millis(10))
+    }
+    false
+}
+
+@timeout(ms: 120_000)
+test "a recording that nobody wants anymore leaves nothing behind, wherever it is" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Stoppable, std.tasks.PoolTasks } {
+        // While the simulator starts, while the app does, and in the seconds in which somebody watches it.
+        for (step, slow) in [("bootstatus", "bootstatus"), ("launch", "launch"), ("watching", "")] {
+            let dir = std.test.TempDir.new()?
+            defer dir.close_quiet()
+            let home = real_path(dir.path())
+            set_up(home, "Shutdown", slow)?
+            let from = std.perf.now_ns()
+            // The first to come back stops the other, and `race` waits for both.
+            let was_done = race {
+                record_and_tell(home),
+                wait_for_step(home, step),
+            }
+            assert !was_done && std.perf.now_ns() - from < 50_000_000_000
+            assert "$step: ${std.sys.Fs.read_text("$home/end")?}" == "$step: it was stopped"
+            // An app that `simctl` was asked for has started by then, and it does not run anymore.
+            let ids = (std.sys.Fs.read_text("$home/ids") ?? "").trim().lines()
+            assert ids.len() == (if step == "bootstatus" { 0 } else { 1 })
+            for id in ids { assert is_gone(std.num.parse_u64(id)?) }
+            let calls = std.sys.Fs.read_text("$home/calls")?.trim().lines()
+            assert calls[calls.len() - 1] == "simctl shutdown U" && calls_of(calls, "simctl terminate") == ids.len() && std.sys.Fs.list("$home/scratch/$LAUNCHES")?.is_empty()
+        }
+    }
+}
+
+test "the recorder compiles for the simulator without a warning" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        // The Command Line Tools alone have no SDK for it.
+        if !(outcome(shell("/usr/bin/xcrun --sdk iphonesimulator --show-sdk-path", "", 60)) is .Ok(out) && out.status is .Code { code: 0 }) { return }
+        std.sys.write_text("${dir.path()}/recorder.c", RECORDER)?
+        let made = std.sys.Process.run_status(shell("cd \"$$0\" && /usr/bin/xcrun --sdk iphonesimulator clang -target arm64-apple-ios15.0-simulator -O2 -dynamiclib -Wall -Wextra -Wno-unused-parameter -o recorder.dylib recorder.c -framework CoreFoundation", dir.path(), 60))?
+        assert made.stderr == "" && made.status is .Code { code: 0 }
+    }
+}

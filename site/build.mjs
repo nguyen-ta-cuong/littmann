@@ -46,17 +46,18 @@ function patch(text, from, to, where) {
   return text.replace(from, () => to)
 }
 
-/** The modules, and where each goes in the site. */
-const MODULES = [['site.pulse', 'wasm/pulse.wasm'], ['site.demo', 'demo/surface.wasm']]
+/** The modules, where each goes in the site, and how it is built. The window of the app is as small as the compiler can make it: that is 30% less to
+ * load, and still draws a picture in one or two milliseconds. */
+const MODULES = [['site.pulse', 'wasm/pulse.wasm', []], ['site.demo', 'demo/surface.wasm', ['--opt', 'z']]]
 
 async function modules() {
   const blood = process.env.BLOOD ?? join(homedir(), '.blood', 'bin', 'blood')
   const store = process.env.BLOOD_DB ? ['--db', process.env.BLOOD_DB] : [], app = option('--app')
   // Runs that share a store take turns, so one comes after the other.
-  for (const [name, to] of MODULES) {
+  for (const [name, to, how] of MODULES) {
     await mkdir(dirname(join(OUT, to)), { recursive: true })
     if (app && name === 'site.demo') { await cp(app, join(OUT, to)); continue }
-    await run(blood, [...store, 'build', name, '--emit', 'cdylib', '--target', 'wasm32-unknown-unknown', '-o', join(OUT, to)], { cwd: ROOT, maxBuffer: 1 << 26 }).catch(e => fail(`${name} does not build:\n${e.stdout}${e.stderr}`))
+    await run(blood, [...store, 'build', name, '--emit', 'cdylib', '--target', 'wasm32-unknown-unknown', ...how, '-o', join(OUT, to)], { cwd: ROOT, maxBuffer: 1 << 26 }).catch(e => fail(`${name} does not build:\n${e.stdout}${e.stderr}`))
   }
 }
 
@@ -66,8 +67,8 @@ async function host() {
   await mkdir(to, { recursive: true })
   for (const name of ['abi', 'editor', 'host', 'render', 'trap', 'window']) {
     let text = await readFile(join(js, `${name}.js`), 'utf8')
-    // It knows how wide text is only roughly, and cuts words that are a point wider.
-    if (name === 'render') text = patch(text, '      ink.rect(x, y, w, h)\n      ink.clip()\n    }\n    ink.font', '      ink.rect(x - 5, y, w + 10, h)\n      ink.clip()\n    }\n    ink.font', 'render.js')
+    // It knows how wide text is only roughly, and cuts words that are some points wider.
+    if (name === 'render') text = patch(text, '      ink.rect(x, y, w, h)\n      ink.clip()\n    }\n    ink.font', '      ink.rect(x - 14, y, w + 28, h)\n      ink.clip()\n    }\n    ink.font', 'render.js')
     // It has no drawings for the symbols of macOS. The page has (demo/symbols.js).
     if (name === 'host') text = patch(text, 'lastInterleaved = !!draw(frame, width, height, scale, { baseInk: ink, overlayInk, showShapes, showLabels })', 'lastInterleaved = !!draw(frame, width, height, scale, { baseInk: ink, overlayInk, showShapes, showLabels })\n    globalThis.drawSymbols?.(ink, frame, scale)', 'host.js')
     await writeFile(join(to, `${name}.js`), text)
@@ -191,7 +192,7 @@ async function pages(known) {
   }
   await writeFile(join(OUT, 'docs', 'search.json'), JSON.stringify(index))
   // For agents: everything in one file that needs no browser.
-  await writeFile(join(OUT, 'llms.txt'), `# Littmann\n\n> ${docs[0].about}\n\nVersion ${known.VERSION}. A Mac app and the command \`littmann\`, which measure a built iOS app and the Xcode project that it was made from. Nothing about them leaves the machine. \`littmann agent-guide\` prints the contract of the command.\n\n${docs.map(d => `# ${d.name}\n\n${d.body.trim()}`).join('\n\n')}\n`)
+  await writeFile(join(OUT, 'llms.txt'), `# Littmann\n\n> ${docs[0].about}\n\nVersion ${known.VERSION}. A Mac app and the command \`littmann\`, which measure a built iOS app and the Xcode project that it was made from, and say what the app runs when it starts (\`littmann record\`, \`littmann launch\`). What is in them never leaves the machine. \`littmann agent-guide\` prints the contract of the command.\n\n${docs.map(d => `# ${d.name}\n\n${d.body.trim()}`).join('\n\n')}\n`)
   await writeFile(join(OUT, 'licenses.txt'), (await run('sh', [join(ROOT, 'licenses', 'all.sh')])).stdout)
   if (URL_) await writeFile(join(OUT, 'sitemap.xml'), `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${['', ...docs.map(d => `${d.at}/`)].map(p => `<url><loc>${URL_}/${p}</loc></url>`).join('\n')}\n</urlset>\n`)
   await writeFile(join(OUT, 'robots.txt'), `User-agent: *\nAllow: /\n${URL_ ? `Sitemap: ${URL_}/sitemap.xml\n` : ''}`)

@@ -1,0 +1,143 @@
+/// LinkMaps, recordings and what the recorder leaves can come from anybody. Whatever they say, everything here comes to an end, and its numbers fit each other.
+///
+/// `blood test core/launch -k fuzz` runs the default cases; `--fuzz 30s` searches further.
+namespace launch
+
+priv const EDGES: [u64; 9] = [0, 1, 7, 16_383, 16_384, 0xffff_ffff, 0x7fff_ffff_ffff_ffff, 0xffff_ffff_ffff_fff0, 0xffff_ffff_ffff_ffff]
+
+/// A number that is usual, or one at an edge.
+priv fn odd(mut t: std.Tape, usual: u64) -> u64 { if t.pick(5) == 0 { EDGES[t.pick(EDGES.len())] } else { t.pick(usual) } }
+
+/// The text of a LinkMap with up to 12 functions, whose addresses and sizes are sometimes those of no program.
+priv fn odd_map(mut t: std.Tape) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("# Path: /b/Nimbus.app/Nimbus\n# Arch: arm64\n# Object files:\n[  0] linker synthesized\n[  1] /b/A.o\n[  2] libKit.a[3](B.o)\n[  3] ](a.a[\n# Sections:\n")
+    let start = [0x1_0000_4000u64, 0x1_0000_5002, 0, 0xffff_ffff_ffff_0000][t.pick(4)]
+    push_hexed(mut b, start)
+    b.push_byte('\t')
+    push_hexed(mut b, odd(mut t, 200_000))
+    b.push_str("\t__TEXT\t__text\n")
+    if t.pick(3) == 0 { b.push_str("0x900000000\t0x100\t__DATA\t__text\n") }
+    b.push_str("# Symbols:\n")
+    let at = start
+    for _ in 0..t.pick(13) {
+        let bytes = odd(mut t, 30_000)
+        push_hexed(mut b, if t.pick(8) == 0 { odd(mut t, 100_000) } else { at })
+        b.push_byte('\t')
+        push_hexed(mut b, bytes)
+        b.push_str("\t[  ${t.pick(5)}] ${["_a", "_b", "_b", "_main", "", "_x\u{0}y", "\u{FFFD}", " "][t.pick(8)]}${if t.pick(9) == 0 { "\r" } else { "" }}\n")
+        at = at.wrapping_add(bytes)
+    }
+    b.into_vec()
+}
+
+priv fn push_hexed(mut b: std.bytes.Bytes, n: u64) {
+    b.push_str("0x")
+    b.push_hex(n, 1, .Upper)
+}
+
+/// A recording whose numbers can lead anywhere. The reader refuses most of these, and this is about what comes when it does not.
+priv fn odd_recording(mut t: std.Tape) -> ir.Recording {
+    let functions = [(odd(mut t, 3), ["A.o", "libKit.a(B.o)", "", "\n"][t.pick(4)].clone(), ["_a", "_b", "_main", "", "_x\ny"][t.pick(5)].clone(), odd(mut t, 30_000)) for _ in 0..t.pick(8)]
+    let r = recording(["Nimbus", "Nimbus", "Kit"], functions, [(odd(mut t, 4), odd(mut t, 6), odd(mut t, 8), [odd(mut t, 9) for _ in 0..t.pick(9)]) for _ in 0..t.pick(4)])
+    for b in mut r.binaries {
+        b.named = t.bool()
+        b.unnamed_ran = odd(mut t, 5)
+    }
+    r
+}
+
+/// Whether what `a` says about each of `recordings` fits together: what is found, what nobody can look up, and the rest that is gone.
+priv fn accounts_fit(a: Answer, recordings: [ir.Recording]) -> bool {
+    for i in 0..recordings.len() {
+        let (row, lost, early): (ir.RecordingRow, u64, u64) = (a.recordings[i].clone(), 0, 0)
+        for u in a.unmapped {
+            if u.recording != i { continue }
+            lost = std.u64.saturating_add(lost, u.functions)
+            early += u.before_main ?? 0
+            assert u.functions > 0 && recordings[i].binaries.view_of().any({ b => b.path == u.binary })
+            if u.active is .Some(active) && u.launched is .Some(launched) { assert (u.before_main ?? 0) <= launched && launched <= active && active <= u.functions && !u.has_linkmap } else { assert u.active.is_none() && u.launched.is_none() && u.before_main.is_none() }
+        }
+        assert row.unmapped == lost && row.unmapped <= row.functions && (row.functions == std.u64.MAX || row.found <= row.functions - row.unmapped)
+        assert a.early[i] is .None || a.early[i] is .Some(n) && n >= early
+    }
+    true
+}
+
+/// Whether the numbers of `m` fit each other.
+priv fn adds_up(m: ir.MarkScan) -> bool {
+    let (ran, pages, in_order, total): (u64, u64, u64, u64) = (0, 0, 0, 0)
+    for i in 0..m.binaries.len() {
+        let b = m.binaries[i]
+        ran += b.ran
+        pages += b.pages
+        in_order += b.pages_in_order
+        total += b.pages_total
+        assert m.maps[i].used.len() == b.pages_total && m.maps[i].used.view_of().all({ n => n <= 16_384 }) && m.maps[i].used.count({ n => n > 0 }) == b.pages
+        assert m.maps[i].used_in_order.len() == b.pages_total && m.maps[i].used_in_order.count({ n => n > 0 }) == b.pages_in_order
+    }
+    let (functions, read): (u64, u64) = (0, 0)
+    for p in m.phases {
+        functions += p.functions
+        read += p.pages
+    }
+    let t = m.totals
+    ran == t.ran && functions == t.ran && read == t.pages && pages == t.pages && in_order == t.pages_in_order && total == t.pages_total && t.pages <= t.pages_total && t.ran <= t.functions && m.modules.fold(0, { n, x => n + x.ran }) == t.ran
+}
+
+test "fuzz: no LinkMap and no recording ends the program" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let recordings = [odd_recording(mut t) for _ in 0..t.pick(4)]
+        let lines = [ir.OrderLine { object: if t.bool() { .None } else { .Some(["A.o", "libKit.a(B.o)", ""][t.pick(3)].clone()) }, name: ["_a", "_b", "", "_main"][t.pick(4)].clone() } for _ in 0..t.pick(5)]
+        let q = ask(recordings, .Some(lines))
+        let is_compared = t.bool()
+        if is_compared { q.compare(t.pick(4), odd_recording(mut t)) }
+        let codes: Vec<Code> = []
+        for path in ["Nimbus", "Kit"] {
+            let text = odd_map(mut t)
+            let .Ok(m) = try parsers.linkmap.parse(text) else { continue }
+            if code_of(path, move m, 10_000_000) is .Some(c) {
+                let code = c
+                q.look(mut code, text)
+                for i in 1..code.functions.len() { assert code.functions[i - 1].at + code.functions[i - 1].bytes <= code.functions[i].at }
+                codes.push(code)
+            }
+        }
+        let binaries: Vec<str> = ["Nimbus", "Kit"]
+        binaries.truncate(t.pick(3))
+        let a = Question.answer(move q, move codes, binaries)
+        assert a.marks.len() == (if recordings.is_empty() { 0 } else { 3 }) && a.marks.view_of().all({ m => adds_up(m) }) && accounts_fit(a, recordings)
+        for m in a.marks {
+            assert m.since.is_none() || is_compared
+            if m.since is .Some(s) { assert s.functions - s.added == s.functions_before - s.gone && s.new_functions.len() == s.added && s.modules.fold(0, { n, x => n + x.added }) == s.new_functions.count({ f => f.module.is_some() }) && s.files.fold(0, { n, x => n + x.added }) == s.added }
+        }
+        // What the order says can be read again, and it is the same then.
+        let back = parsers.orderfile.read(parsers.orderfile.text(a.order, "x"))?
+        assert back == a.order
+        assert a.follows is .Some(f) && f.found <= f.names && f.binaries.view_of().all({ b => b.in_place <= b.found && b.found > 0 })
+    }
+}
+
+test "fuzz: whatever the recorder leaves, a recording can be read again" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        let text = odd_map(mut t)
+        // Without one that can be read, nothing has a name.
+        let codes: Vec<Code> = []
+        if code_of("Nimbus", parsers.linkmap.parse(text)?, 10_000_000) is .Some(c) { codes.push(c) }
+        let start = if codes.is_empty() { 0 } else { codes[0].address }
+        let places: Vec<u64> = if codes.is_empty() { [] } else { [f.at for f in codes[0].functions] }
+        let runs: Vec<parsers.hits.Hits> = []
+        for _ in 0..t.pick(4) {
+            let images = [parsers.hits.Image { path: ["/x/Nimbus.app/Nimbus", "/x/Nimbus.app/Kit", "/usr/lib/a"][t.pick(3)].clone(), base: 0, text: if t.pick(5) == 0 { odd(mut t, 9) } else { start }, text_bytes: 0, functions: 1, left_alone: 0 } for _ in 0..t.pick(4)]
+            let hits = [parsers.hits.Hit { image: t.pick(4).to_u32(), offset: if places.is_empty() || t.pick(5) == 0 { odd(mut t, 99) } else { places[t.pick(places.len())] } } for _ in 0..t.pick(20)]
+            runs.push(parsers.hits.Hits { images, hits, launched: if t.bool() { .Some(odd(mut t, 20)) } else { .None }, active: if t.bool() { .Some(odd(mut t, 20)) } else { .None } })
+        }
+        let r = record(Subject { binaries: ["Kit", "Nimbus"], executable: "Nimbus" }, runs, codes, { image => if image.ends_with("Nimbus") { .Some(1) } else if image.ends_with("Kit") { .Some(0) } else { .None } }) { _, f => f.name(text) }
+        assert r.launches.len() == runs.len()
+        for l in r.launches {
+            assert l.main <= l.launched && l.launched <= l.active && l.active <= l.ran.len()
+            for i in 0..l.ran.len() { assert l.ran[i] < r.functions.len() && !l.ran.view_of()[0..i].any({ n => n == l.ran[i] }) }
+        }
+        for f in r.functions { assert f.binary < r.binaries.len() && is_plain(f.name) && is_plain(f.object) }
+    }
+}
