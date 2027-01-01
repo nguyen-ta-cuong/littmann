@@ -4,6 +4,14 @@ title: What is *new.*
 about: What each version of Littmann brought.
 lead: The latest version first. The app says the same before you update it.
 ---
+## 0.2.3 {#v0-2-3}
+
+- A comment such as `Do not remove` counts for all of the code that it is about: a list, a section, an `#if`, an extension or a file.
+- Images and files are in use when code writes their names with escapes, `caf\u{e9}`, or in a page, a script or an address that it builds.
+- No image is certain beside `Image(String(name ?? ""))` anymore, and no file beside a path that Kotlin, C#, JavaScript or C builds.
+- **⌘Z**, **⌘⌫** and **esc** do on each tab what they say. On some, they changed files or folders that nobody could see there.
+- A slip in a list of decisions about dead code is reported with its line, and nothing says "Frees 0 bytes" about a size nobody knows.
+
 ## 0.2.2 {#v0-2-2}
 
 - The app no longer disappears when you quit, cancel or open something else while it looks through a project for dead code.

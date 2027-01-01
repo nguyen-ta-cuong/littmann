@@ -76,11 +76,12 @@ film=$(node -p 'JSON.parse(require("fs").readFileSync("site/page/media/film.json
 node site/check.mjs
 "${wrangler[@]}" deploy --config site/host/wrangler.jsonc | grep -E "Uploaded|Deployed|custom domain"
 
-# The new file has to be there before Homebrew sends anybody to it.
-for i in $(seq 30); do
-    curl -fsS -m 10 $address/download/latest.json 2> /dev/null | grep -q "$(sum)" && break
-    [ "$i" -lt 30 ] || fail "$address does not have the new disk image after a minute"
-    sleep 2
+# The new file has to be there before Homebrew sends anybody to it. latest.json is there within seconds, and the image of 0.2.3 itself answered with errors for five minutes.
+there() { curl -fsS -m 10 $address/download/latest.json 2> /dev/null | grep -q "$(sum)" && curl -fsS -m 60 "$address/download/$version/littmann.dmg" 2> /dev/null | shasum -a 256 | grep -q "^$(sum) "; }
+for i in $(seq 90); do
+    ! there || break
+    [ "$i" -lt 90 ] || fail "$address does not have the new disk image yet. Run this again, and it goes on with Homebrew"
+    sleep 5
 done
 if [ "$out" = "$version" ]; then to_homebrew; else to_homebrew "$version" "$(sum)"; fi
 echo "$address has Littmann $version, and so has Homebrew"

@@ -19,8 +19,17 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 ### Changed
 
 - **`littmann store` goes online,** to Apple alone, and so does `littmann mcp` when an agent uses that through it. Until now, no command did. All others still never do, and [Privacy](https://littmann.dev/docs/privacy/#network) says how to check that.
-- **esc** clears the search on the tabs **Symbols** and **Code** too.
 - Whoever gives all LinkMaps that Xcode has written no longer gets a warning for each package. Xcode makes one object file of most packages, with a LinkMap of its own, which says nothing about the app.
+
+### Fixed
+
+- An app whose target is called otherwise than the app, such as `MyApp-iOS` for `MyApp`, has its owner. With a linker map, its own module and the bytes of it were `@unowned`, whatever the `CODEOWNERS` said. So was the executable of an app beside which the project makes another one of that name, as for the Mac, that belongs to another team.
+
+## [0.2.3] - 2027-01-01
+
+### Changed
+
+- **esc** clears the search on the tabs **Symbols** and **Code** too.
 - When there is a slip in `.littmann-dead-code.json` or in the list for `--decisions`, the message says near which line. A comma too many was hard to find in a long list.
 
 ### Fixed
@@ -34,7 +43,6 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - **More comments ask for something:** `for backward compatibility` as well as `backwards compatibility`, `for compatibility`, `still needed`, `needed until`, `needed because`, `unused, but …`, `don't touch`, `never remove this`, `must not remove`, `do not rename, move or remove`, and what can go later, such as `Remove this once the kiosk is gone`, `Once the kiosk is gone, this can be removed`, `Can be removed after …` or `TODO: Remove in version 5`. `Don’t remove` counts with the apostrophe that many programs write, and so does `Do not remove any of these.` with nothing behind `these`.
 - A source that no target compiles is no longer `clear` when it says at its top why it is there, or when a comment in it forbids to remove something. The comment is the reason then.
 - A comment that asks for something behind a million slashes on one line no longer keeps the search for dead code busy for many seconds.
-- An app whose target is called otherwise than the app, such as `MyApp-iOS` for `MyApp`, has its owner. With a linker map, its own module and the bytes of it were `@unowned`, whatever the `CODEOWNERS` said. So was the executable of an app beside which the project makes another one of that name, as for the Mac, that belongs to another team.
 - **⌘⌫ moves a file to the Trash only on the map.** On the tabs **Binaries** and **Symbols**, it moved the file of the finding that was open on the map behind them, which nobody could see there.
 - "Nothing changed its size" stays between the sidebars. In a window of 900 to 1,119 points, it lay over the left one, and in the smallest ones its beginning was cut off.
 - **esc** on the tabs **Binaries**, **Symbols** and **Code** no longer leaves the folder that is open on the map behind them.
@@ -75,10 +83,10 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - When a storyboard has an AR view, a room capture view, a location button, a Look Around view or an old iAd banner, the last code that uses its framework is no longer certain. Without that code, the app could lose the framework and crash when it loads the storyboard.
 - `dead-code --patch --format markdown` no longer shows a command for an empty patch, which git refuses with "No valid patches in input". It says why the patch is empty, and what to do next.
 - Another worktree of the repository in a hidden folder such as `.worktrees` no longer counts as a part of the project. Names in its scripts kept dead code off the list, and with more than 50,000 files in there nothing was certain.
+- The pages of `summary` and `diff` no longer say "Frees 0 bytes" about a build setting or something else whose size nobody knows yet. They say that only the next build can tell.
 - An error in the terminal is always one line of plain text. A name from a file could break it in two, or color all that came after it.
 - A property list that somebody made to keep programs busy no longer does, neither in an app nor in a project. An `Info.plist` of 1.6 MB, in which all keys are one long text, took half a minute to read.
 - A workspace with thousands of groups in groups no longer fills the memory of the Mac. One of 720 KB took 800 MB, and one of twice the size four times as much.
-- The pages of `summary` and `diff` no longer say "Frees 0 bytes" about a build setting or something else whose size nobody knows yet. They say that only the next build can tell.
 
 ## [0.2.2] - 2026-12-31
 
@@ -213,7 +221,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 The first version: the map of an app, the rules about size, the comparison of two builds, and the command for the terminal, for agents and for CI.
 
-[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.2.2...main
+[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.2.3...main
+[0.2.3]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.3
 [0.2.2]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.2
 [0.2.1]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.1
 [0.2.0]: https://littmann.dev/docs/news/#v0-2-0
