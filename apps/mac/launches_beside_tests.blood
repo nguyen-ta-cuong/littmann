@@ -17,6 +17,9 @@ priv fn add_kit(app: str, map: str, platform: u32, loads: bool) -> () needs { st
     put(map, harness.LinkMap { path: "/b/Nimbus.app/$KIT", objects: ["/b/Kit.build/Objects-normal/arm64/Kit.o"], symbols: [("__text", 1u64, QUARTER, "_kit$n") for n in 0..KIT_FUNCTIONS] }.bytes())?
 }
 
+/// The LinkMap of a build in which most of the app is called otherwise, and nothing has another size.
+priv fn lite_map() -> Vec<u8> { harness.LinkMap { path: "/b/Nimbus.app/Nimbus", objects: ["/b/Home.o"], symbols: [("__text", 1u64, QUARTER, if n < 5 { part(n) } else { "_lite$n" }) for n in 0..FUNCTIONS] }.bytes() }
+
 priv fn shipped_kit(home: str) -> str { shipped_map(home).replace("Nimbus.build", "Kit.build").replace("Nimbus-LinkMap", "Kit-LinkMap") }
 priv fn built_kit(b: host.macos.SimulatorBuild) -> str { b.linkmaps[0].replace("Nimbus.build", "Kit.build").replace("Nimbus-LinkMap", "Kit-LinkMap") }
 
@@ -207,9 +210,8 @@ test "of several builds with the numbers of a recording, the one stands in that 
         for map in [shipped_map(home), shipped_kit(home)] { std.sys.Fs.remove(map)? }
         let _ = put_take(home, "one.json", recorded_both(8, 3), 0)?
         let other = build_into("$home/Library/Caches/Littmann/Builds/Nimbus-01234567", ID, FUNCTIONS)?
-        let lite = harness.LinkMap { path: "/b/Nimbus.app/Nimbus", objects: ["/b/Home.o"], symbols: [("__text", 1u64, QUARTER, if n < 5 { part(n) } else { "_lite$n" }) for n in 0..FUNCTIONS] }.bytes()
         // Another scheme of the same project, in which most of the app is called otherwise, and which has no framework. Or the same app, made without the LinkMap of its framework.
-        for (map, has_kit, alone) in [(lite, false, "Nimbus 5"), (nimbus_map(FUNCTIONS), true, "Nimbus 8")] {
+        for (map, has_kit, alone) in [(lite_map(), false, "Nimbus 5"), (nimbus_map(FUNCTIONS), true, "Nimbus 8")] {
             std.sys.Fs.write(other.linkmaps[0], map)?
             if has_kit { add_kit(other.app, "$home/kit.txt", harness.IOS_SIMULATOR, false)? }
             for (made, later) in [(200u64, 100u64), (100, 200)] {
@@ -279,6 +281,13 @@ test "the app on screen says itself whether it follows the order file, as far as
         assert note_order(home, .Some(ID), "$home/Nimbus.order", made - 1)
         set_time("${i.artifact ?? ""}/Products/Applications/Nimbus.app", made - 100)?
         assert said_about(home, i).1 == ["Nimbus 12 of 12"]
+        // An app that was made after the file can have followed it, and cannot say so. Nobody may take that for an app without such a file.
+        std.sys.Fs.remove(shipped_map(home))?
+        let app = "${i.artifact ?? ""}/Products/Applications/Nimbus.app"
+        for (saved, later, expected) in [(made, 100u64, "newer $home/Nimbus.order"), (made + 100, 100, "not newer "), (made - 1, 100, "not newer $home/Nimbus.order")] {
+            set_time(app, made + later)?
+            assert note_order(home, .Some(ID), "$home/Nimbus.order", saved) && look_at(home, 1, i, OnScreen {}) is .HaveLaunch { scan, order_is_newer, stand_in, .. } && "$saved ${if order_is_newer { "newer" } else { "not newer" }} ${if scan.follows is .Some(f) { f.path.clone() } else { "" }} $stand_in" == "$saved $expected 7.4.0 (4120)"
+        }
         // A LinkMap that the user has given is of another build, and that is for them to know. So is the second one that Xcode writes for the simulator, which is for Macs with Intel.
         let intel = harness.LinkMap { path: "/b/Nimbus.app/Nimbus", arch: "x86_64", objects: ["/b/Nimbus.build/Objects-normal/x86_64/Home.o"], symbols: [("__text", 1u64, QUARTER, part(n)) for n in 0..FUNCTIONS] }
         for (map, code) in [(nimbus_map(FUNCTIONS + 4), ir.W_LINKMAP_UNMATCHED), (intel.bytes(), ir.W_LINKMAP_ARCH_MISMATCH)] {
@@ -324,7 +333,12 @@ test "the window knows whether another recording could say something else, and w
             set_time(build.app, Dates.now() - made)?
             assert "$made ${about_take(home, i, OnScreen { taken: .Some(one.clone()) })}" == "$made $expected"
         }
+        // Xcode has made another one with these numbers before the recording, or none is there at all. Then a new recording shows more, and nobody may say that it comes to the same.
+        set_time(build.app, Dates.now() - 150)?
+        std.sys.Fs.write(build.linkmaps[0], lite_map())?
+        assert about_take(home, i, OnScreen { taken: .Some(one.clone()) }) == "from before, one.json"
         std.sys.Fs.remove_tree(build.app)?
+        assert about_take(home, i, OnScreen { taken: .Some(one.clone()) }) == "from before, one.json"
         // An app from the App Store or a server has the time at which it came here.
         let ipa = "$home/Nimbus.ipa"
         std.sys.Fs.write(ipa, harness.ipa("Nimbus.app", [("Info.plist", info_of(ID, "7.4.0", "4120")), ("Nimbus", nimbus_code(FUNCTIONS, harness.IOS))], harness.ZipStyle {}))?
@@ -415,6 +429,46 @@ test "from an archive without any LinkMap to a whole answer: one click builds an
                 open_launch(mut d, mut r, todo, news, archive)
                 assert numbers_shown(d.state) == "7 on 6, 2 in order" && d.state.sheet() is .Some(x) && x.stand_in == "7.4.0 (4120)" && !x.just_made
             }
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "an order file that comes from the build that stands in is waited for with the next archive, and the next build says whether it is followed" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        // No archive has a LinkMap.
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        std.sys.Fs.remove(shipped_map(home))?
+        let build = build_into(derived(home), ID, FUNCTIONS)?
+        for path in ["$archive/Products/Applications/Nimbus.app", build.app.clone()] { set_time(path, Dates.now() - 500)? }
+        let _ = put_take(home, "one.json", recorded("7.4.0", "4120", "", RUN), 100)?
+        let file = "$home/work/Nimbus.order"
+        with_app(home) { mut d, mut r, todo, news =>
+            open_launch(mut d, mut r, todo, news, archive)
+            ui.desktop.MemoryDesktopCtrl.push_save_reply(.Some(file.clone()))
+            tell(mut d, mut r, .SaveOrder)
+            finish(mut d, mut r, todo, news)
+            assert d.state.launch.saved.is_some() && stand_in_shown(d) == "7.4.0 (4120)" && d.state.sheet() is .Some(x) && !x.order_is_newer
+            let next = ship(home, "Nimbus 2", "7.4.0", "4120", FUNCTIONS) ?? ""
+            std.sys.Fs.remove(shipped_map(home)) ?? ()
+            set_time("$next/Products/Applications/Nimbus.app", Dates.now() + 5) ?? ()
+            assert drop(next)
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .ShowTab(.Launch))
+            finish(mut d, mut r, todo, news)
+            assert followed_shown(d) == file && stand_in_shown(d) == "7.4.0 (4120)" && numbers_shown(d.state) == "7 on 6, 2 in order" && d.state.sheet() is .Some(x) && x.order_is_newer
+            // Xcode makes the build for the simulator once more, and its linker follows the file.
+            let first: Vec<u64> = [n for n in RUN]
+            let order = first.clone()
+            for n in 0..FUNCTIONS { if !first.contains(n) { order.push(n) } }
+            std.sys.Fs.write(build.linkmaps[0], map_in(order)) ?? ()
+            set_time(build.app, Dates.now() + 5) ?? ()
+            tell(mut d, mut r, .LookAgain)
+            finish(mut d, mut r, todo, news)
+            assert followed_shown(d) == file && numbers_shown(d.state) == "7 on 2, 2 in order" && d.state.sheet() is .Some(x) && !x.order_is_newer && x.scan.follows is .Some(f) && f.found == RUN.len()
         }
     }
 }

@@ -7,7 +7,7 @@ stand-ins, and nothing goes online. The job that opens a pull request with a rem
 That takes some seconds. With --build, Xcode builds the app as well, for the job that takes dead code out, which takes two minutes or so. One of these
 builds leaves a hook and tools of its own behind, and none of them may ever see a token. A file that is no workflow, or has a job that the runner
 cannot do, has to get one line that says why. The job that records a launch stands on a page of the website alone (site/docs/04c-launch.md). It runs
-with the made-up Xcode of stop.py, so nothing is built for it and no simulator starts.
+with the made-up Xcode of stop.py, so nothing is built for it and no simulator starts, and its summary has to say what happened however it ends.
 $LITTMANN is the program, and without that build/littmann.
 """
 import json
@@ -370,30 +370,53 @@ cp "$DESK/map.txt" "$2/Build/Intermediates.noindex/An app/Nimbus-LinkMap-normal-
 '''
 
 
+RUNS = ['# Launch of Nimbus.app\n', '1 function runs until the app is active.']
+
+# The ways in which the job that records a launch can end: what is changed in it, whether the project says whose its code is, what goes wrong in the made-up Xcode, the exit code, and what the
+# summary has to say.
+LAUNCHES = [
+    ('as it is', None, True, None, 0, RUNS + ['| `--budget-before-main` | 100 | 0 | kept |', '| Module | Owner | Functions | Pages |']),
+    ('without rules about owners', None, False, None, 0, RUNS + ['\nThe project has no `CODEOWNERS` and no `.littmann-owners.json`, so nobody knows whose that is.\n']),
+    ('with a budget that is broken', ('--budget-before-main 100', '--budget-pages 0'), False, None, 1, RUNS + ['| `--budget-pages` | 0 | 1 | **broken** |']),
+    ('with a budget that nobody can judge', ('launch "${app[@]}"', 'launch "${app[0]}"'), False, None, 2, ['**Nobody can say what runs at the start, E_INVALID_ARGS:** --budget-before-main needs the LinkMaps of what runs: ']),
+    ('without any linker map, in a shell that ends at unknown variables', ('cd "$RUNNER_TEMP"\n', 'set -u; cd "$RUNNER_TEMP"; rm -r sim/Build/Intermediates.noindex\n'), False, None, 2, ['**Nothing was recorded, E_INVALID_ARGS:** nothing that runs in sim/Build/Products/Release-iphonesimulator/Nimbus.app would have a name without the linker map of its executable: there is none.']),
+    ('with a simulator that is not there', ("'iPhone 17'", "'iPhone 99'"), False, None, 2, ["**Nothing was recorded, E_INVALID_ARGS:** there is no simulator called 'iPhone 99'."]),
+    ('with an app that does not start', None, False, ('"simctl launch") ', '"simctl launch") echo "The request was denied" >&2; exit 4; '), 5, ['**Nothing was recorded, E_LAUNCH_FAILED:** cannot start Nimbus.app: The request was denied.\n']),
+]
+
+
 def launch(place):
-    """The job on the page about launches, as it stands there. On this machine, every folder has a space in its name."""
-    place = os.path.join(place, 'a machine')
-    desk, source = Desk(os.path.join(place, 'desk')), os.path.join(place, 'source')
-    begin(source, BASE)
-    runner = Runner(place, LITTMANN, source)
-    write(runner.bin, {'xcodebuild': XCODEBUILD})
-    os.chmod(os.path.join(runner.bin, 'xcodebuild'), 0o755)
-    folder = runner.clone('main')
-    # The page has people copy the program into the repository.
-    os.makedirs(os.path.join(folder, 'tools', 'littmann'))
-    os.rename(os.path.join(runner.bin, 'littmann'), os.path.join(folder, 'tools', 'littmann', 'littmann'))
+    """The job on the page about launches, as it stands there, in each of these ways. On this machine, every folder has a space in its name."""
     with open(os.path.join(ROOT, 'site', 'docs', '04c-launch.md'), encoding='utf-8') as f:
         text = re.search(r'^```yaml \.github/workflows/launch\.yml\n(.*?)^```', f.read(), re.S | re.M).group(1)
     # One short start says as much about the job as three long ones.
-    text = text.replace('MyApp', 'Nimbus').replace('littmann record ', 'littmann record --launches 1 --seconds 1 ')
-    code, said, page, _ = runner.work(workflow_in(text), 'launch', folder, PATH=runner.bin + ':/usr/bin:/bin', DESK=desk.at, DEVELOPER_DIR=desk.env['DEVELOPER_DIR'], TMPDIR=desk.at)
-    lacks = [x for x in ('# Launch of Nimbus.app\n', '1 function runs until the app is active.', '| `--budget-before-main` | 100 | 0 | kept |') if x not in page]
-    # When nothing was asked of the simulator, nothing can be left of it, and what the steps said has the reason.
-    left = desk.left() if desk.calls() else []
-    desk.end()
-    if code or lacks or left:
-        return ['the job that records a launch ended with %d, its page lacks %s, and this is left: %s\n%s\n%s' % (code, lacks, left, said, page)]
-    return []
+    text, wrong = text.replace('MyApp', 'Nimbus').replace('littmann record ', 'littmann record --launches 1 --seconds 1 '), []
+    for name, change, has_rules, mishap, ends, says in LAUNCHES:
+        machine = os.path.join(place, 'a machine ' + name)
+        desk, source = Desk(os.path.join(machine, 'desk')), os.path.join(machine, 'source')
+        begin(source, dict(BASE, CODEOWNERS='* @shop\n') if has_rules else BASE)
+        if mishap:
+            xcrun = os.path.join(desk.at, 'Xcode', 'usr', 'bin', 'xcrun')
+            with open(xcrun) as f:
+                script = f.read().replace(*mishap)
+            with open(xcrun, 'w') as f:
+                f.write(script)
+        runner = Runner(machine, LITTMANN, source)
+        write(runner.bin, {'xcodebuild': XCODEBUILD})
+        os.chmod(os.path.join(runner.bin, 'xcodebuild'), 0o755)
+        folder = runner.clone('main')
+        # The page has people copy the program into the repository.
+        os.makedirs(os.path.join(folder, 'tools', 'littmann'))
+        os.rename(os.path.join(runner.bin, 'littmann'), os.path.join(folder, 'tools', 'littmann', 'littmann'))
+        job = workflow_in(text.replace(*change) if change else text)
+        code, said, page, _ = runner.work(job, 'launch', folder, PATH=runner.bin + ':/usr/bin:/bin', DESK=desk.at, DEVELOPER_DIR=desk.env['DEVELOPER_DIR'], TMPDIR=desk.at)
+        lacks = [x for x in says if x not in page]
+        # When no simulator was started, nothing can be left of it, and what the steps said has the reason.
+        left = desk.left() if 'simctl boot U' in desk.calls() else []
+        desk.end()
+        if code != ends or lacks or left:
+            wrong.append('the job that records a launch, %s, ended with %d, its page lacks %s, and this is left: %s\n%s\n%s' % (name, code, lacks, left, said, page))
+    return wrong
 
 
 def refused(place):
@@ -435,7 +458,7 @@ def main():
             wrong += case(os.path.join(place, case.__name__))
     finally:
         shutil.rmtree(place, ignore_errors=True)
-    print('\n\n'.join(wrong) or '%d pull requests, %d patches of a hostile build and a recording%s: as they should be' % (len(PULLS), len(HOSTILE), ', a removal that Xcode has proven, one that fails, one whose build wants a token, and a change by hand' if builds else ''))
+    print('\n\n'.join(wrong) or '%d pull requests, %d patches of a hostile build and %d recordings%s: as they should be' % (len(PULLS), len(HOSTILE), len(LAUNCHES), ', a removal that Xcode has proven, one that fails, one whose build wants a token, and a change by hand' if builds else ''))
     return 1 if wrong else 0
 
 

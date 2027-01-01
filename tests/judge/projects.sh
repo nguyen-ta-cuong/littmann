@@ -18,9 +18,13 @@ shift
 [ $# -gt 0 ] || set -- $(sed -e '/^#/d' -e 's/ .*//' "$list")
 
 # Has the commit $2 in the clone at $1. Files in Git LFS stay pointers, whatever the settings of this Mac say.
+# In a clone that says that some of its files are left out, `dead-code` calls nothing certain. The numbers were measured without that, so the clone says it only
+# while git writes the files.
 take() {
     git -C "$1" fetch -q --depth 1 --filter=blob:none --no-recurse-submodules origin "$2"
+    git -C "$1" config --worktree core.sparseCheckout true
     git -C "$1" -c advice.detachedHead=false -c filter.lfs.smudge= -c filter.lfs.process= -c filter.lfs.required=false checkout -q --no-recurse-submodules --detach "$2"
+    git -C "$1" config --worktree core.sparseCheckout false
 }
 for name in "$@"; do
     line=$(grep "^$name " "$list") || fail "projects.txt has no $name"

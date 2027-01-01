@@ -502,8 +502,8 @@ This is the [example app](../examples/README.md), in which somebody has added a 
 | `recording_path` | Where the recording is, as `--output` has it |
 | `app{}` | `name` (of the file), `bundle_id?`, `version?`, `build?`, `platform` |
 | `simulator`, `device`, `ios`, `called` | Its name, its model, the version of its iOS, and what `--called` said, or an empty string |
-| `launches[]` | For each launch, how many functions had run `before_main`, when the app had `launched`, when it was `active`, and at the `end` |
-| `same_pct` | How many of the functions that ran in any launch ran in every one |
+| `launches[]` | For each launch, how many functions with a name had run `before_main`, when the app had `launched`, when it was `active`, and at the `end`. What ran without a name is only in `unnamed_ran` of its binary, since nobody knows when it ran |
+| `same_pct` | How many of the functions with a name that ran in any launch ran in every one |
 | `binaries[]` | `path`, `functions` (watched), `left_alone` (places among them that are data), `named` (whether a LinkMap gave its functions names), `unnamed_ran` (how many ran without one, in the launch with the most) |
 | `warnings[]` | `W_LINKMAP_MISSING`, `W_RECORDING_UNEVEN`, and those about LinkMaps |
 
@@ -519,7 +519,7 @@ The same app, compared with a recording from before that change:
 // littmann launch Ferry.app --linkmap Ferry-LinkMap-normal-arm64.txt --recording new.launch.json --since old.launch.json
 {
   "schema_version": "1.0", "tool_version": "0.3.0", "app": { "name": "Ferry.app", … }, "until": "active",
-  "before_main": { "initializers": 0, "load_methods": 1, "own_libraries": [], "own_libraries_total": 0, "old_fixups": [] },
+  "before_main": { "initializers": 0, "load_methods": 1, "own_libraries": [], "own_libraries_total": 0, "old_fixups": [], "old_fixups_total": 0 },
   "recordings": [ { "path": "new.launch.json", "called": "", "version": "2.2.0", "build": "91", "ios": "26.5", "device": "iPhone 17", "launches": 3, "same_pct": 100, "functions": 63, "unmapped": 0, "found": 63, "found_pct": 100, "pages": 2, "pages_in_order": 1 } ],
   "unmapped": [], "unmapped_total": 0, "recording": 0,
   "totals": { "functions": 104, "ran": 63, "code_bytes": 9084, "pages_total": 2, "pages": 2, "pages_in_order": 1 },
@@ -530,7 +530,7 @@ The same app, compared with a recording from before that change:
     "path": "old.launch.json", "called": "", "version": "2.1.0", "build": "88", "ios": "26.5", "device": "iPhone 17", "functions_before": 48, "functions": 63, "added": 16, "gone": 1,
     "modules": [ { "name": "Ferry", "binary": "Ferry", "owner": null, "added": 16, "code_bytes": 3616 } ], "modules_total": 1,
     "files": [ { "module": "Ferry", "binary": "Ferry", "object": "FerryApp.o", "whole_module": false, "owner": null, "added": 15 }, … ], "files_total": 2,
-    "new_functions": [ { "module": "Ferry", "binary": "Ferry", "object": "FYPromoBanner.o", "name": "+[FYPromoBanner load]" }, … ], "not_compared": []
+    "new_functions": [ { "module": "Ferry", "binary": "Ferry", "object": "FYPromoBanner.o", "name": "+[FYPromoBanner load]" }, … ], "not_compared": [], "not_compared_total": 0
   },
   "order_file": null, "follows": null, "budgets": [], "budget_violations": [], "warnings": []
 }
@@ -540,7 +540,7 @@ The same app, compared with a recording from before that change:
 | :--- | :--- |
 | `app{}` | As in `record` |
 | `until` | `launched`, `active` or `end`. `totals`, `phases`, `binaries`, `modules`, `since` and the pages of a recording count what runs until then, and all else is about the whole launch |
-| `before_main{}` | What the headers say of all that iOS loads with the app: `initializers`, `load_methods`, `own_libraries[]` and `own_libraries_total` (frameworks of the app that load first), `old_fixups[]` (binaries whose pointers all have to be put right at the start, as the linker does it for iOS 13.3 or older, and for simulators before iOS 15) |
+| `before_main{}` | What the headers say of all that iOS loads with the app: `initializers`, `load_methods`, `own_libraries[]` and `own_libraries_total` (frameworks of the app that load first), `old_fixups[]` and `old_fixups_total` (binaries whose pointers all have to be put right at the start, as the linker does it for iOS 13.3 or older, and for simulators before iOS 15) |
 | `recordings[]` | For each `--recording`: `path`, `called`, the `version?` and `build?` of the app that was recorded, the `ios` and the `device` of the simulator, `launches`, `same_pct`, how many `functions` it needs, how many of these are `unmapped`, how many of all others were `found` in this build and as `found_pct`, and its `pages` and `pages_in_order`. A recording that has nothing but `unmapped` functions has a `found_pct` of 0, and then nobody knows whether it is one of this build. When the others are a tenth of it or less, they say nothing about the rest either |
 | `unmapped[]`, `unmapped_total` | The functions of each recording that nobody can look up, because a LinkMap is missing, by binary: below. No row in `binaries` or `modules` has any of them, and `totals` and `phases` neither |
 | `recording?` | Which of these all below is about, by its position in `recordings`: the one that reads the most pages. `null` without a recording |
@@ -550,7 +550,7 @@ The same app, compared with a recording from before that change:
 | `modules[]`, `modules_total` | `name`, `binary`, `owner?`, `ran`, `before_main` (how many of these run before `main`), `code_bytes`, `pages`. Two modules can share a page |
 | `since{}?` | What is new since `--since`, below. `null` without one |
 | `order_file{}?` | What `--order-file` has written: `path`, `names`, `with_object` (those with their object file in front), `left_out` (functions that no line can name) |
-| `follows{}?` | About `--follows`: `path`, its `names`, how many were `found` and as `found_pct`, and `binaries[]`, each that has some of them: `path`, `found`, `in_place` (how many of these are where the file puts them), `followed` (whether the linker has used the file there) |
+| `follows{}?` | About `--follows`: `path`, its `names`, how many were `found` and as `found_pct`, and `binaries[]` with `binaries_total`, each that has some of them: `path`, `found`, `in_place` (how many of these are where the file puts them), `followed` (whether the linker has used the file there), those first where it has not. With fewer than ten `found`, `false` tells nobody anything, because some can have the names of others by chance. `without_linkmap` counts the binaries that iOS loads at the start and that have no LinkMap here. Names that were not found can be in these, and then nobody knows whether it has used the file there |
 | `budgets[]`, `budget_violations[]` | As in `diff` |
 | `warnings[]` | Below |
 
@@ -564,7 +564,7 @@ With several recordings, each is about one way to start the app. The order file 
 | `functions` | How many of its functions run until the recording ends |
 | `before_main?`, `launched?`, `active?` | How many of these had run by then. `null` for functions without a name, and `before_main` also when the recording does not say where `main` begins |
 
-What ran until a mark is `totals.ran` and the numbers of that mark in the rows about the same recording. A framework that came built never has a LinkMap, so some of its functions stay in here for good.
+What ran until a mark is `totals.ran` and the numbers of that mark in all rows about the same recording, also in those that `--top-n` has cut off. A framework that came built never has a LinkMap, so some of its functions stay in here for good.
 
 | Member of `since{}` | Meaning |
 | :--- | :--- |
@@ -574,7 +574,7 @@ What ran until a mark is `totals.ran` and the numbers of that mark in the rows a
 | `modules[]`, `modules_total` | Where the new ones are: `name`, `binary`, `owner?`, `added`, `code_bytes` |
 | `files[]`, `files_total` | The object files that they are from: `module?`, `binary`, `object`, `whole_module`, `owner?`, `added`. Each is one source file, unless `whole_module` says that it is all of a module. With `--project`, `owner` is that of the source file, and otherwise that of the module. Xcode makes a single object file of a Swift package, and then only the names in `new_functions` say more |
 | `new_functions[]` | The new ones themselves, in the order in which they run: `module?`, `binary`, `object`, `name` as the linker has it. `added` counts all of them |
-| `not_compared[]` | Binaries that had no LinkMap when one of the two was recorded, or both. Nobody knows what of them is new, and no number here has anything of them |
+| `not_compared[]`, `not_compared_total` | Binaries that had no LinkMap when one of the two was recorded, or both. Nobody knows what of them is new, and no number here has anything of them |
 
 `module` is `null` for what the recording has and this build does not, or when its binary has no LinkMap here.
 
@@ -757,12 +757,12 @@ A run that fails prints this in place of its document. stderr says the same as `
 | `E_STORE_LICENSE` | 4 | The account does not have the app. A free one comes with `--purchase` |
 | `E_STORE_NO_APP` | 4 | The App Store of the account does not have the app |
 | `E_STORE_FAILED` | 4 | The App Store cannot be reached, took too long, or said something else. Or another `ipatool` was still at work after a minute |
-| `E_LAUNCH_FAILED` | 5 | `record`: the app could not be started, it ended too early, or it was not active in time (`--wait`). Or Xcode or the simulator did not do what they were asked for |
+| `E_LAUNCH_FAILED` | 5 | `record`: the app could not be started, it ended too early, or it was not active in time (`--wait`). Or it was built again meanwhile, or somebody has put another build of it into the simulator. Or Xcode or the simulator did not do what they were asked for |
 | `E_INTERNAL` | 70 | The program failed, or could not write its output or a file that was asked for |
 
 After exit code 1, stdout has the usual document, and `budget_violations`, `gate.failed` or `verification.passed` says why.
 
-With `--format markdown`, an error leaves stdout empty. Only `dead-code` prints a sentence, since an empty page would look like good news. With `--format github`, it is a note.
+With `--format markdown`, an error leaves stdout empty. Only `dead-code`, `record` and `launch` print a sentence, since their pages go into the summary of a job, where an empty one would look like good news. With `--format github`, it is a note.
 
 ## Warnings
 
@@ -789,9 +789,10 @@ A warning never changes the exit code. [findings.blood](../core/ir/findings.bloo
 | `W_PROJECT_LIBRARIES_MISSING` | The code of libraries that the app uses is not here. Each of them can ask for a file or an image of the app by its name | Certainty. No unused image and no unused file is `high`. `--packages` names a folder that has them |
 | `W_PROJECT_PARTIAL` | A part of the app, or a source that its code needs, is not in the folder, nothing there says what the app is made of, or something in it cannot be read. In `dead-code`, also what a comparison does not see. In `launch`, only that no Xcode project there says what a module is made of | Certainty. No unused file is `high`. When something cannot be read, or nothing says what the app is made of, no code is either. When a part is elsewhere, that holds only for code that it could use. In `launch`, whose the code is |
 | `W_RECORDING_OTHER_BUILD` | Only in `launch`: less than 90% of what can be looked up of a recording is in this build, and that is more than a tenth of it. A LinkMap that is missing is no reason for it | What it says is about another build. No budget can be judged with it |
+| `W_RECORDING_OTHER_APP` | Only in `launch`: the recording of `--since` has another `bundle_id`, and more than half of what ran in it does not run now. A beta with an id of its own runs the same code, so the id alone says nothing | Nothing. But what is new or gone can be so for that reason alone |
 | `W_RECORDING_OTHER_SYSTEM` | Only in `launch`: the recording of `--since` was made with another iOS, by its first number, or only one of the two with an iPad. Nothing is said when one of them has no `device` | Nothing. But what is new or gone can be so for that reason alone |
 | `W_RECORDING_OTHER_VERSION` | Only in `launch`: a recording is of another version than the app, and enough of it is in this build all the same. `7.4` and `7.4.0` are one version, and the number of the build does not count. `0`, `0.0` and `1.0 (1)` are versions that nobody has set, as in a project whose numbers only a job in CI knows, and are never another one | What is new in this version at the start, or left it. Budgets are held |
-| `W_RECORDING_UNEVEN` | The launches of a recording differ in more than 10% of their functions | Nothing. But another recording could say something else |
+| `W_RECORDING_UNEVEN` | The launches of a recording differ in more than 10% of their functions. In `launch`, also those of the one for `--since` | Nothing. But another recording could say something else, and something can be new or gone by chance |
 
 ## Files that people write
 

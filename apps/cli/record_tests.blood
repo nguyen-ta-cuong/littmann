@@ -85,6 +85,8 @@ priv struct ToyMac {
     breaks: str = "",
     /// What somebody else puts at the place of the recording while the app runs.
     meanwhile: str = "",
+    /// The build that Xcode puts into the place of this one while the app runs.
+    rebuilt: Option<Nimbus> = Option<Nimbus>.None,
     /// Whether a question of iOS lies over the app, which is never active then.
     covered: bool = false,
 }
@@ -113,11 +115,14 @@ priv fn do_on(at: str, mac: ToyMac, cmd: std.sys.Command) -> std.sys.Output need
     if step == "terminate" { std.sys.Fs.remove("$at/runs")? }
     if step != "launch" { return exits_with(0, "", "") }
     let n = lines_in(at, "calls").count({ c => c.starts_with("launch ") })
-    for v in cmd.args.view_of()[0..behind] {
+    // None of that may stand on the command line of a program, where everybody on a Mac can read it.
+    assert behind == 0 && !std.text.join(words, " ").contains("a=b")
+    for v in (cmd.env ?? []) {
         add_to("$at/variables", std.bytes.of_str("$v\n"))?
         if v.starts_with("SIMCTL_CHILD_LITTMANN_HITS=") { std.sys.Fs.write(v["SIMCTL_CHILD_LITTMANN_HITS=".len()..].clone(), hits_about(mac.build, mac.starts[std.num.min(n, mac.starts.len()) - 1], mac.covered))? }
     }
     if !mac.meanwhile.is_empty() { std.sys.write_text("$at/now.json", mac.meanwhile)? }
+    if mac.rebuilt is .Some(b) { lay_nimbus(at, b)? }
     std.sys.write_text("$at/runs", "")?
     exits_with(0, "com.example.nimbus: 4242\n", "")
 }
@@ -196,7 +201,9 @@ test "every option of record goes where it belongs" {
         assert parsers.recording.read(std.sys.Fs.read("/w/now.json")?)?.called == "signed in"
         assert lines_in("/w", "calls").count({ c => c == "launch --terminate-running-process U com.example.nimbus -screen --called" }) == 2
         let given = lines_in("/w", "variables")
-        assert given.contains("SIMCTL_CHILD_STAGE=a=b") && given.contains("SIMCTL_CHILD_EMPTY=")
+        assert given.contains("SIMCTL_CHILD_STAGE=a=b") && given.contains("SIMCTL_CHILD_EMPTY=") && given.contains("TMPDIR=/w/tmp")
+        // What the recording and the report say, others read too.
+        assert !r.out.contains("a=b") && !std.sys.Fs.read_text("/w/now.json")?.contains("a=b")
         // Without a name it is the simulator that runs, and that goes on.
         std.sys.Fs.remove("/w/looks")?
         let quick = run_on("/w", ToyMac { state: "Booted", ..toy_mac() }, record_line("/w", "--launches 1 --seconds 2"))
@@ -237,7 +244,7 @@ test "what cannot be recorded is said before anything starts" {
             ("record /w/Nimbus.app $all --seconds 0", "E_INVALID_ARGS 2", "--seconds must be between 1 and 60, got 0"), ("record /w/Nimbus.app $all --seconds 61", "E_INVALID_ARGS 2", "--seconds must be between 1 and 60, got 61"),
             ("record /w/Nimbus.app $all --wait 4", "E_INVALID_ARGS 2", "--wait must be between 5 and 600, got 4"), ("record /w/Nimbus.app $all --wait 601", "E_INVALID_ARGS 2", "--wait must be between 5 and 600, got 601"),
             ("record /w/Nimbus.app $all --called ${std.text.repeat("x", 61)}", "E_INVALID_ARGS 2", "--called takes 60 bytes at most, got 61"),
-            ("record /w/Nimbus.app $all --env STAGE", "E_INVALID_ARGS 2", "--env needs KEY=VALUE, got 'STAGE'"), ("record /w/Nimbus.app $all --env =x", "E_INVALID_ARGS 2", "--env needs KEY=VALUE, got '=x'"),
+            ("record /w/Nimbus.app $all --env STAGE", "E_INVALID_ARGS 2", "--env needs KEY=VALUE, and one of them has no ="), ("record /w/Nimbus.app $all --env =x", "E_INVALID_ARGS 2", "--env needs KEY=VALUE, and one of them has no KEY"),
             ("record /w/Nimbus.app --output /w/now.json", "E_INVALID_ARGS 2", "nothing that runs in /w/Nimbus.app would have a name without the linker map of its executable: there is none. $how"),
             ("record /w/Nimbus.app --output /w/now.json --linkmap /w/Kit.txt", "E_INVALID_ARGS 2", "nothing that runs in /w/Nimbus.app would have a name without the linker map of its executable: none of those that were given is about Nimbus. $how"),
             ("record /w/Nimbus.app --output /w/now.json --linkmap /w/Kit.txt --linkmap /more/Nimbus.txt", "E_INVALID_ARGS 2", "nothing that runs in /w/Nimbus.app would have a name without the linker map of its executable: Nimbus.txt: from another build of Nimbus: __text is 167936 bytes there and 163840 in the app. $how"),
@@ -322,7 +329,14 @@ test "without a launch there is no recording, and the one from before stays" {
         // Which simulator is no question of a launch.
         assert refusal(run_on("/w", toy_mac(), record_line("/w", "--simulator iPad"))) == "E_INVALID_ARGS 2" && error_of(run_on("/w", toy_mac(), record_line("/w", "")))?.message == "no simulator runs. Start one, or name one of these: iPhone 17 (iOS 26.5), iPhone Air (iOS 26.5)"
         let page = run_on("/w", ToyMac { breaks: "install", ..toy_mac() }, record_line("/w", "$QUICK --format markdown"))
-        assert page.code == EXIT_LAUNCH && page.out.is_empty() && page.err.contains("E_LAUNCH_FAILED")
+        assert page.code == EXIT_LAUNCH && page.out.starts_with("**Nothing was recorded, E_LAUNCH_FAILED:** ") && page.out.lines().len() == 1 && page.err.contains("E_LAUNCH_FAILED")
+        // Xcode makes the same build once more while the app runs, and nothing is lost by that. Another one has other LinkMaps, and what ran would have no names.
+        assert run_on("/w", ToyMac { rebuilt: .Some(nimbus()), ..toy_mac() }, record_line("/w", QUICK)).code == 0
+        for other in [Nimbus { main: numbered("_home", 0, 44), ..nimbus() }, Nimbus { kit: numbered("_tile", 0, 13), ..nimbus() }] {
+            lay_nimbus("/w", nimbus())?
+            let r = run_on("/w", ToyMac { rebuilt: .Some(other.clone()), ..toy_mac() }, record_line("/w", QUICK))
+            assert "${refusal(r)} ${error_of(r)?.message}" == "E_LAUNCH_FAILED 5 Nimbus.app was built again while it was recorded, so nobody can say what its functions are called. Record it again" && is_as_before("/w")
+        }
         assert std.sys.Fs.read_text("/w/now.json")? == before
     }
 }
@@ -341,6 +355,22 @@ test "an app that is not active in time is given up, and the message says what s
         let said = error_of(r)?.message
         assert refusal(r) == "E_LAUNCH_FAILED 5" && said.starts_with("Nimbus.app was not active after 5 seconds and 8 functions. A question of iOS that lies over the app keeps it from that, such as the one about notifications: answer it in the simulator, and record again. $first. $slow")
         assert is_as_before("/w") && !(std.sys.Fs.exists("/w/now.json")?)
+    }
+}
+
+test "another build that somebody puts into the simulator meanwhile is never recorded as this one" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        std.sys.write_text("/w/now.json", "")?
+        // Another agent works on the same app in another folder, and its build has one function more.
+        let other = nimbus()
+        other.main.push("_home40")
+        let r = run_on("/w", ToyMac { build: other, ..toy_mac() }, record_line("/w", QUICK))
+        assert refusal(r) == "E_LAUNCH_FAILED 5" && error_of(r)?.message == "what ran was another build of Nimbus.app, which somebody has put into this simulator meanwhile. Record again, and have nothing else use the simulator until that is done"
+        // Neither is an app of which nothing was seen.
+        let none = run_on("/w", ToyMac { starts: [Start { ran: [], launched: 0, active: 0 }], ..toy_mac() }, record_line("/w", QUICK))
+        assert refusal(none) == "E_LAUNCH_FAILED 5" && error_of(none)?.message.starts_with("nobody can tell what ran in Nimbus.app: ")
+        assert std.sys.Fs.read_text("/w/now.json")?.is_empty() && is_as_before("/w")
     }
 }
 
@@ -382,7 +412,9 @@ What that says about a build: `littmann launch APP --linkmap LINKMAP --recording
         let alone = record_line("/w", "--simulator U --launches 2 --seconds 1 --format markdown").replace(" --linkmap /w/Kit.txt", "")
         let other = Start { ran: ["_early", "_main", "_home9", "_tile3"], launched: 2, active: 2 }
         let half = run_on("/w", ToyMac { starts: [usual(), other], ..toy_mac() }, alone).out
-        assert half.contains("\n\n2 launches in iPhone 17 with iOS 26.5, saved to `/w/now.json`. Of the functions that ran in any of them, 50% ran in every one.\n") && half.contains("\n| Frameworks/Kit.framework/Kit | 12 | no, and 2 ran |\n")
+        assert half.contains("\n\n2 launches in iPhone 17 with iOS 26.5, saved to `/w/now.json`. Of the functions with a name that ran in any of them, 50% ran in every one.\n") && half.contains("\n| Frameworks/Kit.framework/Kit | 12 | no, and 2 ran |\n")
+        // No number of a launch has those two, so nobody may read that only six had run.
+        assert half.contains("\n\n| Functions with a name that had run | Before main | Launched | Active | At the end |\n| :--- | ---: | ---: | ---: | ---: |\n| Launch 1 | 1 | 4 | 5 | 6 |\n")
         assert half.contains("- `W_LINKMAP_MISSING`: $KIT has no LinkMap here") && half.contains("- `W_RECORDING_UNEVEN`: Nimbus.app: only 50% of the functions")
         // Nobody can give these names later, so now is the time to say how. Where nothing ran, nothing is lost.
         assert half.contains("\n\nWhat ran without a name never gets one. $HOW_TO_MAP\n\nWhat that says about a build: ") && !page.contains("never gets one")

@@ -22,6 +22,9 @@ pub struct RecordJob {
     /// For the app: variables of its environment, and arguments.
     pub env: Vec<(str, str)> = [],
     pub arguments: Vec<str> = [],
+    /// The environment of this program, each variable as `NAME=VALUE`. What starts the app gets all of it with `env` among it. Without that, `env` stands on the command line of a program for a moment, and there everybody
+    /// on this Mac can read it. Only the main task may ask the system for it.
+    pub around: Vec<str> = [],
 }
 
 /// Where a recording is.
@@ -108,8 +111,11 @@ priv fn record(j: RecordJob, scratch: str, tool_version: str) -> Recorded needs 
     note_use(j.app)
     let request = what_to_record(j)?
     let app = look_at_build(j.app, request)?
+    let recorded = build_id(j.app)
     let (simulator, runs) = watch_launches(j, app, scratch)?
     Progress.say(.Reading)
+    // Xcode can have made another build in the same place by now. The LinkMaps are of the one that ran, and what the app there says is about the other.
+    if build_id(j.app) is .Some(now) && recorded != .Some(now) { fail RecordError.NoLaunch { reason: "${app.name} was built again while it was recorded, so nobody can say what its functions are called. Record it again" } }
     let (recording, warnings) = name_all(j.app, engine.RecordingRequest { ios: simulator.ios.clone(), device: simulator.model.clone(), ..request }, runs, tool_version)?
     Recorded { recording, app, simulator, warnings }
 }
@@ -156,7 +162,10 @@ priv fn look_at_build(path: str, request: engine.RecordingRequest) -> ir.LaunchA
 
 /// `runs` with the names that the LinkMaps give.
 priv fn name_all(path: str, request: engine.RecordingRequest, runs: [parsers.hits.Hits], tool_version: str) -> (ir.Recording, Vec<ir.Warning>) needs { std.sys.Fs, std.tasks.Tasks } fails { RecordError } {
-    try { provide { DiskFolder(trimmed(path)) } { engine.recording_of(request, runs, tool_version)? } } catch { e => fail of_engine(path, e) }
+    try { provide { DiskFolder(trimmed(path)) } { engine.recording_of(request, runs, tool_version)? } } catch {
+        engine.NotRecordable { reason } => fail .NoLaunch { reason },
+        e => fail of_engine(path, e),
+    }
 }
 
 // The launches.
@@ -230,7 +239,7 @@ priv const FOLDER: str = "launch-"
 priv const LAUNCHES: str = "dev.littmann.launches"
 
 /// A new folder that only this user can look into: the app loads the recorder from there. What a run has left that somebody has killed goes, once it is old.
-priv fn folder_for_launches(scratch: str) -> str needs { std.sys.Fs } fails { RecordError } {
+priv fn folder_for_launches(scratch: str) -> str needs { std.sys.Fs, std.sys.Process } fails { RecordError } {
     let own = private_room(scratch, LAUNCHES)
     let room = own ?? scratch.clone()
     // The system takes a list of libraries, with a colon between them.
@@ -259,7 +268,7 @@ priv fn folder_for_launches(scratch: str) -> str needs { std.sys.Fs } fails { Re
 priv const SEEN: str = "seen-"
 
 /// Has the simulator `udid` go on after every recording that is at work, also when that has started it: somebody has it on screen by now. `scratch` is where these have their folders.
-priv fn keep_on(scratch: str, udid: str) needs { std.sys.Fs } {
+priv fn keep_on(scratch: str, udid: str) needs { std.sys.Fs, std.sys.Process } {
     let .Some(room) = private_room(scratch, LAUNCHES) else { return }
     for e in entries(room) { if e.kind is .Dir && e.name.starts_with(FOLDER) { std.sys.write_text("$room/${e.name}/$SEEN$udid", "") ?? () } }
 }
@@ -299,7 +308,7 @@ priv fn variables_for(j: RecordJob, recorder: str, file: str) -> Vec<(str, str)>
 priv fn watch_launch(j: RecordJob, s: Start, file: str, launch: u64, of: u64) -> () needs { Progress, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RecordError } {
     let pid: Option<u64> = .None
     defer end_app(s.udid, s.id, pid)
-    pid = try { start_app(s.udid, s.id, j.arguments, variables_for(j, s.recorder, file))? } catch { Refusal { reason } => fail RecordError.NoLaunch { reason: "cannot start ${s.name}: $reason" } }
+    pid = try { start_app(s.udid, s.id, j.arguments, variables_for(j, s.recorder, file), j.around)? } catch { Refusal { reason } => fail RecordError.NoLaunch { reason: "cannot start ${s.name}: $reason" } }
     let looks: u64 = 0
     loop {
         // In this order: what an app does before it ends is in the file by then.
@@ -320,7 +329,7 @@ priv fn watch_launch(j: RecordJob, s: Start, file: str, launch: u64, of: u64) ->
         let far = how_far(file)
         // An app that ends because of the recorder is not to blame.
         if far is .Some(h) && h.trouble != 0 { fail cannot_watch(s.name, h.trouble) }
-        fail RecordError.NoLaunch { reason: "${s.name} was active and ended within the next ${count(j.seconds, "second")}, after ${so_far(far)}. Its crash report in the app Console says why" }
+        fail RecordError.NoLaunch { reason: "${s.name} was active and ended within the next ${count(j.seconds, "second")}, after ${so_far(far)}. Its crash report in the app Console says why. When there is none, somebody else has started it or put another build into this simulator" }
     }
 }
 

@@ -269,7 +269,7 @@ CASES = [(Shop, 'Control-C', ended_by(signal.SIGINT)), (Shop, 'Control-C for a s
          (Shop, 'kill for a server at work', agent_is_ended), (Shop, 'a terminal that closes on an agent', agent_loses_its_terminal), (Shop, 'an agent that has enough', agent_has_enough), (Shop, 'kill for a server with nothing to do', idle_agent),
          (Desk, 'Control-C for a recording', ended_by(signal.SIGINT)), (Desk, 'Control-C while the simulator starts', while_it_starts), (Desk, 'Control-C with tee behind it', reader_goes_first), (Desk, 'kill for a recording', ended_by(signal.SIGTERM)), (Desk, 'a terminal that closes on a recording', terminal_closes),
          (Desk, 'a terminal that closes on one whose report goes to a file', lambda desk: terminal_closes(desk, into_a_file=[1])), (Desk, 'a terminal that closes on one that says all into files', lambda desk: terminal_closes(desk, into_a_file=[1, 2])),
-         (Desk, 'kill for a server that records', agent_is_ended), (Desk, 'a terminal that closes on an agent that records', agent_loses_its_terminal)]
+         (Desk, 'kill for a server that records', agent_is_ended), (Desk, 'an agent that has enough of a recording', agent_has_enough), (Desk, 'a terminal that closes on an agent that records', agent_loses_its_terminal)]
 
 if __name__ == '__main__':
     failed = 0
