@@ -101,7 +101,7 @@ blood test core/parsers -k fuzz --list       # the targets
 | :--- | :--- |
 | `core/parsers` | Archives, binaries, property lists, LinkMaps, symbol files, Xcode projects, package manifests, asset catalogs, lock files, the index of git, code in Swift and C |
 | `core/engine` | Snapshots, scripts, and whole projects from which dead code is taken out |
-| `core/dead` | Names and macros in code, compiled modules, the lines that a removal takes out |
+| `core/dead` | Names and macros in code, comments that ask for something, compiled modules, the lines that a removal takes out |
 | `apps/ui` | Two builds with any names and numbers, put beside each other |
 
 The targets run one after the other. To finish sooner, run single files in stores of their own: [fuzz_tests.blood](../core/parsers/fuzz_tests.blood) is mostly about apps, and [fuzz_project_tests.blood](../core/parsers/fuzz_project_tests.blood) about projects.
