@@ -421,7 +421,8 @@ priv fn look_at(home: str, turn: u64, i: viewer.Inputs, known: OnScreen) -> view
                     let is_left = known.maps.any({ p => std.sys.Fs.exists(p) ?? false })
                     return .NoLaunch { turn, why: if is_left { "Xcode has written the LinkMap of another build over the one of this build, so nobody knows anymore on which page a function is. Open the build that Xcode has made last" } else { "the LinkMap of this build is gone, so nobody knows anymore on which page a function is. The next archive has one again" } }
                 }
-                let Beside { scan: whole, called: stand_in, made: remade } = beside ?? Beside { scan, called: "", made: std.time.Timestamp { ns: 0 } }
+                let is_there = !is_blind(scan)
+                let Beside { scan: whole, called: stand_in, made: remade, is_recorded, order_is_newer } = beside ?? Beside { scan, called: "", made: std.time.Timestamp { ns: 0 }, is_recorded: is_there, order_is_newer: false }
                 // Xcode can also have made the build again that stands in for it, in the same place.
                 let is_older = is_before(made, artifact) || made.ns < remade.ns
                 return .HaveLaunch {
@@ -430,9 +431,10 @@ priv fn look_at(home: str, turn: u64, i: viewer.Inputs, known: OnScreen) -> view
                     when: if made.ns > 0 { time_text(made) } else { "" },
                     earlier: if earlier is .Some(t) { time_text(t.made) } else { "" },
                     stand_in,
-                    // One that was made for an app that Xcode has built again since then is as old as any other.
-                    just_made: takes.len() > 0 && known.taken == .Some(takes[now].path.clone()) && !is_older,
+                    // One that was made for an app that Xcode has built again since then is as old as any other, and so is one whose build is not there anymore.
+                    just_made: takes.len() > 0 && known.taken == .Some(takes[now].path.clone()) && !is_older && is_recorded,
                     is_older,
+                    order_is_newer,
                     file: if takes.len() > 0 { takes[now].path.clone() } else { "" },
                 }
             },
@@ -465,11 +467,21 @@ priv fn unseen(scan: ir.LaunchScan) -> (u64, u64) {
     (lost, all)
 }
 
+/// Whether more than that is so in `scan`.
+priv fn is_blind(scan: ir.LaunchScan) -> bool {
+    let (lost, all) = unseen(scan)
+    std.u64.saturating_mul(lost, 100) > std.u64.saturating_mul(all, MOST_UNSEEN)
+}
+
 /// A build for the simulator that stands in for the app on screen: what the tab shows then, which one it is, and when it was made.
 priv struct Beside {
     scan: ir.LaunchScan,
     called: str,
     made: std.time.Timestamp,
+    /// Whether it has all of what ran, as the very build has that was recorded.
+    is_recorded: bool,
+    /// Whether the order file was saved after it was made, and before the app on screen was.
+    order_is_newer: bool,
 }
 
 /// How many builds are looked into to find the one that was recorded. Each takes as long as the app itself.
@@ -482,10 +494,11 @@ priv const MOST_BESIDE: u64 = 3
 /// What the headers of the app say stays, and so does what it says about the order file, when it can say something: that of the user, or the one at `order` that was saved for it. `.None` when the app says enough itself, or nothing
 /// else knows more.
 priv fn build_beside(home: str, i: viewer.Inputs, j: host.macos.LaunchJob, scan: ir.LaunchScan, chosen: Option<str>, made: std.time.Timestamp, order: Option<Ordered>) -> Option<Beside> needs { std.sys.Fs, std.tasks.Tasks } {
-    let (lost, all) = unseen(scan)
-    if std.u64.saturating_mul(lost, 100) <= std.u64.saturating_mul(all, MOST_UNSEEN) { return .None }
+    if !is_blind(scan) { return .None }
+    let lost = unseen(scan).0
     let r = scan.recordings.get_cloned(0) ?? (return .None)
     let best: Option<(ir.LaunchScan, host.macos.SimulatorBuild)> = .None
+    let is_recorded: bool = false
     let looks: u64 = 0
     for b in host.macos.recorded_builds(home, j.artifact, chosen, r.version, r.build, made) {
         let linkmaps = host.macos.linkmaps_to_record(home, b.app)
@@ -500,18 +513,20 @@ priv fn build_beside(home: str, i: viewer.Inputs, j: host.macos.LaunchJob, scan:
         let (left, here) = (unseen(there).0, there.recordings[0].clone())
         if left < lost && !(best is .Some(x) && x.0.recordings[0].found >= here.found) { best = .Some((there, b.clone())) }
         // The very build that was recorded has a LinkMap and a function for each name.
-        if looks == MOST_BESIDE || left == 0 && std.u64.saturating_add(here.found, here.unmapped) >= here.functions { break }
+        is_recorded = left == 0 && std.u64.saturating_add(here.found, here.unmapped) >= here.functions
+        if looks == MOST_BESIDE || is_recorded { break }
     }
     let .Some((there, b)) = best else { return .None }
     // Whoever looks at it every week still needs it.
     host.macos.note_use(b.app)
     let answers: bool = scan.follows is .Some(f) && f.found > 0
+    let order_is_newer: bool = !answers && scan.follows.is_some() && there.follows.is_none()
     let warnings = [w.clone() for w in scan.warnings if is_kept_note(w.code) || answers && w.code == ir.W_ORDER_NOT_FOLLOWED]
     for w in there.warnings { if !warnings.contains(w) && !(answers && w.code == ir.W_ORDER_NOT_FOLLOWED) { warnings.push(w.clone()) } }
-    let whole = ir.LaunchScan { app: scan.app.clone(), before_main: scan.before_main.clone(), follows: if answers { scan.follows.clone() } else { there.follows.clone() }, warnings, ..there.clone() }
+    let whole = ir.LaunchScan { app: scan.app.clone(), before_main: scan.before_main.clone(), follows: if answers || order_is_newer { scan.follows.clone() } else { there.follows.clone() }, warnings, ..there.clone() }
     // Somebody can have opened that very build.
     let is_same = host.macos.comparable(b.app) == host.macos.comparable(j.artifact)
-    .Some(Beside { scan: whole, called: if is_same { "" } else if b.build.text().is_empty() { std.path.file_name(b.app) ?? b.app.clone() } else { b.build.text() }, made: b.made })
+    .Some(Beside { scan: whole, called: if is_same { "" } else if b.build.text().is_empty() { std.path.file_name(b.app) ?? b.app.clone() } else { b.build.text() }, made: b.made, is_recorded, order_is_newer })
 }
 
 /// Whether a warning with this code is about the app on screen and the files that were given for it, also when another build stands in for its code.
@@ -520,11 +535,11 @@ priv fn is_kept_note(code: str) -> bool { code == ir.W_MACHO_MALFORMED || code =
 /// `msg` with the names of the new functions as people read them, when it has some.
 priv fn with_names(move msg: viewer.Msg, scratch: str) -> viewer.Msg needs { std.sys.Fs, std.sys.Process, Xcode } {
     match move msg {
-        .HaveLaunch { turn, scan, when, earlier, stand_in, just_made, is_older, file, .. } => {
+        .HaveLaunch { turn, scan, when, earlier, stand_in, just_made, is_older, order_is_newer, file, .. } => {
             let raw = viewer.new_names(scan)
             // On a Mac without the tools of Xcode, `xcrun` would open a dialog about them.
             let names = if Xcode.platforms().is_empty() { raw } else { host.macos.readable_names(raw, scratch) }
-            .HaveLaunch { turn, scan, when, earlier, stand_in, just_made, is_older, file, names }
+            .HaveLaunch { turn, scan, when, earlier, stand_in, just_made, is_older, order_is_newer, file, names }
         },
         other => move other,
     }
