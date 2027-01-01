@@ -54,6 +54,8 @@ When iOS asks something at the start, such as whether the app may send notificat
 
 The first start of an app that was never in the simulator does things that no later one does, so it does not count. With `--launches 1` it is the one that counts.
 
+**Leave the app alone while it is recorded.** When Xcode or an agent puts another build of it into the same simulator meanwhile, there is no recording, and Littmann says why.
+
 ## Linker maps of frameworks {#linkmaps}
 
 Each framework has a linker map of its own, and many projects make only that of the app.
@@ -90,7 +92,7 @@ The report says how many functions run now and did not run in the earlier record
 
 A file is nearly always one source file. Of a Swift package, Xcode makes a single object file, so everything new in there counts as one, and the names of the functions say the rest.
 
-Make both recordings in the same kind of simulator. With another iOS, or on an iPad and then on an iPhone, an app runs other code, and Littmann warns you.
+Make both recordings in the same kind of simulator. With another iOS, or on an iPad and then on an iPhone, an app runs other code, and Littmann warns you. Two recordings of one build can differ in a few functions as well, such as those of work in the background. So look for a handful of new ones in the change before you blame it.
 
 An SDK, a `+load` or a singleton is added quickly, and nobody notices that it runs at every start from then on. Keep the `.launch.json` of each release, for example among the artifacts of its build.
 
@@ -113,6 +115,7 @@ littmann launch MyApp.xcarchive --linkmap MyApp-LinkMap-normal-arm64.txt \
 In Xcode, set **Order File** (`ORDER_FILE`) to `$(SRCROOT)/MyApp.order` in the target of the app, for Release. Then look whether the next build has followed it. The linker never says when it has not:
 
 - **A setting of the project does not reach a Swift package** that becomes a framework. `ORDER_FILE=…` behind `xcodebuild` reaches everything, with the whole path of the file.
+- **Of a framework without a linker map, nobody knows it.** With the linker map of the app alone, the answer is about the app alone, and says so. Give [all of them](#linkmaps).
 - **It gets old.** In one app, a quarter of the gain was gone after a month, and half of it after three. Record again for each release.
 
 You can commit the file. Littmann knows its own order files and recordings, and does not take the names in them for a use of your code.
@@ -142,21 +145,22 @@ jobs:
         run: |
           PATH=$GITHUB_WORKSPACE/tools/littmann:$PATH
           cd "$RUNNER_TEMP"
-          app=sim/Build/Products/Release-iphonesimulator/MyApp.app
-          # The app and each of its frameworks have a linker map.
-          maps=()
-          while IFS= read -r map; do maps+=(--linkmap "$map"); done \
+          # The app, and the linker maps of it and of each of its frameworks.
+          app=(sim/Build/Products/Release-iphonesimulator/MyApp.app)
+          while IFS= read -r map; do app+=(--linkmap "$map"); done \
             < <(find sim -name '*-LinkMap-normal-arm64.txt')
-          littmann record "$app" "${maps[@]}" --simulator 'iPhone 17' --wait 300 \
-            --output head.launch.json
+          # The page says what runs, or why nobody knows it.
           code=0
-          littmann launch "$app" "${maps[@]}" --recording head.launch.json \
-            --project "$GITHUB_WORKSPACE" --budget-before-main 100 \
-            --format markdown > launch.md || code=$?
+          littmann record "${app[@]}" --simulator 'iPhone 17' --wait 300 \
+            --output head.launch.json --format markdown > launch.md &&
+            littmann launch "${app[@]}" --recording head.launch.json \
+              --project "$GITHUB_WORKSPACE" --budget-before-main 100 \
+              --format markdown > launch.md || code=$?
           cat launch.md >> "$GITHUB_STEP_SUMMARY"
           exit $code
 ```
 
+- **Recording takes about six minutes there.** Most of that is the first start of a simulator on a new machine, for which there are ten minutes. On your own Mac, all of it takes one.
 - **Let Xcode sign the build,** which takes no certificate for a simulator. With `CODE_SIGNING_ALLOWED=NO`, as people build for sizes, some apps end at once.
 - **Nobody can answer a question.** An app that asks for notifications right at its start never becomes active in a new simulator, and the job fails. Have yours leave that out when it gets an argument (`--launch-arg`) or a variable (`--env`) from the job.
 - **Nobody is signed in.** The job records how the app starts for somebody who has just installed it. Compare that only with recordings from there.

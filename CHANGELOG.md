@@ -53,6 +53,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - Another worktree of the repository in a hidden folder such as `.worktrees` no longer counts as a part of the project. Names in its scripts kept dead code off the list, and with more than 50,000 files in there nothing was certain.
 - An error in the terminal is always one line of plain text. A name from a file could break it in two, or color all that came after it.
 - A property list that somebody made to keep programs busy no longer does, neither in an app nor in a project. An `Info.plist` of 1.6 MB, in which all keys are one long text, took half a minute to read.
+- A workspace with thousands of groups in groups no longer fills the memory of the Mac. One of 720 KB took 800 MB, and one of twice the size four times as much.
 - The pages of `summary` and `diff` no longer say "Frees 0 bytes" about a build setting or something else whose size nobody knows yet. They say that only the next build can tell.
 
 ## [0.2.2] - 2026-12-31

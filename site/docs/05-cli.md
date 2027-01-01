@@ -153,6 +153,8 @@ Starts a build for the simulator a few times and writes down which of its functi
 | `--called NAME` | What this way to start is called, such as `signed out`, in 60 bytes at most. Only recordings of one name are compared |
 | `--env KEY=VALUE`, `--launch-arg ARG` | For the app. Repeat them for more |
 
+**A token for the app** does not belong behind `--env` or `--launch-arg`. Everybody on a Mac can read the command lines of what runs there, and many jobs write theirs into a log. Put it into the environment of the command instead, with `SIMCTL_CHILD_` in front, which is how Apple hands variables to an app in a simulator: what is `SIMCTL_CHILD_TOKEN` there is `TOKEN` in the app. The recording and the report have nothing of all that.
+
 The build has to be a Release build for the simulator, signed to run locally, as Xcode does by itself. A simulator that was off is off again at the end, and the app stays in it with its data. Control-C stops all of it.
 
 ## `launch` {#launch}
@@ -204,10 +206,10 @@ The address of your Apple Account is in every `.ipa` that comes this way, so do 
 | `2` | Something is wrong with the command line or a file, two states of a project cannot be compared, or a budget of `launch` cannot be judged |
 | `3` | `--strict-assets`, and a catalog could not be read |
 | `4` | `store` did not get what it was asked for. The code in the answer says why: `E_STORE_TOOL`, `E_STORE_SIGN_IN`, `E_STORE_LICENSE`, `E_STORE_NO_APP` or `E_STORE_FAILED` |
-| `5` | `record` has no recording (`E_LAUNCH_FAILED`): the app did not start, ended too early or never became active, or the simulator did not do its part. The message says what may be the reason |
+| `5` | `record` has no recording (`E_LAUNCH_FAILED`): the app did not start, ended too early, never became active or was built again meanwhile, somebody has put another build of it into the simulator, or the simulator did not do its part. The message says what may be the reason |
 | `70` | Littmann itself failed, or could not write a file |
 
-On an error, stdout has one line of JSON with a code and a message, and stderr says the same in words. With `--format markdown`, stdout stays empty then, but for `dead-code`: it says there what went wrong, since that is what the summary of a job shows. With `--format github` it is a note.
+On an error, stdout has one line of JSON with a code and a message, and stderr says the same in words. With `--format markdown`, stdout stays empty then, but for `dead-code`, `record` and `launch`: they say there what went wrong, since that is what the summary of a job shows. With `--format github` it is a note.
 
 ```json
 {"schema_version":"1.0","tool_version":"{{VERSION}}","error":{"code":"E_FILE_NOT_FOUND","exit_code":2,"message":"artifact not found: Gone.ipa"}}
@@ -231,8 +233,9 @@ A warning means that something was left out, not that the run failed. These come
 | `W_DIFF_CAPABILITY_MISMATCH` | Something was not compared, because one side or both do not have it, or measured it in another way. The message says what |
 | `W_RECORDING_OTHER_BUILD` | Less than 90% of a recording is in this build, so it is time to record again. What runs in a binary without a linker map does not count here |
 | `W_RECORDING_OTHER_VERSION` | A recording is of another version than the app. What is new in this one is not in it. `0.0` and `1.0 (1)`, which nobody has set, are no version |
+| `W_RECORDING_OTHER_APP` | The recording of `--since` is of another app, by its bundle id, and has less than half in common with this one. Nearly all looks new then |
 | `W_RECORDING_OTHER_SYSTEM` | The recording of `--since` was made with another iOS, by its first number, or only one of the two with an iPad. Something can be new for that reason alone |
-| `W_RECORDING_UNEVEN` | The app did not do the same in all of its starts, so another recording could say something else |
+| `W_RECORDING_UNEVEN` | The app did not do the same in all of its starts, so another recording could say something else, and something can be new by chance |
 | `W_ORDER_NOT_FOLLOWED` | The linker has not used the order file for this binary. [The usual reasons](/docs/launch/#order-file) |
 | `W_LINKMAP_MISSING` | Something runs in a binary of the app that has no linker map here, or had none when that was recorded. It is counted, and nobody knows its modules and pages. [How to get one for each](/docs/launch/#linkmaps) |
 | `W_FAIRPLAY_ENCRYPTED` | The app is from the App Store. Its code is encrypted, and hardly compresses |
