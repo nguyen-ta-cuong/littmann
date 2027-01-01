@@ -70,7 +70,7 @@ Nothing goes that you have not ticked, but for two things that go along with it:
 - **Launched**, **Active** and **End** above the pages say until when it counts.
 - Each square is a page of code, the 16 KB that iOS reads at once. Red is read and could go with an [order file](/docs/launch/#order-file), blue stays, and gray is not read.
 - **New** beside the pages lists the source files that something new comes from, the one with the most first. Click a file to see which of its functions are new, in the order in which they run. A file with **whole module** below its name is all of a Swift package, because Xcode makes one object file of it.
-- **Save order file** writes the file for the linker, and says which setting takes it. With the next build, the tab says whether the linker has followed it.
+- **Save order file** writes the file for the linker, and says which setting takes it. With the next build, the tab says whether the linker has followed it. An archive without linker maps cannot show that, and the next build for the simulator does: **Record again**, and then **Build and record**.
 
 **Your archive needs no linker maps for this.** When they are [missing](/docs/launch/#linkmaps), the tab shows the pages of the build for the simulator, which has all of its own, and says so. **Add LinkMap** beside that sentence takes those of the archive, and then the pages are those that people download. If some are still missing after that, the tab names them.
 

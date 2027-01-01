@@ -50,9 +50,6 @@ pub struct NotRecordable {
 /// What has Xcode write the LinkMaps of all that it links. Behind `xcodebuild` it reaches packages too, and a setting of one target reaches nothing else.
 priv const MAKES_LINKMAPS: str = "LD_GENERATE_MAP_FILE=YES behind xcodebuild"
 
-/// A binary that the linker has not used an order file for is worth a warning from this many functions on. Fewer can have the names of others by chance.
-priv const MANY_NAMED: u64 = 10
-
 /// The app that somebody asks about, without what is only good for sizes.
 priv struct Launching {
     opened: Opened,
@@ -159,22 +156,41 @@ priv fn own_objects(objects: [str]) -> Vec<ObjectShare> {
 }
 
 /// What is loaded before the first line of an app runs: the paths of its `executable` and of those of its `binaries` that this is linked with, that these are linked
-/// with, and so on, each once. `start_of` says how the one at a path starts.
+/// with, and so on, each once. `start_of` says how the one at a path starts, and that comes back without its libraries.
 priv fn loaded_at_start(executable: str, binaries: [str], start_of: str -> Option<parsers.macho.Start> fails E) -> Vec<(str, Option<parsers.macho.Start>)> fails E {
     let out: Vec<(str, Option<parsers.macho.Start>)> = []
     let at: Set<str> = Set.new()
     for b in binaries { let _ = at.insert(b.clone()) }
-    let is_loaded: Set<str> = Set.new()
+    let ends = ends_of(binaries, executable)
     let next: Vec<str> = if at.contains(executable) { [executable.clone()] } else { [] }
+    let is_known: Set<str> = Set.new()
+    for path in next { let _ = is_known.insert(path.clone()) }
     let i: u64 = 0
     while i < next.len() {
         let path = next[i].clone()
         i += 1
-        if !is_loaded.insert(path.clone()) { continue }
         let start = start_of(path)?
-        if start is .Some(s) { for library in s.libraries { if place_in_app(library, path, executable, at) is .Some(found) { next.push(found.clone()) } } }
-        out.push((path, start))
+        if start is .Some(s) {
+            let named: Set<str> = Set.new()
+            for library in s.libraries { if named.insert(library.clone()) && place_in_app(library, path, executable, at, ends) is .Some(found) && is_known.insert(found.clone()) { next.push(found.clone()) } }
+        }
+        // Somebody can make a thousand binaries that name one library two hundred thousand times each, and nobody asks for these names anymore.
+        out.push((path, start.map { move s => parsers.macho.Start { libraries: [], ..s } }))
     }
+    out
+}
+
+/// `path` from its last byte to its first.
+priv fn backwards(path: str) -> Vec<u8> {
+    let out = std.bytes.of_str(path)
+    out.reverse()
+    out
+}
+
+/// Those of `binaries` that a launch of `executable` can load, each with its path backwards and in the order of these. So all whose paths end alike stand side by side, and nobody has to go through all of them for each library.
+priv fn ends_of(binaries: [str], executable: str) -> Vec<(Vec<u8>, str)> {
+    let out = [(backwards(b), b.clone()) for b in binaries if !starts_alone(b, executable)]
+    out.sort_by { a, b => a.0.cmp(b.0) }
     out
 }
 
@@ -208,8 +224,8 @@ priv fn folder_of(path: str) -> str {
     if end == 0 { "" } else { path[0..end - 1].clone() }
 }
 
-/// Where the library is in the app that the binary at `path` calls `library`: the path of one of `binaries`, or `.None` for one of the system.
-priv fn place_in_app(library: str, path: str, executable: str, binaries: Set<str>) -> Option<str> {
+/// Where the library is in the app that the binary at `path` calls `library`: the path of one of `binaries`, or `.None` for one of the system. `ends` are the same binaries by [[ends_of]].
+priv fn place_in_app(library: str, path: str, executable: str, binaries: Set<str>, ends: [(Vec<u8>, str)]) -> Option<str> {
     let slash = library.find("/") ?? (return .None)
     let rest = library[slash + 1..].clone()
     let (own, main) = (folder_of(path), folder_of(executable))
@@ -225,8 +241,10 @@ priv fn place_in_app(library: str, path: str, executable: str, binaries: Set<str
         if binaries.contains(place) { return .Some(place) }
     }
     if library[0..slash] != "@rpath" { return .None }
-    let ends = "/$rest"
-    let others = [b.clone() for b in binaries.items_view() if b.ends_with(ends) && !starts_alone(b, executable)]
+    let end = backwards("/$rest")
+    let first = ends.partition_point { e => e.0.cmp(end) == .Less }
+    // With a second one, nobody knows which of them it is.
+    let others = [ends[i].1.clone() for i in first..std.num.min(first + 2, ends.len()) if ends[i].0.view_of().starts_with(end)]
     if others.len() == 1 { .Some(others[0].clone()) } else { .None }
 }
 
@@ -239,6 +257,7 @@ priv fn before_main(loaded: [(str, Option<parsers.macho.Start>)]) -> ir.BeforeMa
         out.load_methods = std.u64.saturating_add(out.load_methods, s.load_methods)
         if s.old_fixups { out.old_fixups.push(path.clone()) }
     }
+    out.old_fixups_total = out.old_fixups.len()
     out
 }
 
@@ -331,12 +350,12 @@ pub fn read_launch(request: LaunchRequest, options: Options) -> ir.LaunchScan ne
     }
     if request.since is .Some(c) && earlier is .Some((before, now)) {
         for m in mut answer.marks { if m.since is .Some(s) { m.since = .Some(about_earlier(s, c.name, before, owners)) } }
-        // It is the same recording for each mark.
-        if answer.marks[0].since is .Some(s) { judge_system(answer.recordings[now], s, mut warnings) }
+        // It is the same recording for each mark, and the last one has all of it.
+        if answer.marks[answer.marks.len() - 1].since is .Some(s) { judge_earlier(answer.recordings[now], recordings[now], before, s, mut warnings) }
     }
     let follows = answer.follows.clone()
     if request.follows is .Some(c) {
-        if follows is .Some(f) { follows = .Some(ir.Followed { path: c.name.clone(), ..f.clone() }) }
+        if follows is .Some(f) { follows = .Some(ir.Followed { path: c.name.clone(), without_linkmap: [x.0.clone() for x in loaded if !known.contains(x.0)].len(), ..f.clone() }) }
         if follows is .Some(f) { judge_order(f, mut warnings) }
     }
     ir.LaunchScan {
@@ -386,8 +405,8 @@ priv fn judge_recording(row: ir.RecordingRow, r: ir.Recording, app: ir.LaunchApp
 priv fn judge_linkmaps(row: ir.RecordingRow, lost: [ir.Unmapped], mut warnings: Vec<ir.Warning>) {
     let name = short_name(row.path)
     let (named, nameless) = ([u.clone() for u in lost if !u.is_nameless()], [u.clone() for u in lost if u.is_nameless() && !u.has_linkmap])
-    if named.len() > 0 { warnings.push(warning(ir.W_LINKMAP_MISSING, "$name: ${functions_of(named)} of its ${row.functions} functions ${if functions_of(named) == 1 { "is" } else { "are" }} in ${places_of(named)}${if named.len() == 1 { ", which has" } else { " that have" }} no LinkMap here. $MAKES_LINKMAPS makes one${if named.len() == 1 { "" } else { " for each" }}")) }
-    if nameless.len() > 0 { warnings.push(warning(ir.W_LINKMAP_MISSING, "$name: ${functions_of(nameless)} of its ${row.functions} functions ${if functions_of(nameless) == 1 { "has no name" } else { "have no names" }}. ${places_of(nameless)} had no LinkMap when that was recorded, and ${if nameless.len() == 1 { "has" } else { "have" }} none here")) }
+    if named.len() > 0 { warnings.push(warning(ir.W_LINKMAP_MISSING, "$name: ${ir.functions_in(named)} of its ${row.functions} functions ${if ir.functions_in(named) == 1 { "is" } else { "are" }} in ${places_of(named)}${if named.len() == 1 { ", which has" } else { " that have" }} no LinkMap here. $MAKES_LINKMAPS makes one${if named.len() == 1 { "" } else { " for each" }}")) }
+    if nameless.len() > 0 { warnings.push(warning(ir.W_LINKMAP_MISSING, "$name: ${ir.functions_in(nameless)} of its ${row.functions} functions ${if ir.functions_in(nameless) == 1 { "has no name" } else { "have no names" }}. ${places_of(nameless)} had no LinkMap when that was recorded, and ${if nameless.len() == 1 { "has" } else { "have" }} none here")) }
     for u in lost {
         if !u.has_linkmap { continue }
         let what = if u.functions == 1 { "1 function that ran in ${short_name(u.binary)} has no name" } else { "${u.functions} functions that ran in ${short_name(u.binary)} have no names" }
@@ -409,6 +428,19 @@ priv fn silent_in(recordings: [ir.Recording]) -> Set<str> {
     out
 }
 
+/// Warns when something can look new or gone for another reason than a change in the app: `before` is compared with `r`, which comes to `now` here, and `s` is what came of it.
+priv fn judge_earlier(now: ir.RecordingRow, r: ir.Recording, before: ir.Recording, s: ir.LaunchSince, mut warnings: Vec<ir.Warning>) {
+    // A beta has an id of its own and runs the same code, so the ids alone say nothing.
+    if r.bundle_id is .Some(here) && before.bundle_id is .Some(there) && here != there && s.gone > s.functions_before / 2 {
+        warnings.push(warning(ir.W_RECORDING_OTHER_APP, "${short_name(s.path)} is of ${cut(there, MAX_NAMED)}, and ${short_name(now.path)} of ${cut(here, MAX_NAMED)}: another app runs other code"))
+    }
+    judge_system(now, s, mut warnings)
+    let same: u64 = launch.same_pct(before)
+    let w = uneven(std.path.file_name(s.path) ?? s.path, same)
+    // Somebody can give one file as both.
+    if same < ir.ENOUGH_PCT && before.launches.any({ l => l.ran.len() > 0 }) && !warnings.contains(w) { warnings.push(w) }
+}
+
 /// Warns when `now` is compared with an earlier recording from another kind of simulator. An app runs other code there, and all of that looks new.
 priv fn judge_system(now: ir.RecordingRow, s: ir.LaunchSince, mut warnings: Vec<ir.Warning>) {
     if ir.is_other_system(now, s) { warnings.push(warning(ir.W_RECORDING_OTHER_SYSTEM, "${short_name(s.path)} was made with ${system_text(s.ios, s.device)}, and ${short_name(now.path)} with ${system_text(now.ios, now.device)}: other code can run there")) }
@@ -416,13 +448,6 @@ priv fn judge_system(now: ir.RecordingRow, s: ir.LaunchSince, mut warnings: Vec<
 
 /// The model of a simulator and its iOS, for a sentence that has two of these: `iPhone 17 Pro (iOS 26.5)`.
 priv fn system_text(ios: str, device: str) -> str { "${cut(device, MAX_NAMED)}${if ios.is_empty() { "" } else { " (iOS ${cut(ios, 8)})" }}" }
-
-/// How many functions `all` has together.
-priv fn functions_of(all: [ir.Unmapped]) -> u64 {
-    let out: u64 = 0
-    for u in all { out = std.u64.saturating_add(out, u.functions) }
-    out
-}
 
 /// Where these are, in a sentence: `Kit`, or `16 binaries`.
 priv fn places_of(all: [ir.Unmapped]) -> str { if all.len() == 1 { short_name(all[0].binary) } else { "${all.len()} binaries" } }
@@ -439,14 +464,14 @@ priv fn short_name(path: str) -> str { cut(std.path.file_name(path) ?? path, MAX
 priv fn judge_order(f: ir.Followed, mut warnings: Vec<ir.Warning>) {
     let name = short_name(f.path)
     for b in f.binaries {
-        if !b.followed && b.found >= MANY_NAMED { warnings.push(warning(ir.W_ORDER_NOT_FOLLOWED, "${short_name(b.path)}: the linker did not use $name (${b.in_place} of ${b.found} functions in place). A setting of a project does not reach packages")) }
+        if b.is_ignored() { warnings.push(warning(ir.W_ORDER_NOT_FOLLOWED, "${short_name(b.path)}: the linker did not use $name (${b.in_place} of ${b.found} functions in place). A setting of a project does not reach packages")) }
     }
 }
 
 /// `rows` of `all`. What makes the other numbers mean something else comes first, and binaries without a LinkMap come last: an app can have a hundred of these.
 priv fn weightiest(all: [ir.Warning], rows: u64) -> Vec<ir.Warning> {
     let (first, others, last): (Vec<ir.Warning>, Vec<ir.Warning>, Vec<ir.Warning>) = ([], [], [])
-    for w in all { if w.code == ir.W_RECORDING_OTHER_BUILD || w.code == ir.W_RECORDING_OTHER_VERSION || w.code == ir.W_RECORDING_OTHER_SYSTEM || w.code == ir.W_ORDER_NOT_FOLLOWED { first.push(w.clone()) } else if w.code == ir.W_LINKMAP_MISSING || w.code == ir.W_LINKMAP_UNMATCHED { last.push(w.clone()) } else { others.push(w.clone()) } }
+    for w in all { if w.code == ir.W_RECORDING_OTHER_BUILD || w.code == ir.W_RECORDING_OTHER_VERSION || w.code == ir.W_RECORDING_OTHER_APP || w.code == ir.W_RECORDING_OTHER_SYSTEM || w.code == ir.W_ORDER_NOT_FOLLOWED { first.push(w.clone()) } else if w.code == ir.W_LINKMAP_MISSING || w.code == ir.W_LINKMAP_UNMATCHED { last.push(w.clone()) } else { others.push(w.clone()) } }
     first.append_move(others)
     first.append_move(last)
     first.truncate(rows)
@@ -610,8 +635,8 @@ priv fn binary_of(image: str, folder: str, at: Map<str, u64>) -> Option<u64> {
     .None
 }
 
-/// What the recorder saw in `runs`, one for each launch, with the names that the LinkMaps give.
-pub fn recording_of(request: RecordingRequest, runs: [parsers.hits.Hits], tool_version: str) -> (ir.Recording, Vec<ir.Warning>) needs { ir.ArtifactSource, std.tasks.Tasks } fails { Error } {
+/// What the recorder saw in `runs`, one for each launch, with the names that the LinkMaps give. It fails when that was not this build.
+pub fn recording_of(request: RecordingRequest, runs: [parsers.hits.Hits], tool_version: str) -> (ir.Recording, Vec<ir.Warning>) needs { ir.ArtifactSource, std.tasks.Tasks } fails { Error, NotRecordable } {
     let options = Options {}
     let l = open_launching(request.artifact, options)?
     let (links, warnings) = (Links { maps: [] }, l.warnings.clone())
@@ -621,8 +646,17 @@ pub fn recording_of(request: RecordingRequest, runs: [parsers.hits.Hits], tool_v
     for x in move linked { codes.push(x.code) }
     let at: Map<str, u64> = Map.new()
     for i in 0..l.binaries.len() { at.insert(l.binaries[i].clone(), i) }
+    // Somebody else can put another build of the app into this simulator at any moment, as Xcode does with each click on Run. Its functions would get the names of this one.
+    for run in runs {
+        for i in run.images {
+            let .Some(b) = binary_of(i.path, request.artifact.name, at) else { continue }
+            if codes.any({ c => c.path == l.binaries[b] && (c.address, c.bytes) != (i.text, i.text_bytes) }) { fail NotRecordable { reason: "what ran was another build of ${request.artifact.name}, which somebody has put into this simulator meanwhile. Record again, and have nothing else use the simulator until that is done" } }
+        }
+    }
     let app = launch.Subject { binaries: l.binaries.clone(), executable: l.executable.clone() }
     let seen = launch.record(app, runs, codes, { image => binary_of(image, request.artifact.name, at) }) { c, f => f.name(request.linkmaps[texts[c]].data) }
+    // An app that was active has run something, and a recording that says nothing of it would look like one of an app that does nothing.
+    if seen.functions.is_empty() && seen.binaries.all({ b => b.unnamed_ran == 0 }) { fail NotRecordable { reason: "nobody can tell what ran in ${request.artifact.name}: none of it is in a binary of this build" } }
     for b in seen.binaries { if !b.named { warnings.push(warning(ir.W_LINKMAP_MISSING, "${b.path} has no LinkMap here, so what ran in it has no names")) } }
     let (bundle_id, version, build) = l.opened.names()
     let out = ir.Recording {
