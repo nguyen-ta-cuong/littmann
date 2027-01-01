@@ -1,0 +1,332 @@
+/// The simulators of this Mac, through `xcrun simctl`. No shell is between: each word reaches the program as it is here. What the program prints is input
+/// like any other.
+namespace host.macos
+
+/// A simulator of this Mac.
+@derive(Eq, Show)
+pub struct Simulator {
+    pub udid: str,
+    /// `iPhone 17`, or whatever somebody has called it.
+    pub name: str,
+    /// What it stands in for: `iPhone 17 Pro`. Nothing when the list does not say it.
+    pub model: str = "",
+    /// The version of its iOS: `26.5`.
+    pub ios: str,
+    pub is_running: bool,
+}
+
+/// Whether `s` is an iPad. Its name can be anything.
+priv fn is_pad(s: Simulator) -> bool { s.model.starts_with("iPad") }
+
+/// How far a simulator is.
+@derive(Eq, Show, Copy)
+priv enum Condition {
+    Off,
+    /// Somebody has just started it.
+    Starting,
+    Ready,
+}
+
+/// One that `simctl` lists.
+@derive(Eq, Show)
+priv struct Device {
+    simulator: Simulator,
+    condition: Condition,
+}
+
+/// How many seconds each step may take. The first start of a simulator after an update of iOS takes minutes.
+priv const LIST_SECONDS: u64 = 60
+priv const COMPILE_SECONDS: u64 = 120
+priv const BOOT_SECONDS: u64 = 600
+priv const PUT_SECONDS: u64 = 300
+priv const LAUNCH_SECONDS: u64 = 120
+priv const END_SECONDS: u64 = 60
+
+/// A program that hands its own environment on, and more with it. What Blood starts gets either all of that or a list in place of it.
+priv const ENV: str = "/usr/bin/env"
+
+/// Why a tool of Xcode did not do what it was asked for.
+priv struct Refusal {
+    reason: str,
+}
+
+/// `xcrun` with `words`, for `seconds` seconds at most. `variables` come to those that it has anyway.
+priv fn xcrun(words: [str], variables: [(str, str)], seconds: u64) -> std.sys.Command {
+    let cmd = std.sys.command(if variables.is_empty() { XCRUN } else { ENV })
+    for v in variables { std.sys.arg(mut cmd, "${v.0}=${v.1}") }
+    if !variables.is_empty() { std.sys.arg(mut cmd, XCRUN) }
+    for w in words { std.sys.arg(mut cmd, w) }
+    std.sys.timeout(mut cmd, seconds * 1_000_000_000)
+    cmd
+}
+
+/// What `cmd` prints, or why it did not work.
+priv fn answer_of(cmd: std.sys.Command, came: Result<std.sys.Output, std.sys.IoError>) -> str fails { Refusal } {
+    let late = "it took longer than ${cmd.timeout_ns / 1_000_000_000} seconds"
+    let out = match came {
+        .Ok(out) => out.clone(),
+        .Err(e) => fail Refusal { reason: match e.kind {
+            .NotFound => "there is no $XCRUN, which comes with Xcode",
+            .TimedOut => late,
+            _ => e.kind.message(),
+        } },
+    }
+    if out.timed_out { fail Refusal { reason: late } }
+    if out.status is .Code { code: 0 } { return out.stdout }
+    // The Command Line Tools have an xcrun, and no simulator.
+    if out.stderr.contains("unable to find utility") || out.stderr.contains("cannot be located") { fail Refusal { reason: "the selected developer tools have no simulator for iOS. Xcode has, and xcode-select says which one is selected" } }
+    // A compiler names the first thing that it did not like, and then counts. Everything else gets to the point at the end.
+    for line in out.stderr.lines() { if line.contains(" error: ") && !line.starts_with("xcrun: ") { fail Refusal { reason: line.trim() } } }
+    fail Refusal { reason: last_line(out.stderr) }
+}
+
+priv fn run_tool_of_xcode(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Refusal } { answer_of(cmd, try std.sys.Process.run_status(cmd))? }
+
+/// The same for a step that nobody may interrupt: this waits for its end, also in a task that was cancelled. What is started halfway could not be ended.
+priv fn run_whole(cmd: std.sys.Command) -> str needs { std.sys.Process } fails { Refusal } {
+    let came: Option<Result<std.sys.Output, std.sys.IoError>> = .None
+    {
+        // A task that cleans up counts as one that goes on.
+        defer {
+            came = .Some(try std.sys.Process.run_status(cmd))
+        }
+    }
+    let .Some(result) = came else { fail Refusal { reason: "it was not run" } }
+    answer_of(cmd, result)?
+}
+
+/// Asks `simctl` for something that has to happen at the end, whatever came before. This is for a `defer`, where nobody hears anymore that a task was cancelled.
+/// When it cannot be done, there is nothing to do about it.
+priv fn end_with(words: [str]) needs { std.sys.Process } { let _ = run_tool_of_xcode(xcrun(words, [], END_SECONDS)) ?? "" }
+
+// The list.
+
+/// The version of the iOS that a runtime called `id` has, such as `com.apple.CoreSimulator.SimRuntime.iOS-26-5`. `versions` are those that the list says. One of
+/// another system has none.
+priv fn ios_of(id: str, versions: Map<str, str>) -> Option<str> {
+    let name = std.text.strip_prefix(id, "com.apple.CoreSimulator.SimRuntime.iOS-") ?? (return .None)
+    .Some(versions.lookup_str(id) ?? name.replace("-", "."))
+}
+
+/// What the type `id` of a simulator stands in for. `names` are those that the list says. Without one, the type says it nearly as well, but for its brackets:
+/// `com.apple.CoreSimulator.SimDeviceType.iPad--7th-generation-`.
+priv fn model_of(id: str, names: Map<str, str>) -> str {
+    if names.lookup_str(id) is .Some(name) && !name.is_empty() { return name }
+    let rest = std.text.strip_prefix(id, "com.apple.CoreSimulator.SimDeviceType.") ?? (return "")
+    std.text.join(std.text.split_whitespace(rest.replace("-", " ")), " ")
+}
+
+/// The texts that the elements of the list `name` have as `value`, each by its `identifier`.
+priv fn by_identifier(top: std.json.Cursor, name: str, value: str) -> Map<str, str> fails { std.json.Bad } {
+    let out: Map<str, str> = Map.new()
+    let .Some(list) = top.opt_field(name)? else { return out }
+    while list.next_elem()? is .Some(x) { out.insert(x.str_or("identifier", "")?, x.str_or(value, "")?) }
+    out
+}
+
+/// What `simctl list -j` says: `devices` has a list for each runtime, `runtimes` the versions of these, and `devicetypes` the names of all models. An app that is `for_pad` alone wants other ones first.
+priv fn read_devices(json: [u8], for_pad: bool) -> Vec<Device> fails { std.json.Bad } {
+    let top = std.json.Cursor.new(json)
+    let (versions, models) = (by_identifier(top, "runtimes", "version")?, by_identifier(top, "devicetypes", "name")?)
+    let out: Vec<Device> = []
+    let devices = top.field("devices")?
+    while devices.next_field()? is .Some(runtime) {
+        let .Some(ios) = ios_of(std.text.from_utf8_lossy(runtime.key_raw), versions) else { continue }
+        let list = runtime.value
+        while list.next_elem()? is .Some(d) {
+            // Its iOS can be gone, and then it is there and cannot start.
+            if !d.bool_or("isAvailable", false)? { continue }
+            let condition: Condition = match d.str_or("state", "")? {
+                "Booted" => .Ready,
+                "Booting" => .Starting,
+                _ => .Off,
+            }
+            out.push(Device { simulator: Simulator { udid: d.str_or("udid", "")?, name: d.str_or("name", "")?, model: model_of(d.str_or("deviceTypeIdentifier", "")?, models), ios: ios.clone(), is_running: condition != .Off }, condition })
+        }
+    }
+    // It becomes a word of commands, where `all` and `booted` stand for simulators of other people.
+    out.retain { d => is_one_simulator(d.simulator.udid) }
+    out.sort_by { a, b => by_use(a.simulator, b.simulator, for_pad) }
+    out
+}
+
+/// Whether `udid` can stand for one simulator in a command.
+priv fn is_one_simulator(udid: str) -> bool { is_id(udid) && !(udid is "all" | "booted") }
+
+/// Whether `id` can be a word of a command that is nothing else there: letters, digits, and what iOS takes beside them.
+priv fn is_id(id: str) -> bool { !id.is_empty() && !id.starts_with("-") && std.bytes.of_str(id).view_of().all({ b => std.text.is_ascii_alnum(b) || b is '.' | '-' | '_' }) }
+
+/// Those that run come first, then the ones of the kind that the app is for, and of these the ones with the newest iOS. Xcode adds some iPads with each iOS, and by their names alone these would come first.
+priv fn by_use(a: Simulator, b: Simulator, for_pad: bool) -> std.Ordering { b.is_running.cmp(a.is_running).then((is_pad(a) != for_pad).cmp(is_pad(b) != for_pad)).then(version_order(b.ios, a.ios)).then(a.name.cmp(b.name)).then(a.udid.cmp(b.udid)) }
+
+priv fn devices(for_pad: bool) -> Vec<Device> needs { std.sys.Process } fails { RecordError } {
+    let json = try { run_tool_of_xcode(xcrun(["simctl", "list", "-j"], [], LIST_SECONDS))? } catch { Refusal { reason } => fail RecordError.NoLaunch { reason: "cannot ask for the simulators: $reason" } }
+    try { read_devices(std.bytes.of_str(json), for_pad)? } catch { std.json.Bad { .. } => fail RecordError.NoLaunch { reason: "cannot read what xcrun simctl list says about the simulators" } }
+}
+
+/// The simulators with iOS that this Mac has, the one first that is most likely right for the app at `path`: one that runs, or else the one with the newest iOS among those of its kind.
+pub fn simulators(path: str) -> Vec<Simulator> needs { std.sys.Fs, std.sys.Process } fails { RecordError } { [d.simulator.clone() for d in devices(is_for_pad(path))?] }
+
+// Which one.
+
+/// How many simulators a sentence names. Some Macs have a hundred.
+priv const MOST_NAMED: u64 = 8
+
+/// `all` in a sentence, each once: `iPhone 17 (iOS 26.5)`. `with_id` tells two with one name apart.
+priv fn named(all: [Device], with_id: bool) -> str {
+    let names: Vec<str> = []
+    for d in all {
+        let s = d.simulator
+        let name = if with_id { "${s.name} (iOS ${s.ios}, ${s.udid})" } else { "${s.name} (iOS ${s.ios})" }
+        if !names.contains(name) { names.push(name) }
+    }
+    let more = std.u64.saturating_sub(names.len(), MOST_NAMED)
+    names.truncate(MOST_NAMED)
+    "${std.text.join(names, ", ")}${if more > 0 { " and $more more" } else { "" }}"
+}
+
+/// The simulator that `wanted` names, by its UDID or by its name, or the one that runs. `all` are in the order of [[by_use]], so of several with one name it is
+/// one that runs, or else one of the right kind with the newest iOS.
+priv fn choose(all: [Device], wanted: Option<str>) -> Device fails { RecordError } {
+    if all.len() == 0 { fail RecordError.Unfit { reason: "this Mac has no simulator with iOS. Xcode adds one in its settings, under Components" } }
+    if wanted is .Some(name) {
+        for d in all { if std.text.ascii_lower_str(d.simulator.udid) == std.text.ascii_lower_str(name) { return d.clone() } }
+        for d in all { if d.simulator.name == name { return d.clone() } }
+        fail RecordError.Unfit { reason: "there is no simulator called '$name'. This Mac has ${named(all, false)}" }
+    }
+    let running = [d.clone() for d in all if d.simulator.is_running]
+    if running.len() == 1 { return running[0].clone() }
+    if running.is_empty() { fail RecordError.Unfit { reason: "no simulator runs. Start one, or name one of these: ${named(all, false)}" } }
+    fail RecordError.Unfit { reason: "${running.len()} simulators run, and one of them has to be named: ${named(running, true)}" }
+}
+
+// Somebody wants to see it.
+
+/// Hands a file or an address to another app, as the Finder does.
+priv const OPEN: str = "/usr/bin/open"
+priv const SHOW_SECONDS: u64 = 60
+
+/// The words behind `open` that show the simulator with this `udid`, or none when the Xcode whose folder with its platforms is `platforms` has no app for that. A simulator has no window by itself: `simctl boot` starts it, and
+/// nobody sees it.
+///
+/// Since Xcode 27, one app has the devices and the simulators, and an address for each. Apple has not written that down, and other tools do it like this. The path of the app is there because
+/// macOS may not know yet whose such an address is, or may take the app of another Xcode. Until Xcode 26 it is an app for simulators alone. That one only listens to an argument when it starts. When it runs
+/// already, it shows every simulator that runs.
+priv fn words_to_show(platforms: str, udid: str) -> Vec<str> needs { std.sys.Fs } {
+    if platforms.is_empty() || !is_one_simulator(udid) { return [] }
+    let developer = std.path.parent(platforms) ?? ""
+    let (hub, simulator) = ("${std.path.parent(developer) ?? ""}/Applications/DeviceHub.app", "$developer/Applications/Simulator.app")
+    if is_folder(hub) { return ["-a", hub, "devices://device/open?id=$udid"] }
+    if is_folder(simulator) { ["-a", simulator, "--args", "-CurrentDeviceUDID", udid.clone()] } else { [] }
+}
+
+/// The command that shows the simulator with this `udid`, as one line for a terminal, or nothing when the Xcode whose folder with its platforms is `platforms` ([[platforms]]) has no app for that. It starts the
+/// simulator before that. When it runs already, some versions of Xcode say so, and go on.
+pub fn show_simulator_command(platforms: str, udid: str) -> str needs { std.sys.Fs } {
+    let words = words_to_show(platforms, udid)
+    if words.is_empty() { "" } else { "xcrun simctl boot $udid; open ${std.text.join([in_line(w) for w in words], " ")}" }
+}
+
+/// Shows the simulator with this `udid`, and starts it before that when it is off. It runs then until somebody turns it off: a recording only ends what it has started itself, and not even that once somebody looks at it
+/// ([[keep_on]]). `scratch` is the folder that such a recording has for its files.
+pub fn show_simulator(platforms: str, udid: str, scratch: str) -> () needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RecordError } { show_with(platforms, udid, scratch, std.time.seconds(1))? }
+
+/// The same with this `pause` before it asks once more for a simulator that is going off. Tests have no minute to wait.
+priv fn show_with(platforms: str, udid: str, scratch: str, pause: std.time.Duration) -> () needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RecordError } {
+    let words = words_to_show(platforms, udid)
+    if words.is_empty() { fail RecordError.Unfit { reason: "this Xcode has no app that shows a simulator" } }
+    keep_on(scratch, udid)
+    let all = devices(false)?
+    let i = all.find_index({ d => d.simulator.udid == udid }) ?? (fail RecordError.Unfit { reason: "this simulator is not there anymore" })
+    let name = all[i].simulator.name
+    try {
+        if all[i].condition == .Off { start_to_show(all[i], pause)? }
+    } catch { Refusal { reason } => fail RecordError.NoLaunch { reason: "cannot start $name: $reason" } }
+    let cmd = std.sys.command(OPEN)
+    for w in words { std.sys.arg(mut cmd, w) }
+    std.sys.timeout(mut cmd, SHOW_SECONDS * 1_000_000_000)
+    // Behind what a person can read, it prints all that it knows about the error.
+    try { let _ = run_tool_of_xcode(cmd)? } catch { Refusal { reason } => fail RecordError.NoLaunch { reason: "cannot show $name: ${reason[0..reason.find(", error=") ?? reason.len()]}" } }
+}
+
+/// Starts the simulator of `d`. At the end of a recording it can just be going off, and then it only starts once it is off.
+priv fn start_to_show(d: Device, pause: std.time.Duration) -> () needs { std.sys.Process, std.tasks.Tasks } fails { Refusal } {
+    let left = END_SECONDS
+    loop {
+        match try turn_on(d) {
+            .Ok(_) => return,
+            .Err(e) => if left == 0 || !e.reason.contains("current state: Shutting Down") || (try std.tasks.sleep(pause)).is_err() { fail e.clone() },
+        }
+        left -= 1
+    }
+}
+
+// What happens in it.
+
+/// Whether the simulator of `d` is off now. When nobody can say, it is as it was.
+priv fn is_still_off(d: Device) -> bool needs { std.sys.Process } {
+    let .Ok(all) = try devices(false) else { return d.condition == .Off }
+    all.any({ x => x.simulator.udid == d.simulator.udid && x.condition == .Off })
+}
+
+/// Has the simulator of `d` start, and answers whether that was not somebody else, who was faster.
+priv fn turn_on(d: Device) -> bool needs { std.sys.Process } fails { Refusal } {
+    try {
+        let _ = run_tool_of_xcode(xcrun(["simctl", "boot", d.simulator.udid.clone()], [], BOOT_SECONDS))?
+        true
+    } catch {
+        // "Unable to boot device in current state: Booted", or "Booting". The one of Xcode 27 only says it about one that was started in another way: "The device is already booted with different options."
+        Refusal { reason } => if reason.contains("current state: Boot") || reason.contains("already booted") { false } else { fail Refusal { reason } },
+    }
+}
+
+/// Starts the simulator of `d`, and answers whether that was this program. When it does not work, [[boot]] says why.
+priv fn starts(d: Device) -> bool needs { std.sys.Process, std.tasks.Tasks } {
+    // The one of Xcode 27 says of a simulator that runs already that it has started it. And whoever is stopped while they ask has started nothing, and knows nothing of somebody else who has.
+    is_still_off(d) && !is_stopped() && (turn_on(d) ?? true)
+}
+
+/// Waits until the simulator of `d` is ready, and starts it before that if nobody has.
+priv fn boot(d: Device) -> () needs { std.sys.Process } fails { RecordError } {
+    try { let _ = run_tool_of_xcode(xcrun(["simctl", "bootstatus", d.simulator.udid.clone(), "-b"], [], BOOT_SECONDS))? } catch { Refusal { reason } => fail RecordError.NoLaunch { reason: "cannot start ${d.simulator.name}: $reason" } }
+}
+
+/// Whether the app `id` was never in the simulator of `d`, or has been deleted there with its data.
+priv fn is_new(d: Device, id: str) -> bool needs { std.sys.Process } { (try run_tool_of_xcode(xcrun(["simctl", "get_app_container", d.simulator.udid.clone(), id.clone()], [], LIST_SECONDS))).is_err() }
+
+/// Puts the app at `path` into the simulator of `d`, in place of the one that is there. The data of that one stays.
+priv fn install(d: Device, path: str) -> () needs { std.sys.Process } fails { RecordError } {
+    try { let _ = run_tool_of_xcode(xcrun(["simctl", "install", d.simulator.udid.clone(), path.clone()], [], PUT_SECONDS))? } catch {
+        Refusal { reason } => fail RecordError.NoLaunch { reason: "cannot install ${std.path.file_name(path) ?? path.clone()} in ${d.simulator.name}: $reason" },
+    }
+}
+
+/// Starts the app `id` with `arguments`, and answers the number of its process if `simctl` says it. `variables` are for the app. This ends only when the app has
+/// started or has not: one that starts a moment after somebody gave up would go on for ever. One that starts after the limit finds no recorder anymore, and the
+/// system does not let it run then.
+priv fn start_app(udid: str, id: str, arguments: [str], variables: [(str, str)]) -> Option<u64> needs { std.sys.Process } fails { Refusal } {
+    let words: Vec<str> = ["simctl", "launch", "--terminate-running-process", udid.clone(), id.clone()]
+    for a in arguments { words.push(a.clone()) }
+    let said = run_whole(xcrun(words, [("SIMCTL_CHILD_${v.0}", v.1.clone()) for v in variables], LAUNCH_SECONDS))?
+    // `com.example.nimbus: 48123`, and no other number that is printed.
+    for line in said.lines() {
+        let pid = std.num.parse_u64(std.text.strip_prefix(line, "$id: ") ?? "") ?? 0
+        if pid > 1 { return .Some(pid) }
+    }
+    .None
+}
+
+/// Ends the app `id`, whose process has the number `pid` if somebody knows it. When the simulator does not do that, the system does.
+priv fn end_app(udid: str, id: str, pid: Option<u64>) needs { std.sys.Process } {
+    end_with(["simctl", "terminate", udid.clone(), id.clone()])
+    if pid is .Some(p) { std.sys.Process.kill(p, std.sys.SIGKILL) ?? () }
+}
+
+/// Whether the process `pid` is still there. One that nobody knows the number of counts as there.
+priv fn is_there(pid: Option<u64>) -> bool needs { std.sys.Process } {
+    let .Some(id) = pid else { return true }
+    match try std.sys.Process.kill(id, 0) {
+        .Ok(_) => true,
+        .Err(e) => e.code != std.os.ESRCH,
+    }
+}

@@ -34,4 +34,6 @@ Budget                    Limit        Actual
 --fail-on-new-findings    0            +2           <u>broken</u>
 
 <b>$ echo $?</b>
-1`
+1
+
+<i>What runs at the start has budgets too:</i> littmann launch … --budget-before-main 100`

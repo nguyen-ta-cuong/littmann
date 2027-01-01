@@ -56,7 +56,8 @@ site/publish.sh site    # only the website and the page of the tap. The version 
 ## What is where on the front page
 
 - **Numbers** come from real runs. `terminal.mjs` has what `littmann` says about Nimbus, `SPEED` in `build.mjs` is from `bench.main`, and version and size are read when the site is built. Nimbus is the made-up app of `bench/ui/sample.blood`.
-- **`page/demo/data`** are two snapshots of it, the symbols, the files with its dead code, and `history.txt`, the sizes of twelve builds. `site/film/shoot.sh data` makes them again, all but the history. Change that by hand, also when Nimbus gets another size.
+- **`page/demo/data`** are two snapshots of it, the symbols, the files with its dead code, `launch.json`, and `history.txt`, the sizes of twelve builds. `site/film/shoot.sh data` makes them again, all but the history. Change that by hand, also when Nimbus gets another size.
+- **How Nimbus starts** is made up in `bench/ui/launch.blood`, function by function, and all numbers are counted from these. `launch.json` is only loaded when somebody opens the tab **Launch**. What a page cannot do there, such as recording an app, it says in a sentence above the window (`js/front.js`).
 - **Without WebGL2** there is a picture of the body, without room for the window there are pictures of it, and with less motion nothing moves by itself.
 
 ## The film
@@ -75,12 +76,14 @@ A new scene moves all that comes after it by whole or half bars: in `plan.mjs` t
 
 ## After a change to the app
 
-The pages show the app in many places: the icon, the live app and its data, photos of its tabs, the loops, and the film. This brings all of them up to date:
+The pages show the app in many places: the icon, the live app and its data, photos of its tabs, drawings of the tab Launch and of the App Store, the loops, and the film. This brings all of them up to date:
 
 ```sh
 for step in prepare icons data take stills frames film; do site/film/shoot.sh $step; done
 node site/build.mjs && node site/check.mjs
 ```
+
+After a change to the tab **Launch**, to how Nimbus starts, or to the App Store alone, `site/film/shoot.sh drawings` is enough. It writes `launch.json` and draws both without opening a window.
 
 The download comes with the next version ([Releasing](../docs/releasing.md)).
 

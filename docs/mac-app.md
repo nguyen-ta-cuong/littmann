@@ -52,12 +52,53 @@ Cancelling is a state of its own, because the worker may still have files open. 
 
 There is one machine for the app and one for the build that it is compared with. `Jobs` in the same file moves both on. A file that explains both builds starts both jobs again, so that the two differ in nothing but the build. When the app goes, the other job goes with it.
 
+## The life of a recording
+
+The tab **Launch** has a machine of its own in [apps/ui/recording.blood](../apps/ui/recording.blood), made in the same way. [Launches](launch.md) explains what a recording is and how it is counted.
+
+```mermaid
+stateDiagram-v2
+    [*] --> Idle
+    Idle --> Recording: Record
+    Recording --> Recording: Step
+    Recording --> Counting: All launches are here
+    Counting --> Idle: The answer to the next question
+    Recording --> Failed: Answer with a reason
+    Recording --> Stopping: Stop, or another app
+    Stopping --> Idle: Any answer
+    Failed --> Recording: Record
+    Failed --> Idle: Dismiss
+```
+
+- **One at a time.** Each of two recordings would end the app that the other has started. So `Stopping` is a state here too: until the worker has answered, the app can still run in the simulator.
+- **A build is the first step.** `Order.BuildAndRecord` carries the command that the window has shown. `Desk` remembers which job that was, and runs that one or none. [build.blood](../host/macos/build.blood) has Xcode make it, in a folder of its own. Littmann writes nothing into the project then. Xcode itself can, as in any build: a `Package.resolved`, or `.swiftpm` in a local package.
+- **What is known and what is being recorded are two things.** An analysis that starts over forgets what was known about the launch, and the recording goes on. Another app ends it.
+- **The worker keeps the recording before it answers,** because the window asks right after that how the app starts now. One that somebody has stopped is not kept, not even when it was done in time.
+
+[launches.blood](../apps/mac/launches.blood) chooses what counts. The files that the user has given come first, and then nothing beside them. Otherwise it is one of the recordings of this app, by its bundle id: the one that somebody has just made for what is on screen, or else the last one of this very build, of its version, or of all. It is compared with the last one of the build before it, of the same way to start. That goes by the version and not by the time, because people go back to the last release and record that as well. When all have the same numbers, as on the Mac of somebody whose builds are counted in CI, it is the one right before. Nobody has named those files, so one that is damaged is left out and says nothing.
+
+Two things in the window go by versions as well. A recording of another version says so above the pages. And when Xcode's last build for the simulator is of an earlier version than the app on screen, **Build and record** is the red button and not **Record launch**.
+
+**The simulator** of the last recording, or the one that somebody has clicked on since, is chosen at the next start too. Without one, it is the first of the list ([launch.md](launch.md#which-simulator)). `Order.ShowSimulator` starts it when it is off, and opens its window. From then on it is the chosen one, because whoever signs in there wants the next recording to be in the same place. Only a click does that, and it stays on afterwards, also when a recording has started it and somebody has it shown in the middle of that (`keep_on` in [record.blood](../host/macos/record.blood)). A click on another simulator takes the place of one that is still on its way.
+
+### When the app has no LinkMap for what ran
+
+Xcode writes a LinkMap for each target that has the setting. So an archive often has none at all, or only that of the app itself, and then nobody knows on which pages the functions of its frameworks are. A build that Xcode has made for a recording has all of its own.
+
+So `look_at` in [launches.blood](../apps/mac/launches.blood) looks at the app on screen first. When more than one in ten of the functions that ran are in binaries without a LinkMap there, `build_beside` looks at the build that was recorded, and takes that when it knows more. The code, the modules, the pages and the order file to save are those of that build then, and `Sheet.stand_in` says which one it is. Whoever gives some of the LinkMaps after that gets the same pages again. So the window names the binaries that still have none (`still_unmapped` in [launch.blood](../apps/ui/launch.blood)), and says when one does not fit. What stays is what the app on screen says itself: its name and version, its headers, and whether it follows an order file, as long as it has a LinkMap for something in that file.
+
+The build that was recorded is one with the version and the number that the recording says (`recorded_builds` in [xcode.blood](../host/macos/xcode.blood)). Many projects have the same numbers for months, and two schemes can make one app. So of several, it is the one that has all of what ran, since every name in a recording comes from the build that was recorded. Without such a one, it is the one that has the most of it. `build_beside` looks into three at most, first into the one that somebody has chosen in the window, wherever that lies, and then into the last one before the recording. When that build is gone, or has no LinkMap of its own program, everything is about the app on screen again. While Xcode makes the next build in the same folder, it is gone as well, so a build that comes to nothing is a reason to look once more.
+
+`Sheet` also says whether another recording could come to anything else. `just_made` is for the one that was made here for what is on screen, and `is_older` for one from before this build, or from before the one that stands in for it. An `.ipa` never counts as newer than a recording, since its time is that of a download or a copy.
+
+New functions have names that no person can read, so `readable_names` in [names.blood](../host/macos/names.blood) asks `swift-demangle` of the selected Xcode about all of them at once. `new_names` in [launch.blood](../apps/ui/launch.blood) says which ones and in which order. They stay as they are without an Xcode, when the tool does not answer within five seconds, and when it says another number of lines.
+
 ### What is proven
 
 [job_tests.blood](../apps/ui/job_tests.blood) builds a model around the machine that the app runs. The package `verify` walks through every order in which files are given, jobs are cancelled, and workers open files, copy catalogs, fail, finish and answer. The model has three jobs: the latest, the one it replaced, and the one before. [backlog_tests.blood](../apps/ui/backlog_tests.blood) does the same for three archives that are analyzed without a click.
 
 ```sh
-blood test apps/ui/job_tests.blood apps/ui/backlog_tests.blood
+blood test apps/ui/job_tests.blood apps/ui/backlog_tests.blood apps/ui/recording_tests.blood
 ```
 
 | Name in the tests | What always holds |
@@ -70,7 +111,7 @@ blood test apps/ui/job_tests.blood apps/ui/backlog_tests.blood
 | `alone`, `unwanted`, `lost` | The other build is analyzed or shown exactly while somebody wants it and there is an app |
 | `meddles`, `idle`, `lost`, `twice` | Every archive has its turn once, and never while somebody waits for an analysis |
 
-The tests also prove that cancelling comes to an end as long as workers answer. They assert the number of states (1,096 for one machine, 117,352 for both, 4,231 for archives), so a change that makes a model see less fails. Each model also runs with one mistake planted at a time, and the test names the invariant that catches it.
+The tests also prove that cancelling comes to an end as long as workers answer. They assert the number of states (1,096 for one machine, 117,352 for both, 4,231 for archives), so a change that makes a model see less fails. [recording_tests.blood](../apps/ui/recording_tests.blood) does all of this for the machine of a recording, with 87,636 states: no answer about another app or an older question gets on screen, no worker goes on that nobody waits for, there are never two, and nobody waits for an answer that cannot come. Each model also runs with one mistake planted at a time, and the test names the invariant that catches it.
 
 When you change a machine, change its model too, and leave the invariants as they are. Real workers are tested in [mac_tests.blood](../apps/mac/mac_tests.blood), which stops them while `assetutil` is at work on a catalog, and counts files and descriptors. The real tool is done before a test can look, so `Waiting` puts one in its place that waits.
 
@@ -82,6 +123,9 @@ When you change a machine, change its model too, and leave the invariants as the
 | macOS shows a notification | An archive grew by more than 1 MB, and the app is not in front | The same switch |
 | LinkMaps from Xcode are added | After "Use" for one build of that app | "×" beside the LinkMap |
 | A newer version of Littmann is looked for | After "Yes" on the start screen, once a day, and an hour after a try without an answer | "Turn off" there |
+| Builds for recordings are deleted that nobody has used for 30 days | At the start, and when Xcode begins a build for a recording | Recording one of them, or looking at its pages, is a use |
+
+No launch is recorded, nothing is built and no simulator starts without a click. The tab **Launch** asks Xcode which simulators there are.
 
 Whoever waits for an analysis goes first. Nothing opens by itself: a project, a LinkMap or another build that was found is an offer on screen. When something fails that nobody asked for, the app says nothing.
 
@@ -93,15 +137,18 @@ A LinkMap counts only when it is of the very build on screen. `fit` in [links.bl
 
 ## What it keeps on disk
 
-Everything is in `~/Library/Application Support/Littmann`.
+Nearly everything is in `~/Library/Application Support/Littmann`.
 
 | File | What is in it | What it is for | How much stays |
 | :--- | :--- | :--- | :--- |
-| `recent.json`, by [memory.blood](../apps/mac/memory.blood) | Paths of what was open, files given with it, and choices made in the window | The next build of an app gets its project, its owners and its comparison again | The last 20 |
+| `recent.json`, by [memory.blood](../apps/mac/memory.blood) | Paths of what was open, files given with it, where order files were saved until the user forgets one (`Order.ForgetOrder`), and choices made in the window | The next build of an app gets its project, its owners and its comparison again | The last 20 |
 | `sizes.json`, by [ledger.blood](../apps/mac/ledger.blood) | Path, time, size, bundle id and version of archives and `.ipa` files | The history, also when the file is gone | 1,000 builds, the oldest go first |
 | `store.json`, by [store.blood](../apps/mac/store.blood) | Whose App Store the user looks at, and what versions of apps are called | A name takes a question to Apple, and never changes | 5,000 names, the oldest go first |
 | `store/*.ipa`, by the same | What was downloaded from the App Store. Each file is as old as its version | Opening it again, and the history | Everything, until the user deletes it |
 | `builds/*.json`, by [shelf.blood](../apps/mac/shelf.blood) | A [snapshot](formats.md) of each build that was analyzed, without symbols | Comparing with a build that is gone, or whose LinkMap was overwritten | The latest 50, the last one of every release, and those that an app is compared with |
+| `launches/*.launch.json`, by [launches.blood](../apps/mac/launches.blood) | A [recording](formats.md#recordings) of each launch that was recorded here | What is new since the version before | The latest 50, and of older ones the last of each version. What somebody else has put there stays |
+
+What Xcode builds for a recording is in `~/Library/Caches/Littmann/Builds/NAME-xxxxxxxx`, with eight digits for the path of the project, and stays there because the second build is much quicker ([build.blood](../host/macos/build.blood)). At the start of the app and at the beginning of each build, folders with the mark of Littmann go that nobody has used for 30 days (`clear_builds`). Whoever builds in a folder holds its mark, so that one stays. The others get another name first, `NAME-xxxxxxxx.old`, and the next build of that project does not have to wait until some gigabytes are gone. The mark goes last. So what is left after a kill is known the next time.
 
 A file is written as a whole or not at all. Only the main thread writes `recent.json`, `sizes.json` and `store.json`. A change to `recent.json` reads it and writes it back with one new value, so two writers would undo each other.
 
@@ -159,6 +206,7 @@ An app that you build yourself has a signature without a team, unless you give i
 | Gray | Map | Everything else |
 | Red blood cells (`cell`, `clot`) | Map, findings, left sidebar | This can go |
 | Red and blue (`more`, `less`) | Changes, history | Grew, and shrank |
+| Red and blue (`blood`, `less`) | Launch | A page that can go, and one that stays |
 | Straw yellow (`plasma`) | Dots, "Update" | On offer |
 
 Any two cells of the map can touch, and more than three hues do not stay apart for everybody. The legend names the rest. Outside of the map, red also marks the main button, the open tab, a running search and a window that is about to take a file. On the tab Code it marks what is certain, the lines of that, and what is ticked. Red blood cells have another meaning in three places: in the vessel on the start screen, in those where they flow while there is work, and in the tube that shows how much of a new version has arrived.
@@ -168,6 +216,10 @@ Any two cells of the map can touch, and more than three hues do not stay apart f
 `lay_out` in [treemap.blood](../apps/ui/treemap.blood) places the parts of the map, for drawing and for the pointer alike, so the pointer finds what was drawn. The red blood cells of [cells.blood](../apps/ui/cells.blood) fill as much of the height of a part, from the bottom, as the findings could free of its bytes. [reclaim.blood](../core/engine/reclaim.blood) says in which part of the app the bytes of a finding are, and all red together is the number in the left sidebar. A new rule whose bytes are neither whole files nor images needs its place in `Spots.about`.
 
 macOS draws its three buttons over the left end of the bar on top, and a drag on any part of the bar moves the window. `bar_parts` in [bar.blood](../apps/ui/bar.blood) works out what is where, and [bar_tests.blood](../apps/ui/bar_tests.blood) checks from narrow to wide windows that nothing overlaps. Whatever can be clicked there needs a `Part` of its own, because the app holds the window still while the pointer is on one.
+
+A screen has one red button at most, and it is what somebody would do next. On the tab **Launch**, `next_step` in [launch.blood](../apps/ui/launch.blood) chooses it. **Record again** is red when another recording would say something else, so not right after one, not because a LinkMap is missing, not on a Mac without a simulator, and not when the only build there is of the version that was recorded already. When a framework has no LinkMap here, the way to it is red instead, and **Save order file** is not, because the file would leave out what runs in that framework. When the linker has not used the order file that is there, **Copy argument** is, since it would not use another one either. When Xcode has the LinkMap of an app that is without one, **Use LinkMap** is the next step, before the first recording too.
+
+The left sidebar lists the files that somebody has given. While **Launch** is on screen, it also has those that the app knows by itself: the recording that it has kept, and the order file that it remembers. Nobody would know otherwise what these pages are made of, or how to have a file forgotten.
 
 Keep the words on a button to two or three that say what it does, without `…` at the end. A symbol in the bar tells its name and its keys when the pointer rests on it. A size is shown in full or not at all, because half a number is another number. Only blood moves by itself, and only while there is work and "Reduce motion" is off in macOS.
 
@@ -187,8 +239,9 @@ mkdir -p /tmp/shots
 | `ui shots FOLDER dark app 06` | Draws only the part `app`, and with `06` only scenes whose names begin like that. `ui` alone lists the parts |
 | `ui shots FOLDER dark APP [BASE]` | Draws an app of yours, and with a second build also how the two differ |
 | `ui sample FOLDER` | Writes Nimbus, the made-up app of these pictures, with its project, its LinkMaps, its owners and an older build. Open that to try the app |
+| `ui launch FILE` | Writes how Nimbus starts, for the live window on the website (`site/page/demo/data/launch.json`) |
 | `ui film FOLDER dark` | Draws what moves, picture by picture |
-| `ui frames`, `ui frames red` | Times the map, the lists and the sidebars, or only a map full of red cells |
+| `ui frames`, `ui frames red` | Times the map, the lists, the pages of a launch and the sidebars, or only a map full of red cells |
 | `ui compare` | Times putting two builds beside each other, and writing a snapshot |
 
 `frames` exits with 1 when more than one frame in a hundred takes longer than a 60th of a second. Run it and `compare` while the Mac has nothing else to do.

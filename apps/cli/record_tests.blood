@@ -1,0 +1,494 @@
+/// `littmann record` from the command line to both streams, with the file that it saves, and what is left when somebody stops it. The Mac here is made up: a layer stands in for
+/// `xcrun`, and an app that starts leaves what a recorder would have written. Nothing is compiled, and no simulator starts.
+namespace littmann
+
+/// A build of Nimbus by the names of its functions, in the order in which they lie in the executable and in its framework. Four of them fill a page.
+priv struct Nimbus {
+    main: Vec<str>,
+    kit: Vec<str>,
+    platform: u32 = harness.IOS_SIMULATOR,
+    build: str = "4120",
+}
+
+priv const FUNCTION_BYTES: u64 = 4_096
+priv const KIT: str = "Frameworks/Kit.framework/Kit"
+
+priv fn numbered(front: str, from: u64, to: u64) -> Vec<str> { ["$front$i" for i in from..to] }
+
+/// The build that most tests are about: 40 functions in the executable, and 12 in the framework.
+priv fn nimbus() -> Nimbus {
+    let main: Vec<str> = ["_early", "_main"]
+    main.append_move(numbered("_home", 2, 40))
+    Nimbus { main, kit: numbered("_tile", 0, 12) }
+}
+
+/// What the linker says about the binary at `path` with the functions `names`. Those of ads are from a package, and those of tiles from a library.
+priv fn map_of(path: str, names: [str]) -> Vec<u8> {
+    let objects: Vec<str> = ["/b/Nimbus.build/Objects-normal/arm64/Home.o", "/b/Ads.build/Objects-normal/arm64/Banner.o", "/b/libMaps.a(Tile.o)"]
+    harness.LinkMap { path: "/b/Nimbus.app/$path", objects, symbols: [("__text", if n.starts_with("_ad") { 2u64 } else if n.starts_with("_tile") { 3 } else { 1 }, FUNCTION_BYTES, n.clone()) for n in names] }.bytes()
+}
+
+priv fn image_with(names: [str], platform: u32, libraries: [str]) -> Vec<u8> {
+    let bytes = names.len() * FUNCTION_BYTES
+    harness.Macho { platform, sections: [("__text", bytes)], text_bytes: bytes + 4_096, libraries: [(harness.Link.Load, l.clone()) for l in libraries] }.bytes()
+}
+
+priv fn files_of(b: Nimbus) -> Vec<(str, Vec<u8>)> {
+    let info = harness.bplist([("CFBundleExecutable", "Nimbus"), ("CFBundleIdentifier", "com.example.nimbus"), ("CFBundleShortVersionString", "7.4.0"), ("CFBundleVersion", b.build.clone())])
+    [("Info.plist", info), ("Nimbus", image_with(b.main, b.platform, ["@rpath/Kit.framework/Kit"])), (KIT.clone(), image_with(b.kit, b.platform, []))]
+}
+
+/// Puts `b` into the folder `at`, as Xcode leaves it: `Nimbus.app`, and the LinkMaps `Nimbus.txt` and `Kit.txt`.
+priv fn lay_nimbus(at: str, b: Nimbus) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (name, data) in files_of(b) {
+        std.sys.Fs.make_dir_all(std.path.parent("$at/Nimbus.app/$name") ?? "")?
+        std.sys.Fs.write("$at/Nimbus.app/$name", data)?
+    }
+    std.sys.Fs.write("$at/Nimbus.txt", map_of("Nimbus", b.main))?
+    std.sys.Fs.write("$at/Kit.txt", map_of(KIT, b.kit))?
+}
+
+/// One start of an app: the functions that ran, in their order, and how many of them until it had launched and until it was active.
+priv struct Start {
+    ran: Vec<str>,
+    launched: u64,
+    active: u64,
+}
+
+/// What nearly all starts of Nimbus here run. One function of the framework runs before `main`.
+priv fn usual() -> Start { Start { ran: ["_early", "_tile0", "_main", "_home9", "_home13", "_tile4", "_home17", "_home21"], launched: 5, active: 7 } }
+
+/// What the recorder writes about the start `s` of `b`, which is active in the end or `covered`.
+priv fn hits_about(b: Nimbus, s: Start, covered: bool) -> Vec<u8> {
+    let hits: Vec<(u32, u64)> = []
+    for name in s.ran {
+        if b.main.find_index({ x => x == name }) is .Some(i) { hits.push((0, i * FUNCTION_BYTES)) }
+        if b.kit.find_index({ x => x == name }) is .Some(i) { hits.push((1, i * FUNCTION_BYTES)) }
+    }
+    let home = "/Users/me/Library/Developer/CoreSimulator/Devices/U/data/Containers/Bundle/Application/A/Nimbus.app"
+    let images: Vec<harness.HitsImage> = [
+        harness.HitsImage { path: "$home/Nimbus", text_bytes: b.main.len() * FUNCTION_BYTES, functions: b.main.len().to_u32(), left_alone: 1 }, harness.HitsImage { path: "$home/$KIT", text_bytes: b.kit.len() * FUNCTION_BYTES, functions: b.kit.len().to_u32() },
+    ]
+    harness.HitsFile { images, hits, launched: .Some(s.launched), active: if covered { .None } else { .Some(s.active) } }.bytes()
+}
+
+/// A Mac with two simulators: an iPhone Air that is off, and an iPhone 17.
+priv struct ToyMac {
+    build: Nimbus,
+    /// What the app runs each time that it starts. After the last one, it is that one again.
+    starts: Vec<Start>,
+    state: str = "Shutdown",
+    /// Whether Nimbus was in the iPhone 17 before.
+    has_app: bool = true,
+    /// The step that goes on until somebody has enough of it, and the one that does not work.
+    waits: str = "",
+    breaks: str = "",
+    /// What somebody else puts at the place of the recording while the app runs.
+    meanwhile: str = "",
+    /// Whether a question of iOS lies over the app, which is never active then.
+    covered: bool = false,
+}
+
+priv fn toy_mac() -> ToyMac { ToyMac { build: nimbus(), starts: [usual()] } }
+
+priv const SIMULATORS: str = r#"{"runtimes": [{"identifier": "com.apple.CoreSimulator.SimRuntime.iOS-26-5", "version": "26.5"}], "devices": {"com.apple.CoreSimulator.SimRuntime.iOS-26-5": [
+    {"udid": "OFF", "name": "iPhone Air", "state": "Shutdown", "isAvailable": true}, {"udid": "U", "name": "iPhone 17", "state": "STATE", "isAvailable": true}]}}"#
+
+priv fn exits_with(code: u8, stdout: str, stderr: str) -> std.sys.Output { std.sys.Output { status: .Code { code }, stdout: stdout.clone(), stderr: stderr.clone() } }
+
+/// The lines of the file `name` in `at`. In `calls` is one for each command that the Mac was asked for, and in `variables` what the app got.
+priv fn lines_in(at: str, name: str) -> Vec<str> needs { std.sys.Fs } { (std.sys.Fs.read_text("$at/$name") ?? "").trim().lines() }
+
+/// What `cmd` does on `mac`, whose files are in the folder `at`. There is a file `runs` for as long as the app does.
+priv fn do_on(at: str, mac: ToyMac, cmd: std.sys.Command) -> std.sys.Output needs { std.sys.Fs, std.tasks.Tasks } fails { std.sys.IoError } {
+    let behind = if cmd.args.find_index({ a => a == "/usr/bin/xcrun" }) is .Some(i) { i + 1 } else { 0 }
+    let words = cmd.args.view_of()[behind..].to_vec()
+    let step: str = if words[0] == "simctl" { words[1].clone() } else { "clang" }
+    add_to("$at/calls", std.bytes.of_str("${if step == "clang" { step.clone() } else { std.text.join(words.view_of()[1..].to_vec(), " ") }}\n"))?
+    if step == mac.breaks { return exits_with(4, "", "it is broken") }
+    // Nobody can stop the start of an app halfway, so that one comes to an end by itself.
+    if step == mac.waits && (try std.tasks.sleep(std.time.seconds(if step == "launch" { 1 } else { 60 }))).is_err() { fail std.sys.io_of(std.os.EINTR, cmd.program) }
+    if step == "list" { return exits_with(0, SIMULATORS.replace("STATE", mac.state), "") }
+    if step == "get_app_container" && !mac.has_app { return exits_with(2, "", "No such file or directory") }
+    if step == "terminate" { std.sys.Fs.remove("$at/runs")? }
+    if step != "launch" { return exits_with(0, "", "") }
+    let n = lines_in(at, "calls").count({ c => c.starts_with("launch ") })
+    for v in cmd.args.view_of()[0..behind] {
+        add_to("$at/variables", std.bytes.of_str("$v\n"))?
+        if v.starts_with("SIMCTL_CHILD_LITTMANN_HITS=") { std.sys.Fs.write(v["SIMCTL_CHILD_LITTMANN_HITS=".len()..].clone(), hits_about(mac.build, mac.starts[std.num.min(n, mac.starts.len()) - 1], mac.covered))? }
+    }
+    if !mac.meanwhile.is_empty() { std.sys.write_text("$at/now.json", mac.meanwhile)? }
+    std.sys.write_text("$at/runs", "")?
+    exits_with(0, "com.example.nimbus: 4242\n", "")
+}
+
+priv layer OnToyMac(at: str, mac: ToyMac): std.sys.Process needs { std.sys.Fs, std.tasks.Tasks } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } { do_on(at, mac, cmd)? }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, sig: i32) fails { std.os.Errno } {
+        // Somebody looks ten times a second whether the app is still there.
+        if sig == 0 { add_to("$at/looks", ".") ?? () }
+        if !(std.sys.Fs.exists("$at/runs") ?? false) { fail std.os.Errno { code: std.os.ESRCH } }
+        if sig == std.sys.SIGKILL { std.sys.Fs.remove("$at/runs") ?? () }
+    }
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+/// What the line `line` comes to on `mac`.
+priv fn run_on(at: str, mac: ToyMac, line: str) -> Reply needs { std.sys.Fs, std.tasks.Tasks } { answer_on(at, mac, std.text.split_whitespace(line)) }
+
+/// The same for a line in words. Afterwards, `calls` has what this run has asked for.
+priv fn answer_on(at: str, mac: ToyMac, words: Vec<str>) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
+    std.sys.Fs.remove("$at/calls") ?? ()
+    let env = std.sys.EnvMap.from([("TMPDIR", "$at/tmp")]) ?? std.sys.EnvMap.empty()
+    provide { std.sys.Env.Fixed(move env), OnToyMac(at, mac) } { respond(words) }
+}
+
+/// Whether the Mac in `at` is as it was before: the app does not run, nothing is left in the folder for what lasts a moment, and `iPhone 17` is off again when this has started it.
+priv fn is_as_before(at: str) -> bool needs { std.sys.Fs } {
+    let calls = lines_in(at, "calls")
+    let (on, off) = (calls.contains("boot U"), calls.len() > 0 && calls[calls.len() - 1] == "shutdown U")
+    let left = [e.name.clone() for e in std.sys.Fs.list("$at/tmp/dev.littmann.launches") ?? []]
+    !(std.sys.Fs.exists("$at/runs") ?? true) && left.is_empty() && on == off
+}
+
+/// The line that records Nimbus in the folder `at`. Without more, that takes a second.
+priv fn record_line(at: str, more: str) -> str { "record $at/Nimbus.app --linkmap $at/Nimbus.txt --linkmap $at/Kit.txt --output $at/now.json $more" }
+
+priv const QUICK: str = "--simulator U --launches 1 --seconds 1"
+
+test "a recording has the names of what ran, and what is printed counts it" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        // In the last of three launches, one function more runs behind the others.
+        let last = usual()
+        last.ran.push("_home30")
+        let r = run_on("/w", ToyMac { starts: [usual(), usual(), last.clone()], ..toy_mac() }, record_line("/w", "--simulator U --seconds 1"))
+        assert "${r.code} ${r.err.starts_with("littmann: recorded 3 launches in ")}" == "0 true"
+        let doc = std.json.decode<ir.RecordReport>(r.out)?
+        assert r.out.starts_with("{\"schema_version\":\"${ir.SCHEMA_VERSION}\",\"tool_version\":\"$TOOL_VERSION\",\"recording_path\":\"/w/now.json\",\"app\":{") && r.out.ends_with("}\n") && r.out.lines().len() == 1
+        assert doc.app == ir.LaunchApp { name: "Nimbus.app", bundle_id: .Some("com.example.nimbus"), version: .Some("7.4.0"), build: .Some("4120"), platform: .Simulator }
+        // One of nine functions ran only once, and that is enough to be told.
+        assert "${doc.simulator}, ${doc.ios}, ${doc.called}." == "iPhone 17, 26.5, ." && [w.code.clone() for w in doc.warnings] == ["W_RECORDING_UNEVEN"]
+        let first = ir.RecordedCounts { before_main: 2, launched: 5, active: 7, end: 8 }
+        assert doc.launches == [first, first, ir.RecordedCounts { end: 9, ..first }] && doc.same_pct == 89
+        assert [(b.path.clone(), b.functions, b.left_alone, b.named) for b in doc.binaries] == [(KIT, 12u64, 0u64, true), ("Nimbus", 40, 1, true)]
+        // The file is a recording that everybody can read, with one line break at its end.
+        let text = std.sys.Fs.read_text("/w/now.json")?
+        let saved = parsers.recording.read(std.bytes.of_str(text))?
+        assert text.ends_with("}\n") && parsers.own.is_recording(std.bytes.of_str(text)) && saved.tool_version == TOOL_VERSION && saved.build == .Some("4120")
+        assert [saved.functions[f].name.clone() for f in saved.launches[2].ran] == last.ran && saved.functions[1].object == "libMaps.a(Tile.o)"
+        // The room for what lasts a moment is there, and empty.
+        assert is_as_before("/w") && std.sys.Fs.exists("/w/tmp/dev.littmann.launches")? && lines_in("/w", "calls")[0..4] == ["list -j", "clang", "list -j", "boot U"]
+    }
+}
+
+test "every option of record goes where it belongs" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        let words = std.text.split_whitespace(record_line("/w", "--simulator iPhone_17 --launches 2 --seconds 1 --called signed_in --env STAGE=a=b --env EMPTY= --launch-arg -screen --launch-arg=--called --quiet"))
+        for i in 0..words.len() { words[i] = words[i].replace("_", " ") }
+        let r = answer_on("/w", toy_mac(), words)
+        let doc = std.json.decode<ir.RecordReport>(r.out)?
+        assert r.code == 0 && r.err.is_empty() && doc.launches.len() == 2 && doc.called == "signed in" && doc.simulator == "iPhone 17"
+        assert parsers.recording.read(std.sys.Fs.read("/w/now.json")?)?.called == "signed in"
+        assert lines_in("/w", "calls").count({ c => c == "launch --terminate-running-process U com.example.nimbus -screen --called" }) == 2
+        let given = lines_in("/w", "variables")
+        assert given.contains("SIMCTL_CHILD_STAGE=a=b") && given.contains("SIMCTL_CHILD_EMPTY=")
+        // Without a name it is the simulator that runs, and that goes on.
+        std.sys.Fs.remove("/w/looks")?
+        let quick = run_on("/w", ToyMac { state: "Booted", ..toy_mac() }, record_line("/w", "--launches 1 --seconds 2"))
+        assert quick.code == 0 && !lines_in("/w", "calls").contains("shutdown U") && is_as_before("/w")
+        // Once until it was active, and then for two seconds.
+        assert std.sys.Fs.read("/w/looks")?.len() == 21
+    }
+}
+
+test "the first start of an app that the simulator does not know is recorded only when it is asked for alone" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        let welcome = Start { ran: ["_early", "_main", "_home30"], launched: 2, active: 3 }
+        let mac = ToyMac { has_app: false, starts: [welcome, usual()], ..toy_mac() }
+        let doc = std.json.decode<ir.RecordReport>(run_on("/w", mac, record_line("/w", "--simulator U --launches 2 --seconds 1")).out)?
+        assert [l.end for l in doc.launches] == [8u64, 8] && lines_in("/w", "calls").count({ c => c.starts_with("launch ") }) == 3
+        let alone = std.json.decode<ir.RecordReport>(run_on("/w", mac, record_line("/w", QUICK)).out)?
+        assert [l.end for l in alone.launches] == [3u64]
+    }
+}
+
+test "what cannot be recorded is said before anything starts" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        lay_nimbus("/phone", Nimbus { platform: harness.IOS, ..nimbus() })?
+        // Another build of the same app has more code.
+        let more = nimbus()
+        more.main.push("_home40")
+        lay_nimbus("/more", more)?
+        lay_nimbus("/debug", nimbus())?
+        std.sys.Fs.write("/debug/Nimbus.app/Nimbus.debug.dylib", image_with(["_x"], harness.IOS_SIMULATOR, []))?
+        std.sys.write_text("/w/notes.txt", "mine")?
+        std.sys.write_text("/w/empty.app", "")?
+        let all = "--linkmap /w/Nimbus.txt --linkmap /w/Kit.txt --output /w/now.json --simulator U"
+        let how = "Build it with LD_GENERATE_MAP_FILE=YES behind xcodebuild, and give what that writes, such as Nimbus-LinkMap-normal-arm64.txt, with --linkmap"
+        for (line, code, why) in [
+            ("record /w/Nimbus.app $all --launches 0", "E_INVALID_ARGS 2", "--launches must be between 1 and 20, got 0"), ("record /w/Nimbus.app $all --launches 21", "E_INVALID_ARGS 2", "--launches must be between 1 and 20, got 21"),
+            ("record /w/Nimbus.app $all --seconds 0", "E_INVALID_ARGS 2", "--seconds must be between 1 and 60, got 0"), ("record /w/Nimbus.app $all --seconds 61", "E_INVALID_ARGS 2", "--seconds must be between 1 and 60, got 61"),
+            ("record /w/Nimbus.app $all --wait 4", "E_INVALID_ARGS 2", "--wait must be between 5 and 600, got 4"), ("record /w/Nimbus.app $all --wait 601", "E_INVALID_ARGS 2", "--wait must be between 5 and 600, got 601"),
+            ("record /w/Nimbus.app $all --called ${std.text.repeat("x", 61)}", "E_INVALID_ARGS 2", "--called takes 60 bytes at most, got 61"),
+            ("record /w/Nimbus.app $all --env STAGE", "E_INVALID_ARGS 2", "--env needs KEY=VALUE, got 'STAGE'"), ("record /w/Nimbus.app $all --env =x", "E_INVALID_ARGS 2", "--env needs KEY=VALUE, got '=x'"),
+            ("record /w/Nimbus.app --output /w/now.json", "E_INVALID_ARGS 2", "nothing that runs in /w/Nimbus.app would have a name without the linker map of its executable: there is none. $how"),
+            ("record /w/Nimbus.app --output /w/now.json --linkmap /w/Kit.txt", "E_INVALID_ARGS 2", "nothing that runs in /w/Nimbus.app would have a name without the linker map of its executable: none of those that were given is about Nimbus. $how"),
+            ("record /w/Nimbus.app --output /w/now.json --linkmap /w/Kit.txt --linkmap /more/Nimbus.txt", "E_INVALID_ARGS 2", "nothing that runs in /w/Nimbus.app would have a name without the linker map of its executable: Nimbus.txt: from another build of Nimbus: __text is 167936 bytes there and 163840 in the app. $how"),
+            ("record /phone/Nimbus.app $all", "E_INVALID_ARGS 2", "Nimbus.app is built for devices, and the simulator needs a build of its own"), ("record /debug/Nimbus.app $all", "E_INVALID_ARGS 2", "Nimbus.app is a Debug build, with its code in Nimbus.debug.dylib. What runs in a Release build is something else, so record one of these"),
+            ("record /w/Gone.app $all", "E_FILE_NOT_FOUND 2", "artifact not found: /w/Gone.app"), ("record /w/Nimbus.app $all --linkmap /w/gone.txt", "E_FILE_NOT_FOUND 2", "--linkmap not found: /w/gone.txt"),
+            ("record /w/Nimbus.app $all --linkmap /w/notes.txt", "E_FILE_NOT_FOUND 2", "cannot read /w/notes.txt, given as --linkmap: not a linker map"), ("record /w/empty.app $all", "E_INVALID_ARGS 2", "'/w/empty.app' is a file, and an app artifact is a folder"),
+            ("record /w/notes.txt $all", "E_INVALID_ARGS 2", "unsupported artifact '/w/notes.txt': expected .ipa, .xcarchive or .app"),
+        ] {
+            let r = run_on("/w", toy_mac(), line)
+            let said = error_of(r)?.message
+            assert "$line: ${refusal(r)} ${said[0..std.num.min(why.len(), said.len())]}" == "$line: $code $why"
+            // Nobody was asked for anything.
+            assert r.err == "littmann: error[${code.split(" ")[0]}]: $said" && !(std.sys.Fs.exists("/w/calls")?)
+        }
+        assert name_of_start(" ${std.text.repeat("x", 60)} ")? == std.text.repeat("x", 60)
+        for n in [1u64, 20] { in_range("--launches", n, MOST_LAUNCHES)? }
+        // A name on two lines cannot come from a line of words.
+        let two = std.text.split_whitespace(record_line("/w", "--called"))
+        two.push("signed\nin")
+        assert error_of(answer_on("/w", toy_mac(), two))?.message == "--called takes a name on one line"
+        assert run_on("/w", toy_mac(), "record /w/Nimbus.app").err.contains("--output <PATH>") && refusal(run_on("/w", toy_mac(), "record /w/Nimbus.app")) == "E_INVALID_ARGS 2"
+        assert !(std.sys.Fs.exists("/w/calls")?) && !(std.sys.Fs.exists("/w/now.json")?)
+    }
+}
+
+test "a recording takes the place of an empty file or of another one, and of nothing else" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        std.sys.Fs.make_dir_all("/w/folder")?
+        std.sys.write_text("/w/notes.txt", "mine")?
+        std.sys.write_text("/w/report.json", "{\"schema_version\":\"1.0\",\"tool_version\":\"0.3.0\",\"recording_path\":\"a\"}")?
+        for (path, why) in [
+            ("/w/notes.txt", "--output: '/w/notes.txt' exists and is no recording, so it was left alone"), ("/w/report.json", "--output: '/w/report.json' exists and is no recording, so it was left alone"), ("/w/Nimbus.txt", "--output: '/w/Nimbus.txt' exists and is no recording, so it was left alone"),
+            ("/w/folder", "--output: '/w/folder' is not a file"), ("/w/folder/", "--output needs the path of a file, got '/w/folder/'"), ("-", "--output needs the path of a file, got '-'"), ("/none/now.json", "--output: there is no folder '/none'"), ("/w/notes.txt/now.json", "--output: '/w/notes.txt' is not a folder"),
+        ] {
+            let r = run_on("/w", toy_mac(), record_line("/w", QUICK).replace("/w/now.json", path))
+            assert "$path: ${refusal(r)} ${error_of(r)?.message}" == "$path: E_INVALID_ARGS 2 $why" && !(std.sys.Fs.exists("/w/calls")?)
+        }
+        assert std.sys.Fs.read_text("/w/notes.txt")? == "mine"
+        // What `mktemp` makes, and then what the first run has left there.
+        std.sys.write_text("/w/now.json", "")?
+        assert run_on("/w", toy_mac(), record_line("/w", QUICK)).code == 0
+        let first = std.sys.Fs.read_text("/w/now.json")?
+        let more = usual()
+        more.ran.push("_home30")
+        assert run_on("/w", ToyMac { starts: [more], ..toy_mac() }, record_line("/w", QUICK)).code == 0
+        assert first.contains("_home21") && !first.contains("_home30") && std.sys.Fs.read_text("/w/now.json")?.contains("_home30")
+        assert [e.name.clone() for e in std.sys.Fs.list("/w")? if e.name.contains("now.json")] == ["now.json"]
+        // The launches take a while, and somebody else can have put a file there meanwhile.
+        std.sys.Fs.remove("/w/now.json")?
+        let late = run_on("/w", ToyMac { meanwhile: "mine", ..toy_mac() }, record_line("/w", QUICK))
+        assert refusal(late) == "E_INVALID_ARGS 2" && std.sys.Fs.read_text("/w/now.json")? == "mine" && is_as_before("/w")
+    }
+}
+
+test "a folder where nobody may write is noticed before a simulator starts" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        lay_nimbus(at, nimbus())?
+        std.sys.Fs.create_dir_mode("$at/shut", 0o500)?
+        let r = run_on(at, toy_mac(), record_line(at, QUICK).replace("$at/now.json", "$at/shut/now.json"))
+        assert refusal(r) == "E_INTERNAL 70" && error_of(r)?.message.starts_with("cannot write the recording to $at/shut/now.json: ") && !(std.sys.Fs.exists("$at/calls")?)
+        // The look at the folder leaves nothing in one that takes files.
+        std.sys.Fs.make_dir_all("$at/open")?
+        try_place("$at/open/now.json")?
+        assert std.sys.Fs.list("$at/open")?.is_empty()
+    }
+}
+
+test "without a launch there is no recording, and the one from before stays" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        assert run_on("/w", toy_mac(), record_line("/w", QUICK)).code == 0
+        let before = std.sys.Fs.read_text("/w/now.json")?
+        for (step, why) in [("list", "cannot ask for the simulators: it is broken"), ("clang", "cannot compile the recorder: it is broken"), ("bootstatus", "cannot start iPhone 17: it is broken"), ("install", "cannot install Nimbus.app in iPhone 17: it is broken"), ("launch", "cannot start Nimbus.app: it is broken")] {
+            let r = run_on("/w", ToyMac { breaks: step.clone(), ..toy_mac() }, record_line("/w", QUICK))
+            assert "$step: ${refusal(r)} ${error_of(r)?.message}" == "$step: E_LAUNCH_FAILED 5 $why" && is_as_before("/w")
+            assert r.err == "littmann: error[E_LAUNCH_FAILED]: $why"
+        }
+        // Which simulator is no question of a launch.
+        assert refusal(run_on("/w", toy_mac(), record_line("/w", "--simulator iPad"))) == "E_INVALID_ARGS 2" && error_of(run_on("/w", toy_mac(), record_line("/w", "")))?.message == "no simulator runs. Start one, or name one of these: iPhone 17 (iOS 26.5), iPhone Air (iOS 26.5)"
+        let page = run_on("/w", ToyMac { breaks: "install", ..toy_mac() }, record_line("/w", "$QUICK --format markdown"))
+        assert page.code == EXIT_LAUNCH && page.out.is_empty() && page.err.contains("E_LAUNCH_FAILED")
+        assert std.sys.Fs.read_text("/w/now.json")? == before
+    }
+}
+
+test "an app that is not active in time is given up, and the message says what somebody can do" {
+    let reason = "Nimbus.app was not active after 5 seconds and 8 functions: answer it in the simulator, and record again"
+    let first = "A simulator that runs already goes on after a recording, so start it before, and there is time to answer whatever iOS asks"
+    let slow = "On a slow machine, --wait gives the app more than 5 seconds"
+    assert what_to_do(reason, "open -a X.app 'devices://U'", 5) == "$reason. $first. $slow. To see the simulator: open -a X.app 'devices://U'"
+    // An Xcode without an app for that, and somebody who has waited as long as anybody can.
+    assert what_to_do(reason, "", 5) == "$reason. $first. $slow" && what_to_do(reason, "", MOST_WAIT) == "$reason. $first"
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        // Something of iOS lies over it, so it never says that it is active.
+        let r = run_on("/w", ToyMac { covered: true, ..toy_mac() }, record_line("/w", "$QUICK --wait 5"))
+        let said = error_of(r)?.message
+        assert refusal(r) == "E_LAUNCH_FAILED 5" && said.starts_with("Nimbus.app was not active after 5 seconds and 8 functions. A question of iOS that lies over the app keeps it from that, such as the one about notifications: answer it in the simulator, and record again. $first. $slow")
+        assert is_as_before("/w") && !(std.sys.Fs.exists("/w/now.json")?)
+    }
+}
+
+test "every reason why there is no recording has its code" {
+    for (e, said) in [
+        (host.macos.RecordError.Missing { input: .Artifact, path: "a.app" }, "E_FILE_NOT_FOUND 2 artifact not found: a.app"), (.Missing { input: .LinkMap, path: "a.txt" }, "E_FILE_NOT_FOUND 2 --linkmap not found: a.txt"),
+        (.Unreadable { input: .LinkMap, path: "a.txt", reason: "no" }, "E_FILE_NOT_FOUND 2 cannot read a.txt, given as --linkmap: no"), (.Unfit { reason: "it is a Debug build" }, "E_INVALID_ARGS 2 it is a Debug build"),
+        (.NoLaunch { reason: "it ended" }, "E_LAUNCH_FAILED 5 it ended"), (.NotActive { reason: "it waits", udid: "U" }, "E_LAUNCH_FAILED 5 it waits"), (.Stopped, "E_INTERNAL 70 the recording was stopped, and nothing of it is left"),
+    ] {
+        let f = record_failure(e)
+        assert "${f.code.name()} ${f.code.exit()} ${f.message}" == said
+    }
+}
+
+test "the page about a recording says where it was made, what ran, and what comes next" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        lay_nimbus("/w", nimbus())?
+        let words = std.text.split_whitespace(record_line("/w", "$QUICK --format markdown --called"))
+        words.push("signed in")
+        let page = answer_on("/w", toy_mac(), words).out
+        assert page == """
+# Recording of Nimbus.app 7.4.0 (4120)
+
+1 launch in iPhone 17 with iOS 26.5, saved to `/w/now.json`. This way to start is called `signed in`.
+
+| Functions that had run | Before main | Launched | Active | At the end |
+| :--- | ---: | ---: | ---: | ---: |
+| Launch 1 | 2 | 5 | 7 | 8 |
+
+| Binary | Functions watched | Names |
+| :--- | ---: | :--- |
+| Frameworks/Kit.framework/Kit | 12 | yes |
+| Nimbus | 40 | yes |
+
+What that says about a build: `littmann launch APP --linkmap LINKMAP --recording /w/now.json`
+
+"""
+        // Of a framework without a LinkMap, only the number is known, and of two launches how much they have in common.
+        let alone = record_line("/w", "--simulator U --launches 2 --seconds 1 --format markdown").replace(" --linkmap /w/Kit.txt", "")
+        let other = Start { ran: ["_early", "_main", "_home9", "_tile3"], launched: 2, active: 2 }
+        let half = run_on("/w", ToyMac { starts: [usual(), other], ..toy_mac() }, alone).out
+        assert half.contains("\n\n2 launches in iPhone 17 with iOS 26.5, saved to `/w/now.json`. Of the functions that ran in any of them, 50% ran in every one.\n") && half.contains("\n| Frameworks/Kit.framework/Kit | 12 | no, and 2 ran |\n")
+        assert half.contains("- `W_LINKMAP_MISSING`: $KIT has no LinkMap here") && half.contains("- `W_RECORDING_UNEVEN`: Nimbus.app: only 50% of the functions")
+        // Nobody can give these names later, so now is the time to say how. Where nothing ran, nothing is lost.
+        assert half.contains("\n\nWhat ran without a name never gets one. $HOW_TO_MAP\n\nWhat that says about a build: ") && !page.contains("never gets one")
+        assert !run_on("/w", ToyMac { starts: [Start { ran: ["_early", "_main"], launched: 2, active: 2 }], ..toy_mac() }, record_line("/w", "$QUICK --format markdown").replace(" --linkmap /w/Kit.txt", "")).out.contains("never gets one")
+    }
+}
+
+test "the page about a recording names the model of a simulator that is called something else" {
+    let made = ir.RecordReport {
+        schema_version: ir.SCHEMA_VERSION, tool_version: "0.0.0", recording_path: "now.json", app: ir.LaunchApp { name: "Nimbus.app", bundle_id: .None, version: .None, build: .None, platform: .Simulator }, simulator: "Nightly", ios: "26.5", called: "",
+        launches: [ir.RecordedCounts { before_main: 0, launched: 1, active: 1, end: 1 }], same_pct: 100, binaries: [], warnings: [],
+    }
+    for (name, device, said) in [("Nightly", "iPhone 17 Pro", "Nightly (iPhone 17 Pro)"), ("iPhone 17 Pro", "iPhone 17 Pro", "iPhone 17 Pro"), ("Nightly", "", "Nightly")] {
+        let r = ir.RecordReport { simulator: name.clone(), device: device.clone(), ..made.clone() }
+        assert record_markdown(r).contains("\n\n1 launch in $said with iOS 26.5, saved to `now.json`.\n") && json_line(r).contains("\"simulator\":\"$name\",\"device\":\"$device\",\"ios\":\"26.5\"")
+    }
+}
+
+/// Standard error as the log of a job has it, in the file `log` in the folder `at`.
+priv layer JobLog(at: str): std.sys.Stdio needs { std.sys.Fs } {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_out_no_sigpipe(_bytes: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(bytes: [u8]) fails { std.sys.IoError } { add_to("$at/log", bytes)? }
+    fn eprintln(s: str) { add_to("$at/log", std.bytes.of_str("$s\n")) ?? () }
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+/// How the line that records Nimbus ends on `mac` when somebody presses Control-C as soon as the Mac has been asked for `step`, or when the log says it for `reading`, or never when that is
+/// empty.
+priv fn ends_in(at: str, mac: ToyMac, step: str, more: str) -> str needs { std.sys.Fs, std.sys.Stdio, std.tasks.Tasks } {
+    let env = std.sys.EnvMap.from([("TMPDIR", "$at/tmp")]) ?? std.sys.EnvMap.empty()
+    let ended = ""
+    provide { std.sys.Env.Fixed(move env), OnToyMac(at, mac), std.sys.Signals.Test } {
+        scope {
+            let somebody = fork { if !step.is_empty() && is_asked(at, step) { std.sys.Signals.Test.inject(.Int) } }
+            ended = match respond_or_end(std.text.split_whitespace(record_line(at, more)), [.Int, .Term]) { .Ok(reply) => "${reply.code}", .Err(signal) => "signal ${signal.number()}" }
+            somebody.join_ok()
+        }
+    }
+    ended
+}
+
+/// Waits until the Mac has been asked for `step`, for a minute at most. `watching` is the time in which the app runs for the first time.
+priv fn is_asked(at: str, step: str) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    while std.perf.now_ns() - from < 60_000_000_000 {
+        if step == "watching" { if std.sys.Fs.exists("$at/runs") ?? false { return true } } else if step == "reading" { if lines_in(at, "log").contains("littmann: reading what ran") { return true } } else if lines_in(at, "calls").any({ c => c.starts_with(step) }) { return true }
+        rest()
+    }
+    false
+}
+
+test "Control-C ends a recording in each of its steps, and leaves nothing behind" {
+    provide { Mac, std.sys.SystemEnv } {
+        for (step, begun) in [
+            ("list", "looking at the build"), ("clang", "looking at the build"), ("bootstatus", "starting the simulator"), ("install", "installing the app"), ("launch", "launch 1 of 2"), ("watching", "launch 1 of 2"),
+        ] {
+            let dir = std.test.TempDir.new()?
+            defer dir.close_quiet()
+            let at = dir.path()
+            lay_nimbus(at, nimbus())?
+            let ended = provide { JobLog(at) } { ends_in(at, ToyMac { waits: step.clone(), ..toy_mac() }, step, "--simulator U --launches 2 --seconds 60") }
+            let calls = lines_in(at, "calls")
+            assert "$step: $ended ${is_as_before(at)}" == "$step: signal 2 true"
+            // The app was ended when it had started, and nothing comes after that but the end.
+            assert calls.count({ c => c.starts_with("launch ") }) == calls.count({ c => c.starts_with("terminate ") }) && calls.count({ c => c.starts_with("launch ") }) <= 1
+            assert !(std.sys.Fs.exists("$at/now.json")?) && [e.name.clone() for e in std.sys.Fs.list(at)? if e.name.contains("now.json")].is_empty()
+            let log = lines_in(at, "log")
+            assert "$step: ${std.text.join(log.view_of()[log.len() - 2..].to_vec(), ", ")}" == "$step: littmann: $begun, littmann: stopping"
+        }
+    }
+}
+
+test "Control-C at the very end leaves a whole recording or none" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        lay_nimbus(at, nimbus())?
+        // By then it can be done already.
+        let ended = provide { JobLog(at) } { ends_in(at, toy_mac(), "reading", QUICK) }
+        assert ended is "signal 2" | "0" && is_as_before(at) && lines_in(at, "calls").count({ c => c.starts_with("launch ") }) == 1
+        assert !(std.sys.Fs.exists("$at/now.json")?) || parsers.recording.read(std.sys.Fs.read("$at/now.json")?)?.launches.len() == 1
+        assert [e.name.clone() for e in std.sys.Fs.list(at)? if e.name.contains("now.json") && e.name != "now.json"] == []
+    }
+}
+
+test "each step of a recording is a line in a log, takes the place of the one before in a terminal, and is quiet when somebody wants that" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        lay_nimbus(at, nimbus())?
+        let steps: Vec<str> = ["looking at the build", "starting the simulator", "installing the app", "launch 1 of 2", "launch 2 of 2", "reading what ran"]
+        assert provide { JobLog(at) } { ends_in(at, toy_mac(), "", "--simulator U --launches 2 --seconds 1") } == "0"
+        assert std.sys.Fs.read_text("$at/log")? == std.text.join(["littmann: $s\n" for s in steps], "")
+        assert provide { Terminal(at) } { ends_in(at, toy_mac(), "", "--simulator U --launches 2 --seconds 1") } == "0"
+        let shown = std.sys.Fs.read_text("$at/shown")?
+        // Each covers the one before, and in the end the place is empty.
+        assert [std.text.strip_prefix(l.trim(), "littmann: ") ?? l.trim() for l in shown.split("\r") if !l.trim().is_empty()] == steps && !shown.contains("\n") && shown.ends_with("\r${std.text.repeat(" ", PLACE - 1)}\r")
+        // The longest one has room there, and a terminal of 80 columns has room for all of it.
+        assert "\rlittmann: ${step_text(.Waiting { launch: MOST_LAUNCHES, of: MOST_LAUNCHES + 1 })}".len() <= PLACE && PLACE < 80
+        for name in ["log", "shown"] { std.sys.Fs.remove("$at/$name")? }
+        assert provide { JobLog(at) } { ends_in(at, toy_mac(), "", "$QUICK --quiet") } == "0" && provide { Terminal(at) } { ends_in(at, toy_mac(), "", "$QUICK -q") } == "0"
+        assert !(std.sys.Fs.exists("$at/log")?) && !(std.sys.Fs.exists("$at/shown")?)
+    }
+}

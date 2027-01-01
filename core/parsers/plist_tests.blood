@@ -39,6 +39,7 @@ test "a value that is not a string answers .None and does not shift the next key
     let got = strings(data, KEYS)?
     assert got[0].is_none() && got[1] == .Some("App")
     assert strings("<plist><dict><key>CFBundleIdentifier</key><string/></dict></plist>", KEYS)?[0] == .Some("")
+    assert strings("<plist><dict><key>CFBundleIdentifier</key><array><string>x</string></array></dict></plist>", KEYS)?[0].is_none()
 }
 
 test "what is not a dictionary is refused" {
@@ -68,4 +69,102 @@ test "binary object tables that lie are refused" {
         bad[t + lie.0] = lie.1
         assert (try strings(bad, KEYS)).is_err()
     }
+}
+
+/// A binary property list whose dictionary has `count` keys, all of which are the one text `key`, and lead to the one text `value`. Its table has that `again` more times.
+priv fn all_alike(count: u64, key: str, value: str, again: u64) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_str("bplist00")
+    let offsets: Vec<u64> = []
+    for (kind, n) in [(0xdfu8, count), (0x5f, key.len()), (0x5f, value.len())] {
+        offsets.push(b.len())
+        b.push_byte(kind)
+        b.push_byte(0x12)
+        b.push_u32_be(n.to_u32())
+        match offsets.len() {
+            1 => for object in [1u8, 2] { for _ in 0..count { b.push_byte(object) } },
+            2 => b.push_str(key),
+            _ => b.push_str(value),
+        }
+    }
+    for _ in 0..again { offsets.push(offsets[2]) }
+    let table = b.len()
+    for at in offsets { b.push_u32_be(at.to_u32()) }
+    for _ in 0..6 { b.push_byte(0) }
+    b.push_byte(4)
+    b.push_byte(1)
+    for n in [offsets.len(), 0, table] { b.push_u64_be(n) }
+    b.into_vec()
+}
+
+test "a list whose keys are all one long text, or whose key is there many times, takes no longer than any other of its size" {
+    let long = std.text.repeat("x", 60_000)
+    for (key, value, found) in [(long.clone(), "y", false), ("CFBundleIdentifier", long.clone(), true)] {
+        let data = all_alike(2_000, key, value, 0)
+        let before = std.perf.heap_bytes()
+        assert strings(data, KEYS)?[0].is_some() == found && numbers(data, "CFBundleIdentifier")?.is_empty()
+        // Whoever copies the text for each of the keys is at 120 MB.
+        assert std.perf.heap_bytes() - before < 1_000_000
+    }
+    // The same of a list whose texts somebody goes through. Each of a real one is handed out.
+    let (data, times, bytes): (Vec<u8>, u64, u64) = (all_alike(1, "key", long, 2_000), 0, 0)
+    each_text(data, data.len()) { text =>
+        times += 1
+        bytes += text.len()
+    }
+    assert times == 2 && bytes == 60_003
+    let pairs = harness.sample_info()
+    let seen: u64 = 0
+    each_text(harness.bplist(pairs), 1_000) { _ => seen += 1 }
+    assert seen == 2 * pairs.len()
+}
+
+/// The numbers behind `UIDeviceFamily` in `data`, or why there are none.
+priv fn families(data: [u8]) -> str { match try numbers(data, "UIDeviceFamily") { .Ok(all) => std.text.join(["$n" for n in all], " "), .Err(e) => e.message() } }
+
+test "the numbers of a list come in their order, and what is no number is left out" {
+    let info = harness.sample_info()
+    let lists: Vec<(Vec<u64>, str)> = [([1, 2], "1 2"), ([2], "2"), ([], ""), ([7, 300, 1], "7 300 1")]
+    for (given, expected) in lists { assert families(harness.bplist_with(info, "UIDeviceFamily", given)) == expected }
+    // Its strings are still those that they were.
+    assert strings(harness.bplist_with(info, "UIDeviceFamily", [2]), KEYS)? == strings(harness.bplist(info), KEYS)?
+    assert families(harness.bplist(info)) == "" && families(harness.xml_plist(info)) == "1"
+    // Another key has nothing of that.
+    for key in ["CFBundleIdentifier", "Missing"] { assert numbers(harness.bplist_with(info, "UIDeviceFamily", [1, 2]), key)?.is_empty() && numbers(harness.xml_plist(info), key)?.is_empty() }
+    // The key can lead to a number without a list around it: behind the numbers of all keys come those of the values, and the last of these is the list.
+    let alone = harness.bplist_with(info, "UIDeviceFamily", [2, 1])
+    let n = info.len() + 1
+    alone[MAGIC.len() + 1 + 2 * (2 * n - 1) + 1] = (2 * n + 1).to_u8()
+    assert families(alone) == "2"
+    // One below 0, one with 16 bytes, and one that is a text.
+    let whole = harness.bplist_with(info, "UIDeviceFamily", [1, std.u64.MAX, 2])
+    assert families(whole) == "1 2"
+    let at = whole.len() - TRAILER_LEN - 4 * (2 * (info.len() + 1) + 4) - 2
+    for (kind, expected) in [(0x10u8, "1 2"), (0x14, "1"), (0x50, "1"), (0x22, "1")] {
+        whole[at] = kind
+        assert "$kind ${families(whole)}" == "$kind $expected"
+    }
+    for (value, expected) in [
+        ("<array><integer>1</integer><integer> 2 </integer></array>", "1 2"), ("<integer>2</integer>", "2"), ("<array/>", ""), ("<array><string>1</string><integer>x</integer><integer>-1</integer></array>", ""), ("<string>2</string>", ""),
+        // What lies deeper, or in a dictionary, is something else.
+        ("<array><array><integer>3</integer></array><integer>2</integer></array>", "2"), ("<dict><key>UIDeviceFamily</key><integer>3</integer></dict>", ""), ("<true/>", ""),
+    ] {
+        assert "$value ${families("<plist><dict><key>UIDeviceFamily</key>$value<key>Other</key><integer>9</integer></dict></plist>")}" == "$value $expected"
+        assert families("<plist><dict><key>Other</key>$value</dict></plist>") == ""
+    }
+}
+
+test "a list of numbers that never ends is cut, and one that lies is refused" {
+    let long = harness.bplist_with([], "UIDeviceFamily", [n for n in 0u64..200])
+    assert numbers(long, "UIDeviceFamily")? == [n for n in 0..MOST_NUMBERS]
+    let text = "<plist><dict><key>UIDeviceFamily</key><array>${std.text.repeat("<integer>7</integer>", 200)}</array></dict></plist>"
+    assert numbers(text, "UIDeviceFamily")?.len() == MOST_NUMBERS
+    let whole = harness.bplist_with(harness.sample_info(), "UIDeviceFamily", [1, 2])
+    for data in [whole.clone(), harness.xml_plist(harness.sample_info())] { for len in 0..data.len() - 1 { assert (try numbers(data.view_of()[0..len], "UIDeviceFamily")).is_err() } }
+    // It says that it has more of them than there is room for.
+    let at = std.bytes.find(whole, 0, whole.len(), [0xa2u8, 0])
+    assert at < whole.len()
+    whole[at] = 0xae
+    assert families(whole) == Error.Malformed.message()
+    assert families("<plist><array/></plist>") == Error.NotADictionary.message() && families("") == Error.NotADictionary.message()
 }

@@ -1,0 +1,177 @@
+/// What a launch reads, added up by phase, binary and module.
+namespace launch
+
+/// A made-up app: a main executable of 6 pages and a framework of 3, with functions of a quarter of a page.
+priv fn nimbus() -> Vec<(str, Vec<u8>)> {
+    let from: Vec<str> = ["/b/Nimbus.build/Objects-normal/arm64/Home.o", "/b/Nimbus.build/Objects-normal/arm64/main.o", "/b/Radar.o"]
+    let app = map_of([(from[i % 3].clone(), 4_096, if i == 1 { "_main" } else { "_app$i" }) for i in 0u64..24])
+    let kit = map_of([(if i < 6 { "/k/libMaps.a[2](Tile.o)" } else { "/k/Kit.o" }, 4_096, "_kit$i") for i in 0u64..12])
+    [("Nimbus", app.bytes()), ("Frameworks/Kit.framework/Kit", kit.bytes())]
+}
+
+/// Launches of it. Each has the names of what runs, with a `|` for `main`, for the moment when it has launched, and for the one when it is active.
+priv fn starts(launches: [str]) -> ir.Recording {
+    let r = recording(["Nimbus", "Frameworks/Kit.framework/Kit"], [], [])
+    let known: Map<str, u64> = Map.new()
+    for text in launches {
+        let ran: Vec<u64> = []
+        let marks: Vec<u64> = []
+        for word in std.text.split_whitespace(text) {
+            if word == "|" { marks.push(ran.len()) } else {
+                let next = r.functions.len()
+                let at = known.ensure(word.clone(), next)
+                if at == next { r.functions.push(ir.RecordedFunction { binary: if word.starts_with("_kit") { 1 } else { 0 }, object: "x.o", name: word.clone(), bytes: 4_096 }) }
+                ran.push(at)
+            }
+        }
+        r.launches.push(ir.RecordedLaunch { main: marks[0], launched: marks[1], active: marks[2], ran })
+    }
+    r
+}
+
+/// `t` as pages now and in order, of all, and then functions and bytes.
+priv fn sum(t: ir.LaunchTotals) -> str { "${t.pages}>${t.pages_in_order} of ${t.pages_total}, ${t.ran} of ${t.functions}, ${t.code_bytes}" }
+
+priv fn phases(m: ir.MarkScan) -> str { std.text.join(["${ir.wire_name(p.phase)} ${p.functions} ${p.pages}" for p in m.phases], ", ") }
+
+test "each mark has what ran until then, and what every phase, binary and module adds" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // Before `main`: the first page of the app and the second of the framework. Until the mark after that a page more, and one that is read already.
+        let a = answered([starts(["_app0 _kit4 | _main _app9 _app11 | _app20 _kit5 | _app2 _kit0"])], .None, nimbus())?
+        assert [m.mark for m in a.marks] == [.Launched, .Active, .End] && [m.recording for m in a.marks] == [0, 0, 0]
+        assert [sum(m.totals) for m in a.marks] == ["3>2 of 9, 5 of 36, 20480", "4>3 of 9, 7 of 36, 28672", "5>3 of 9, 9 of 36, 36864"]
+        assert phases(a.marks[0]) == "before_main 2 2, launched 3 1"
+        assert phases(a.marks[1]) == "before_main 2 2, launched 3 1, active 2 1"
+        assert phases(a.marks[2]) == "before_main 2 2, launched 3 1, active 2 1, end 2 1"
+        let m = a.marks[1]
+        assert ["${b.path} ${b.pages}>${b.pages_in_order} of ${b.pages_total}, ${b.ran} of ${b.functions}, ${b.code_bytes}" for b in m.binaries] == ["Nimbus 3>2 of 6, 5 of 24, 20480", "Frameworks/Kit.framework/Kit 1>1 of 3, 2 of 12, 8192"]
+        assert m.maps[0].used == [8_192, 0, 8_192, 0, 0, 4_096] && m.maps[1].used == [0, 8_192, 0]
+        assert m.maps[0].used_in_order == [16_384, 4_096, 0, 0, 0, 0] && m.maps[1].used_in_order == [8_192, 0, 0]
+        // Two functions of one module on a page read it once, and functions of two modules read it for both.
+        assert ["${x.name} ${x.binary} ${x.ran} ${x.before_main} ${x.code_bytes} ${x.pages}" for x in m.modules] == ["Nimbus Nimbus 3 1 12288 2", "Radar Nimbus 2 0 8192 2", "Maps Frameworks/Kit.framework/Kit 2 1 8192 1"]
+        assert m.modules.view_of().all({ x => x.owner.is_none() })
+        assert a.recordings[0] == ir.RecordingRow { path: "", called: "", version: .None, build: .None, launches: 1, same_pct: 100, functions: 9, found: 9, found_pct: 100, pages: 4, pages_in_order: 3 }
+    }
+}
+
+test "a module is one of a binary, and of two with as many pages the one with more code comes first" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // The same library is in both binaries. What runs of it in the app lies backwards, and is on two pages.
+        let app = map_of([("/k/libRadar.a[1](R.o)", 8_192, "_r0"), ("/b/Aaa.o", 8_192, "_a"), ("/k/libRadar.a[1](S.o)", 4_096, "_r1"), ("/b/Zzz.o", 8_192, "_z")]).bytes()
+        let kit = map_of([("/k/libRadar.a[1](R.o)", 4_096, "_r2")]).bytes()
+        let r = launched(["Nimbus", "Kit"], [(0, "x.o", "_r1", 1), (0, "x.o", "_z", 1), (0, "x.o", "_a", 1), (0, "x.o", "_r0", 1), (1, "x.o", "_r2", 1)])
+        let m = answered([r], .None, [("Nimbus", app), ("Kit", kit)])?.marks[1].modules.clone()
+        assert ["${x.name} ${x.binary} ${x.ran} ${x.code_bytes} ${x.pages}" for x in m] == ["Radar Nimbus 2 12288 2", "Aaa Nimbus 1 8192 1", "Zzz Nimbus 1 8192 1", "Radar Kit 1 4096 1"]
+    }
+}
+
+test "a mark is about the way to start that reads the most until then, and of two the first" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let one = starts(["| _main | _app9 _app20 _kit0 |"])
+        let two = starts(["| _main _app9 _app20 | | _kit4"])
+        one.called = "signed in"
+        let a = answered([one.clone(), two.clone()], .None, nimbus())?
+        assert [m.recording for m in a.marks] == [1, 0, 0]
+        assert [[w.0 for w in m.ways] for m in a.marks] == [[1, 3], [4, 3], [4, 4]] && [m.totals.pages for m in a.marks] == [3, 4, 4]
+        assert [r.called.clone() for r in a.recordings] == ["signed in", ""] && [r.pages for r in a.recordings] == [4, 3]
+        // The order is one for both, so each of them has the pages of what the other needs on the way as well.
+        assert said(a.order) == "_main _app9 _app20 _kit0 _kit4"
+    }
+}
+
+test "without a function that is called main, nobody says what ran before it" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let a = answered([starts(["| _app0 | _app9 | _kit0"])], .None, nimbus())?
+        assert phases(a.marks[2]) == "launched 1 1, active 1 1, end 1 1"
+        assert phases(answered([starts(["| _main | _app9 | _kit0"])], .None, nimbus())?.marks[2]) == "before_main 0 0, launched 1 1, active 1 1, end 1 1"
+    }
+}
+
+test "without a recording there is no launch to speak of, and without a LinkMap nothing of one is known" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let a = answered([], .None, nimbus())?
+        assert a.marks.is_empty() && a.recordings.is_empty() && a.order.is_empty() && a.order_left_out == 0 && a.follows.is_none()
+        let blind = answered([starts(["| _main | _app9 | _kit0"])], .Some([]), [])?
+        assert blind.marks.len() == 3 && sum(blind.marks[2].totals) == "0>0 of 0, 0 of 0, 0" && blind.recordings[0].functions == 3 && blind.recordings[0].found_pct == 0
+        assert blind.order.is_empty() && blind.follows is .Some(f) && f.names == 0
+    }
+}
+
+priv const KIT: str = "Frameworks/Kit.framework/Kit"
+
+/// `a` as what each recording needs, how much of that nobody can look up, how much is found, and as a percentage, and then the binaries that this is in.
+priv fn accounts(a: Answer) -> str {
+    let rows: Vec<str> = []
+    for r in a.recordings {
+        let pct: u64 = r.found_pct
+        rows.push("${r.functions} ${r.unmapped} ${r.found} $pct%")
+    }
+    let lost = ["${u.recording} ${u.binary}${if u.has_linkmap { "!" } else { "" }} ${u.functions}: ${if u.before_main is .Some(n) { "$n" } else { "-" }} ${if u.launched is .Some(n) { "$n" } else { "-" }} ${if u.active is .Some(n) { "$n" } else { "-" }}" for u in a.unmapped]
+    "${std.text.join(rows, ", ")} | ${std.text.join(lost, ", ")}"
+}
+
+test "what ran in a binary without a LinkMap speaks neither for nor against a build, and its binary, its number and its moments are known" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = starts(["_app0 _kit4 | _main _app9 _kit5 _kit6 | _app20 | _app2 _kit0"])
+        let (app, all) = ([nimbus()[0].clone()], nimbus())
+        assert accounts(answered([r.clone()], .None, all)?) == "9 0 9 100% | "
+        // The framework is there and has no LinkMap. All else is found, so this is a recording of this build.
+        let half = answered_beside([r.clone()], .None, app, [KIT])?
+        assert accounts(half) == "9 4 5 100% | 0 $KIT 4: 1 3 3" && half.marks[2].totals.ran == 5 && half.early == [.Some(2)]
+        // One that is not even there has lost all of it.
+        assert accounts(answered([r.clone()], .None, app)?) == "9 0 5 56% | "
+        // Without any LinkMap, nobody can say whether it is one of this build. How much runs until each moment is known all the same.
+        let blind = answered_beside([r.clone()], .None, [], ["Nimbus", KIT])?
+        assert accounts(blind) == "9 9 0 0% | 0 Nimbus 5: 1 3 4, 0 $KIT 4: 1 3 3" && blind.early == [.Some(2)]
+        assert [blind.unmapped[0].until(m) for m in ir.LAUNCH_MARKS] == [.Some(3), .Some(4), .Some(5)]
+        // What is gone from the rest counts, and what nobody can look up does not make it more or less.
+        let old = r.clone()
+        for f in mut old.functions { if f.name is "_app9" | "_app2" { f.name = "_gone" } }
+        assert accounts(answered_beside([old], .None, app, [KIT])?) == "9 4 3 60% | 0 $KIT 4: 1 3 3"
+        // Each recording has its own, and where nobody says where `main` begins, nobody knows what runs before it.
+        let headless = starts(["| _app0 _kit4 | |"])
+        let two = answered_beside([headless, r], .None, app, [KIT])?
+        assert accounts(two) == "2 1 1 100%, 9 4 5 100% | 0 $KIT 1: - 1 1, 1 $KIT 4: 1 3 3" && two.early == [.None, .Some(2)]
+    }
+}
+
+test "what ran without a name is counted, and nobody says that it is gone" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = starts(["_app0 | _main _app9 | _app20 | _app2"])
+        r.binaries[1] = ir.RecordedBinary { named: false, unnamed_ran: 3, ..r.binaries[1].clone() }
+        let (app, all) = ([nimbus()[0].clone()], nimbus())
+        // Its LinkMap is here now, or it is still missing. Nobody knows which functions these were, and so neither when they ran.
+        let now = answered([r.clone()], .None, all)?
+        assert accounts(now) == "8 3 5 100% | 0 $KIT! 3: - - -" && now.unmapped[0].until(.Active) == .None && now.unmapped[0].until(.End) == .Some(3) && now.early == [.Some(1)]
+        assert accounts(answered_beside([r.clone()], .None, app, [KIT])?) == "8 3 5 100% | 0 $KIT 3: - - -"
+        // Of a framework that this build does not have, nothing can be here.
+        assert accounts(answered([r.clone()], .None, app)?) == "8 0 5 63% | "
+        // Nothing ran in it, and so nothing is missing.
+        r.binaries[1].unnamed_ran = 0
+        assert accounts(answered([r.clone()], .None, all)?) == "5 0 5 100% | "
+        // A number from a file can be anything.
+        r.binaries[1].unnamed_ran = std.u64.MAX
+        assert accounts(answered([r], .None, all)?) == "${std.u64.MAX} ${std.u64.MAX} 5 100% | 0 $KIT! ${std.u64.MAX}: - - -"
+    }
+}
+
+test "the order of the LinkMaps makes no difference" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let r = starts(["_app0 _kit4 | _main _app9 _app11 | _app20 _kit5 | _app2 _kit0", "_kit4 | _app0 _main _app9 | _app11 _app20 _kit5 | _app3"])
+        let (there, back) = (nimbus(), nimbus())
+        back.reverse()
+        let (a, b) = (answered([r.clone()], .Some(lines_of([("", "_app3")])), there)?, answered([r], .Some(lines_of([("", "_app3")])), back)?)
+        assert a.marks == b.marks && a.order == b.order && a.recordings == b.recordings && a.follows == b.follows
+    }
+}
+
+test "the answer does not depend on how many workers look" {
+    let m = map_of([("A.o", 4, "_f$i") for i in 0u64..40_000])
+    // Those at the ends of what one worker looks at are among them.
+    let wanted = [i * 41 % 40_000 for i in 0u64..896]
+    for i in [PIECE - 1, PIECE, 2 * PIECE - 1, 39_999] { wanted.push(i) }
+    let r = recording(["Nimbus"], [(0, "A.o", "_f$i", 4) for i in wanted], [(5, 90, 600, [i for i in 0..900])])
+    let alone = provide { std.tasks.Tasks.Deterministic } { answered([r.clone()], .None, [("Nimbus", m.bytes())])? }
+    let together = provide { std.tasks.PoolTasks } { answered([r], .None, [("Nimbus", m.bytes())])? }
+    assert alone.marks == together.marks && alone.order == together.order && alone.recordings[0].found == 900
+}

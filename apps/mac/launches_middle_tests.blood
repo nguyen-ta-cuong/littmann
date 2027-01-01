@@ -1,0 +1,353 @@
+/// What people do while Xcode builds or an app is recorded, and where the app and the build meet. The scripts and the made-up Xcode are those of `launches_tests.blood`.
+namespace viewer.mac
+
+/// A home folder with an archive of Nimbus, both scripts of Xcode, and a build that the made-up `xcodebuild` can copy.
+priv fn set_both(home: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let at = set_stage(home)?
+    for folder in ["iPhoneOS.platform/Developer/SDKs", "iPhoneSimulator.platform"] { std.sys.Fs.make_dir_all("$home/Xcode/Platforms/$folder")? }
+    std.sys.write_text("$at/xcodebuild", MAKER)?
+    run_tool("/bin/chmod", ["755", "$at/xcodebuild"])
+    let _ = build_into("$at/made", ID, FUNCTIONS)?
+    at
+}
+
+/// How a recording that begins with a build ends: why there is none, and the log that explains it, if any.
+priv fn ended_with(home: str, job: host.macos.BuildJob) -> (str, str) needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Xcode } {
+    let (stop, news) = (std.sync.Channel.new<()>(1), std.sync.Channel.unbounded<News>())
+    defer stop.release()
+    defer news.release()
+    let line = news.sink()
+    defer line.release()
+    if go_out(home, home, .Record(Session { job: 1, id: .Some(ID), first: .Some(job.clone()), udid: "ONE", launches: 1, seconds: 0 }), stop, news) is .Recorded { end: .Failed { error }, log, .. } { (error, log) } else { ("", "") }
+}
+
+@timeout(ms: 180_000)
+test "what Xcode has said is shown when it explains why there is no build, and only then" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let _ = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let at = set_both(home)?
+        let job = job_in(home)
+        provide { OnStage(home.clone()), Xcode.OfThisMac(.Some("$home/Xcode")) } {
+            std.sys.write_text("$at/fails", "no such module 'Kit'")?
+            assert ended_with(home, job) == ("no such module 'Kit' (Shop.swift:3)", job.log()) && there(job.log())
+            // Xcode was not even started, and what it has said the last time is gone.
+            std.sys.Fs.rename("$at/xcodebuild", "$at/moved")?
+            assert ended_with(home, job) == ("there is no /usr/bin/xcodebuild, which comes with Xcode", "")
+            std.sys.Fs.rename("$at/moved", "$at/xcodebuild")?
+            // It did what it was asked for, so nobody can say that it could not.
+            std.sys.Fs.remove("$at/fails")?
+            let (why, log) = ended_with(home, host.macos.BuildJob { bundle_id: "com.example.other", ..job.clone() })
+            assert why.starts_with("Xcode has built the scheme Nimbus, and among what it has made is Nimbus.app") && log.is_empty()
+            // Somebody else has it build this project, and that log is theirs.
+            let held = std.sys.Fs.with_lock("${job.folder}/littmann.txt", .Exclusive) {
+                std.sys.write_text(job.log(), "theirs") ?? ()
+                ended_with(home, job)
+            }?
+            assert held == ("Littmann has Xcode build this project already, in another window", "")
+        }
+    }
+}
+
+test "the Xcode that DEVELOPER_DIR names is the one that builds, also when there is no other" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let at = set_both(home)?
+        std.sys.write_text("$at/fails", "no such module 'Kit'")?
+        // A Mac on which nothing else is an Xcode.
+        provide { OnStage(home.clone()), OnlyIn(home.clone()) } {
+            provide { Xcode.OfThisMac(.Some("$home/Xcode")) } {
+                assert Xcode.platforms() == "$home/Xcode/Platforms"
+                let .Some(job) = Xcode.job_for(home, archive, .None, .None) else { assert false }
+                assert ended_with(home, job).0 == "no such module 'Kit' (Shop.swift:3)"
+            }
+        }
+    }
+}
+
+/// A disk on which no Xcode is where one usually is, but for what is below `home`.
+priv layer OnlyIn(home: str): std.sys.Fs needs { std.sys.Fs } {
+    fn stat_follow_os(path: std.path.OsPath) -> std.sys.Stat fails { std.sys.IoError } {
+        let place = path.display_safe()
+        if place.contains("/Platforms/") && !place.starts_with(home) { fail std.sys.io_of(std.os.ENOENT, place) }
+        std.sys.Fs.stat_follow_os(path)?
+    }
+    ..
+}
+
+test "a build setting names an order file by the project also when a folder on the way has an accent, in whichever of its two forms" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = host.macos.real_path(dir.path())
+        // The disk has one form, Xcode notes the other, and a dialog can give either.
+        let (one, two) = ("$at/\u{e9}t\u{e9}/ios", "$at/e\u{301}te\u{301}/ios")
+        std.sys.Fs.make_dir_all("$one/Config")?
+        std.sys.write_text("$one/Config/N.order", "")?
+        for (folder, file) in [(one.clone(), one.clone()), (one.clone(), two.clone()), (two.clone(), one.clone()), (two.clone(), two)] { assert setting_for(.Some(folder.clone()), "$file/Config/N.order") == "$$(SRCROOT)/Config/N.order" }
+        assert setting_for(.Some("$one/Config"), "$one/N.order") == "$one/N.order"
+    }
+}
+
+test "whoever has given only the folder with the code of a project still gets its place" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        for folder in ["work/App/Home", "elsewhere"] { std.sys.Fs.make_dir_all("$home/$folder")? }
+        for (given, expected) in [("work/App", Option<str>.Some("$home/work")), ("work/App/Home", .Some("$home/work")), ("elsewhere", .None)] { assert project_folder(home, viewer.Inputs { artifact: .Some(archive.clone()), project: .Some("$home/$given") }) == expected }
+        // The project of another app in there says nothing about this one.
+        put_project("$home/work/App/Tides.xcodeproj", "Tides", "com.example.tides")?
+        put_project("$home/work/App/Ferry.xcodeproj", "Ferry", "com.example.ferry")?
+        assert project_folder(home, viewer.Inputs { artifact: .Some(archive), project: .Some("$home/work/App") }) == .Some("$home/work")
+    }
+}
+
+test "a project that calls another folder its own means that one in its settings, as Xcode does" {
+    provide { Real } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let file = "$home/work/Nimbus.xcodeproj/project.pbxproj"
+        let text = std.sys.Fs.read_text(file)?
+        // Xcode 27.3 says of a project in `/work/gen` with `..`: SRCROOT = /work.
+        for (says, expected) in [("..", home.clone()), ("App", "$home/work/App"), ("../elsewhere", "$home/elsewhere"), ("$home/whole", "$home/whole")] {
+            std.sys.write_text(file, text.replace("projectDirPath = \"\"", "projectDirPath = \"$says\""))?
+            assert project_folder(home, viewer.Inputs { artifact: .Some(archive.clone()) }) == .Some(expected.clone())
+        }
+    }
+}
+
+test "a LinkMap that somebody has thrown away with the builds of Xcode was not written over" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let i = viewer.Inputs { artifact: .Some(archive), finds_maps: true }
+        std.sys.Fs.remove_tree(derived(home))?
+        assert look_at(home, 1, i, OnScreen { maps: [shipped_map(home)] }) is .NoLaunch { why, again: true, .. } && why == "the LinkMap of this build is gone, so nobody knows anymore on which page a function is. The next archive has one again"
+    }
+}
+
+/// How many recordings are at work, or on their way there.
+priv fn at_work(d: Desk) -> u64 {
+    let out: u64 = 0
+    for x in d.away { if x.1 is .Record { .. } { out += 1 } }
+    out
+}
+
+@timeout(ms: 180_000)
+test "while Xcode builds, the same app can be analyzed again and get a LinkMap, a recording and an order file, and a second click starts nothing" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let at = set_stage(home)?
+        std.sys.write_text("$at/plan", "")?
+        std.sys.Fs.write("$home/own.txt", nimbus_map(FUNCTIONS))?
+        put("$home/ci/cold.launch.json", std.bytes.of_str(std.json.encode(recorded("7.4.0", "4120", "", [0, 1, 9]))))?
+        std.sys.write_text("$home/Nimbus.order", "# littmann:order 1\n_main\n")?
+        std.sys.Fs.write("$home/Tides.ipa", harness.sample_ipa())?
+        provide { OnStage(home.clone()), Workshop(home.clone()) } {
+            with_app(home) { mut d, mut r, todo, news =>
+                open_launch(mut d, mut r, todo, news, archive)
+                tell(mut d, mut r, .BuildAndRecord)
+                assert until(mut d, mut r, todo, news) { d => step_shown(d) == "Building { minutes: 0 }" }
+                for _ in 0..2 { tell(mut d, mut r, .BuildAndRecord) }
+                tell(mut d, mut r, .Record)
+                tell(mut d, mut r, .Again)
+                assert until(mut d, mut r, todo, news) { d => d.state.report().is_some() && d.running.is_empty() && d.state.orders.is_empty() }
+                // Without a LinkMap there is nothing to see of a launch, and with one there is.
+                for name in ["own.txt", "ci/cold.launch.json", "Nimbus.order"] {
+                    assert drop("$home/$name")
+                    let _ = turn(mut d, mut r, todo, news)
+                    assert until(mut d, mut r, todo, news) { d => d.state.report().is_some() && d.running.is_empty() && d.asked == 0 && d.state.orders.is_empty() && !is_soon_back(d) }
+                }
+                d.state.orders.push(.Bury { wanted: [("DEAD_METHOD:x", .High)] })
+                assert until(mut d, mut r, todo, news) { d => !d.sweeping && d.asked == 0 && d.state.orders.is_empty() }
+                assert step_shown(d) == "Building { minutes: 0 }" && at_work(d) == 1 && d.state.launch.recorder.jobs == 1 && d.awake
+                assert numbers_shown(d.state) == "2 on 1, 1 in order" && followed_shown(d) == "$home/Nimbus.order" && !there("$at/ended")
+                std.sys.write_text("$at/built", "") ?? ()
+                finish(mut d, mut r, todo, news)
+                // What was just recorded counts, and the file of somebody else no longer. The order file is still what they ask about.
+                assert numbers_shown(d.state) == "7 on 6, 2 in order" && takes_in(home).len() == 1 && d.state.inputs.recordings.is_empty() && followed_shown(d) == "$home/Nimbus.order" && !d.awake
+                // Another app ends a build as it ends a launch.
+                std.sys.Fs.remove("$at/built") ?? ()
+                tell(mut d, mut r, .BuildAndRecord)
+                assert until(mut d, mut r, todo, news) { d => step_shown(d) == "Building { minutes: 0 }" } && drop("$home/Tides.ipa")
+                finish(mut d, mut r, todo, news)
+                assert there("$at/ended") && takes_in(home).len() == 1 && d.state.launch.recorder.phase is .Idle && !d.awake
+            }
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "recordings that somebody deletes while the tab is open are gone with the next look, and nothing fails because of that" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let _ = build_into(derived(home), ID, FUNCTIONS)?
+        let _ = set_stage(home)?
+        assert agree(home, archive, true)
+        let old = put_take(home, "old.json", recorded("7.3.1", "4098", "", [0, 1, 9]), 9_000)?
+        provide { OnStage(home.clone()), Workshop(home.clone()) } {
+            with_app(home) { mut d, mut r, todo, news =>
+                open_launch(mut d, mut r, todo, news, archive)
+                tell(mut d, mut r, .Record)
+                finish(mut d, mut r, todo, news)
+                assert numbers_shown(d.state) == "7 on 6, 2 in order" && d.state.sheet() is .Some(x) && x.earlier.len() > 0
+                // The one that was just made, and then all of them with their folder.
+                std.sys.Fs.remove("${launches_folder(home)}/${takes_in(home)[0]}") ?? ()
+                tell(mut d, mut r, .LookAgain)
+                finish(mut d, mut r, todo, news)
+                assert source_shown(d).0 == old && d.state.sheet() is .Some(x) && x.earlier.is_empty()
+                std.sys.Fs.remove_tree(launches_folder(home)) ?? ()
+                tell(mut d, mut r, .LookAgain)
+                finish(mut d, mut r, todo, news)
+                assert d.state.launch_screen() == viewer.LaunchScreen.Setup && d.state.can_record()
+                // The folder is there again with the next one.
+                tell(mut d, mut r, .Record)
+                finish(mut d, mut r, todo, news)
+                assert numbers_shown(d.state) == "7 on 6, 2 in order" && takes_in(home).len() == 1
+            }
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "closing the window while Xcode builds ends Xcode, and the build from before is there again" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let at = set_both(home)?
+        provide { OnStage(home.clone()), Xcode.OfThisMac(.Some("$home/Xcode")) } {
+            let from: u64 = 0
+            with_app(home) { mut d, mut r, todo, news =>
+                open_launch(mut d, mut r, todo, news, archive)
+                tell(mut d, mut r, .BuildAndRecord)
+                finish(mut d, mut r, todo, news)
+                assert takes_in(home).len() == 1 && build_to_offer(home, archive).is_some()
+                std.sys.write_text("$at/slow", "") ?? ()
+                std.sys.Fs.remove("$at/builds") ?? ()
+                tell(mut d, mut r, .BuildAndRecord)
+                assert until(mut d, mut r, todo, news) { _ => there("$at/builds") }
+                // It is not there while Xcode is at the next one.
+                assert build_to_offer(home, archive).is_none()
+                from = std.perf.now_ns()
+            }
+            let xcode = std.text.parse_u64((std.sys.Fs.read_text("$at/builds") ?? "").trim()) ?? 0
+            assert std.perf.now_ns() - from < AT_ONCE_NS && xcode > 1 && (try std.sys.Process.kill(xcode, 0)).is_err()
+            assert takes_in(home).len() == 1 && build_to_offer(home, archive) is .Some(b) && b.linkmaps.len() == 1
+        }
+    }
+}
+
+/// Sends `signal` when the app has listened for it for a while, in which its window has had some turns, and leaves the file `sent` right before that.
+priv fn send_later(signal: std.sys.Signal, sent: str) needs { std.sys.Fs, std.sys.Signals.TestControl, std.tasks.Tasks } {
+    let from = std.perf.now_ns()
+    let listens: u64 = 0
+    while std.perf.now_ns() - from < PATIENCE_NS && listens < 80 {
+        if std.sys.Signals.Test.is_watching(signal) { listens += 1 }
+        let _ = try std.tasks.sleep(std.time.millis(5))
+    }
+    std.sys.write_text(sent, "") ?? ()
+    std.sys.Signals.Test.inject(signal)
+}
+
+@timeout(ms: 180_000)
+test "a signal ends the app as a click on its window does, so nothing goes on without it" {
+    provide { Real, Quiet, std.sys.Signals.Test } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let at = set_stage(home)?
+        std.sys.write_text("$at/plan", "")?
+        provide { OnStage(home.clone()), Workshop(home.clone()) } {
+            for signal in [std.sys.Signal.Term, .Int, .Hup] {
+                for name in ["ended", "sent"] { std.sys.Fs.remove("$at/$name") ?? () }
+                with_app(home) { mut d, mut r, todo, news =>
+                    open_launch(mut d, mut r, todo, news, archive)
+                    tell(mut d, mut r, .BuildAndRecord)
+                    assert until(mut d, mut r, todo, news) { d => step_shown(d) == "Building { minutes: 0 }" }
+                    scope {
+                        let somebody = fork { send_later(signal, "$at/sent") }
+                        stay_open(mut d, mut r, todo, news)
+                        // Until then it stays open.
+                        assert there("$at/sent")
+                        somebody.join_ok()
+                    }
+                }
+                assert there("$at/ended") && std.sys.Signals.Test.open_count() == 0
+            }
+        }
+    }
+}
+
+@timeout(ms: 180_000)
+test "what somebody has given to say how a build starts stays with that build when they open the next one" {
+    provide { Real, Quiet } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = host.macos.real_path(dir.path())
+        let archive = ship(home, "Nimbus 1", "7.4.0", "4120", FUNCTIONS)?
+        let next = ship(home, "Nimbus 2", "7.4.1", "4121", FUNCTIONS)?
+        let kept = put_take(home, "kept.json", recorded("7.4.1", "4121", "", RUN), 100)?
+        let cold = "$home/ci/cold.launch.json"
+        put(cold, std.bytes.of_str(std.json.encode(recorded("7.4.0", "4120", "", [0, 1, 9]))))?
+        assert agree(home, archive, true)
+        with_app(home) { mut d, mut r, todo, news =>
+            open_launch(mut d, mut r, todo, news, archive)
+            assert drop(cold)
+            finish(mut d, mut r, todo, news)
+            assert source_shown(d).0 == cold
+            assert drop(next)
+            finish(mut d, mut r, todo, news)
+            tell(mut d, mut r, .ShowTab(.Launch))
+            finish(mut d, mut r, todo, news)
+            assert source_shown(d).0 == kept && d.state.inputs.recordings.is_empty()
+            assert drop(archive)
+            finish(mut d, mut r, todo, news)
+            assert source_shown(d).0 == cold
+        }
+    }
+}
+
+test "of many recordings the old ones of the app go, and never what is damaged, of a later version, a folder, or closed to it" {
+    provide { Real, Dates } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let home = dir.path()
+        let folder = launches_folder(home)
+        for n in 0u64..60 { let _ = put_take(home, "Nimbus $n 2026-01-01 10.00.00.launch.json", recorded(if n < 20 { "7.4" } else if n < 40 { "7.3" } else if n < 55 { "7.2" } else { "7.1" }, "$n", "", RUN), 10_000 + n)? }
+        let whole = std.json.encode(recorded("7.0", "1", "", RUN))
+        // All of them have a name that the app would give.
+        let odd = ["$folder/Nimbus 2025-01-01 10.00.0$n.launch.json" for n in 0u64..5]
+        std.sys.write_text(odd[0], whole[0..40])?
+        std.sys.write_text(odd[1], whole.replace("\"schema_version\":\"${ir.SCHEMA_VERSION}\"", "\"schema_version\":\"99.0\""))?
+        std.sys.Fs.make_dir_all(odd[2])?
+        std.sys.write_text(odd[3], whole)?
+        run_tool("/bin/chmod", ["000", odd[3].clone()])
+        std.sys.Fs.symlink("$home/gone.json", odd[4])?
+        assert kept_recordings(home).len() == 60
+        let .Ok(made) = keep_recording(home, "Nimbus", recorded("7.5", "1", "", RUN)) else { assert false }
+        let left = kept_recordings(home)
+        // The latest ones, and the last one of the version that has none among them.
+        assert left.len() == LAUNCHES_ROOM + 1 && left[0].path == made && left[LAUNCHES_ROOM].label.build == .Some("55")
+        assert files_in(folder)? == left.len() + odd.len()
+    }
+}

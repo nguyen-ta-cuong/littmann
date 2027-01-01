@@ -1,0 +1,539 @@
+/// How an app starts: what a recording keeps of it ([[Recording]]), what that says about a build ([[LaunchScan]]), and the
+/// documents that `record` and `launch` print. Functions, bytes and pages are counted here, and never time: the recorder makes an app
+/// slower, and a Mac is no phone.
+namespace ir
+
+/// What iOS reads from the disk at once, when something in it is needed for the first time.
+pub const PAGE_BYTES: u64 = 16_384
+
+/// An order file that spares fewer pages than this is little to win. On an iPhone 15 Pro, 84 of them made up 5 of the 54 milliseconds in which an app launched.
+pub const LITTLE_GAIN: u64 = 200
+
+/// How many percent of a recording have to be in a build, and how many of its functions have to run each time, so that it says something about the build.
+pub const ENOUGH_PCT: u64 = 90
+
+/// A moment of a launch. A report is about all that runs until then.
+@derive(Eq, Show, std.Json, cli.Value, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum LaunchMark {
+    /// The app has started, and `application(_:didFinishLaunchingWithOptions:)` is over.
+    Launched,
+    /// The app is active for the first time, and people can use it.
+    Active,
+    /// The recorder stopped, some seconds after that.
+    End,
+}
+
+/// Every mark, in the order in which a launch comes to it.
+pub const LAUNCH_MARKS: [LaunchMark; 3] = [LaunchMark.Launched, LaunchMark.Active, LaunchMark.End]
+
+/// A part of a launch, called after the mark that ends it.
+@derive(Eq, Show, std.Json, Copy)
+@std.Json(rename_all: "snake_case")
+pub enum LaunchPhase {
+    /// Before the first line of `main`: `+load` methods and static initializers.
+    BeforeMain,
+    Launched,
+    Active,
+    End,
+}
+
+// What a recording keeps.
+
+/// A binary of the app that was recorded.
+@derive(Eq, Show, std.Json)
+pub struct RecordedBinary {
+    /// Its path in the app.
+    pub path: str,
+    /// How many functions were watched, and how many places among them were left alone, because they are data.
+    pub functions: u64,
+    pub left_alone: u64,
+    /// Whether a LinkMap gave its functions names. Of one without, nothing is known but how many of them ran.
+    pub named: bool,
+    /// How many of its functions ran without a name, in the launch with the most of them.
+    pub unnamed_ran: u64 = 0,
+}
+
+/// A function that ran in one launch or more.
+@derive(Eq, Show, std.Json)
+pub struct RecordedFunction {
+    /// Index of its binary.
+    pub binary: u64,
+    /// The object file that it is from, the way an order file says it: `Store.o`, or `libKit.a(Store.o)` for one in a library.
+    pub object: str,
+    /// Its name as the linker has it.
+    pub name: str,
+    pub bytes: u64,
+    /// How many functions with this name, this object file and as many bytes lie in front of it, which is 0 for nearly all. But Xcode makes one object file of a whole package, and
+    /// in there every source can have a helper with the same name.
+    pub nth: u64 = 0,
+}
+
+/// One start of the app.
+@derive(Eq, Show, std.Json)
+pub struct RecordedLaunch {
+    /// How many of `ran` had run before `main`, when the app had launched, and when it was active.
+    pub main: u64,
+    pub launched: u64,
+    pub active: u64,
+    /// Indexes of functions, in the order in which each ran for the first time.
+    pub ran: Vec<u64>,
+}
+
+/// What ran in some launches of one build, all of them started in the same way. The document that `record` saves. What it is of stands in front of the long lists, so that a
+/// program can choose one of many by how they begin.
+@derive(Eq, Show, std.Json)
+pub struct Recording {
+    pub schema_version: str,
+    pub tool_version: str,
+    /// What this way to start the app is called, such as `signed in`, or nothing.
+    pub called: str,
+    pub bundle_id: Option<str>,
+    pub version: Option<str>,
+    pub build: Option<str>,
+    /// The version of iOS in the simulator, and its model, `iPhone 17 Pro`, or nothing in a file from before that was written down.
+    pub ios: str,
+    pub device: str = "",
+    pub launches: Vec<RecordedLaunch>,
+    pub binaries: Vec<RecordedBinary>,
+    pub functions: Vec<RecordedFunction>,
+}
+
+/// The build that a document is about.
+@derive(Eq, Show, std.Json)
+pub struct LaunchApp {
+    /// Its file name.
+    pub name: str,
+    pub bundle_id: Option<str>,
+    pub version: Option<str>,
+    pub build: Option<str>,
+    pub platform: Platform,
+}
+
+/// How many functions of a launch had run at each mark.
+@derive(Eq, Show, std.Json, Copy)
+pub struct RecordedCounts {
+    pub before_main: u64,
+    pub launched: u64,
+    pub active: u64,
+    pub end: u64,
+}
+
+/// The document that `record` prints. It is about a run and not about an input, so it is the only one that names a simulator.
+@derive(Eq, Show, std.Json)
+pub struct RecordReport {
+    pub schema_version: str,
+    pub tool_version: str,
+    /// As it was given.
+    pub recording_path: str,
+    pub app: LaunchApp,
+    /// The name of the simulator, its model, and the version of its iOS.
+    pub simulator: str,
+    pub device: str = "",
+    pub ios: str,
+    pub called: str,
+    pub launches: Vec<RecordedCounts>,
+    /// How many of the functions that ran in any launch ran in every one.
+    pub same_pct: Percent,
+    pub binaries: Vec<RecordedBinary>,
+    pub warnings: Vec<Warning>,
+}
+
+// What it says about a build.
+
+/// What the headers of an app say about the time before its first line runs.
+@derive(Eq, Show, std.Json)
+pub struct BeforeMain {
+    /// Static initializers and `+load` methods, in the executable and in all that is loaded with it.
+    pub initializers: u64,
+    pub load_methods: u64,
+    /// Frameworks and libraries of the app itself that iOS has to load first, by their paths in the app: those that the executable is linked
+    /// with, those that these are linked with, and so on.
+    pub own_libraries: Vec<str>,
+    pub own_libraries_total: u64,
+    /// Binaries among these whose pointers all have to be put right at the start. The linker does so for iOS 13.3 or older, and in a build for the simulator for all before iOS 15.
+    pub old_fixups: Vec<str>,
+}
+
+/// What one recording comes to in the build that is looked at.
+@derive(Eq, Show, std.Json)
+pub struct RecordingRow {
+    /// As it was given.
+    pub path: str,
+    pub called: str,
+    /// Of the app that was recorded, as far as the recording says it.
+    pub version: Option<str>,
+    pub build: Option<str>,
+    /// The iOS and the model of the simulator.
+    pub ios: str = "",
+    pub device: str = "",
+    pub launches: u64,
+    /// How many of the functions that ran in any launch ran in every one.
+    pub same_pct: Percent,
+    /// How many functions it is about. Each ran in at least half of its launches, and what ran without a name counts as well.
+    pub functions: u64,
+    /// How many of these nobody can look up, because a LinkMap is missing: [[Unmapped]] says in which binaries they are. They speak neither for nor against this build.
+    pub unmapped: u64 = 0,
+    /// How many of all others are in this build, and that as a percentage of these others. Where there are none it is 0, and then nobody knows whether the recording is one of this build.
+    pub found: u64,
+    pub found_pct: Percent,
+    /// How many pages of code this way to start reads until the mark of the report, and how many it would with an order file.
+    pub pages: u64,
+    pub pages_in_order: u64,
+}
+
+/// Whether nobody can look up more than a tenth of `r`. A number about the rest is only about a part of the launch then.
+pub fn RecordingRow.is_part(r: RecordingRow) -> bool { r.unmapped > r.functions / 10 }
+
+/// Whether `r` says little about the build, because too much of it is gone from there, or nothing runs in it. Without LinkMaps, somebody can look up what ran in a framework that the build does not have,
+/// and nothing of what it does have. So less than a tenth of all says nothing about the rest.
+pub fn RecordingRow.is_worn(r: RecordingRow) -> bool {
+    let found: u64 = r.found_pct
+    r.functions == 0 || found < ENOUGH_PCT && std.u64.saturating_sub(r.functions, r.unmapped) > r.functions / 10
+}
+
+/// Whether `r` is a recording of another version than `app`. What differs between the two is not in it then, however much of it is in this build: what is new has no function there that
+/// could be missing here. The number of a build alone does not count, since many jobs give each archive the next one, and what Xcode makes for a simulator has that of the project.
+/// Where one of them says no version, or one that nobody has set, nobody knows.
+pub fn is_other_version(r: RecordingRow, app: LaunchApp) -> bool {
+    r.version.is_some() && app.version.is_some() && !is_unset_version(r.version, r.build) && !is_unset_version(app.version, app.build) && !same_version(r.version, app.version)
+}
+
+/// Whether nobody has set `version` and `build`. Where only a job in CI knows the numbers, the project itself has a 0 for them, or still the `1.0 (1)` that Xcode gives every new one. So a build
+/// from somebody's own Mac says that of each version. An app that really is at its first version says it as well, and nobody can tell the two apart.
+pub fn is_unset_version(version: Option<str>, build: Option<str>) -> bool {
+    let .Some(v) = version else { return false }
+    match without_zeros(v) {
+        "0" => true,
+        "1" => build.is_none() || build == .Some("1"),
+        _ => false,
+    }
+}
+
+/// What a launch reads.
+@derive(Eq, Show, std.Json, Copy)
+pub struct LaunchTotals {
+    /// All functions in the LinkMaps, and those of them that ran.
+    pub functions: u64,
+    pub ran: u64,
+    /// The bytes of those that ran.
+    pub code_bytes: u64,
+    /// All pages of code, those that are read now, and those that would be read if what runs lay side by side.
+    pub pages_total: u64,
+    pub pages: u64,
+    pub pages_in_order: u64,
+}
+
+/// What a part of a launch adds.
+@derive(Eq, Show, std.Json, Copy)
+pub struct PhaseRow {
+    pub phase: LaunchPhase,
+    /// Functions that run for the first time in it, and pages that are read for the first time.
+    pub functions: u64,
+    pub pages: u64,
+}
+
+/// What a launch reads of one binary.
+@derive(Eq, Show, std.Json)
+pub struct LaunchBinary {
+    pub path: str,
+    pub functions: u64,
+    pub ran: u64,
+    pub code_bytes: u64,
+    pub pages_total: u64,
+    pub pages: u64,
+    pub pages_in_order: u64,
+}
+
+/// What a launch runs of one module.
+@derive(Eq, Show, std.Json)
+pub struct LaunchModule {
+    pub name: str,
+    pub binary: str,
+    pub owner: Option<str>,
+    pub ran: u64,
+    /// How many of these run before `main`.
+    pub before_main: u64,
+    pub code_bytes: u64,
+    /// Pages that have something of it that runs. Two modules can share one.
+    pub pages: u64,
+}
+
+/// What a module has in a launch that an earlier one did not have.
+@derive(Eq, Show, std.Json)
+pub struct NewAtLaunch {
+    pub name: str,
+    pub binary: str,
+    pub owner: Option<str>,
+    /// How many of its functions are new there, and their bytes.
+    pub added: u64,
+    pub code_bytes: u64,
+}
+
+/// What an object file has in a launch that an earlier one did not have. That is where people look first: nearly each is of one source file, but Xcode makes a single one of all that is in a Swift
+/// package.
+@derive(Eq, Show, std.Json)
+pub struct NewInFile {
+    /// The module that it is of, or nothing when the build that is looked at does not have what is new, or no LinkMap of its binary is here.
+    pub module: Option<str>,
+    pub binary: str,
+    /// As in a recording: `Banner.o`, or `libKit.a(Store.o)` for one in a library.
+    pub object: str,
+    /// Whether it is all of its module, such as the `Images.o` that Xcode makes of the package `Images`. Any other is of one source file.
+    pub whole_module: bool = false,
+    /// Whose that source file is, or else its module. `.None` without rules about that.
+    pub owner: Option<str> = Option<str>.None,
+    /// How many of its functions are new there.
+    pub added: u64,
+}
+
+/// A function that runs in a launch and did not run in an earlier one.
+@derive(Eq, Show, std.Json)
+pub struct NewFunction {
+    /// The module that it is from, or nothing when the build that is looked at does not have it, or no LinkMap of its binary is here.
+    pub module: Option<str>,
+    pub binary: str,
+    /// Its object file and its name, as in a recording.
+    pub object: str,
+    pub name: str,
+}
+
+/// What a launch runs now and did not run in an earlier recording of the same way to start, until one mark. Each of the two has the functions that ran in half of its launches or more.
+@derive(Eq, Show, std.Json)
+pub struct LaunchSince {
+    /// The earlier recording as it was given, what its way to start is called, and the build that it is of.
+    pub path: str,
+    pub called: str,
+    pub version: Option<str>,
+    pub build: Option<str>,
+    /// The iOS and the model of the simulator that it was made with.
+    pub ios: str = "",
+    pub device: str = "",
+    /// How many functions ran then, and how many run now.
+    pub functions_before: u64,
+    pub functions: u64,
+    /// How many of these did not run then, and how many ran then and do not now. One that has moved to another file or framework is neither.
+    pub added: u64,
+    pub gone: u64,
+    /// Where the new ones are, as far as this build has them, the module with the most of them first.
+    pub modules: Vec<NewAtLaunch>,
+    pub modules_total: u64,
+    /// The object files that they are from, the one with the most of them first.
+    pub files: Vec<NewInFile>,
+    pub files_total: u64,
+    /// The new ones, in the order in which they run.
+    pub new_functions: Vec<NewFunction>,
+    /// Binaries in which something ran without a name in one of the two recordings or in both, because they had no LinkMap then. Nobody knows what of them is new, so no number here has anything of them.
+    pub not_compared: Vec<str> = [],
+}
+
+/// Whether something can be new or gone in `s` only because the recording `now` was made in another kind of simulator: the first number of the iOS is another one, or one of the two is an iPad and
+/// the other is none. Where one of them does not say its model, as in a file from before that was written down, nobody knows.
+pub fn is_other_system(now: RecordingRow, s: LaunchSince) -> bool {
+    if now.device.is_empty() || s.device.is_empty() { return false }
+    let (x, y) = (first_number(now.ios), first_number(s.ios))
+    now.device.starts_with("iPad") != s.device.starts_with("iPad") || !x.is_empty() && !y.is_empty() && x != y
+}
+
+/// The digits with which `version` begins.
+priv fn first_number(version: str) -> str {
+    let end: u64 = 0
+    while end < version.len() && std.text.is_ascii_digit(version.byte(end)) { end += 1 }
+    version[0..end].clone()
+}
+
+/// The code of one binary, page by page.
+@derive(Eq, Show, std.Json)
+pub struct PageMap {
+    /// For each page, how many bytes on it belong to what ran, now and with the order.
+    pub used: Vec<u32>,
+    pub used_in_order: Vec<u32>,
+}
+
+/// A launch until one mark. When there are recordings of several ways to start, this is the one that reads the most.
+@derive(Eq, Show)
+pub struct MarkScan {
+    pub mark: LaunchMark,
+    /// The position of its recording.
+    pub recording: u64,
+    pub totals: LaunchTotals,
+    pub phases: Vec<PhaseRow>,
+    /// The one with the most pages first.
+    pub binaries: Vec<LaunchBinary>,
+    /// For each of `binaries`.
+    pub maps: Vec<PageMap>,
+    /// The one with the most pages first.
+    pub modules: Vec<LaunchModule>,
+    /// For each recording, how many pages it reads, and how many it would with the order.
+    pub ways: Vec<(u64, u64)>,
+    /// What is new since the earlier recording that somebody gave. That is about the recording with the same name, which need not be the one that all else here is about.
+    pub since: Option<LaunchSince>,
+}
+
+/// One of [[MarkScan.ways]] in JSON, which has no pairs.
+@derive(std.Json, Copy)
+priv struct WayInJson { pages: u64, pages_in_order: u64 }
+
+/// [[MarkScan]] in JSON. No command prints all of that. The website has a whole [[LaunchScan]] as a file, to show how an app starts.
+@derive(std.Json)
+priv struct MarkInJson {
+    mark: LaunchMark,
+    recording: u64,
+    totals: LaunchTotals,
+    phases: Vec<PhaseRow>,
+    binaries: Vec<LaunchBinary>,
+    maps: Vec<PageMap>,
+    modules: Vec<LaunchModule>,
+    ways: Vec<WayInJson>,
+    since: Option<LaunchSince>,
+}
+
+impl std.Json for MarkScan {
+    fn to_json(m: MarkScan, mut out: [u8], mut at: u64) {
+        // All fields have their names here, so nobody can add one that JSON would lose without a word.
+        let MarkScan { mark, recording, totals, phases, binaries, maps, modules, ways, since } = m.clone()
+        MarkInJson { mark, recording, totals, phases, binaries, maps, modules, ways: [WayInJson { pages: w.0, pages_in_order: w.1 } for w in ways], since }.to_json(mut out, mut at)
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> MarkScan fails { std.json.Bad } { MarkScan.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> MarkScan fails { std.json.Bad } {
+        let MarkInJson { mark, recording, totals, phases, binaries, maps, modules, ways, since } = MarkInJson.from_json_at(bytes, mut at, depth)?
+        MarkScan { mark, recording, totals, phases, binaries, maps, modules, ways: [(w.pages, w.pages_in_order) for w in ways], since }
+    }
+    fn absent() -> MarkScan fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "a launch until a mark", found: .Missing } }
+}
+
+/// A line of an order file.
+@derive(Eq, Show, std.Json)
+pub struct OrderLine {
+    /// The object file in front of the name, when several have something with that name.
+    pub object: Option<str>,
+    pub name: str,
+}
+
+/// What an order file does in one binary.
+@derive(Eq, Show, std.Json)
+pub struct FollowedBinary {
+    pub path: str,
+    /// How many functions here have a name that the file has, and how many of these are where the file puts them.
+    pub found: u64,
+    pub in_place: u64,
+    /// Whether the linker has used the file for this binary.
+    pub followed: bool,
+}
+
+/// What an order file does in the build that is looked at.
+@derive(Eq, Show, std.Json)
+pub struct Followed {
+    /// As it was given.
+    pub path: str,
+    /// How many names it has, and how many of these are in one of the binaries.
+    pub names: u64,
+    pub found: u64,
+    pub found_pct: Percent,
+    /// Every binary that has one of them.
+    pub binaries: Vec<FollowedBinary>,
+}
+
+/// What of a recording nobody can look up, because a LinkMap is missing: that of a binary here, or the one from when it was recorded, and without that its functions have no names. Nobody can say
+/// whether they are still in this build, from which modules they are and what a launch reads of them, so but for [[RecordingRow]] no number counts them. That they run is known all the same.
+@derive(Eq, Show, std.Json)
+pub struct Unmapped {
+    /// The position of the recording, and the path of the binary.
+    pub recording: u64,
+    pub binary: str,
+    /// Whose the binary is. `.None` without rules about that.
+    pub owner: Option<str> = Option<str>.None,
+    /// Whether its LinkMap is here. Then it was missing when that was recorded, and only another recording can have the names.
+    pub has_linkmap: bool = false,
+    /// How many of its functions run until the end of the recording.
+    pub functions: u64,
+    /// How many of these run before `main`, until the app has launched, and until it is active. Of functions without a name, nobody knows when they ran.
+    pub before_main: Option<u64> = Option<u64>.None,
+    pub launched: Option<u64> = Option<u64>.None,
+    pub active: Option<u64> = Option<u64>.None,
+}
+
+/// Whether the recording has no names for what ran in the binary of `u`. A LinkMap that is here now is of no use then.
+pub fn Unmapped.is_nameless(u: Unmapped) -> bool { u.active.is_none() }
+
+/// How many of the functions of `u` run until `mark`, or `.None` when nobody knows.
+pub fn Unmapped.until(u: Unmapped, mark: LaunchMark) -> Option<u64> { match mark { .Launched => u.launched, .Active => u.active, .End => .Some(u.functions) } }
+
+/// All that is known about how a build starts.
+@derive(Eq, Show, std.Json)
+pub struct LaunchScan {
+    pub app: LaunchApp,
+    pub before_main: BeforeMain,
+    /// The recordings, in the order in which they were given. Their `pages` are those until [[LaunchMark.Active]].
+    pub recordings: Vec<RecordingRow>,
+    /// For each of them, how many functions run before `main`, also of those that nobody can look up, or nothing when it does not say where that begins.
+    pub early: Vec<Option<u64>> = [],
+    /// One for each of [[LAUNCH_MARKS]], or none without a recording.
+    pub marks: Vec<MarkScan>,
+    /// What an order file for this build has to say, and how many functions no order file can name.
+    pub order: Vec<OrderLine>,
+    pub order_left_out: u64,
+    pub follows: Option<Followed>,
+    pub warnings: Vec<Warning>,
+    /// By recording, and then the binary with the most functions first.
+    pub unmapped: Vec<Unmapped> = [],
+}
+
+/// The order file that a run has written.
+@derive(Eq, Show, std.Json)
+pub struct WrittenOrder {
+    /// As it was given.
+    pub path: str,
+    pub names: u64,
+    /// How many of these have their object file in front.
+    pub with_object: u64,
+    pub left_out: u64,
+}
+
+/// The document that `launch` prints.
+@derive(Eq, Show, std.Json)
+pub struct LaunchReport {
+    pub schema_version: str,
+    pub tool_version: str,
+    pub app: LaunchApp,
+    /// The mark that all below is about, but for how much of a recording is here: that is about all of it.
+    pub until: LaunchMark,
+    pub before_main: BeforeMain,
+    pub recordings: Vec<RecordingRow>,
+    /// What of these nobody can look up, by recording, and then the binary with the most of it first.
+    pub unmapped: Vec<Unmapped> = [],
+    pub unmapped_total: u64 = 0,
+    /// The position in `recordings` of the one that `totals`, `phases`, `binaries` and `modules` are about: the one that reads the most. All of them are empty without a recording.
+    pub recording: Option<u64>,
+    pub totals: Option<LaunchTotals>,
+    pub phases: Vec<PhaseRow>,
+    pub binaries: Vec<LaunchBinary>,
+    pub binaries_total: u64,
+    pub modules: Vec<LaunchModule>,
+    pub modules_total: u64,
+    /// `.None` without an earlier recording.
+    pub since: Option<LaunchSince>,
+    pub order_file: Option<WrittenOrder>,
+    pub follows: Option<Followed>,
+    pub budgets: Vec<Budget>,
+    pub budget_violations: Vec<BudgetViolation>,
+    pub warnings: Vec<Warning>,
+}
+
+/// Less than nine in ten functions of a recording are in the build, of those that somebody can look up, so it says little about it.
+pub const W_RECORDING_OTHER_BUILD: str = "W_RECORDING_OTHER_BUILD"
+
+/// A recording is of another version than the app, and enough of it is in the build all the same.
+pub const W_RECORDING_OTHER_VERSION: str = "W_RECORDING_OTHER_VERSION"
+
+/// Two recordings that are compared are of simulators in which an app can run other code: another first number of the iOS, or an iPad beside an iPhone.
+pub const W_RECORDING_OTHER_SYSTEM: str = "W_RECORDING_OTHER_SYSTEM"
+
+/// The launches of a recording differ in more than one function in ten.
+pub const W_RECORDING_UNEVEN: str = "W_RECORDING_UNEVEN"
+
+/// The linker has not used the order file for a binary that has something of it.
+pub const W_ORDER_NOT_FOLLOWED: str = "W_ORDER_NOT_FOLLOWED"
+
+/// A binary of the app has no LinkMap, or had none when it was recorded, so nobody knows what runs in it.
+pub const W_LINKMAP_MISSING: str = "W_LINKMAP_MISSING"

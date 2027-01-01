@@ -1,0 +1,411 @@
+/// Launches of an app: a build for the simulator is started a few times with the recorder in it, and what ran each time becomes a
+/// recording. And how a build starts, by path, for the command line and the app alike.
+namespace host.macos
+
+/// A recording to make.
+@derive(Eq, Show)
+pub struct RecordJob {
+    /// The `.app` that was built for the simulator.
+    pub app: str,
+    pub linkmaps: Vec<str> = [],
+    /// The name or the UDID of a simulator. Without one, the one that runs counts, when it is the only one.
+    pub simulator: Option<str> = Option<str>.None,
+    /// How many launches are recorded. An app that was never in the simulator before starts once more in front of them, and that start does not count: it does things that
+    /// no later one does. With 1 it is the one that counts, for whoever wants to know what a first start runs.
+    pub launches: u64 = 3,
+    /// How many seconds each launch goes on once the app is active.
+    pub seconds: u64 = 5,
+    /// How many seconds the app has until it is active. A machine that builds for many can be slow.
+    pub wait: u64 = 60,
+    /// What this way to start is called, or nothing.
+    pub called: str = "",
+    /// For the app: variables of its environment, and arguments.
+    pub env: Vec<(str, str)> = [],
+    pub arguments: Vec<str> = [],
+}
+
+/// Where a recording is.
+@derive(Eq, Show, Copy)
+pub enum RecordStep {
+    /// Xcode makes the build first ([[BuildJob]]), for so many minutes by now.
+    Building { minutes: u64 },
+    /// The recorder is compiled, and the build looked at.
+    Preparing,
+    /// The simulator starts.
+    Booting,
+    Installing,
+    /// The app runs, for the `launch`th time of `of`.
+    Launching { launch: u64, of: u64 },
+    /// It runs, and is not active after [[PATIENCE_SECONDS]]. A question of iOS may lie over it, which one tap in the simulator answers. Once it is active, this says [[RecordStep.Launching]] again.
+    Waiting { launch: u64, of: u64 },
+    Reading,
+}
+
+/// Hears where a recording is.
+pub shareable service Progress {
+    fn say(step: RecordStep);
+}
+
+/// Nobody wants to know.
+pub layer Progress.Silent: Progress {
+    fn say(_step: RecordStep) {}
+}
+
+/// Why there is no recording.
+@derive(Eq, Show)
+pub enum RecordError {
+    Missing { input: Input, path: str },
+    Unreadable { input: Input, path: str, reason: str },
+    /// This build cannot be recorded, or what was asked for does not fit together.
+    Unfit { reason: str },
+    /// The app could not be started, or it ended too early.
+    NoLaunch { reason: str },
+    /// It still ran and was not active in time. Something can lie over it in the simulator with this `udid` that waits for an answer.
+    NotActive { reason: str, udid: str },
+    /// Nobody wants it anymore. Nothing of it is left.
+    Stopped,
+}
+
+/// `e` in one sentence.
+pub fn RecordError.message(e: RecordError) -> str {
+    match e {
+        .Missing { path, .. } => "there is nothing at $path",
+        .Unreadable { path, reason, .. } => "cannot read $path: $reason",
+        .Unfit { reason } | .NoLaunch { reason } | .NotActive { reason, .. } => reason.clone(),
+        .Stopped => "it was stopped",
+    }
+}
+
+/// What a job came to.
+pub struct Recorded {
+    pub recording: ir.Recording,
+    pub app: ir.LaunchApp,
+    pub simulator: Simulator,
+    pub warnings: Vec<ir.Warning>,
+}
+
+/// Starts the app of `j` as often as it says, and answers what ran. Files that it needs on the way go to the folder `scratch`. In a scope that
+/// is cancelled it stops, with nothing left behind: no app that runs, no file, and no simulator that it has started. With [[Stoppable]] around it, that does not
+/// wait for the step that runs, unless that one starts the app.
+pub fn RecordJob.run(j: RecordJob, scratch: str, tool_version: str) -> Recorded needs { Progress, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RecordError } {
+    // Whatever fails after somebody has stopped it fails because of that.
+    try { record(j, scratch, tool_version)? } catch { e => fail if is_stopped() { RecordError.Stopped } else { e } }
+}
+
+/// Why nothing that runs in the app of `j` would have a name, or `.None` when its LinkMaps say them ([[engine.nameless]]). It fails when this build cannot be recorded at all. Nothing is
+/// started for that, so whoever asks this first need not wait for a simulator to hear it.
+pub fn RecordJob.nameless(j: RecordJob) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } fails { RecordError } {
+    let request = what_to_record(j)?
+    let _ = look_at_build(j.app, request)?
+    try { provide { DiskFolder(trimmed(j.app)) } { engine.nameless(request)? } } catch { e => fail of_engine(j.app, e) }
+}
+
+/// Whether nobody wants this task anymore.
+priv fn is_stopped() -> bool needs { std.tasks.Tasks } { (try std.tasks.sleep(std.time.millis(0))).is_err() }
+
+priv fn record(j: RecordJob, scratch: str, tool_version: str) -> Recorded needs { Progress, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RecordError } {
+    Progress.say(.Preparing)
+    note_use(j.app)
+    let request = what_to_record(j)?
+    let app = look_at_build(j.app, request)?
+    let (simulator, runs) = watch_launches(j, app, scratch)?
+    Progress.say(.Reading)
+    let (recording, warnings) = name_all(j.app, engine.RecordingRequest { ios: simulator.ios.clone(), device: simulator.model.clone(), ..request }, runs, tool_version)?
+    Recorded { recording, app, simulator, warnings }
+}
+
+// What the engine is asked.
+
+/// `e` for whoever records.
+priv fn of_job(e: JobError) -> RecordError {
+    match e {
+        .Missing { input, path } => .Missing { input, path: path.clone() },
+        .Unreadable { input, path, reason } => .Unreadable { input, path: path.clone(), reason: reason.clone() },
+        _ => .Unfit { reason: e.message() },
+    }
+}
+
+/// The same for an error of the engine about the build at `path`.
+priv fn of_engine(path: str, e: engine.Error) -> RecordError {
+    match e {
+        .Companion { name, reason } => .Unreadable { input: .LinkMap, path: name.clone(), reason: reason.clone() },
+        .Source { error } => .Unreadable { input: .Artifact, path: error.path.clone(), reason: error.reason.clone() },
+        _ => .Unreadable { input: .Artifact, path: path.clone(), reason: e.message() },
+    }
+}
+
+/// What the engine is told about `j`, with its LinkMaps read.
+priv fn what_to_record(j: RecordJob) -> engine.RecordingRequest needs { std.sys.Fs } fails { RecordError } {
+    try {
+        let artifact = artifact_at(j.app)?
+        engine.RecordingRequest { artifact, linkmaps: [companion(.LinkMap, path)? for path in j.linkmaps], called: j.called.clone() }
+    } catch { e => fail of_job(e) }
+}
+
+/// What the build at `path` is, when it can be recorded.
+priv fn look_at_build(path: str, request: engine.RecordingRequest) -> ir.LaunchApp needs { std.sys.Fs } fails { RecordError } {
+    let root = trimmed(path)
+    try {
+        if request.artifact.kind == .Ipa { provide { DiskFile(root) } { engine.recordable(request)? } } else { provide { DiskFolder(root) } { engine.recordable(request)? } }
+    } catch {
+        engine.NotRecordable { reason } => fail .Unfit { reason },
+        ir.SourceError { path: place, reason } => fail .Unreadable { input: .Artifact, path: place, reason },
+        e => fail of_engine(path, e),
+    }
+}
+
+/// `runs` with the names that the LinkMaps give.
+priv fn name_all(path: str, request: engine.RecordingRequest, runs: [parsers.hits.Hits], tool_version: str) -> (ir.Recording, Vec<ir.Warning>) needs { std.sys.Fs, std.tasks.Tasks } fails { RecordError } {
+    try { provide { DiskFolder(trimmed(path)) } { engine.recording_of(request, runs, tool_version)? } } catch { e => fail of_engine(path, e) }
+}
+
+// The launches.
+
+/// After how many seconds without an active app somebody should look at the simulator, and how often a second this looks.
+priv const PATIENCE_SECONDS: u64 = 10
+priv const LOOKS: u64 = 10
+
+/// As many launches as a recording can have.
+priv const MOST_LAUNCHES: u64 = 100
+
+/// Starts `app` as often as `j` says, and answers in which simulator that was and what ran each time. However this ends, the app does not run anymore, the
+/// files are gone, and a simulator that was started here is off again, unless somebody looks at it by now ([[keep_on]]).
+priv fn watch_launches(j: RecordJob, app: ir.LaunchApp, scratch: str) -> (Simulator, Vec<parsers.hits.Hits>) needs { Progress, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RecordError } {
+    // A program that ends with its task has failed, and that is not why there is no recording.
+    try { go_through(j, app, scratch)? } catch { e => fail if is_stopped() { RecordError.Stopped } else { e } }
+}
+
+priv fn go_through(j: RecordJob, app: ir.LaunchApp, scratch: str) -> (Simulator, Vec<parsers.hits.Hits>) needs { Progress, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RecordError } {
+    let id = id_of(app)?
+    if j.launches == 0 || j.launches > MOST_LAUNCHES { fail RecordError.Unfit { reason: "a recording has 1 to $MOST_LAUNCHES launches" } }
+    for v in j.env { if v.0.is_empty() || v.0.contains("=") { fail RecordError.Unfit { reason: "'${v.0}' is no name of a variable" } } }
+    let device = choose(devices(is_for_pad(j.app))?, j.simulator)?
+    let folder = folder_for_launches(scratch)?
+    defer std.sys.Fs.remove_tree(folder) ?? ()
+    let recorder = compile_recorder(folder)?
+    // Only what this starts is its to end.
+    let starts_it = device.condition == .Off
+    defer {
+        if starts_it && !(std.sys.Fs.exists("$folder/$SEEN${device.simulator.udid}") ?? false) { end_with(["simctl", "shutdown", device.simulator.udid.clone()]) }
+    }
+    if device.condition != .Ready {
+        Progress.say(.Booting)
+        // Somebody else can have started it while the recorder was compiled.
+        if starts_it { starts_it = starts(device) }
+        boot(device)?
+    }
+    Progress.say(.Installing)
+    let first = if j.launches > 1 && is_new(device, id) { 1u64 } else { 0 }
+    install(device, real_path(trimmed(j.app)))?
+    let start = Start { name: app.name.clone(), id, udid: device.simulator.udid.clone(), recorder }
+    let runs: Vec<parsers.hits.Hits> = []
+    let of = first + j.launches
+    for n in 1..=of {
+        // Nobody can interrupt a start, so this is the last moment to think of it.
+        if is_stopped() { fail RecordError.Stopped }
+        Progress.say(.Launching { launch: n, of })
+        let file = "$folder/launch-$n.hits"
+        let which = if of > 1 { " (launch $n of $of)" } else { "" }
+        try {
+            watch_launch(j, start, file, n, of)?
+            if n > first { runs.push(read_hits(app.name, file)?) }
+        } catch {
+            RecordError.NoLaunch { reason } => fail RecordError.NoLaunch { reason: "$reason$which" },
+            RecordError.NotActive { reason, udid } => fail RecordError.NotActive { reason: "$reason$which", udid },
+            e => fail e,
+        }
+    }
+    (device.simulator.clone(), runs)
+}
+
+/// The bundle id of `app`. It becomes a word of a command, so it may only have what iOS takes in one.
+priv fn id_of(app: ir.LaunchApp) -> str fails { RecordError } {
+    let id: str = app.bundle_id.clone() ?? ""
+    if !is_id(id) { fail RecordError.Unfit { reason: "${app.name} has no bundle id that iOS would take, and a simulator starts an app by that" } }
+    id
+}
+
+/// What the folders of recordings begin with, and the folder that these are in.
+priv const FOLDER: str = "launch-"
+priv const LAUNCHES: str = "dev.littmann.launches"
+
+/// A new folder that only this user can look into: the app loads the recorder from there. What a run has left that somebody has killed goes, once it is old.
+priv fn folder_for_launches(scratch: str) -> str needs { std.sys.Fs } fails { RecordError } {
+    let own = private_room(scratch, LAUNCHES)
+    let room = own ?? scratch.clone()
+    // The system takes a list of libraries, with a colon between them.
+    if real_path(room).contains(":") { fail RecordError.NoLaunch { reason: "cannot record with $scratch as the folder for temporary files: an app loads nothing from a folder with a colon in its name" } }
+    let (pid, seed) = std.sys.Fs.temp_seed(FOLDER)
+    let made: Option<str> = .None
+    for n in 0..64 {
+        let path = "${real_path(room)}/$FOLDER$pid-${std.u64.wrapping_add(seed, n)}"
+        match try std.sys.Fs.create_dir_mode(path, 0o700) {
+            .Ok(_) => {
+                made = .Some(path)
+                break
+            },
+            .Err(e) => if e.kind != .Exists { fail RecordError.NoLaunch { reason: "cannot make a folder in $room: ${e.kind.message()}" } },
+        }
+    }
+    let .Some(folder) = made else { fail RecordError.NoLaunch { reason: "cannot make a folder in $room" } }
+    if own.is_some() {
+        let now = changed(folder)
+        for e in entries(room) { if e.name.starts_with(FOLDER) && now.ns - changed("$room/${e.name}").ns > OLD_NS { std.sys.Fs.remove_tree("$room/${e.name}") ?? () } }
+    }
+    folder
+}
+
+/// What a file in such a folder is called that says that somebody looks at a simulator, without its UDID.
+priv const SEEN: str = "seen-"
+
+/// Has the simulator `udid` go on after every recording that is at work, also when that has started it: somebody has it on screen by now. `scratch` is where these have their folders.
+priv fn keep_on(scratch: str, udid: str) needs { std.sys.Fs } {
+    let .Some(room) = private_room(scratch, LAUNCHES) else { return }
+    for e in entries(room) { if e.kind is .Dir && e.name.starts_with(FOLDER) { std.sys.write_text("$room/${e.name}/$SEEN$udid", "") ?? () } }
+}
+
+/// Compiles the recorder for the simulator in the folder `folder`, and answers where it is then.
+priv fn compile_recorder(folder: str) -> str needs { std.sys.Fs, std.sys.Process } fails { RecordError } {
+    let (source, library) = ("$folder/recorder.c", "$folder/recorder.dylib")
+    try { std.sys.write_text(source, RECORDER)? } catch { e => fail RecordError.NoLaunch { reason: "cannot write into $folder: ${e.kind.message()}" } }
+    let words = ["--sdk", "iphonesimulator", "clang", "-target", "arm64-apple-ios15.0-simulator", "-O2", "-dynamiclib", "-o", library.clone(), source, "-framework", "CoreFoundation"]
+    try { let _ = run_tool_of_xcode(xcrun(words, [], COMPILE_SECONDS))? } catch { Refusal { reason } => fail RecordError.NoLaunch { reason: "cannot compile the recorder: $reason" } }
+    library
+}
+
+/// What is the same each time that an app starts.
+priv struct Start {
+    /// The file name of the app, for people, and its bundle id, for the simulator.
+    name: str,
+    id: str,
+    udid: str,
+    /// Where the compiled recorder is.
+    recorder: str,
+}
+
+/// What the app gets from `j` when it starts, with the recorder in it. What is there twice counts as it is the last time.
+priv fn variables_for(j: RecordJob, recorder: str, file: str) -> Vec<(str, str)> {
+    let insert = recorder.clone()
+    for v in j.env { if v.0 == "DYLD_INSERT_LIBRARIES" && !v.1.is_empty() { insert = "$recorder:${v.1}" } }
+    let out = j.env.clone()
+    out.push(("DYLD_INSERT_LIBRARIES", insert))
+    out.push(("LITTMANN_HITS", file.clone()))
+    // The folder that the program is in, wherever the simulator has put that.
+    out.push(("LITTMANN_APP", "."))
+    out
+}
+
+/// Starts the app for the `launch`th time of `of`, with a recorder that writes into `file`, and waits until it was active for as long as `j` says. The app has ended when this comes back.
+priv fn watch_launch(j: RecordJob, s: Start, file: str, launch: u64, of: u64) -> () needs { Progress, std.sys.Fs, std.sys.Process, std.tasks.Tasks } fails { RecordError } {
+    let pid: Option<u64> = .None
+    defer end_app(s.udid, s.id, pid)
+    pid = try { start_app(s.udid, s.id, j.arguments, variables_for(j, s.recorder, file))? } catch { Refusal { reason } => fail RecordError.NoLaunch { reason: "cannot start ${s.name}: $reason" } }
+    let looks: u64 = 0
+    loop {
+        // In this order: what an app does before it ends is in the file by then.
+        let runs = is_there(pid)
+        let far = how_far(file)
+        if far is .Some(h) && h.trouble != 0 { fail cannot_watch(s.name, h.trouble) }
+        if far is .Some(h) && h.active.is_some() { break }
+        if !runs { fail RecordError.NoLaunch { reason: ended_early(s.name, far) } }
+        if looks >= std.u64.saturating_mul(j.wait, LOOKS) { fail RecordError.NotActive { reason: never_active(s.name, far, j.wait), udid: s.udid.clone() } }
+        if looks == PATIENCE_SECONDS * LOOKS { Progress.say(.Waiting { launch, of }) }
+        looks += 1
+        wait_a_moment()?
+    }
+    if looks > PATIENCE_SECONDS * LOOKS { Progress.say(.Launching { launch, of }) }
+    for _ in 0..std.u64.saturating_mul(j.seconds, LOOKS) {
+        wait_a_moment()?
+        if is_there(pid) { continue }
+        let far = how_far(file)
+        // An app that ends because of the recorder is not to blame.
+        if far is .Some(h) && h.trouble != 0 { fail cannot_watch(s.name, h.trouble) }
+        fail RecordError.NoLaunch { reason: "${s.name} was active and ended within the next ${count(j.seconds, "second")}, after ${so_far(far)}. Its crash report in the app Console says why" }
+    }
+}
+
+priv fn wait_a_moment() -> () needs { std.tasks.Tasks } fails { RecordError } { try { std.tasks.sleep(std.time.millis((1_000 / LOOKS).to_i64()))? } catch { std.tasks.Cancelled { .. } => fail RecordError.Stopped } }
+
+/// How far the launch is that writes into the file at `path`, or `.None` as long as the recorder has not begun.
+priv fn how_far(path: str) -> Option<parsers.hits.Head> needs { std.sys.Fs } { (try parsers.hits.head(start_of(path, parsers.hits.HEAD_BYTES))).ok() }
+
+/// What the recorder has written into the file at `path`. That is as long as the largest app needs, and most of it is empty.
+priv fn read_hits(name: str, path: str) -> parsers.hits.Hits needs { std.sys.Fs } fails { RecordError } {
+    let (hits, trouble) = try {
+        let fd = open_file(path)?
+        defer std.sys.close_quiet(move fd)
+        let data = std.bytes.Bytes.new()
+        let _ = read_open(fd, path, 0, parsers.hits.HEAD_BYTES, mut data)?
+        // The head stays as it is here. An app that is just ending can still note a function, and a second look would ask for more than there is.
+        let head = parsers.hits.head(data)?
+        // The app can write into this file itself, and claim anything.
+        let bytes = std.num.min(head.bytes, std.sys.Fs.size(fd)?)
+        let _ = read_open(fd, path, parsers.hits.HEAD_BYTES, std.u64.saturating_sub(bytes, parsers.hits.HEAD_BYTES), mut data)?
+        (parsers.hits.read(data)?, head.trouble)
+    } catch {
+        ir.SourceError { reason, .. } => fail RecordError.NoLaunch { reason: "cannot read what ran in $name: $reason" },
+        std.sys.IoError { kind, .. } => fail RecordError.NoLaunch { reason: "cannot read what ran in $name: ${kind.message()}" },
+        e => fail RecordError.NoLaunch { reason: "cannot tell what ran in $name: ${e.message()}" },
+    }
+    if trouble != 0 { fail cannot_watch(name, trouble) }
+    if hits.images.all({ i => i.functions == 0 }) { fail RecordError.NoLaunch { reason: "$name has no code that can be watched" } }
+    hits
+}
+
+// Why there is nothing.
+
+priv fn count(n: u64, noun: str) -> str { if n == 1 { "1 $noun" } else { "$n ${noun}s" } }
+
+/// About a recorder in which something went wrong. However far the app came by then, what was written down about it is not to be trusted.
+priv fn cannot_watch(name: str, trouble: u64) -> RecordError { .NoLaunch { reason: "the recorder cannot watch $name: error $trouble of the kernel" } }
+
+priv fn so_far(far: Option<parsers.hits.Head>) -> str { count(if far is .Some(h) { h.hits } else { 0 }, "function") }
+
+/// About an app that has ended by itself before anybody could use it.
+priv fn ended_early(name: str, far: Option<parsers.hits.Head>) -> str {
+    let .Some(h) = far else { return "$name ended before any of its code ran. A library that it needs can be missing, or its iOS is newer than that of the simulator" }
+    let when = if h.launched.is_some() { "after it had launched and before it was active" } else { "before it had launched" }
+    "$name ended $when, after ${so_far(far)}. An app without a signature has no app group and no keychain, and some end because of that: let Xcode sign the build to run locally. The crash report in the app Console says more"
+}
+
+/// About an app that still runs after `wait` seconds, and that nobody can use.
+priv fn never_active(name: str, far: Option<parsers.hits.Head>, wait: u64) -> str {
+    let .Some(_) = far else { return "$name runs, and nothing was heard of the recorder in it for ${count(wait, "second")}" }
+    "$name was not active after ${count(wait, "second")} and ${so_far(far)}. A question of iOS that lies over the app keeps it from that, such as the one about notifications: answer it in the simulator, and record again"
+}
+
+/// How a build starts. Paths are as the user wrote them.
+@derive(Eq, Show)
+pub struct LaunchJob {
+    /// An `.ipa`, an `.xcarchive` or an `.app`.
+    pub artifact: str,
+    pub linkmaps: Vec<str> = [],
+    pub owners: Option<str> = Option<str>.None,
+    /// The folder of the project, which says whose the code is, such as with its `CODEOWNERS`. `owners` goes first.
+    pub project: Option<str> = Option<str>.None,
+    pub recordings: Vec<str> = [],
+    /// An earlier recording, to say what runs now and did not run then.
+    pub since: Option<str> = Option<str>.None,
+    /// An order file whose effect is asked for.
+    pub follows: Option<str> = Option<str>.None,
+}
+
+/// Runs the engine behind the layers that the paths of `j` need.
+pub fn LaunchJob.run(j: LaunchJob) -> ir.LaunchScan needs { std.sys.Fs, std.tasks.Tasks } fails { JobError } {
+    let artifact = artifact_at(j.artifact)?
+    let (name, kind) = (artifact.name.clone(), artifact.kind)
+    let (home, above) = project_at(j.project)?
+    let request = engine.LaunchRequest { artifact, linkmaps: [companion(.LinkMap, p)? for p in j.linkmaps], owners: companion_if(.Owners, j.owners)?, project: j.project.clone(), home, above, recordings: [companion(.Recording, p)? for p in j.recordings], since: companion_if(.EarlierRecording, j.since)?, follows: companion_if(.OrderFile, j.follows)? }
+    try {
+        if j.project is .Some(folder) { provide { DiskProject(trimmed(folder)) } { read_launch(j.artifact, request)? } } else { provide { ir.ProjectSource.Absent } { read_launch(j.artifact, request)? } }
+    } catch {
+        ir.SourceError { path, reason } => fail JobError.Stopped { name, kind, error: engine.Error.Source { error: ir.SourceError { path, reason } } },
+        e => fail JobError.Stopped { name, kind, error: e },
+    }
+}
+
+/// What the engine says about the artifact at `path`.
+priv fn read_launch(path: str, request: engine.LaunchRequest) -> ir.LaunchScan needs { ir.ProjectSource, std.sys.Fs, std.tasks.Tasks } fails { engine.Error, ir.SourceError } {
+    let root = trimmed(path)
+    if request.artifact.kind == .Ipa { provide { DiskFile(root) } { engine.read_launch(request, engine.Options {})? } } else { provide { DiskFolder(root) } { engine.read_launch(request, engine.Options {})? } }
+}

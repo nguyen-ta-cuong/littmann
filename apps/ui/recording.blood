@@ -1,0 +1,188 @@
+/// The life of what the tab Launch shows: what is known about how the app on screen starts, and the recording that this comes from.
+/// Every decision about the two is made here, by a machine without a clock, a thread or a window, so that `recording_tests.blood` can
+/// walk through every order in which things can happen to it. Questions and recordings have numbers of their own. Both only go up, so an
+/// answer with another number is about something that nobody waits for anymore.
+namespace viewer
+
+/// Where a recording is.
+@derive(Eq, Hash, Show, Copy)
+pub enum RecordStep {
+    /// Xcode makes the build first, for so many minutes by now.
+    Building { minutes: u64 },
+    /// The build is looked at, and the recorder compiled.
+    Preparing,
+    /// The simulator starts.
+    Booting,
+    /// The build goes into the simulator.
+    Installing,
+    /// The app runs, for the `launch`th time of `of`.
+    Launching { launch: u64, of: u64 },
+    /// It runs, and is not active yet although nearly every app would be by now. A question of iOS may lie over it, and somebody has to answer that.
+    Waiting { launch: u64, of: u64 },
+    /// What the recorder has written down is read.
+    Reading,
+}
+
+/// How a recording ends. `E` is why there is none.
+@derive(Eq, Hash, Show, Copy)
+pub enum RecordEnd<E> {
+    /// All launches are here, and the host keeps them for this app.
+    Done,
+    Failed { error: E },
+    /// It was told to stop, and did.
+    Stopped,
+}
+
+/// What is known about the app on screen. `S` is what the host found out, and `E` why it could not.
+@derive(Eq, Hash, Copy)
+pub enum Known<S, E> {
+    /// Nobody has asked yet, or the first answer is on its way.
+    Nothing,
+    Here { sheet: S },
+    Not { error: E },
+}
+
+/// Where the window is with a recording.
+@derive(Eq, Hash, Copy)
+pub enum Taking<E> {
+    Idle,
+    Recording { job: u64, step: RecordStep },
+    /// The user gave up on this job, or its app is gone from the screen, and its worker has not answered yet. Until then the app can run
+    /// in the simulator, so no other recording starts.
+    Stopping { job: u64 },
+    /// All launches are here. What they come to is the answer to the question `turn`.
+    Counting { turn: u64 },
+    Failed { job: u64, error: E },
+}
+
+/// What can happen.
+@derive(Copy)
+pub enum RecorderEvent<S, E> {
+    /// Somebody wants to know how the app on screen starts.
+    Look,
+    /// The same app is analyzed once more, with other files beside it or as it is by now. What was known about it is out of date.
+    Renew,
+    /// Another app is on its way to the screen, or none.
+    Leave,
+    /// The answer to a question, which can come at any time after that.
+    Told { turn: u64, known: Known<S, E> },
+    /// The user wants a recording. With `builds`, Xcode makes the build for it first, and that is one more step of the same job.
+    Record { builds: bool },
+    /// The worker of this job is at this step.
+    Step { job: u64, step: RecordStep },
+    /// The user no longer wants it.
+    Stop,
+    /// The last message of a worker.
+    Answer { job: u64, end: RecordEnd<E> },
+    /// The user has read why there is no recording.
+    Dismiss,
+}
+
+/// What the machine asks of the host.
+@derive(Eq, Show, Copy)
+pub enum RecorderOrder {
+    /// Find out how the app on screen starts, with the files that are beside it now and with its last recording.
+    Look { turn: u64 },
+    Start { job: u64 },
+    /// Tell the worker of this job to stop. It still answers, with whatever it came to.
+    Stop { job: u64 },
+}
+
+@derive(Eq, Hash, Copy)
+pub struct Recorder<S, E> {
+    pub known: Known<S, E>,
+    pub phase: Taking<E>,
+    /// The question whose answer counts. What was known before stays until it is here.
+    pub due: Option<u64>,
+    /// How many questions there were, and how many recordings.
+    pub turns: u64 = 0,
+    pub jobs: u64 = 0,
+}
+
+pub fn Recorder.new<S, E>() -> Recorder<S, E> { Recorder<S, E> { known: Known<S, E>.Nothing, phase: Taking<E>.Idle, due: .None } }
+
+/// The recording that goes on at the moment.
+pub fn Recorder.recording<S, E>(r: Recorder<S, E>) -> Option<u64> { if r.phase is .Recording { job, .. } { .Some(job) } else { .None } }
+
+/// Whether a worker has not answered yet, so that no recording can start.
+pub fn Recorder.is_busy<S, E>(r: Recorder<S, E>) -> bool { r.phase is .Recording { .. } | .Stopping { .. } | .Counting { .. } }
+
+/// Asks how the app on screen starts. From here on, no other answer counts.
+priv fn ask_again<S, E>(mut r: Recorder<S, E>) -> RecorderOrder {
+    r.turns += 1
+    r.due = .Some(r.turns)
+    .Look { turn: r.turns }
+}
+
+/// Forgets what was known, and what is on its way.
+priv fn forget_all<S, E>(mut r: Recorder<S, E>) {
+    r.known = .Nothing
+    r.due = .None
+    if r.phase is .Counting { .. } | .Failed { .. } { r.phase = .Idle }
+}
+
+/// Moves on by one event, and answers what the host has to do about it.
+pub fn Recorder.on<S, E>(mut r: Recorder<S, E>, move event: RecorderEvent<S, E>) -> Vec<RecorderOrder> {
+    match move event {
+        // An answer that is on its way is as good as a new one.
+        .Look => if r.due.is_some() { [] } else { [ask_again(mut r)] },
+        // The recording is of this app all the same, and goes on.
+        .Renew => {
+            forget_all(mut r)
+            []
+        },
+        .Leave => {
+            forget_all(mut r)
+            let .Recording { job, .. } = r.phase else { return [] }
+            r.phase = .Stopping { job }
+            [.Stop { job }]
+        },
+        .Told { turn, known } => {
+            // The answer about another app, or about files that are not beside it anymore, changes nothing.
+            if r.due != .Some(turn) { return [] }
+            r.due = .None
+            r.known = known
+            if r.phase is .Counting { .. } { r.phase = .Idle }
+            []
+        },
+        .Record { builds } => {
+            // Each of two recordings would end the app that the other one has started.
+            if !(r.phase is .Idle | .Failed { .. }) { return [] }
+            r.jobs += 1
+            r.phase = .Recording { job: r.jobs, step: if builds { .Building { minutes: 0 } } else { .Preparing } }
+            [.Start { job: r.jobs }]
+        },
+        .Step { job, step } => {
+            if r.phase is .Recording { job: current, .. } && current == job { r.phase = .Recording { job, step } }
+            []
+        },
+        .Stop => {
+            let .Recording { job, .. } = r.phase else { return [] }
+            r.phase = .Stopping { job }
+            [.Stop { job }]
+        },
+        .Answer { job, end } => {
+            if job != r.jobs { return [] }
+            if r.phase is .Stopping { .. } {
+                // Nobody waits for the launches anymore, not even for all of them in time.
+                r.phase = .Idle
+            } else if r.phase is .Recording { .. } {
+                match move end {
+                    .Done => {
+                        // What was asked before that would be an answer without them.
+                        let order = ask_again(mut r)
+                        r.phase = .Counting { turn: r.turns }
+                        return [order]
+                    },
+                    .Failed { error } => r.phase = .Failed { job, error },
+                    .Stopped => r.phase = .Idle,
+                }
+            }
+            []
+        },
+        .Dismiss => {
+            if r.phase is .Failed { .. } { r.phase = .Idle }
+            []
+        },
+    }
+}

@@ -34,6 +34,7 @@ Littmann reads a build of your app and the Xcode project it came from. It measur
 - **Maps a build.** `.ipa`, `.xcarchive` and `.app`, down to each module of the executable (with a linker map) and each image of an asset catalog.
 - **Checks sixteen rules** about size: duplicates, unused images, files and packages, images without lossy compression, simulator code, symbols that were not stripped, and [more](https://littmann.dev/docs/findings/).
 - **Finds dead code** in projects with Swift, Objective-C or both. It needs no build and no index, reads every build configuration, and names the reason whenever something might still be in use.
+- **Shows what runs at launch.** It starts a build in the simulator, writes down which functions run until somebody can use the app, and says whose they are, what of it is new since the last version, and what runs before `main`. It also writes an order file for the linker, and says when that is worth little.
 - **Compares two builds**, and fails a CI job when one breaks a budget.
 - **Takes things out, and puts them back.** Unused files go to the Trash and out of the Xcode project. Unused code goes with a click, or as a patch for `git apply`. The app can undo both, until you refresh or open something else.
 - **Looks into the App Store.** How large other apps are, what earlier versions of yours weighed, and the one that is out now beside your next one. The size takes no account. A download goes through [ipatool](https://github.com/majd/ipatool), with your Apple Account.
@@ -55,6 +56,10 @@ littmann summary MyApp.xcarchive --project . --format markdown
 
 # Code that nothing uses
 littmann dead-code . --format markdown
+
+# What runs at the start of the app: record a Release build for the simulator, then look at the one that you ship
+littmann record MyApp.app --linkmap MyApp-sim-LinkMap.txt --output myapp.launch.json
+littmann launch MyApp.xcarchive --linkmap MyApp-LinkMap.txt --recording myapp.launch.json --format markdown
 
 # How large others are in the App Store
 littmann store search weather radar --format markdown
@@ -100,7 +105,7 @@ In 45 public projects, Littmann calls 2,682 declarations certain. Taken out of c
 
 ## Privacy
 
-Littmann has no accounts and no analytics, and what is in your app or your project never goes online. Two things do, each only when you ask for it or have said yes: the app looks for a new version of itself, and it and `littmann store` ask the App Store, also for your agent. That hears what you search for, and the bundle id of the app in the window when you open that screen. The password of your Apple Account goes to ipatool and to nobody else. [Privacy](https://littmann.dev/docs/privacy/) shows how to check that.
+Littmann has no accounts and no analytics, and what is in your app or your project never goes online. Two things do, each only when you ask for it or have said yes: the app looks for a new version of itself, and it and `littmann store` ask the App Store, also for your agent. That hears what you search for, and the bundle id of the app in the window when you open that screen. The password of your Apple Account goes to ipatool and to nobody else. And when Littmann records the launch of your app, that app runs in a simulator and goes online as it always does. [Privacy](https://littmann.dev/docs/privacy/) shows how to check that.
 
 ## Build it yourself
 
@@ -118,7 +123,7 @@ apps/mac/bundle.sh                            # build/Littmann.app, with Xcode 2
 
 | | |
 | :--- | :--- |
-| [`core`](core) | The engine: file formats, rules, dead code. It touches neither disk nor network, and also builds as WebAssembly |
+| [`core`](core) | The engine: file formats, rules, dead code, launches. It touches neither disk nor network, and also builds as WebAssembly |
 | [`host`](host) | What connects the engine to macOS and Xcode |
 | [`apps`](apps) | The command (`cli`), the window (`ui`) and the Mac app around it (`mac`) |
 | [`skills`](skills/littmann) | The skill for coding agents, with jobs for GitHub Actions |
@@ -126,7 +131,7 @@ apps/mac/bundle.sh                            # build/Littmann.app, with Xcode 2
 | [`examples`](examples) | A small app to try Littmann on |
 | [`tests`](tests), [`bench`](bench) | Fixtures, compilers as referees, and measurements |
 
-Start with [the architecture](docs/architecture.md). The [docs for contributors](docs/README.md) cover the formats, the rules, dead code, the Mac app and testing.
+Start with [the architecture](docs/architecture.md). The [docs for contributors](docs/README.md) cover the formats, the rules, dead code, launches, the Mac app and testing.
 
 ## Contributing
 

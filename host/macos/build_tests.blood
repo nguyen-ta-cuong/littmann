@@ -1,0 +1,916 @@
+/// Builds that Xcode makes for Littmann, with a stand-in for Xcode. The first half is about what is asked for, and the second about what comes back.
+namespace host.macos
+
+/// Writes a scheme into the workspace or the project at `place`: a shared one, or one of the user `whose`.
+priv fn put_scheme(place: str, whose: str, name: str, scheme: harness.XcodeScheme) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = if whose.is_empty() { "$place/xcshareddata" } else { "$place/xcuserdata/$whose.xcuserdatad" }
+    std.sys.Fs.make_dir_all("$folder/xcschemes")?
+    std.sys.Fs.write("$folder/xcschemes/$name.xcscheme", scheme.bytes())?
+}
+
+/// A scheme that archives the target `target` with `configuration`.
+priv fn scheme_of(target: str, configuration: str) -> harness.XcodeScheme { harness.XcodeScheme { archives: configuration.clone(), builds: [(target.clone(), true)], runs: target.clone() } }
+
+/// `SCHEME CONFIGURATION CONTAINER` of the job for the app at `path`, or a dash.
+priv fn asked_for(path: str, project: Option<str>, workspace: Option<str>) -> str needs { std.sys.Fs } { if build_job("/home/robin", path, project, workspace) is .Some(j) { "${j.scheme} ${j.configuration} ${j.container}" } else { "-" } }
+
+/// An archive of Nimbus that the user robin has made with the scheme `scheme` of what Xcode has opened at `opened`.
+priv fn made_by_robin(opened: str, scheme: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "/home/robin/Library/Developer/Xcode/DerivedData/Nimbus-aaaa"
+    put("$folder/info.plist", plist([("WorkspacePath", opened.clone())]))?
+    put("$folder/Build/Intermediates.noindex/ArchiveIntermediates/$scheme/x", "")?
+    let archive = "/home/robin/Library/Developer/Xcode/Archives/2026-12-31/Nimbus.xcarchive"
+    put("$archive/Info.plist", plist([("SchemeName", scheme.clone())]))?
+    put("$archive/Products/Applications/Nimbus.app/Info.plist", plist([("CFBundleIdentifier", "com.acme.nimbus")]))?
+    archive
+}
+
+/// An app with this id that was not archived here, called `name`.
+priv fn from_elsewhere(name: str, id: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("/downloads")?
+    std.sys.Fs.write("/downloads/$name.ipa", harness.ipa("$name.app", [("Info.plist", harness.bplist([("CFBundleExecutable", name.clone()), ("CFBundleIdentifier", id.clone())])), (name.clone(), harness.Macho {}.bytes())], harness.ZipStyle {}))?
+    "/downloads/$name.ipa"
+}
+
+test "an archive is built with its own scheme, in the project that Xcode has opened for it" {
+    provide { std.sys.MemFs } {
+        put_app("/work/nimbus", "Nimbus", "com.acme.nimbus", [])?
+        put_scheme("/work/nimbus/Nimbus.xcodeproj", "", "Nimbus Store", scheme_of("Nimbus", "App Store"))?
+        put_scheme("/work/nimbus/Nimbus.xcodeproj", "", "Nimbus", scheme_of("Nimbus", "Release"))?
+        let made = made_by_robin("/work/nimbus/Nimbus.xcodeproj", "Nimbus Store")?
+        let .Some(j) = build_job("/home/robin", made, .None, .None) else { assert false }
+        assert j == BuildJob { container: "/work/nimbus/Nimbus.xcodeproj", scheme: "Nimbus Store", configuration: "App Store", folder: folder_for_builds("/home/robin", "/work/nimbus/Nimbus.xcodeproj"), bundle_id: "com.acme.nimbus" }
+        // The app in the archive says the same but for the scheme.
+        assert asked_for("$made/Products/Applications/Nimbus.app/", .None, .None) == "Nimbus Release /work/nimbus/Nimbus.xcodeproj"
+    }
+}
+
+test "the configuration is the one that the scheme archives with, and Release when nobody says it" {
+    provide { std.sys.MemFs } {
+        put_app("/work", "Nimbus", "com.acme.nimbus", [])?
+        let project = "/work/Nimbus.xcodeproj"
+        let made = made_by_robin(project, "Nimbus")?
+        // Without a file, it is the one that Xcode makes up.
+        assert asked_for(made, .None, .None) == "Nimbus Release $project"
+        put_scheme(project, "", "Nimbus", harness.XcodeScheme { archives: "", builds: [("Nimbus", true)] })?
+        assert asked_for(made, .None, .None) == "Nimbus Release $project"
+        put_scheme(project, "", "Nimbus", scheme_of("Nimbus", "Store & more"))?
+        assert asked_for(made, .None, .None) == "Nimbus Store & more $project"
+        // Xcode does not know the scheme of somebody else, and takes that of its user before a shared one.
+        put_scheme(project, "someone", "Nimbus", scheme_of("Nimbus", "Theirs"))?
+        assert asked_for(made, .None, .None) == "Nimbus Store & more $project"
+        put_scheme(project, "robin", "Nimbus", scheme_of("Nimbus", "Mine"))?
+        assert asked_for(made, .None, .None) == "Nimbus Mine $project"
+    }
+}
+
+test "in a workspace, the scheme of a project counts before that of the workspace, and the project with the app before others" {
+    provide { std.sys.MemFs } {
+        put_app("/work/ferry", "Ferry", "com.acme.ferry", [])?
+        put_app("/work/nimbus", "Nimbus", "com.acme.nimbus", [])?
+        put_workspace("/work/All.xcworkspace", ["ferry/Ferry.xcodeproj", "nimbus/Nimbus.xcodeproj"])?
+        let made = made_by_robin("/work/All.xcworkspace", "Store")?
+        for (place, configuration) in [("/work/All.xcworkspace", "OfAll"), ("/work/ferry/Ferry.xcodeproj", "OfFerry"), ("/work/nimbus/Nimbus.xcodeproj", "OfNimbus")] {
+            put_scheme(place, "", "Store", scheme_of("Nimbus", configuration))?
+            assert asked_for(made, .None, .None) == "Store $configuration /work/All.xcworkspace"
+        }
+    }
+}
+
+test "without an archive, it is the scheme that is called like the target" {
+    provide { std.sys.MemFs } {
+        // The app has another name than its target.
+        let target = harness.XcodeTarget { name: "NimbusApp", folders: [("App", [])], settings: [("PRODUCT_BUNDLE_IDENTIFIER", "com.acme.nimbus"), ("PRODUCT_NAME", "Nimbus")] }
+        put("/work/Nimbus.xcodeproj/project.pbxproj", std.text.from_utf8_lossy(harness.XcodeProject { targets: [target] }.bytes()))?
+        let (app, folder) = (from_elsewhere("Nimbus", "com.acme.nimbus")?, Option<str>.Some("/work"))
+        let project = "/work/Nimbus.xcodeproj"
+        assert asked_for(app, folder, .None) == "NimbusApp Release $project"
+        // Xcode makes one up only for a target that no scheme is about. Then the only one that archives it counts.
+        put_scheme(project, "", "Tests", harness.XcodeScheme { builds: [("NimbusApp", false)] })?
+        assert asked_for(app, folder, .None) == "-"
+        put_scheme(project, "", "Shop", scheme_of("NimbusApp", "Store"))?
+        assert asked_for(app, folder, .None) == "Shop Store $project"
+        // Xcode makes a scheme for each extension, and that builds the app as well.
+        put_scheme(project, "", "Widget", harness.XcodeScheme { builds: [("Widget", true), ("NimbusApp", true)], for_extension: true })?
+        assert asked_for(app, folder, .None) == "Shop Store $project"
+        // One that this user has changed is still one.
+        put_scheme(project, "robin", "Shop", scheme_of("NimbusApp", "Mine"))?
+        assert asked_for(app, folder, .None) == "Shop Mine $project"
+        std.sys.Fs.remove_tree("$project/xcuserdata")?
+        // Of two, nobody can say which one it was, until there is one with the name of the target.
+        put_scheme(project, "", "Beta", scheme_of("NimbusApp", "Beta"))?
+        assert asked_for(app, folder, .None) == "-"
+        put_scheme(project, "", "NimbusApp", scheme_of("NimbusApp", "Release"))?
+        assert asked_for(app, folder, .None) == "NimbusApp Release $project"
+        // The archive of one Mac and the disk of another can have two forms of an accent.
+        put_scheme(project, "", "\u{c9}t\u{e9}", scheme_of("NimbusApp", "Summer"))?
+        assert asked_for(made_by_robin(project, "E\u{301}te\u{301}")?, .None, .None) == "\u{c9}t\u{e9} Summer $project"
+        // An archive that was made with a scheme that is gone is like an app from elsewhere.
+        assert asked_for(made_by_robin(project, "Gone")?, .None, .None) == "NimbusApp Release $project"
+    }
+}
+
+test "of several schemes and configurations, those count that give the app its id" {
+    provide { std.sys.MemFs } {
+        let target = harness.XcodeTarget { name: "App", folders: [("App", [])], settings: [("PRODUCT_BUNDLE_IDENTIFIER", "com.acme.nimbus"), ("PRODUCT_NAME", "Nimbus")], beta: [("PRODUCT_BUNDLE_IDENTIFIER", "com.acme.nimbus.beta"), ("PRODUCT_NAME", "Nimbus")], debug: [("PRODUCT_BUNDLE_IDENTIFIER", "com.acme.nimbus.debug"), ("PRODUCT_NAME", "Nimbus")] }
+        put("/work/Nimbus.xcodeproj/project.pbxproj", std.text.from_utf8_lossy(harness.XcodeProject { targets: [target] }.bytes()))?
+        let (project, folder) = ("/work/Nimbus.xcodeproj", Option<str>.Some("/work"))
+        put_scheme(project, "", "For people", scheme_of("App", "Release"))?
+        put_scheme(project, "", "For testers", scheme_of("App", "Beta"))?
+        assert asked_for(from_elsewhere("Nimbus", "com.acme.nimbus")?, folder, .None) == "For people Release $project"
+        assert asked_for(from_elsewhere("Nimbus", "com.acme.nimbus.beta")?, folder, .None) == "For testers Beta $project"
+        // Nothing archives this one, and nobody can say which of the two it is.
+        assert asked_for(from_elsewhere("Nimbus", "com.acme.nimbus.debug")?, folder, .None) == "-"
+        // An archive can be made with another configuration than the scheme says: `xcodebuild archive -configuration Beta`.
+        let made = made_by_robin(project, "For people")?
+        assert asked_for(made, .None, .None) == "For people Release $project"
+        put("$made/Products/Applications/Nimbus.app/Info.plist", plist([("CFBundleIdentifier", "com.acme.nimbus.beta")]))?
+        assert asked_for(made, .None, .None) == "For people Beta $project"
+        // Nobody wants to record a Debug build, and every other one would be an app with another id.
+        put("$made/Products/Applications/Nimbus.app/Info.plist", plist([("CFBundleIdentifier", "com.acme.nimbus.debug")]))?
+        assert asked_for(made, .None, .None) == "-"
+    }
+}
+
+test "of schemes that make the same app, it does not matter which one is taken" {
+    provide { std.sys.MemFs } {
+        // As with an app that has a scheme for its tests of the whole screen, and one that builds its Watch app first.
+        let target = harness.XcodeTarget { name: "App", folders: [("App", [])], settings: [("PRODUCT_BUNDLE_IDENTIFIER", "com.acme.nimbus"), ("PRODUCT_NAME", "Nimbus")], beta: [("PRODUCT_BUNDLE_IDENTIFIER", "$$(COMPANY).beta"), ("PRODUCT_NAME", "Nimbus")] }
+        put("/work/Nimbus.xcodeproj/project.pbxproj", std.text.from_utf8_lossy(harness.XcodeProject { targets: [target.clone()] }.bytes()))?
+        let (project, app) = ("/work/Nimbus.xcodeproj", from_elsewhere("Nimbus", "com.acme.nimbus")?)
+        put_scheme(project, "", "A Watch", harness.XcodeScheme { builds: [("Watch", true), ("App", true)] })?
+        put_scheme(project, "", "Nimbus iOS", scheme_of("App", "Release"))?
+        put_scheme(project, "", "Nimbus iOS Screens", scheme_of("App", "Release"))?
+        put_scheme(project, "", "Ad hoc", scheme_of("App", "Beta"))?
+        assert asked_for(app, .Some("/work"), .None) == "Nimbus iOS Release $project"
+        // Without knowing the id, there are two apps to choose from.
+        let other = harness.XcodeTarget { settings: [("PRODUCT_BUNDLE_IDENTIFIER", "$$(COMPANY).nimbus"), ("PRODUCT_NAME", "Nimbus")], ..target }
+        put("$project/project.pbxproj", std.text.from_utf8_lossy(harness.XcodeProject { targets: [other] }.bytes()))?
+        assert asked_for(app, .Some("/work"), .None) == "-"
+        // A Debug build is none of them.
+        put_scheme(project, "", "Ad hoc", scheme_of("App", "Debug Beta"))?
+        assert asked_for(app, .Some("/work"), .None) == "Nimbus iOS Release $project"
+    }
+}
+
+test "there is no job when the project or the app is not known" {
+    provide { std.sys.MemFs } {
+        let app = from_elsewhere("Nimbus", "com.acme.nimbus")?
+        assert asked_for(app, .None, .None) == "-"
+        std.sys.Fs.make_dir_all("/work/empty")?
+        assert asked_for(app, .Some("/work/empty"), .None) == "-" && asked_for(app, .Some("/work/gone"), .Some("/work/Gone.xcworkspace")) == "-"
+        // One with the same name and another id is another app.
+        put_app("/work/other", "Nimbus", "com.somebody.nimbus", [])?
+        assert asked_for(app, .Some("/work/other"), .None) == "-"
+        // When only a build knows the id, the name says enough, and else it has to be the only app.
+        put_app("/work/unknown", "Nimbus", "$$(COMPANY).nimbus", [])?
+        assert asked_for(app, .Some("/work/unknown"), .None) == "Nimbus Release /work/unknown/Nimbus.xcodeproj"
+        put_app("/work/renamed", "Weather", "$$(COMPANY).nimbus", [])?
+        assert asked_for(app, .Some("/work/renamed"), .None) == "Weather Release /work/renamed/Weather.xcodeproj"
+        let two = [harness.XcodeTarget { name: n.clone(), settings: [("PRODUCT_BUNDLE_IDENTIFIER", "$$(COMPANY).$n")] } for n in ["Weather", "Tides"]]
+        put("/work/renamed/Weather.xcodeproj/project.pbxproj", std.text.from_utf8_lossy(harness.XcodeProject { targets: two }.bytes()))?
+        assert asked_for(app, .Some("/work/renamed"), .None) == "-"
+        // Of a package that Xcode has opened, there is nothing to name. An app without an id could be any.
+        std.sys.Fs.make_dir_all("/work/kit")?
+        assert asked_for(made_by_robin("/work/kit", "Nimbus")?, .None, .None) == "-"
+        put_app("/work/nimbus", "Nimbus", "com.acme.nimbus", [])?
+        let made = made_by_robin("/work/nimbus/Nimbus.xcodeproj", "Nimbus")?
+        assert asked_for(made, .None, .None) != "-"
+        put("$made/Products/Applications/Nimbus.app/Info.plist", plist([("CFBundleExecutable", "Nimbus")]))?
+        assert asked_for(made, .None, .None) == "-" && asked_for(made, .Some("/work/unknown"), .None) == "-"
+    }
+}
+
+test "what the user has given counts more than another copy that Xcode has opened" {
+    provide { std.sys.MemFs } {
+        for copy in ["/work/nimbus", "/copy/nimbus"] { put_app(copy, "Nimbus", "com.acme.nimbus", [])? }
+        let made = made_by_robin("/work/nimbus/Nimbus.xcodeproj", "Nimbus")?
+        for (project, expected) in [("/work/nimbus", "/work"), ("/work/", "/work"), ("/work/nimbus/App", "/work"), ("/copy/nimbus/", "/copy"), ("/copy", "/copy")] { assert "$project ${asked_for(made, .Some(project.clone()), .None)}" == "$project Nimbus Release $expected/nimbus/Nimbus.xcodeproj" }
+        // A folder without any project says nothing, and Xcode knows.
+        std.sys.Fs.make_dir_all("/notes")?
+        assert asked_for(made, .Some("/notes"), .None) == "Nimbus Release /work/nimbus/Nimbus.xcodeproj"
+        // The workspace of the user is taken where Xcode has opened something else.
+        put_workspace("/copy/All.xcworkspace", ["nimbus/Nimbus.xcodeproj"])?
+        assert asked_for(made, .None, .Some("/copy/All.xcworkspace/")) == "Nimbus Release /copy/All.xcworkspace"
+        assert asked_for(made, .Some("/copy/nimbus"), .Some("/copy/All.xcworkspace")) == "Nimbus Release /copy/All.xcworkspace"
+        // A workspace without this app is none for it.
+        put_app("/copy/ferry", "Ferry", "com.acme.ferry", [])?
+        put_workspace("/copy/Ferry.xcworkspace", ["ferry/Ferry.xcodeproj"])?
+        assert asked_for(made, .Some("/copy/nimbus"), .Some("/copy/Ferry.xcworkspace")) == "Nimbus Release /copy/nimbus/Nimbus.xcodeproj"
+    }
+}
+
+test "in the folder of the user, the nearest one counts, and a workspace before the project in it" {
+    provide { std.sys.MemFs } {
+        let app = from_elsewhere("Nimbus", "com.acme.nimbus")?
+        put_app("/work/a/b/ios", "Nimbus", "com.acme.nimbus", [])?
+        assert asked_for(app, .Some("/work"), .None) == "Nimbus Release /work/a/b/ios/Nimbus.xcodeproj"
+        put_workspace("/work/a/b/ios/Nimbus.xcworkspace", ["Nimbus.xcodeproj", "Pods/Pods.xcodeproj"])?
+        assert asked_for(app, .Some("/work"), .None) == "Nimbus Release /work/a/b/ios/Nimbus.xcworkspace"
+        // The one inside of a project is a part of that.
+        put_workspace("/work/a/b/ios/Nimbus.xcodeproj/project.xcworkspace", ["self:"])?
+        // Copies that tools keep are not what somebody works on.
+        for folder in ["Pods/Nimbus", ".build/x", "node_modules/x", "build"] { put_app("/work/$folder", "Nimbus", "com.acme.nimbus", [])? }
+        assert asked_for(app, .Some("/work"), .None) == "Nimbus Release /work/a/b/ios/Nimbus.xcworkspace"
+        put_app("/work/z", "Nimbus", "com.acme.nimbus", [])?
+        assert asked_for(app, .Some("/work"), .None) == "Nimbus Release /work/z/Nimbus.xcodeproj"
+        // One that says the id is better than a nearer one that does not.
+        put_app("/work/z", "Nimbus", "$$(COMPANY).nimbus", [])?
+        assert asked_for(app, .Some("/work"), .None) == "Nimbus Release /work/a/b/ios/Nimbus.xcworkspace"
+        // Of two that say nothing about it, the nearer one counts again.
+        put_app("/both/a", "Nimbus", "$$(COMPANY).nimbus", [])?
+        put_app("/both/b/c", "Nimbus", "$$(COMPANY).nimbus", [])?
+        assert asked_for(app, .Some("/both"), .None) == "Nimbus Release /both/a/Nimbus.xcodeproj"
+        // Nobody looks through a whole disk.
+        put_app("/deep/1/2/3/4/5", "Nimbus", "com.acme.nimbus", [])?
+        assert asked_for(app, .Some("/deep"), .None) == "-" && asked_for(app, .Some("/deep/1"), .None) != "-"
+    }
+}
+
+test "nobody waits for a project that is made up of too many things" {
+    provide { std.sys.MemFs } {
+        let app = from_elsewhere("Nimbus", "com.acme.nimbus")?
+        // The right one comes after more of them than anybody has.
+        put_workspace("/work/All.xcworkspace", ["n$i/N.xcodeproj" for i in 0..MOST_PROJECTS])?
+        assert projects_of("/work/All.xcworkspace").len() == MOST_PROJECTS
+        put_workspace("/work/All.xcworkspace", ["n$i/N.xcodeproj" for i in 0..MOST_PROJECTS + 5])?
+        assert projects_of("/work/All.xcworkspace").len() == MOST_PROJECTS
+        for i in 0..MOST_FOUND + 9 { std.sys.Fs.make_dir_all("/many/$i.xcodeproj")? }
+        assert opened_below("/many").len() == MOST_FOUND
+        for i in 0..MOST_SEARCHED + 9 { std.sys.Fs.make_dir_all("/wide/$i")? }
+        put_app("/wide/last", "Nimbus", "com.acme.nimbus", [])?
+        assert asked_for(app, .Some("/wide"), .None) == "-" && asked_for(app, .Some("/wide/last"), .None) != "-"
+        std.sys.Fs.make_dir_all("/work/Nimbus.xcodeproj/xcshareddata/xcschemes")?
+        for i in 0..MOST_SCHEMES + 9 { std.sys.write_text("/work/Nimbus.xcodeproj/xcshareddata/xcschemes/$i.xcscheme", "")? }
+        assert schemes_of("/home/robin", ["/work/Nimbus.xcodeproj"], "/work/Nimbus.xcodeproj").len() == MOST_SCHEMES
+    }
+}
+
+test "names that would be something else in a command are no names" {
+    provide { std.sys.MemFs } {
+        put_app("/work", "Nimbus", "com.acme.nimbus", [])?
+        let project = "/work/Nimbus.xcodeproj"
+        for name in ["-version", "-exportArchive", "a\nb", "a\tb", "a\u{7f}"] {
+            put_scheme(project, "", name, scheme_of("Nimbus", "Release"))?
+            assert asked_for(made_by_robin(project, name)?, .None, .None) == "-"
+            std.sys.Fs.remove_tree("$project/xcshareddata")?
+            put_scheme(project, "", "Nimbus", scheme_of("Nimbus", name))?
+            assert asked_for(made_by_robin(project, "Nimbus")?, .None, .None) == "-"
+            std.sys.Fs.remove_tree("$project/xcshareddata")?
+        }
+        // The archive of a stranger can name any scheme, and nothing of that reaches the command unless the project has it.
+        assert asked_for(made_by_robin(project, "x' -xcconfig /tmp/evil")?, .None, .None) == "Nimbus Release $project"
+        put_app("/work/a\nb", "Nimbus", "com.acme.nimbus", [])?
+        assert asked_for(made_by_robin("/work/a\nb/Nimbus.xcodeproj", "Nimbus")?, .None, .None) == "-"
+        for home in ["", "home/robin"] { assert build_job(home, from_elsewhere("Nimbus", "com.acme.nimbus")?, .Some("/work"), .None).is_none() }
+    }
+}
+
+test "a path with an accent is one path, in whichever of its two forms Xcode has noted it" {
+    provide { std.sys.MemFs } {
+        // The disk of a test keeps the two apart, and so both are there.
+        let (noted, typed) = ("/work/e\u{301}te\u{301}", "/work/\u{e9}t\u{e9}")
+        for folder in [noted.clone(), typed.clone()] { put_app(folder, "Nimbus", "com.acme.nimbus", [])? }
+        let made = made_by_robin("$noted/Nimbus.xcodeproj", "Nimbus")?
+        put("/home/robin/Library/Developer/Xcode/DerivedData/Nimbus-aaaa/SourcePackages/checkouts/Kit/Package.swift", "x")?
+        let .Some(a) = build_job("/home/robin", made, .None, .None) else { assert false }
+        let .Some(b) = build_job("/home/robin", made, .Some(typed.clone()), .None) else { assert false }
+        assert a == b && a.packages.is_some() && packages_of("/home/robin", typed).len() == 1
+        // The same project, found in the folder of the user: nothing was archived here, and Xcode has another name for it.
+        std.sys.Fs.remove_tree("/home/robin/Library/Developer/Xcode/DerivedData/Nimbus-aaaa/Build")?
+        std.sys.Fs.rename("/home/robin/Library/Developer/Xcode/DerivedData/Nimbus-aaaa", "/home/robin/Library/Developer/Xcode/DerivedData/All-aaaa")?
+        let .Some(c) = build_job("/home/robin", from_elsewhere("Nimbus", "com.acme.nimbus")?, .Some(typed.clone()), .None) else { assert false }
+        assert c.container == "$typed/Nimbus.xcodeproj" && c.folder == a.folder && c.packages is .Some(p) && p.ends_with("/All-aaaa/SourcePackages")
+    }
+}
+
+test "the packages that Xcode has are those of this very project" {
+    provide { std.sys.MemFs } {
+        for name in ["nimbus", "ferry"] { put_app("/work/$name", "Nimbus", "com.acme.nimbus", [])? }
+        let made = made_by_robin("/work/nimbus/Nimbus.xcodeproj", "Nimbus")?
+        let all = "/home/robin/Library/Developer/Xcode/DerivedData"
+        put("$all/Ferry-bbbb/info.plist", plist([("WorkspacePath", "/work/ferry/Nimbus.xcodeproj")]))?
+        put("$all/Ferry-bbbb/SourcePackages/checkouts/Kit/Package.swift", "x")?
+        assert build_job("/home/robin", made, .None, .None) is .Some(j) && j.packages.is_none()
+        // Without anything in it, there is nothing that would be fetched twice.
+        std.sys.Fs.make_dir_all("$all/Nimbus-aaaa/SourcePackages/checkouts")?
+        assert build_job("/home/robin", made, .None, .None) is .Some(j) && j.packages.is_none()
+        put("$all/Nimbus-aaaa/SourcePackages/checkouts/Kit/Package.swift", "x")?
+        assert build_job("/home/robin", made, .None, .None) is .Some(j) && j.packages == .Some("$all/Nimbus-aaaa/SourcePackages")
+    }
+}
+
+/// A job with something odd in each of its words.
+priv fn odd_job() -> BuildJob { BuildJob { container: "/work/Ciel été/Nimbus's \"best\".xcworkspace", scheme: "Nimbus $$HOME; rm -rf ~ `date` \\ *", configuration: "R&D=1", folder: "/home/x y/Builds/Ciel-1", packages: .Some("/home/x y/SourcePackages"), bundle_id: "com.acme.nimbus" } }
+
+/// What a shell makes of `line`: words apart by blanks, with quotes and backslashes as the standard has them, and nothing else that it would do something for.
+priv fn taken_apart(line: str) -> Vec<str> {
+    let (out, word, inside, quoted): (Vec<str>, std.bytes.Bytes, bool, bool) = ([], std.bytes.Bytes.new(), false, false)
+    let src = std.bytes.of_str(line)
+    let i: u64 = 0
+    while i < src.len() {
+        let b = src[i]
+        if quoted { if b == '\'' { quoted = false } else { word.push_byte(b) } } else if b == '\'' {
+            quoted = true
+            inside = true
+        } else if b == '\\' {
+            i += 1
+            assert i < src.len()
+            word.push_byte(src[i])
+            inside = true
+        } else if b == ' ' {
+            if inside { out.push(std.text.from_utf8_lossy(word)) }
+            word = std.bytes.Bytes.new()
+            inside = false
+        } else {
+            // Outside of quotes, these would be an order.
+            assert !(b is '$' | '`' | '"' | ';' | '&' | '|' | '<' | '>' | '(' | ')' | '*' | '?' | '[' | '#' | '~' | '!' | '{' | '\n')
+            word.push_byte(b)
+            inside = true
+        }
+        i += 1
+    }
+    assert !quoted
+    if inside { out.push(std.text.from_utf8_lossy(word)) }
+    out
+}
+
+test "the command that people see is the one that runs, word by word" {
+    let plain = BuildJob { container: "/work/Nimbus.xcodeproj", scheme: "Nimbus", configuration: "Release", folder: "/home/Builds/Nimbus-1", bundle_id: "com.acme.nimbus" }
+    assert plain.command() == "xcodebuild build -project /work/Nimbus.xcodeproj -scheme Nimbus -configuration Release -destination 'generic/platform=iOS Simulator' -derivedDataPath /home/Builds/Nimbus-1 LD_GENERATE_MAP_FILE=YES ARCHS=arm64 COMPILER_INDEX_STORE_ENABLE=NO"
+    assert words_of(odd_job()) == [
+        "build", "-workspace", "/work/Ciel été/Nimbus's \"best\".xcworkspace", "-scheme", "Nimbus $$HOME; rm -rf ~ `date` \\ *", "-configuration", "R&D=1", "-destination", "generic/platform=iOS Simulator", "-derivedDataPath", "/home/x y/Builds/Ciel-1",
+        "-clonedSourcePackagesDirPath", "/home/x y/SourcePackages", "-disableAutomaticPackageResolution", "LD_GENERATE_MAP_FILE=YES", "ARCHS=arm64", "COMPILER_INDEX_STORE_ENABLE=NO",
+    ]
+    for j in [plain, odd_job()] {
+        let words: Vec<str> = ["xcodebuild"]
+        words.append_move(words_of(j))
+        assert taken_apart(j.command()) == words
+        // Nothing here lets a macro run that nobody has allowed, or leaves the signature out.
+        for w in words { assert !w.starts_with("-skip") && !w.contains("CODE_SIGN") }
+    }
+}
+
+test "real shells take the command apart in the same way" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        for name in ["/bin/sh", "/bin/zsh", "/bin/bash"] {
+            let cmd = std.sys.command(name)
+            for a in ["-c", "xcodebuild() { for a in \"$$@\"; do printf '%s\\n' \"$$a\"; done; }\n${odd_job().command()}"] { std.sys.arg(mut cmd, a) }
+            assert "$name ${std.sys.Process.run(cmd)?.stdout}" == "$name ${std.text.join(words_of(odd_job()), "\n")}\n"
+        }
+    }
+}
+
+test "each copy of a project has a folder of its own, and the same one each time" {
+    provide { std.sys.MemFs } {
+        for place in ["/work/nimbus", "/copy/nimbus"] { put_app(place, "Nimbus", "com.acme.nimbus", [])? }
+        let one = folder_for_builds("/home/robin", "/work/nimbus/Nimbus.xcodeproj")
+        assert one.starts_with("/home/robin/Library/Caches/Littmann/Builds/Nimbus-") && one.len() == "/home/robin/Library/Caches/Littmann/Builds/Nimbus-".len() + 8
+        assert std.bytes.of_str(one).view_of()[one.len() - 8..].all({ b => std.text.is_ascii_digit(b) || b >= 'a' && b <= 'f' })
+        assert folder_for_builds("/home/robin", "/work/nimbus/Nimbus.xcodeproj") == one && folder_for_builds("/home/robin", "/copy/nimbus/Nimbus.xcodeproj") != one
+        // A link leads to the same project.
+        std.sys.Fs.symlink("/work/nimbus", "/link")?
+        assert folder_for_builds("/home/robin", "/link/Nimbus.xcodeproj") == one
+        // Xcode notes an accent as a letter and a mark, and the disk can have it as one character.
+        assert folder_for_builds("/home/robin", "/work/e\u{301}te\u{301}/A.xcodeproj") == folder_for_builds("/home/robin", "/work/\u{e9}t\u{e9}/A.xcodeproj")
+        // Many scripts of projects do not expect a blank in a path.
+        assert folder_for_builds("/home/robin", "/work/My: Ciel été.xcworkspace").starts_with("/home/robin/Library/Caches/Littmann/Builds/My-_Ciel_été-")
+    }
+}
+
+// What comes of it.
+
+priv fn just_nimbus() -> Vec<(str, str, str)> { [("Release-iphonesimulator", "Nimbus", "com.acme.nimbus")] }
+
+/// What a stand-in for Xcode does.
+priv struct MadeUp {
+    /// The apps that it makes, each with the folder of its configuration, its name and its id. How much code they have is the number of the build as well, by which a test knows them.
+    makes: Vec<(str, str, str)> = just_nimbus(),
+    code: u64 = 500,
+    says: str = "** BUILD SUCCEEDED **\n",
+    ends: std.sys.Exit = std.sys.Exit.Code { code: 0 },
+    /// How long it takes. An app has no program until that is over.
+    seconds: i64 = 0,
+    /// The program of the app has no LinkMap, but its framework has one.
+    lacks_map: bool = false,
+}
+
+/// The word behind `option` in `words`.
+priv fn behind(words: [str], option: str) -> str { words[(words.find_index({ w => w == option }) ?? words.len()) + 1].clone() }
+
+/// Has one app made as Xcode does it, with a framework of its own and what the linker writes about both. `is_whole` says whether Xcode gets that far.
+priv fn make_app(folder: str, x: MadeUp, is_whole: bool) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    for (configuration, name, id) in x.makes {
+        let app = "$folder/Build/Products/$configuration/$name.app"
+        std.sys.Fs.make_dir_all("$app/Frameworks/Kit.framework")?
+        std.sys.Fs.write("$app/Info.plist", harness.bplist([("CFBundleExecutable", name.clone()), ("CFBundleIdentifier", id.clone()), ("CFBundleShortVersionString", "7.4.0"), ("CFBundleVersion", "${x.code}")]))?
+        if !is_whole { continue }
+        for (path, code) in [(name.clone(), x.code), ("Frameworks/Kit.framework/Kit", 30)] {
+            std.sys.Fs.write("$app/$path", harness.Macho { sections: [("__text", code)] }.bytes())?
+            if !x.lacks_map || path != name { let _ = put_map("$folder/Build/Intermediates.noindex/$name.build/$configuration", std.path.file_name(path) ?? "", code, 1, 0)? }
+        }
+        std.sys.Fs.set_times(app, .Now, .Now)?
+    }
+}
+
+/// `/mac/words` has the words that it was started with, and `/mac/there` the apps that it has found.
+priv layer XcodeThat(x: MadeUp): std.sys.Process needs { std.sys.Fs, std.tasks.Tasks } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        assert cmd.program == "/usr/bin/xcodebuild" && cmd.env.is_none() && cmd.stderr == .MergeStdout
+        for w in cmd.args { note_down("words", w) }
+        let folder = behind(cmd.args, "-derivedDataPath")
+        for app in simulator_apps(folder) { note_down("there", app) }
+        note_down("starts", folder)
+        let .File { path, append: false } = cmd.stdout else { assert false }
+        std.sys.write_text(path, x.says)?
+        make_app(folder, x, false)?
+        if x.seconds > 0 && (try std.tasks.sleep(std.time.seconds(x.seconds))).is_err() { fail std.sys.io_of(std.os.EINTR, cmd.program) }
+        if x.ends is .Code { code: 0 } { make_app(folder, x, true)? }
+        std.sys.Output { status: x.ends, stdout: "", stderr: "" }
+    }
+    fn self_path() -> str fails { std.sys.IoError } { fail std.sys.io(.NotFound, "") }
+    fn pid() -> u32 { 1 }
+    fn kill(_pid: u64, _sig: i32) {}
+    fn ignore_sigpipe() {}
+    fn exit(_code: u8) {}
+}
+
+priv const HOME: str = "/home/robin"
+priv const BUILT: str = "/home/robin/Library/Caches/Littmann/Builds/Nimbus-1"
+
+/// A Mac with an Xcode, and the job for Nimbus on it.
+priv fn job_here() -> BuildJob needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("/Applications/Xcode.app/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs") ?? ()
+    std.sys.Fs.make_dir_all("/work/App") ?? ()
+    BuildJob { container: "/work/Nimbus.xcodeproj", scheme: "Nimbus", configuration: "Release", folder: BUILT.clone(), bundle_id: "com.acme.nimbus" }
+}
+
+/// What comes of the job when Xcode does this: the app with the number of its LinkMaps, or why there is none.
+priv fn built_by(x: MadeUp) -> str needs { std.sys.Fs, std.tasks.Tasks } {
+    match (provide { XcodeThat(x), Steps } { try job_here().run() }) {
+        .Ok(b) => "${b.app[BUILT.len() + "/Build/Products/".len()..]} ${b.build.text()} ${b.linkmaps.len()}",
+        .Err(e) => e.message(),
+    }
+}
+
+/// The app of [[MadeUp]] with so much code, as [[built_by]] shows it.
+priv fn nimbus_with(code: u64) -> str { "Release-iphonesimulator/Nimbus.app 7.4.0 ($code) 2" }
+
+/// The apps for the simulator in the folder of the job, and whether anything there says that it is not finished.
+priv fn left_there() -> str needs { std.sys.Fs } {
+    let apps = [a[BUILT.len() + "/Build/Products/".len()..].clone() for a in simulator_apps(BUILT)]
+    apps.sort()
+    "${std.text.join(apps, " ")}${if is_unfinished(BUILT) { " unfinished" } else { "" }}"
+}
+
+/// The newest build for the simulator that a click could record again.
+priv fn found_again() -> str needs { std.sys.Fs } { if simulator_build(HOME, "/downloads/Nimbus.ipa") is .Some(b) { "${b.app} ${b.linkmaps.len()}" } else { "-" } }
+
+test "a build is the app that Xcode has just made, with its LinkMaps, and it can be found again" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = from_elsewhere("Nimbus", "com.acme.nimbus")?
+        assert found_again() == "-"
+        let j = job_here()
+        let came = provide { XcodeThat(MadeUp {}), Steps } { j.run()? }
+        let app = "$BUILT/Build/Products/Release-iphonesimulator/Nimbus.app"
+        assert came.app == app && came.build == Build { bundle_id: .Some("com.acme.nimbus"), version: .Some("7.4.0"), number: .Some("500") } && came.made == changed(app)
+        assert came.linkmaps == ["$BUILT/Build/Intermediates.noindex/Nimbus.build/Release-iphonesimulator/$n.build/$n-LinkMap-normal-arm64.txt" for n in ["Kit", "Nimbus"]]
+        // It was started with the very words that people have seen, and what it says is in the log.
+        assert noted("words") == words_of(j) && noted("starts") == [BUILT.clone()] && noted("steps") == ["Building { minutes: 0 }"]
+        assert j.log() == "$BUILT/xcodebuild.log" && std.sys.Fs.read_text(j.log())? == "** BUILD SUCCEEDED **\n"
+        assert left_there() == "Release-iphonesimulator/Nimbus.app" && found_again() == "$app 2"
+    }
+}
+
+test "while Xcode builds, somebody hears how many minutes that takes by now" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert built_by(MadeUp { seconds: 185 }).starts_with("Release-iphonesimulator/Nimbus.app")
+        assert noted("steps") == ["Building { minutes: $n }" for n in 0..4]
+    }
+}
+
+test "an app that was there before is not the one that Xcode has just made" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = from_elsewhere("Nimbus", "com.acme.nimbus")?
+        assert built_by(MadeUp {}) == nimbus_with(500)
+        // It ends well, and has made nothing, or something else. What was there before is still there, and Xcode did not see it.
+        let nothing = "Xcode has built the scheme Nimbus, and among what it has made is no app for the simulator"
+        assert built_by(MadeUp { makes: [] }) == nothing && left_there() == "Release-iphonesimulator/Nimbus.app"
+        assert built_by(MadeUp { makes: [("Release-iphonesimulator", "Ferry", "com.acme.ferry")] }) == "Xcode has built the scheme Nimbus, and among what it has made is Ferry.app (com.acme.ferry), and not com.acme.nimbus" && left_there() == "Release-iphonesimulator/Nimbus.app"
+        // One for a phone does not run in a simulator.
+        assert built_by(MadeUp { makes: [("Release-iphoneos", "Nimbus", "com.acme.nimbus")] }) == nothing
+        assert noted("there").is_empty() && found_again().ends_with("Nimbus.app 2")
+        // The next one takes its place, whatever the project calls its configuration then.
+        assert built_by(MadeUp { code: 700 }) == nimbus_with(700) && left_there() == "Release-iphonesimulator/Nimbus.app"
+        assert built_by(MadeUp { makes: [("Store-iphonesimulator", "Nimbus", "com.acme.nimbus")] }) == nimbus_with(500).replace("Release-", "Store-")
+        assert noted("there").is_empty()
+    }
+}
+
+test "a build that Xcode has made with a configuration for debugging, because the project does not have the one that was asked for, is none" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = from_elsewhere("Nimbus", "com.acme.nimbus")?
+        // It says nothing about that, and ends well.
+        let debug = MadeUp { makes: [("Debug-iphonesimulator", "Nimbus", "com.acme.nimbus")] }
+        assert built_by(debug) == "the project has no configuration Release, so Xcode took one for debugging, which runs other functions. Choose the configuration for archives in the scheme Nimbus, and try again"
+        assert left_there() == "" && found_again() == "-"
+        // Another one of its own is as good as Release.
+        assert built_by(MadeUp { makes: [("Production-iphonesimulator", "Nimbus", "com.acme.nimbus")] }) == nimbus_with(500).replace("Release-", "Production-")
+        // Whoever archives with one for debugging hears of that when the app is to be recorded.
+        let j = BuildJob { configuration: "Debug", ..job_here() }
+        assert (provide { XcodeThat(debug), Steps } { try j.run() }).is_ok()
+    }
+}
+
+test "the app of another scheme in the same folder stays, unless it is made again" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let ferry = MadeUp { makes: [("Release-iphonesimulator", "Ferry", "com.acme.ferry")], code: 900 }
+        assert built_by(ferry).contains("is Ferry.app")
+        make_app(BUILT, ferry, true)?
+        let its = "$BUILT/Build/Products/Release-iphonesimulator/Ferry.app"
+        assert built_by(MadeUp {}) == nimbus_with(500) && left_there() == "Release-iphonesimulator/Ferry.app Release-iphonesimulator/Nimbus.app"
+        assert build_in(its).number == .Some("900")
+        let both = MadeUp { makes: [("Release-iphonesimulator", "Ferry", "com.acme.ferry"), ("Release-iphonesimulator", "Nimbus", "com.acme.nimbus")], code: 700 }
+        assert built_by(both) == nimbus_with(700) && build_in(its).number == .Some("700")
+    }
+}
+
+test "after a build that fails, the one before it is back, and half an app is none" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = from_elsewhere("Nimbus", "com.acme.nimbus")?
+        let broken = MadeUp { ends: .Code { code: 65 }, says: "/work/App/Shop.swift:3:5: error: cannot find 'x' in scope\n** BUILD FAILED **\n" }
+        let why = "cannot find 'x' in scope (App/Shop.swift:3)"
+        // There was none, and what Xcode has left of this one would not start.
+        assert built_by(broken) == why && left_there() == "" && found_again() == "-"
+        assert built_by(MadeUp {}) == nimbus_with(500)
+        assert built_by(MadeUp { code: 700, ..broken }) == why && left_there() == "Release-iphonesimulator/Nimbus.app"
+        assert found_again() == "$BUILT/Build/Products/Release-iphonesimulator/Nimbus.app 2" && build_in("$BUILT/Build/Products/Release-iphonesimulator/Nimbus.app").number == .Some("500")
+    }
+}
+
+test "a build without the LinkMap of its program is of no use, and the sentence says why" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert built_by(MadeUp { lacks_map: true }) == "Xcode has built the app, and there is no LinkMap of its program, without which nobody knows what the functions are called. The project may set LD_MAP_FILE_PATH"
+        assert left_there() == "" && built_by(MadeUp {}) == nimbus_with(500)
+    }
+}
+
+/// A disk that does not let go of the app `name`.
+priv layer Clinging(name: str): std.sys.Fs needs { std.sys.Fs } {
+    fn rename(from: str, to: str) fails { std.sys.IoError } { if from.ends_with("/$name.app") { fail std.sys.io_of(std.os.EACCES, from) } else { std.sys.Fs.rename(from, to)? } }
+    ..
+}
+
+test "when an earlier app cannot be moved, all of them stay where they are" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        for name in ["Ferry", "Nimbus", "Tides"] { make_app(BUILT, MadeUp { makes: [("Release-iphonesimulator", name.clone(), "com.acme.$name")] }, true)? }
+        let all = left_there()
+        for name in ["Ferry", "Nimbus", "Tides"] {
+            // The log of an earlier build would explain something else.
+            std.sys.write_text(job_here().log(), "error: an old one\n")?
+            provide { Clinging(name) } { assert built_by(MadeUp {}).starts_with("cannot make room in $BUILT: ") }
+            assert left_there() == all && noted("starts").is_empty() && !std.sys.Fs.exists(job_here().log())?
+        }
+        assert built_by(MadeUp {}) == nimbus_with(500) && left_there() == all
+    }
+}
+
+test "a build that is stopped is over at once, and all is as it was" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        assert built_by(MadeUp {}) == nimbus_with(500)
+        // Stopped after one and a half minutes of ten.
+        let came = race {
+            built_by(MadeUp { code: 700, seconds: 600 }),
+            {
+                let _ = try std.tasks.sleep(std.time.seconds(90))
+                "nobody wants it"
+            },
+        }
+        assert came == "nobody wants it" && noted("steps") == ["Building { minutes: $n }" for n in [0u64, 0, 1]]
+        assert left_there() == "Release-iphonesimulator/Nimbus.app" && build_in("$BUILT/Build/Products/Release-iphonesimulator/Nimbus.app").number == .Some("500")
+        assert built_by(MadeUp { code: 700 }) == nimbus_with(700)
+    }
+}
+
+/// Runs the job, and notes how that ends.
+priv fn run_and_note(x: MadeUp) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
+    note_down("end", built_by(x))
+    true
+}
+
+test "whoever stops a build hears that it was stopped, and not that Xcode has failed" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let _ = race {
+            run_and_note(MadeUp { seconds: 600 }),
+            (try std.tasks.sleep(std.time.seconds(30))).is_ok(),
+        }
+        assert noted("end") == ["it was stopped"] && left_there() == ""
+    }
+}
+
+test "a build that never ends is given up" {
+    provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } {
+        let from = std.sys.Clock.now()
+        let came = provide { XcodeThat(MadeUp { seconds: 1_000_000 }), Progress.Silent } { try job_here().run() }
+        assert came is .Err(.Failed { reason, log }) && reason == "Xcode was not done after 6 hours" && log == job_here().log() && (std.sys.Clock.now() - from) / 1_000_000_000 == 6 * 3_600 && left_there() == ""
+    }
+}
+
+test "when Littmann was ended in the middle of a build, nobody takes what is left for an app" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = from_elsewhere("Nimbus", "com.acme.nimbus")?
+        // As it is then: the app from before is aside, and Xcode has begun the next one.
+        for ends in [std.sys.Exit.Code { code: 0 }, .Code { code: 65 }] {
+            std.sys.Fs.remove_tree(BUILT)?
+            assert built_by(MadeUp {}) == nimbus_with(500)
+            set_aside(BUILT)?
+            make_app(BUILT, MadeUp { code: 700 }, false)?
+            assert left_there() == "Release-iphonesimulator/Nimbus.app unfinished" && found_again() == "-"
+            // The next build knows which of the two was whole.
+            let came = built_by(MadeUp { code: 900, ends })
+            assert came == (if ends is .Code { code: 0 } { nimbus_with(900) } else { "it ended with the error 65" })
+            assert left_there() == "Release-iphonesimulator/Nimbus.app" && found_again() == "$BUILT/Build/Products/Release-iphonesimulator/Nimbus.app 2"
+            assert build_in("$BUILT/Build/Products/Release-iphonesimulator/Nimbus.app").number == .Some(if ends is .Code { code: 0 } { "900" } else { "500" })
+        }
+        assert noted("there").is_empty()
+    }
+}
+
+test "without an Xcode nothing is started, and nothing is written" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let j = job_here()
+        std.sys.Fs.remove_tree("/Applications/Xcode.app")?
+        let came = provide { XcodeThat(MadeUp {}), Steps } { try j.run() }
+        assert came is .Err(e) && e.message() == "there is no Xcode with iOS on this Mac, and nothing else can build the app"
+        assert noted("starts").is_empty() && noted("steps").is_empty() && !std.sys.Fs.exists("/home")?
+    }
+}
+
+test "two builds of one project do not get into each other" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        assert built_by(MadeUp {}) == nimbus_with(500)
+        let second = std.sys.Fs.with_lock("$BUILT/$MARK", .Exclusive) { built_by(MadeUp { code: 700 }) }?
+        assert second == "Littmann has Xcode build this project already, in another window" && noted("starts").len() == 1 && left_there() == "Release-iphonesimulator/Nimbus.app"
+        assert built_by(MadeUp { code: 700 }) == nimbus_with(700)
+    }
+}
+
+test "a folder that cannot be written into is a reason" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        put("/home/robin/Library/Caches/Littmann", "a file of somebody")?
+        assert built_by(MadeUp {}).starts_with("cannot write into $BUILT: ") && noted("starts").is_empty()
+    }
+}
+
+test "folders in which nobody has built for a month go, and nothing else does" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let room = "/home/robin/Library/Caches/Littmann/Builds"
+        let day: i64 = 86_400_000_000_000
+        for (name, days) in [("Old-1", 31i64), ("Recent-1", 29), ("Mine", 90), ("Empty-1", 90)] {
+            put("$room/$name/Build/x", "x")?
+            // Neither of the last two has the words of Littmann in it.
+            if name != "Mine" { put("$room/$name/$MARK", if name == "Empty-1" { "notes" } else { "$SAYS\n$SAYS_TOO\n" })? }
+            for at in ["$room/$name/$MARK", "$room/$name"] { if std.sys.Fs.exists(at)? { std.sys.Fs.set_times(at, .At(std.time.Timestamp { ns: 0 - days * day }), .At(std.time.Timestamp { ns: 0 - days * day }))? } }
+        }
+        put("$room/notes.txt", "x")?
+        // A link can lead anywhere.
+        put("/work/precious/$MARK", "$SAYS\n")?
+        std.sys.Fs.set_times("/work/precious/$MARK", .Omit, .At(std.time.Timestamp { ns: 0 - 90 * day }))?
+        std.sys.Fs.symlink("/work/precious", "$room/Link-1")?
+        assert built_by(MadeUp {}) == nimbus_with(500)
+        let left = [e.name.clone() for e in std.sys.Fs.list(room)?]
+        left.sort()
+        assert left == ["Empty-1", "Link-1", "Mine", "Nimbus-1", "Recent-1", "notes.txt"] && std.sys.Fs.exists("/work/precious/$MARK")?
+        // The folder says whose it is, and each build counts as a use, and so does each recording of what was built there.
+        assert std.sys.Fs.read_text("$BUILT/$MARK")? == "$SAYS\n$SAYS_TOO\n"
+        std.sys.Fs.set_times("$BUILT/$MARK", .Omit, .At(std.time.Timestamp { ns: 0 - 90 * day }))?
+        assert built_by(MadeUp {}) == nimbus_with(500) && changed("$BUILT/$MARK").ns > 0
+        let app = "$BUILT/Build/Products/Release-iphonesimulator/Nimbus.app"
+        for (path, is_use) in [(app.clone(), true), ("$app/", true), ("/work/Nimbus.app", false)] {
+            std.sys.Fs.set_times("$BUILT/$MARK", .Omit, .At(std.time.Timestamp { ns: 0 - 90 * day }))?
+            // There is no simulator here, so it ends early.
+            assert (provide { OnFakeMac(FakeMac { breaks: "list" }), Progress.Silent } { try RecordJob { app: path.clone() }.run("/scratch", "0") }).is_err()
+            assert "$path ${changed("$BUILT/$MARK").ns > 0}" == "$path $is_use"
+        }
+        // A folder that is not of Littmann gets nothing.
+        put("/x/Build/Products/Release-iphonesimulator/A.app/Info.plist", "x")?
+        note_use("/x/Build/Products/Release-iphonesimulator/A.app")
+        assert !std.sys.Fs.exists("/x/$MARK")?
+    }
+}
+
+/// Has Xcode build Nimbus in the folder `name` of the user robin, and nobody use that since `days` days before 1970.
+priv fn built_long_ago(name: str, days: i64) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    let folder = "$HOME/$OWN_BUILDS/$name"
+    make_app(folder, MadeUp {}, true)?
+    put("$folder/$MARK", "$SAYS\n$SAYS_TOO\n")?
+    let then = std.sys.FileTime.At { value: std.time.Timestamp { ns: 0 - days * 86_400_000_000_000 } }
+    std.sys.Fs.set_times("$folder/$MARK", then, then)?
+}
+
+/// The folders in which Xcode has built for robin.
+priv fn build_folders_left() -> Vec<str> needs { std.sys.Fs } {
+    let out = [e.name.clone() for e in entries("$HOME/$OWN_BUILDS")]
+    out.sort()
+    out
+}
+
+test "what nobody has used for a month goes also when nobody builds anything, and what is in use stays" {
+    let start = std.time.Timestamp { ns: 0 }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let archive = from_elsewhere("Nimbus", "com.acme.nimbus")?
+        // Nobody has ever built anything.
+        clear_builds(HOME, start)
+        assert !std.sys.Fs.exists("$HOME/$OWN_BUILDS")?
+        for (name, days) in [("A-1", 29i64), ("B-1", 31), ("C-1", 31), ("D-1", 31), ("E-1", 31)] { built_long_ago(name, days)? }
+        put("$HOME/$OWN_BUILDS/Mine/Build/x", "x")?
+        // Somebody records what was built in one of them, and Xcode is at work in another one.
+        note_use("$HOME/$OWN_BUILDS/C-1/Build/Products/Release-iphonesimulator/Nimbus.app")
+        std.sys.Fs.with_lock("$HOME/$OWN_BUILDS/D-1/$MARK", .Exclusive) { clear_builds(HOME, start) }?
+        assert build_folders_left() == ["A-1", "C-1", "D-1", "Mine"]
+        clear_builds(HOME, start)
+        assert build_folders_left() == ["A-1", "C-1", "Mine"] && install_bytes("$HOME/$OWN_BUILDS/A-1/Build/Products/Release-iphonesimulator/Nimbus.app").is_some()
+        assert std.sys.Fs.exists(archive)?
+    }
+}
+
+/// A disk from which nothing in the folder `name` can be deleted.
+priv layer Stubborn(name: str): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } { if path.contains("/$name/") { fail std.sys.io_of(std.os.EACCES, path) } else { std.sys.Fs.remove(path)? } }
+    fn remove_tree(path: str) fails { std.sys.IoError } { if path.contains("/$name") { fail std.sys.io_of(std.os.EACCES, path) } else { std.sys.Fs.remove_tree(path)? } }
+    ..
+}
+
+test "a folder of which only a part could be deleted is none to build in or to record from, and goes the next time" {
+    let start = std.time.Timestamp { ns: 0 }
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let _ = from_elsewhere("Nimbus", "com.acme.nimbus")?
+        built_long_ago("Nimbus-1", 31)?
+        assert found_again().starts_with("$BUILT/")
+        // Littmann is ended by force right after it has begun.
+        provide { Stubborn("Nimbus-1.old") } { clear_builds(HOME, start) }
+        assert build_folders_left() == ["Nimbus-1.old"] && found_again() == "-"
+        // The next build has a folder of its own again, and throws away the rest.
+        assert built_by(MadeUp { code: 700 }) == nimbus_with(700) && build_folders_left() == ["Nimbus-1"] && found_again().starts_with("$BUILT/")
+    }
+}
+
+/// Starts the program `xcodebuild` in the folder `at` in place of the one of Xcode.
+priv layer InPlaceOf(at: str): std.sys.Process needs { std.sys.Process } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        let other = cmd.clone()
+        if cmd.program == XCODEBUILD { other.program = "$at/xcodebuild" }
+        std.sys.Process.run_status(other)?
+    }
+    ..
+}
+
+test "with a real program, all that it says is in the log, and stopping it leaves nothing behind" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.tasks.PoolTasks, Progress.Silent } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = real_path(dir.path())
+        let j = BuildJob { folder: "$at/Nimbus-1", ..odd_job() }
+        std.sys.Fs.make_dir_all(j.folder)?
+        make_app("$at/like", MadeUp {}, true)?
+        put_program("$at/xcodebuild", "$$| = 1; print \"one\\n\"; print STDERR \"two\\n\"; print \"$$_\\n\" for @ARGV; exec '/bin/cp', '-R', '$at/like/', '$at/Nimbus-1/';\n")?
+        let came = provide { Stoppable } { provide { InPlaceOf(at) } { build_alone(j)? } }
+        assert came.app == "$at/Nimbus-1/Build/Products/Release-iphonesimulator/Nimbus.app" && came.linkmaps.len() == 2 && !is_unfinished(j.folder)
+        assert std.sys.Fs.read_text(j.log())? == "one\ntwo\n${std.text.join(words_of(j), "\n")}\n"
+        // The next one has begun an app and a script when somebody stops it.
+        put_program("$at/xcodebuild", "mkdir '$at/Nimbus-1/Build/Products/Release-iphonesimulator/Half.app';\n${starts_script("$at/ids")}waitpid $$script, 0;\n")?
+        let _ = race {
+            (provide { Stoppable } { provide { InPlaceOf(at) } { try build_alone(j) } }).is_ok(),
+            is_written("$at/ids"),
+        }
+        assert are_gone("$at/ids")
+        assert simulator_apps(j.folder) == [came.app.clone()] && install_bytes(came.app).is_some() && !is_unfinished(j.folder)
+    }
+}
+
+/// Why Xcode has ended with the error 65, when its log says this.
+priv fn reason_of(log: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(BUILT) ?? ()
+    std.sys.write_text("$BUILT/xcodebuild.log", log) ?? ()
+    reason_in(job_here(), .Code { code: 65 })
+}
+
+/// What the end of a log lists.
+priv fn list_of(commands: [str]) -> str { "** BUILD FAILED **\n\n\nThe following build commands failed:\n${std.text.join(["\t$c\n" for c in commands], "")}\tBuilding project Nimbus with scheme Nimbus and configuration Release\n(2 failures)\n" }
+
+// What the compiler, the linker, scripts, macros, plug-ins and packages say here is from logs of Xcode 27.3 about small projects, with other paths and names.
+test "the reason is the first mistake in the log, and where it is" {
+    provide { std.sys.MemFs } {
+        // Below it are the lines of the source, where the same words stand once more.
+        let compile = "SwiftCompile normal arm64 (in target 'Nimbus' from project 'Nimbus')\n/work/App/Weather Store.swift:4:17: error: cannot find 'gust' in scope\n2 | \n3 | func wind() -> Int {\n4 |     let speed = gust(at: 3)\n  |                 `- error: cannot find 'gust' in scope\n5 |     return speed + \"north\"\n/work/App/Weather Store.swift:5:18: error: cannot convert return expression of type 'String' to return type 'Int'\n${list_of(["SwiftCompile normal arm64 (in target 'Nimbus' from project 'Nimbus')"])}"
+        assert reason_of(compile) == "cannot find 'gust' in scope (App/Weather Store.swift:4)"
+        assert reason_of("/work/App/Row.m:3:9: fatal error: 'Kit/Kit.h' file not found\n    3 | #import <Kit/Kit.h>\n") == "'Kit/Kit.h' file not found (App/Row.m:3)"
+        // A file that is none of the project is known by its name.
+        assert reason_of("/home/robin/x/checkouts/Kit/Sources/a.swift:7:1: error: no such module 'Tides'\n") == "no such module 'Tides' (a.swift:7)"
+        assert reason_of("/work/Nimbus.xcodeproj: error: Signing for \"Nimbus\" requires a development team. Select a development team in the Signing & Capabilities editor. (in target 'Nimbus' from project 'Nimbus')\n") == "Signing for \"Nimbus\" requires a development team. Select a development team in the Signing & Capabilities editor (Nimbus.xcodeproj)"
+        // This line comes with warnings too, in builds that went well.
+        assert reason_of("error: the following command failed with exit code 0 but produced no further output\nSwiftCompile normal arm64\nerror: Build input file cannot be found: '/work/App/a.json'. (in target 'Nimbus' from project 'Nimbus')\n") == "Build input file cannot be found: '/work/App/a.json'"
+        // What a script does stands further to the right, and is no mistake.
+        assert reason_of("PhaseScriptExecution Check /work/a.sh (in target 'Nimbus' from project 'Nimbus')\n    export NOTE\\=a: error: b\n    /bin/sh -c /work/a.sh\nerror: no key for the weather, see docs/keys.md\nCommand PhaseScriptExecution failed with a nonzero exit code\n") == "no key for the weather, see docs/keys.md"
+    }
+}
+
+test "of the linker, the reason is what it did not find" {
+    provide { std.sys.MemFs } {
+        let end = "/work/Nimbus.xcodeproj: Nimbus: clang: error: linker command failed with exit code 1 (use -v to see invocation)\n"
+        assert reason_of("ld: warning: ignoring duplicate libraries: '-lc++'\nUndefined symbols for architecture arm64:\n  \"_gust\", referenced from:\n      _main in main.o\nld: symbol(s) not found for architecture arm64\n$end") == "Undefined symbols for architecture arm64: \"_gust\", referenced from: _main in main.o"
+        assert reason_of("ld: framework 'Ads' not found\n$end") == "framework 'Ads' not found"
+        assert reason_of("ld: warning: ignoring duplicate libraries: '-lc++'\n$end") == "linker command failed with exit code 1 (use -v to see invocation)"
+        // A mistake in the code comes first when it was there first.
+        assert reason_of("/work/a.swift:1:1: error: no\n$end") == "no (a.swift:1)"
+    }
+}
+
+test "what nobody has allowed yet is said with what to do about it" {
+    provide { std.sys.MemFs } {
+        let after = "may run. Open the project in Xcode, build it there once, and choose Trust & Enable"
+        assert reason_of("/x/SourcePackages/checkouts/shine-kit/Package.swift:PACKAGE-TARGET:ShineMacros: error: Macro “ShineMacros” from package “shine-kit” must be enabled before it can be used\n${list_of(["ComputeTargetDependencyGraph"])}") == "it asks somebody first whether the macro ShineMacros of the package shine-kit $after"
+        // About a plug-in there is no line with an error at all.
+        let check = "Validate plug-in “WriteCode” in package “gen-kit”"
+        assert reason_of("Prepare packages\n\n$check\n\n${list_of([check.clone(), "eyJibHVlcHJpbnQiOnt9fQ=="])}") == "it asks somebody first whether the plug-in WriteCode of the package gen-kit $after"
+        // One that was allowed is looked at as well, and is not what has failed.
+        assert reason_of("$check\n/work/a.swift:1:1: error: no\n${list_of(["SwiftCompile normal arm64"])}") == "no (a.swift:1)"
+    }
+}
+
+test "what a simulator cannot do is said in words" {
+    provide { std.sys.MemFs } {
+        // The first mistake is only what follows from it.
+        assert reason_of("error: Build input file cannot be found: '/x/Nimbus.app/Nimbus'. Did you forget to declare this file as an output?\nwarning: None of the architectures in ARCHS (arm64) are valid. Consider setting ARCHS to $$(ARCHS_STANDARD) or updating it to include at least one value from VALID_ARCHS (arm64, x86_64) which is not in EXCLUDED_ARCHS (arm64). (in target 'Nimbus' from project 'Nimbus')\n") == "the project leaves out arm64 for the simulator, with the setting EXCLUDED_ARCHS or VALID_ARCHS, and this Mac runs nothing else there"
+        let none = "xcodebuild: error: Unable to find a destination matching the provided destination specifier:\n\t\t{ generic:1, platform:iOS Simulator }\n\n"
+        assert reason_of("$none\tDestinations incompatible with the \"Nimbus\" scheme:\n\t\t{ platform:macOS, arch:arm64, name:My Mac, error:My Mac is too old. }\n") == "the scheme Nimbus makes nothing for the simulator of an iPhone"
+        let phone = "\t\t{ platform:iOS, arch:arm64, id:00008130, name:Robin’s iPhone, error:Robin’s iPhone is not available because it is unpaired. }\n"
+        assert reason_of("$none\tIneligible destinations for the \"Nimbus\" scheme:\n$phone") == "the scheme Nimbus makes nothing for the simulator of an iPhone"
+        assert reason_of("$none\tIneligible destinations for the \"Nimbus\" scheme:\n$phone\t\t{ platform:iOS, id:dvtdevice-DVTiPhonePlaceholder-iphoneos:placeholder, name:Any iOS Device, error:iOS 26.5 is not installed. Please download and install the platform from Xcode > Settings > Components. }\n\t\t{ platform:iOS Simulator, id:dvtdevice-DVTiOSDeviceSimulatorPlaceholder-iphonesimulator:placeholder, error:no }\n") == "iOS 26.5 is not installed. Please download and install the platform from Xcode > Settings > Components"
+    }
+}
+
+test "what cannot be opened is said with all of the reason" {
+    provide { std.sys.MemFs } {
+        assert reason_of("xcodebuild: error: Unable to read project 'Nimbus.xcodeproj' from folder '/work'.\n\tReason: The project “Nimbus” is not a valid property list, and cannot be opened.\n\n\n\tExamine “/work/Nimbus.xcodeproj” for invalid content or unresolved source control conflicts.\n") == "Unable to read project 'Nimbus.xcodeproj' from folder '/work'. Reason: The project “Nimbus” is not a valid property list, and cannot be opened"
+        assert reason_of("Resolve Package Graph\nxcodebuild: error: Could not resolve package dependencies:\n  a resolved file is required when automatic dependency resolution is disabled and should be placed at /work/Package.resolved.\n\n") == "it asks for other packages now than those that Xcode has for this project. Open the project in Xcode once, so that it fetches them"
+        assert reason_of("xcodebuild: error: Could not resolve package dependencies:\n  Failed to clone repository https://x.test/kit.git:\n    Cloning into bare repository '/home/robin/${std.text.repeat("long/", 60)}kit-1'...\n    fatal: could not read Username for 'https://x.test': terminal prompts disabled\n") == "Could not resolve package dependencies: Failed to clone repository https://x.test/kit.git: fatal: could not read Username for 'https://x.test': terminal prompts disabled"
+        assert reason_of("xcodebuild: error: The project named \"Nimbus\" does not contain a scheme named \"Nimbus\". The \"-list\" option can be used to find the names of the schemes in the project.\n") == "The project named \"Nimbus\" does not contain a scheme named \"Nimbus\". The \"-list\" option can be used to find the names of the schemes in the project"
+    }
+}
+
+test "an Xcode that is not ready says what to do" {
+    provide { std.sys.MemFs } {
+        // The words about the license and about the first start are as others have reported them. An Xcode in use does not say them.
+        for text in ["\nYou have not agreed to the Xcode license agreements. Please run 'sudo xcodebuild -license' from within a Terminal window to review and agree to the Xcode and Apple SDKs license.\n", "Agreeing to the Xcode/iOS license requires admin privileges, please run “sudo xcodebuild -license” and then retry this command.\n"] { assert reason_of(text) == "nobody has agreed to its license yet. Open Xcode once, or run sudo xcodebuild -license in a terminal" }
+        assert reason_of("xcode-select: error: tool 'xcodebuild' requires Xcode, but active developer directory '/Library/Developer/CommandLineTools' is a command line tools instance\n") == "the Command Line Tools are selected, and they cannot build an app. This selects Xcode: sudo xcode-select -s /Applications/Xcode.app"
+        assert reason_of("2026-12-31 xcodebuild[1:1] A required plugin failed to load. Please ensure system content is up-to-date — try running 'xcodebuild -runFirstLaunch'.\n") == "it wants to install parts of its own first. Open Xcode once"
+        // Littmann was ended by force, and Xcode is still at what it was asked for then. Or somebody has pasted the command into a terminal.
+        assert reason_of("error: unable to attach DB: error: accessing build database \"/x/Build/Intermediates.noindex/XCBuildData/build.db\": database is locked Possibly there are two concurrent builds running in the same filesystem location.\n") == "it is still at another build in the same folder. Try again when that is done, or end xcodebuild in the app Activity Monitor"
+        // Others have licenses too.
+        assert reason_of("error: agree to the license of the map first\n") == "agree to the license of the map first"
+    }
+}
+
+test "without a mistake in the log, it is the step that has failed" {
+    provide { std.sys.MemFs } {
+        let script = "PhaseScriptExecution [CP]\\ Check\\ it /x/Script-AB06.sh (in target 'Nimbus' from project 'Nimbus')"
+        for (said, why) in [("reading keys\n/x/Script-AB06.sh: line 2: swiftlint: command not found\n", ", and the last that it said is: /x/Script-AB06.sh: line 2: swiftlint: command not found"), ("", ", and did not say why")] {
+            assert reason_of("$script\n    cd /work\n    export A\\=b\n    /bin/sh -c /x/Script-AB06.sh\n${said}Command PhaseScriptExecution failed with a nonzero exit code\n\nProcessInfoPlistFile /x/Info.plist\nnote: something else\n${list_of([script.clone()])}") == "the script '[CP] Check it' of the target Nimbus has failed$why"
+        }
+        assert reason_of("CodeSign /x/Nimbus.app (in target 'Nimbus' from project 'Nimbus')\n    /usr/bin/codesign --force\n/x/Nimbus.app: resource fork, Finder information, or similar detritus not allowed\nCommand CodeSign failed with a nonzero exit code\n${list_of(["CodeSign /x/Nimbus.app (in target 'Nimbus' from project 'Nimbus')"])}") == "the step CodeSign of the target Nimbus has failed, and the last that it said is: /x/Nimbus.app: resource fork, Finder information, or similar detritus not allowed"
+        // Without anything, there is only how it ended.
+        assert reason_of("") == "it ended with the error 65" && reason_of("** BUILD FAILED **\n") == "it ended with the error 65"
+        assert reason_in(job_here(), .Signal { number: 9 }) == "it was ended by the signal 9"
+        std.sys.Fs.remove("$BUILT/xcodebuild.log")?
+        assert reason_in(job_here(), .Unknown) == "it ended without a word, and its log cannot be read"
+    }
+}
+
+test "a reason is one line of a length that somebody reads" {
+    provide { std.sys.MemFs } {
+        let long = reason_of("error: \u{1b}[31m${std.text.repeat("é wörd\t", 200)}\u{1b}[0m\n")
+        assert long.starts_with("é wörd é wörd ") && long.ends_with("…") && long.len() <= MOST_REASON + "…".len()
+        assert reason_of("/work/${std.text.repeat("long/", 200)}a.swift:1:2: error: no\n").len() <= 2 * MOST_REASON + 20
+        // The log can be in pieces, with a mistake across two of them, and with a line that is longer than one.
+        let filler = std.text.repeat("note: nothing to see here, and that at some length\n", PIECE / 51 - 1)
+        for more in 0..3u64 { assert reason_of("$filler${std.text.repeat("x", more * 30)}\n/work/App/a.swift:1:2: error: across the border of two pieces\n$filler") == "across the border of two pieces (App/a.swift:1)" }
+        assert reason_of("    ${std.text.repeat("clang ", PIECE / 2)}\n/work/a.swift:3:4: error: behind a long line\n") == "behind a long line (a.swift:3)"
+        assert reason_of("/work/a.swift:3:4: error: without an end") == "without an end (a.swift:3)"
+        std.sys.Fs.write("$BUILT/xcodebuild.log", b"\xff\xfe\n/work/\xc3.swift:3: error: \x80 odd\n")?
+        assert reason_in(job_here(), .Unknown).contains("odd (")
+    }
+}
+
+test "fuzz: a log with anything in it gives a reason in one line" (seed: u64, mut t: std.Tape) {
+    let pieces = [
+        "/work/App/a.swift", ":3", ":", ": error: ", "error: ", ": fatal error: ", "xcodebuild", "ld: ", "ld: warning: ", "Undefined symbols for architecture arm64:", "\n", "\n", "\n\t", "\n  ", "The following build commands failed:\n", "PhaseScriptExecution Check\\ it /x/a.sh (in target 'Nimbus' from project 'Nimbus')", "Validate plug-in “", "” in package “",
+        "Macro “a” from package “b” must be enabled before it can be used", "Unable to find a destination matching", "{ platform:iOS, error:", " }", "Command X failed with a nonzero exit code", "linker command failed", "None of the architectures in ARCHS (arm64) are valid", " (in target '", "'", "\"", "\\", "é", "\u{1b}[", " ", "(", "\0",
+    ]
+    let log = ""
+    for _ in 0..t.pick(30) { log.push(pieces[t.pick(pieces.len())]) }
+    provide { std.sys.MemFs } {
+        let why = reason_of(log)
+        assert !why.contains("\n") && why.len() <= 3 * MOST_REASON
+    }
+}

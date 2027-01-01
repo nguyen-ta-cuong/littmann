@@ -47,6 +47,9 @@ pub fn built(path: str) -> std.time.Timestamp needs { std.sys.Fs } {
     if root.ends_with(".xcarchive") && app_in(root) is .Some(app) { changed(app) } else { changed(root) }
 }
 
+/// Where Littmann has Xcode make builds ([[BuildJob]]), below the same folder. Nothing but these is in there.
+priv const OWN_BUILDS: str = "Library/Caches/Littmann/Builds"
+
 /// The strings that `keys` have in the property list at `path`.
 priv fn read_plist(path: str, keys: [str]) -> Vec<Option<str>> needs { std.sys.Fs } {
     let data = std.sys.Fs.read(path) ?? []
@@ -119,6 +122,44 @@ pub fn build_at(path: str) -> Build needs { std.sys.Fs } {
         },
         .None => Build {},
     }
+}
+
+/// The largest `Info.plist` that is read to find out what an app is for.
+priv const MOST_INFO: u64 = 4_194_304
+
+/// The `Info.plist` of the app at `path`, whatever kind of artifact it is in, or nothing when it cannot be read.
+priv fn info_at(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let root = trimmed(path)
+    match ir.ArtifactKind.of_path(root) {
+        .Some(.App) => start_of("$root/Info.plist", MOST_INFO),
+        .Some(.Xcarchive) => if app_in(root) is .Some(app) { start_of("$app/Info.plist", MOST_INFO) } else { [] },
+        .Some(.Ipa) => info_in_ipa(root) ?? [],
+        .None => [],
+    }
+}
+
+priv fn info_in_ipa(path: str) -> Vec<u8> needs { std.sys.Fs } fails { ir.SourceError, parsers.bundle.Error, parsers.zip.Error } {
+    let out: Vec<u8> = []
+    provide { DiskFile(path) } {
+        let app = parsers.bundle.open(.Ipa, std.path.file_name(path) ?? "", parsers.bundle.Limits {})?
+        if app.member("Info.plist") is .Some(m) {
+            m.stream { piece =>
+                out.push_bytes(piece)
+                out.len() < MOST_INFO
+            }?
+        }
+    }
+    out
+}
+
+/// What `UIDeviceFamily` calls an iPhone and an iPad.
+priv const PHONE: u64 = 1
+priv const PAD: u64 = 2
+
+/// Whether the app at `path` is for the iPad alone. One for both is nearly always started on an iPhone, and one that does not say it is for that.
+pub fn is_for_pad(path: str) -> bool needs { std.sys.Fs } {
+    let kinds = parsers.plist.numbers(info_at(path), "UIDeviceFamily") ?? []
+    kinds.contains(PAD) && !kinds.contains(PHONE)
 }
 
 /// The order of two versions, number by number: 7.10 comes after 7.9.
@@ -238,38 +279,62 @@ priv fn build_folders(home: str, path: str) -> Vec<str> needs { std.sys.Fs } {
     [found[i].0.clone() for i in 0..std.num.min(found.len(), MOST_FOLDERS)]
 }
 
+/// `path` as it can be compared with others: without links on the way, and with each accent in one form. Xcode notes a path in another form than the one that the disk has, so
+/// `/work/été` is two texts.
+pub fn comparable(path: str) -> str needs { std.sys.Fs } { parsers.forms.one(std.bytes.of_str(real_path(trimmed(path)))) }
+
 /// Where Xcode checked out the packages of the project in the folder `project`: in the build folder of what it opened there, of several the
 /// one used last. Their code says what they could ask the app for.
 pub fn packages_of(home: str, project: str) -> Vec<str> needs { std.sys.Fs } {
-    let root = real_path(project)
+    let root = comparable(project)
+    let found = checkouts_where(home) { opened, _ =>
+        let folder = comparable(folder_of(opened))
+        folder == root || folder.starts_with("$root/")
+    }
+    if found is .Some(packages) { [packages.clone()] } else { [] }
+}
+
+/// The folder with everything that Xcode has fetched for what it opened at `container`, its packages and where they are from, or `.None` when there are none of them.
+priv fn packages_for(home: str, container: str) -> Option<str> needs { std.sys.Fs } {
+    let place = comparable(container)
+    let packages = checkouts_where(home) { opened, folder => comparable(opened) == place && !entries(folder).is_empty() } ?? (return .None)
+    .Some(std.path.parent(packages) ?? (return .None))
+}
+
+/// The checked out packages in the build folder that Xcode has used last, of those that `is_wanted` says yes to for what Xcode opened and for the folder with these packages.
+@inline
+priv fn checkouts_where(home: str, is_wanted: (str, str) -> bool) -> Option<str> needs { std.sys.Fs } {
     let best: Option<(str, std.time.Timestamp)> = .None
     for e in entries("$home/$BUILDS") {
         let folder = "$home/$BUILDS/${e.name}"
         let packages = "$folder/SourcePackages/checkouts"
         if !is_folder(packages) { continue }
-        let .Some(place) = read_plist("$folder/info.plist", ["WorkspacePath"])[0].clone() else { continue }
-        let opened = real_path(folder_of(place))
-        if !(opened == root || opened.starts_with("$root/")) { continue }
+        let .Some(opened) = read_plist("$folder/info.plist", ["WorkspacePath"])[0].clone() else { continue }
+        if !is_wanted(opened, packages) { continue }
         let when = changed("$folder/info.plist")
         if best.is_none() || best is .Some(b) && b.1 < when { best = .Some((packages, when)) }
     }
-    if best is .Some(b) { [b.0.clone()] } else { [] }
+    if best is .Some(b) { .Some(b.0.clone()) } else { .None }
 }
 
-/// Whether a folder of build products on the way to a LinkMap has this name.
-priv fn leads_to_maps(name: str) -> bool {
-    name.ends_with(".build") || name.ends_with("-iphoneos") || name == "ArchiveIntermediates" || name == "IntermediateBuildFilesPath"
+/// What the folders of builds end with: `Release-iphoneos`, `Release-iphonesimulator`.
+priv const DEVICES: str = "-iphoneos"
+priv const SIMULATORS: str = "-iphonesimulator"
+
+/// Whether a folder of build products on the way to a LinkMap for `platform` has this name.
+priv fn leads_to_maps(name: str, platform: str) -> bool {
+    name.ends_with(".build") || name.ends_with(platform) || name == "ArchiveIntermediates" || name == "IntermediateBuildFilesPath"
 }
 
-/// Adds the LinkMaps for devices in `folder` and up to `depth` folders below it.
-priv fn find_maps(folder: str, depth: u64, any: bool, mut out: Vec<(str, std.time.Timestamp)>) needs { std.sys.Fs } {
+/// Adds the LinkMaps for `platform` in `folder` and up to `depth` folders below it.
+priv fn find_maps(folder: str, platform: str, depth: u64, any: bool, mut out: Vec<(str, std.time.Timestamp)>) needs { std.sys.Fs } {
     for e in entries(folder) {
         let path = "$folder/${e.name}"
         if e.name.contains("-LinkMap-") && e.name.contains("arm64") && e.name.ends_with(".txt") {
             out.push((path, changed(path)))
-        } else if depth > 0 && e.kind is .Dir && (any || leads_to_maps(e.name)) {
+        } else if depth > 0 && e.kind is .Dir && (any || leads_to_maps(e.name, platform)) {
             // The one folder with a name that says nothing is that of the scheme.
-            find_maps(path, depth - 1, e.name == "ArchiveIntermediates", mut out)
+            find_maps(path, platform, depth - 1, e.name == "ArchiveIntermediates", mut out)
         }
     }
 }
@@ -308,27 +373,42 @@ pub fn is_opened_by_xcode(path: str) -> bool { trimmed(path).ends_with(".xcworks
 /// The folder that the workspace, the project or the package at `opened` is in.
 priv fn folder_of(opened: str) -> str { if is_opened_by_xcode(opened) { std.path.parent(opened) ?? "" } else { opened.clone() } }
 
+/// The apps that the Xcode project at `path` makes.
+priv fn apps_of(path: str) -> Vec<engine.AppTarget> needs { std.sys.Fs } { provide { DiskProject(std.path.parent(path) ?? "") } { engine.apps_in(std.path.file_name(path) ?? "") } }
+
+/// The folder that the build settings of the Xcode project at `path` call `$(SRCROOT)`: the one that it lies in, unless it says another one.
+pub fn source_root(path: str) -> str needs { std.sys.Fs } {
+    let folder = std.path.parent(path) ?? ""
+    std.path.normalize(std.path.join(folder, (provide { DiskProject(folder) } { engine.source_root(std.path.file_name(path) ?? "") }) ?? ""))
+}
+
+/// How many projects of one workspace are looked into. Those that a tool makes for an app in many parts have some hundred.
+priv const MOST_PROJECTS: u64 = 2_000
+
+/// The Xcode projects in what Xcode opens at `path`: those of a workspace, or the project itself.
+priv fn projects_of(path: str) -> Vec<str> needs { std.sys.Fs } {
+    if path.ends_with(".xcodeproj") { return [path.clone()] }
+    if !path.ends_with(".xcworkspace") { return [] }
+    let folder = folder_of(path)
+    let out = [std.path.normalize(std.path.join(folder, p)) for p in (provide { DiskProject(folder) } { engine.projects_in(std.path.file_name(path) ?? "") })]
+    out.truncate(MOST_PROJECTS)
+    out
+}
+
 /// How much the Xcode project at `path` looks like the one of `app`: it makes an app with that id, or with that
 /// name, or some app, or none.
 priv fn likeness(path: str, app: Wanted) -> u64 needs { std.sys.Fs } {
     let best: u64 = 0
-    for made in (provide { DiskProject(std.path.parent(path) ?? "") } { engine.apps_in(std.path.file_name(path) ?? "") }) {
-        best = std.num.max(best, if !app.id.is_empty() && made.id == app.id { SAME_APP } else if made.file == "${app.name}.app" { 2 } else { 1 })
-    }
+    for made in apps_of(path) { best = std.num.max(best, if !app.id.is_empty() && made.id == app.id { SAME_APP } else if made.file == "${app.name}.app" { 2 } else { 1 }) }
     best
 }
 
 /// Finds the project of `app` in `path`, which is what Xcode opened. When several make apps and none looks like
 /// this one, it is none of them.
 priv fn look_into(path: str, app: Wanted) -> Opened needs { std.sys.Fs } {
-    let folder = folder_of(path)
-    let projects: Vec<str> = if path.ends_with(".xcodeproj") { [path.clone()] } else { [] }
-    if path.ends_with(".xcworkspace") {
-        for p in (provide { DiskProject(folder) } { engine.projects_in(std.path.file_name(path) ?? "") }) { projects.push(std.path.normalize(std.path.join(folder, p))) }
-    }
     let out = Opened { path: path.clone(), project: .None, likeness: 0 }
     let others: u64 = 0
-    for p in projects {
+    for p in projects_of(path) {
         let found = likeness(p, app)
         if found == 1 { others += 1 }
         if found > out.likeness { out = Opened { path: path.clone(), project: .Some(p.clone()), likeness: found } }
@@ -363,6 +443,9 @@ priv fn repository_of(folder: str) -> Option<(str, bool)> needs { std.sys.Fs } {
     let link = std.sys.Fs.read_text("$root/.git") ?? ""
     .Some((root, link.contains("/modules/")))
 }
+
+/// Whether the folders `a` and `b` are in one git repository. Then the way from one to the other is the same on every Mac that has it.
+pub fn are_together(a: str, b: str) -> bool needs { std.sys.Fs } { if repository_of(real_path(a)) is .Some((x, _)) && repository_of(real_path(b)) is .Some((y, _)) { comparable(x) == comparable(y) } else { false } }
 
 /// Whether the project in the folder `project` belongs to other sources than what lies in `folder`: it is in a
 /// repository of its own, or not below it.
@@ -399,6 +482,9 @@ priv fn look(folder: str, workspace: Option<str>) -> engine.Outlook needs { std.
 
 /// The sources that the app at `path` was built from, as far as Xcode knows.
 pub fn sources_of(home: str, path: str) -> Option<Sources> needs { std.sys.Fs, std.tasks.Tasks } { if opened_for(home, path) is .Some(opened) { .Some(sources_in(opened)) } else { .None } }
+
+/// The Xcode project that makes the app at `path`, `/work/Nimbus.xcodeproj`, as far as Xcode knows.
+pub fn project_file_of(home: str, path: str) -> Option<str> needs { std.sys.Fs } { if opened_for(home, path) is .Some(opened) { opened.project.clone() } else { .None } }
 
 /// The sources that the workspace or project at `path` leads to. With several apps in it, those of the one at
 /// `artifact`.
@@ -452,18 +538,25 @@ priv fn done_with(mut binaries: Vec<ir.Binary>, path: str, arch: str) {
 
 /// The LinkMaps that Xcode wrote when it made this very build of the app at `path`: one for every
 /// binary that it has one for and that none of those at `given` describes.
-pub fn linkmaps_for(home: str, path: str, given: [str]) -> Vec<str> needs { std.sys.Fs } { [m.0.clone() for m in matching(home, path, given)] }
+pub fn linkmaps_for(home: str, path: str, given: [str]) -> Vec<str> needs { std.sys.Fs } { [m.0.clone() for m in matching(home, path, DEVICES, given)] }
 
 /// Whether Xcode still has the LinkMap that it wrote for the main executable of this very build. Every
 /// copy of the sources has its own, and the next archive from there takes its place.
-pub fn has_linkmap(home: str, path: str) -> bool needs { std.sys.Fs } { matching(home, path, []).any({ m => !m.1.contains("/") }) }
+pub fn has_linkmap(home: str, path: str) -> bool needs { std.sys.Fs } { matching(home, path, DEVICES, []).any({ m => !m.1.contains("/") }) }
 
-/// Those LinkMaps, each with the path of the binary in the app that it describes.
-priv fn matching(home: str, path: str, given: [str]) -> Vec<(str, str)> needs { std.sys.Fs } {
+/// The LinkMaps for a recording of the build for the simulator at `path`: all that Xcode wrote when it made this very build, or none when the main executable has none. Nobody would
+/// know then what most of the functions are called that run.
+pub fn linkmaps_to_record(home: str, path: str) -> Vec<str> needs { std.sys.Fs } {
+    let all = matching(home, path, SIMULATORS, [])
+    if all.any({ m => !m.1.contains("/") }) { [m.0.clone() for m in all] } else { [] }
+}
+
+/// The LinkMaps for `platform` of this very build, each with the path of the binary in the app that it describes.
+priv fn matching(home: str, path: str, platform: str, given: [str]) -> Vec<(str, str)> needs { std.sys.Fs } {
     let root = trimmed(path)
     let kind = ir.ArtifactKind.of_path(root) ?? (return [])
     let maps: Vec<(str, std.time.Timestamp)> = []
-    for folder in build_folders(home, root) { find_maps("$folder/Build/Intermediates.noindex", 7, false, mut maps) }
+    for folder in build_folders(home, root) { find_maps("$folder/Build/Intermediates.noindex", platform, 7, false, mut maps) }
     if maps.is_empty() { return [] }
     // Of two that fit, the later one: they are the same but for what has no size.
     maps.sort_by { a, b => b.1.ns.cmp(a.1.ns).then(a.0.cmp(b.0)) }
@@ -479,6 +572,98 @@ priv fn matching(home: str, path: str, given: [str]) -> Vec<(str, str)> needs { 
     }
     out
 }
+
+// Builds for the simulator, which is where a launch can be recorded.
+
+/// A Release build of an app for the simulator that Xcode has made, with its LinkMaps.
+@derive(Eq, Show)
+pub struct SimulatorBuild {
+    pub app: str,
+    pub linkmaps: Vec<str>,
+    pub build: Build,
+    pub made: std.time.Timestamp,
+}
+
+/// The apps for the simulator that Xcode has made in the build folder `folder`, whatever their configurations are called.
+priv fn simulator_apps(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let products = "$folder/Build/Products"
+    let out: Vec<str> = []
+    for made_for in entries(products) {
+        if !made_for.name.ends_with(SIMULATORS) { continue }
+        for e in entries("$products/${made_for.name}") { if e.name.ends_with(".app") && e.kind is .Dir { out.push("$products/${made_for.name}/${e.name}") } }
+    }
+    out
+}
+
+/// Whether the app at `path` among the products of Xcode is a Debug build, whose functions are others. What a project calls its configurations is its own business: `Debug Staging`.
+priv fn is_debug_product(path: str) -> bool { is_for_debugging(std.path.file_name(std.path.parent(path) ?? "") ?? "") }
+
+/// Whether a configuration of this name is one to look for mistakes with.
+priv fn is_for_debugging(configuration: str) -> bool { std.text.ascii_lower_str(configuration).contains("debug") }
+
+/// The builds for the simulator of the app at `path`, below the folder `home`, the newest first: Release builds that Xcode has made for itself, and those that Littmann has had it make ([[BuildJob]]). Nobody has looked for their LinkMaps yet.
+priv fn simulator_builds(home: str, path: str) -> Vec<SimulatorBuild> needs { std.sys.Fs } {
+    let (mine, name) = (build_at(path), app_name(path))
+    let found: Vec<str> = []
+    for folder in entries("$home/$BUILDS") { for app in simulator_apps("$home/$BUILDS/${folder.name}") { if !is_debug_product(app) { found.push(app.clone()) } } }
+    for folder in entries("$home/$OWN_BUILDS") { if !is_unfinished("$home/$OWN_BUILDS/${folder.name}") { found.append_move(simulator_apps("$home/$OWN_BUILDS/${folder.name}")) } }
+    let out: Vec<SimulatorBuild> = []
+    for app in found {
+        let (build, made) = (build_in(app), changed(app))
+        // Two apps can have one name, and one app has one id.
+        let same = if build.bundle_id.is_some() && mine.bundle_id.is_some() { build.bundle_id == mine.bundle_id } else { stem_of(app) == name }
+        if same { out.push(SimulatorBuild { app: app.clone(), linkmaps: [], build, made }) }
+    }
+    out.sort_by { a, b => b.made.ns.cmp(a.made.ns).then(a.app.cmp(b.app)) }
+    out
+}
+
+/// The newest build for the simulator of the app at `path`, whether it has LinkMaps or not.
+pub fn simulator_build(home: str, path: str) -> Option<SimulatorBuild> needs { std.sys.Fs } {
+    let newest = simulator_builds(home, path).get_cloned(0) ?? (return .None)
+    .Some(SimulatorBuild { linkmaps: linkmaps_of_simulator(home, newest.app), ..newest })
+}
+
+/// How many builds of one app are looked at for their LinkMaps.
+priv const MOST_BUILDS: u64 = 12
+
+/// The builds for the simulator that a recording of the app at `path` can be of, as long as they are there, the most likely one first. The recording was made at `recorded`, and says that it is of this `version` and `number`. Many projects have
+/// the same numbers for months, so of several builds with these it is the last one before that, then those before it, and then what came later. The one that somebody has `chosen` comes first. That one can lie anywhere. Which of
+/// them it is, only what ran can tell: the build that was recorded has all of it. Nobody has looked for their LinkMaps yet.
+pub fn recorded_builds(home: str, path: str, chosen: Option<str>, version: Option<str>, number: Option<str>, recorded: std.time.Timestamp) -> Vec<SimulatorBuild> needs { std.sys.Fs } {
+    let all: Vec<SimulatorBuild> = []
+    if chosen is .Some(app) && build_at(app).bundle_id == build_at(path).bundle_id { all.push(SimulatorBuild { app: trimmed(app), linkmaps: [], build: build_at(app), made: changed(app) }) }
+    let others = simulator_builds(home, path)
+    others.sort_by { a, b => (a.made.ns > recorded.ns).cmp(b.made.ns > recorded.ns).then(b.made.ns.cmp(a.made.ns)).then(a.app.cmp(b.app)) }
+    all.append_move(others)
+    all.retain { b => b.build.version == version && b.build.number == number }
+    all.truncate(MOST_BUILDS)
+    all
+}
+
+/// The LinkMaps that Xcode wrote when it made this very build for the simulator at `path`, one for every binary that has one.
+pub fn linkmaps_of_simulator(home: str, path: str) -> Vec<str> needs { std.sys.Fs } { [m.0.clone() for m in matching(home, path, SIMULATORS, [])] }
+
+/// The command that makes such a build of the app at `path`, for somebody to run in a terminal: that of a [[BuildJob]], as far as anybody knows what Xcode has opened and
+/// which scheme it was. What it makes goes to where Xcode keeps its own builds.
+pub fn simulator_build_command(home: str, path: str) -> str needs { std.sys.Fs } {
+    let container: Option<str> = .None
+    // Of a package that Xcode has opened, only the folder is known, and there is no option for that.
+    if opened_for(home, path) is .Some(opened) && is_opened_by_xcode(opened.path) && is_one_line(opened.path) { container = .Some(trimmed(opened.path)) }
+    let scheme = scheme_said(path) ?? app_name(path)
+    let configuration = RELEASE.clone()
+    if container is .Some(place) {
+        for s in schemes_of(home, projects_of(place), place) {
+            if !is_same_name(s.name, scheme) { continue }
+            if is_name(archives_with(s)) { configuration = archives_with(s) }
+            break
+        }
+    }
+    line_of(words_for(container, if is_name(scheme) { .Some(scheme) } else { .None }, configuration, []))
+}
+
+/// Whether `name` has nothing in it that ends a line in a terminal, or that a terminal takes for an order.
+priv fn is_one_line(name: str) -> bool { std.bytes.of_str(name).view_of().all({ b => b >= ' ' && b != 127 }) }
 
 /// Where the file at `path` in the app `artifact` is on this Mac. Inside of an `.ipa` nothing is,
 /// so the `.ipa` itself is the answer.

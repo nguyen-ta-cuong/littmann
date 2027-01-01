@@ -63,6 +63,18 @@ It opens, and its sizes are right. Apple has encrypted its code, so the download
 
 When something else is wrong, try the same in a terminal, such as `ipatool auth info`. What fails there as well is for [the people behind ipatool](https://github.com/majd/ipatool/issues).
 
+## A launch cannot be recorded {#launch}
+
+- **“… ended before it had launched”**, or before it was active. Some apps end at once when their build has no signature, because they have no app group and no keychain then. Let Xcode sign the build to run locally, which it does by itself, and do not turn signing off with `CODE_SIGNING_ALLOWED=NO`. The app **Console** has the crash report.
+- **“… was not active after 60 seconds …”** A question of iOS can lie over the app, such as the one about notifications. Start the simulator first, since one that runs already goes on after a recording. Then record, and answer what iOS asks. On a slow machine, `littmann record --wait 300` waits longer.
+- **Nothing has a name.** The recording needs the linker map of the very build that is started, and not that of your archive. `LD_GENERATE_MAP_FILE=YES` behind `xcodebuild` makes Xcode write one.
+- **Binaries have no linker map.** Frameworks have [their own](/docs/launch/#linkmaps). What runs in one without is counted, and you need no new recording for it.
+- **It is a Debug build.** Those run other code. Build for **Release**.
+- **“the recorder cannot watch …”** The app copies its own code while it runs, as some SDKs do to change it. Nobody can record it here.
+- **There is no build for the simulator,** because a library of the app has none. Then nobody can record it here.
+- **The numbers differ from start to start.** An app that shows its welcome screens once, or asks a server what to show, does not do the same each time. Bring it to where people are when they start it, and record more launches.
+- **You cannot see the simulator.** It runs without a window. **Show simulator** on the tab **Launch** opens one, before a recording or in the middle of it. There you can sign in, or answer what iOS asks. In a terminal, the message about an app that was not active has a command for the same. A simulator that was on before a recording stays on, and so does one that you have opened with **Show simulator**.
+
 ## A catalog is one block {#catalog}
 
 Apple’s tool `assetutil` looks into asset catalogs, and it comes with Xcode. Install Xcode, start it once, choose it with `sudo xcode-select -s /Applications/Xcode.app`, and refresh with <kbd>⌘R</kbd>.

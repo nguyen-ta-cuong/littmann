@@ -22,6 +22,25 @@ pub const IOS_SIMULATOR: u32 = 7
 @derive(Eq, Copy)
 pub enum PlatformCommand { BuildVersion, VersionMinIphoneos, Missing }
 
+/// How an image is linked with a library.
+@derive(Eq, Copy)
+pub enum Link {
+    Load,
+    Weak,
+    Reexported,
+    Upward,
+    /// `LC_LAZY_LOAD_DYLIB`, which old linkers wrote.
+    Lazy,
+    /// `-delay_library`: the command says the length of its head in a new way, and has flags at its end. A linker writes that for any version of iOS.
+    Delayed,
+    WeakAndDelayed,
+}
+
+/// How an image says which of its pointers have to be put right: with `LC_DYLD_INFO_ONLY` for iOS 13.3 and older, `LC_DYLD_INFO` in what is much older, and with
+/// `LC_DYLD_CHAINED_FIXUPS` since then.
+@derive(Eq, Copy)
+pub enum Fixups { Missing, Info, InfoOnly, Chained }
+
 /// The image to build.
 pub struct Macho {
     pub cpu: (u32, u32) = CPU_ARM64,
@@ -35,6 +54,13 @@ pub struct Macho {
     pub local_symbols: u32 = 0,
     /// The names in its symbol table, those of the local ones first. Without any, there is no table.
     pub symbols: Vec<str> = [],
+    /// What it is linked with, in this order.
+    pub libraries: Vec<(Link, str)> = [],
+    /// `(name, bytes)` of sections in `__DATA_CONST`, where linkers put lists of pointers. Without any, there is no such segment.
+    pub const_sections: Vec<(str, u64)> = [],
+    pub fixups: Fixups = Fixups.Missing,
+    /// Where its functions begin, counted from the first byte of `__text`, for `LC_FUNCTION_STARTS`. Without any, there is no such command.
+    pub function_starts: Vec<u64> = [],
     pub encrypted: bool = false,
     /// `MH_EXECUTE`, or `MH_DSYM`, which has no `LC_DYSYMTAB`.
     pub file_type: u32 = 2,
@@ -47,7 +73,13 @@ priv fn push_name(mut b: std.bytes.Bytes, name: str) {
     for _ in name.len()..16 { b.push_byte(0) }
 }
 
-priv fn push_segment(mut b: std.bytes.Bytes, name: str, vmsize: u64, fileoff: u64, filesize: u64, sections: [(str, u64)]) {
+/// The type of the section `name`, which tells the system what to do with it: `S_MOD_INIT_FUNC_POINTERS`, `S_INIT_FUNC_OFFSETS`, or nothing.
+priv fn section_type(name: str) -> u32 { match name { "__mod_init_func" => 0x09, "__init_offsets" => 0x16, _ => 0 } }
+
+/// How far `__text` lies behind the beginning of `__TEXT` in an image that says where its functions begin.
+priv const TEXT_AT: u64 = 0x4000
+
+priv fn push_segment(mut b: std.bytes.Bytes, name: str, vmsize: u64, fileoff: u64, filesize: u64, sections: [(str, u64)], address: u64 = 0) {
     b.push_u32_le(0x19)
     b.push_u32_le((72 + 80 * sections.len()).to_u32())
     push_name(mut b, name)
@@ -62,10 +94,24 @@ priv fn push_segment(mut b: std.bytes.Bytes, name: str, vmsize: u64, fileoff: u6
     for s in sections {
         push_name(mut b, s.0)
         push_name(mut b, name)
-        b.push_u64_le(0)
+        b.push_u64_le(address)
         b.push_u64_le(s.1)
-        for _ in 0..8 { b.push_u32_le(0) }
+        for word in [0u32, 0, 0, 0, section_type(s.0), 0, 0, 0] { b.push_u32_le(word) }
     }
+}
+
+/// `dylib_command`, or `dylib_use_command` for one with flags, whose head is longer by these.
+priv fn push_library(mut b: std.bytes.Bytes, link: Link, name: str) {
+    let command: u32 = match link { .Load | .Delayed => 0x0c, .Weak | .WeakAndDelayed => 0x8000_0018, .Reexported => 0x8000_001f, .Upward => 0x8000_0023, .Lazy => 0x20 }
+    let flags: u32 = match link { .Delayed => 0x08, .WeakAndDelayed => 0x09, _ => 0 }
+    let head: u32 = if flags != 0 { 28 } else { 24 }
+    let from = b.len()
+    // The text ends with a 0, and the command where 8 divides its length.
+    let size = (head.to_u64() + name.len() + 8) / 8 * 8
+    for word in [command, size.to_u32(), head, if flags != 0 { 0x1a74_1800 } else { 2 }, 0, 0x0001_0000] { b.push_u32_le(word) }
+    if flags != 0 { b.push_u32_le(flags) }
+    b.push_str(name)
+    b.resize(from + size, 0)
 }
 
 /// `nlist_64` for each of `names`, or `nlist` when `wide` is false, and their texts, which begin with one that is empty.
@@ -87,17 +133,49 @@ priv fn symbol_table(names: [str], wide: bool) -> (Vec<u8>, Vec<u8>) {
 /// `LC_SYMTAB` for a table that begins at `at`.
 priv fn push_symtab(mut b: std.bytes.Bytes, at: u64, count: u64, table: u64, texts: u64) { for word in [2u64, 24, at, count, at + table, texts] { b.push_u32_le(word.to_u32()) } }
 
+/// How far each of `starts` lies behind the one before, and the first one behind the beginning of `__TEXT`, as `LC_FUNCTION_STARTS` has it: seven bits in each byte, the lowest first, and a 0 behind the
+/// last.
+priv fn distances(starts: [u64]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let before: u64 = 0
+    for at in starts {
+        let left = TEXT_AT + at - before
+        before = TEXT_AT + at
+        while left >= 0x80 {
+            out.push((left % 0x80 + 0x80).to_u8())
+            left /= 0x80
+        }
+        out.push(left.to_u8())
+    }
+    out.push(0)
+    while out.len() % 8 != 0 { out.push(0) }
+    out
+}
+
 /// The bytes of one 64-bit image: header, load commands, then filler up to its segments' size.
 pub fn Macho.bytes(m: Macho) -> Vec<u8> {
     let cmds = std.bytes.Bytes.new()
     let count: u32 = 5
     let (table, texts) = symbol_table(m.symbols, true)
-    let linkedit_at = m.text_bytes + m.data_bytes
-    let linkedit_bytes = std.num.max(m.linkedit_bytes, if m.symbols.is_empty() { 0 } else { table.len() + texts.len() })
+    let const_bytes: u64 = 0
+    for s in m.const_sections { const_bytes += s.1 }
+    let linkedit_at = m.text_bytes + const_bytes + m.data_bytes
+    let starts = if m.function_starts.is_empty() { [] } else { distances(m.function_starts) }
+    let linkedit_bytes = std.num.max(m.linkedit_bytes, (if m.symbols.is_empty() { 0 } else { table.len() + texts.len() }) + starts.len())
     push_segment(mut cmds, "__PAGEZERO", 0x1_0000_0000, 0, 0, [])
-    push_segment(mut cmds, "__TEXT", m.text_bytes, 0, m.text_bytes, m.sections)
-    push_segment(mut cmds, "__DATA", m.data_bytes + 4_096, m.text_bytes, m.data_bytes, [("__bss", 4_096)])
+    push_segment(mut cmds, "__TEXT", m.text_bytes, 0, m.text_bytes, m.sections, if starts.is_empty() { 0 } else { TEXT_AT })
+    if !m.const_sections.is_empty() {
+        push_segment(mut cmds, "__DATA_CONST", const_bytes, m.text_bytes, const_bytes, m.const_sections)
+        count += 1
+    }
+    push_segment(mut cmds, "__DATA", m.data_bytes + 4_096, m.text_bytes + const_bytes, m.data_bytes, [("__bss", 4_096)])
     push_segment(mut cmds, "__LINKEDIT", linkedit_bytes, linkedit_at, linkedit_bytes, [])
+    if m.fixups != .Missing {
+        let words: Vec<u32> = match m.fixups { .Chained => [0x8000_0034, 16, linkedit_at.to_u32(), 0], .Info => [0x22, 48], _ => [0x8000_0022, 48] }
+        while words.len() * 4 < words[1].to_u64() { words.push(0) }
+        for word in words { cmds.push_u32_le(word) }
+        count += 1
+    }
     cmds.push_u32_le(0x1b)
     cmds.push_u32_le(24)
     for i in 0..16 { cmds.push_byte((i * 16 + i).to_u8()) }
@@ -113,6 +191,10 @@ pub fn Macho.bytes(m: Macho) -> Vec<u8> {
         push_symtab(mut cmds, linkedit_at, m.symbols.len(), table.len(), texts.len())
         count += 1
     }
+    if !starts.is_empty() {
+        for word in [0x26u64, 16, linkedit_at + linkedit_bytes - starts.len(), starts.len()] { cmds.push_u32_le(word.to_u32()) }
+        count += 1
+    }
     if m.platform_command == .BuildVersion {
         for word in [0x32u32, 24, m.platform, 0x0010_0000, 0x0012_0000, 0] { cmds.push_u32_le(word) }
         count += 1
@@ -121,6 +203,8 @@ pub fn Macho.bytes(m: Macho) -> Vec<u8> {
         for word in [0x25u32, 16, 0x000c_0000, 0x000d_0000] { cmds.push_u32_le(word) }
         count += 1
     }
+    for (link, name) in m.libraries { push_library(mut cmds, link, name) }
+    count += m.libraries.len().to_u32()
     if m.encrypted {
         for word in [0x2cu32, 24, 16_384, 4_096, 1, 0] { cmds.push_u32_le(word) }
         count += 1
@@ -135,7 +219,8 @@ pub fn Macho.bytes(m: Macho) -> Vec<u8> {
         out.push_bytes(table)
         out.push_bytes(texts)
     }
-    fill(mut out, linkedit_at + linkedit_bytes, m.seed)
+    fill(mut out, linkedit_at + linkedit_bytes - starts.len(), m.seed)
+    out.push_bytes(starts)
     out.view_of().to_vec()
 }
 

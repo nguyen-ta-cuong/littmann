@@ -57,7 +57,7 @@ When it knows where the app was built, it says **Found project MyApp** on the le
 
 Without one, the main executable is a single blue block. With one, it falls apart into modules: yours, and every package that was linked in.
 
-1. In the build settings of the app, set **Write Link Map File** (`LD_GENERATE_MAP_FILE`) to **Yes** for Release.
+1. In the build settings of the project, set **Write Link Map File** (`LD_GENERATE_MAP_FILE`) to **Yes** for Release. In those of one target it is only for that one, and the [frameworks](/docs/launch/#linkmaps) of the app have none.
 2. Archive again.
 3. Open the archive. Littmann says **Found MyApp LinkMap**. Click **Use**.
 
@@ -70,4 +70,5 @@ That is a yes for all builds of this app, so later ones get their linker maps wi
 - [What the app can do](/docs/app/), with all keys.
 - [All sixteen rules](/docs/findings/), and what to do about each.
 - [The code that nothing uses](/docs/dead-code/), and how to take it out.
+- [What runs at launch](/docs/launch/), whose it is, and what your last change has added.
 - [Give it to your agent](/docs/agents/), or [stop growth in CI](/docs/ci/).

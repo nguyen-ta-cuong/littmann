@@ -1,0 +1,139 @@
+/// What a launch runs now and did not run before: two recordings of one way to start, side by side. Each is of a build of its own, so all that they have in
+/// common is names.
+namespace launch
+
+/// An earlier recording, and the position of the one in [[Question.ways]] that it is compared with.
+priv struct Earlier {
+    way: Way,
+    now: u64,
+}
+
+/// How many new functions an answer names. It counts all of them.
+pub const MOST_ADDED: u64 = 1_000
+
+/// Has [[Question.answer]] say what the recording at the position `now` needs and `before` did not.
+pub fn Question.compare(mut q: Question, now: u64, before: ir.Recording) { q.earlier = .Some(Earlier { way: way_of(before, mut q.names, mut q.objects), now }) }
+
+/// What compilers call code that several functions of a file share. The number behind it is another one in every build.
+priv const SHARED: str = "OUTLINED_FUNCTION_"
+
+/// What a linker that optimizes puts behind the name of a private function, with a number that depends on all other code in its file.
+priv const PROMOTED: str = ".llvm."
+
+/// `name` without the numbers that change from build to build although the code does not. A compiler also counts what has one name in a file: `_block_destroy_helper.72`.
+priv fn lasting(name: str) -> str {
+    let shared = name.find(SHARED) ?? name.len()
+    if shared < name.len() { return name[0..shared + SHARED.len()].clone() }
+    let end = name.find(PROMOTED) ?? name.len()
+    let digits = end
+    while digits > 0 && std.text.is_ascii_digit(name.byte(digits - 1)) { digits -= 1 }
+    if digits < end && digits > 1 && name.byte(digits - 1) == '.' { end = digits - 1 }
+    name[0..end].clone()
+}
+
+/// A number for each of `names`. Two that only differ in what does not last have the same.
+priv fn lasting_numbers(names: [str]) -> Vec<u64> {
+    let all: Map<str, u64> = Map.new()
+    [number(mut all, lasting(n)) for n in names]
+}
+
+/// What `w` needs until the end of the phase `until`, by its place.
+priv fn needs_until(w: Way, until: u64) -> Vec<Need> {
+    let at = [i for i in 0..w.needs.len() if w.needs[i].phase <= until]
+    at.sort_by { a, b => by_place(w.needs[a], w.needs[b]).then(a.cmp(b)) }
+    [w.needs[i] for i in at]
+}
+
+/// The binaries in which something ran without a name in `a` or in `b`, each by its number in `in_a` or `in_b`. What ran in one of these cannot be compared: with names in one of the two alone, all of it
+/// would look new, or gone, and without any, none of it.
+priv fn nameless_in(a: Way, b: Way, in_a: [u64], in_b: [u64]) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    for i in 0..in_a.len() { if a.nameless[i] > 0 { let _ = out.insert(in_a[i]) } }
+    for i in 0..in_b.len() { if b.nameless[i] > 0 { let _ = out.insert(in_b[i]) } }
+    out
+}
+
+/// The binary of `n`, by its number in `binaries`.
+priv fn binary_among(binaries: [u64], n: Need) -> u64 { if n.binary < binaries.len() { binaries[n.binary] } else { ANY } }
+
+/// What is new in a launch, by its place, and how many functions are gone from it.
+priv struct Change {
+    added: Vec<Need>,
+    gone: u64,
+}
+
+/// What `new` has and `old` does not. `words` has the lasting numbers of all names.
+///
+/// Several functions can have one name, so this counts them. Those in one object file of one binary come first. What is left then can have moved to another file or into a
+/// framework, and that is nothing new.
+priv fn change(old: [Need], new: [Need], old_binaries: [u64], new_binaries: [u64], words: [u64]) -> Change {
+    let there: Map<(u64, u64, u64), u64> = Map.new()
+    for n in old {
+        let key = (binary_among(old_binaries, n), n.object, words[n.name])
+        there.insert(key, (there.lookup(key) ?? 0) + 1)
+    }
+    let rest: Vec<Need> = []
+    for n in new {
+        let key = (binary_among(new_binaries, n), n.object, words[n.name])
+        let left = there.lookup(key) ?? 0
+        if left > 0 { there.insert(key, left - 1) } else { rest.push(n) }
+    }
+    let (elsewhere, gone): (Map<u64, u64>, u64) = (Map.new(), 0)
+    for (key, left) in there.entries() {
+        elsewhere.insert(key.2, (elsewhere.lookup(key.2) ?? 0) + left)
+        gone += left
+    }
+    let added: Vec<Need> = []
+    for n in rest {
+        let left = elsewhere.lookup(words[n.name]) ?? 0
+        if left == 0 {
+            added.push(n)
+            continue
+        }
+        elsewhere.insert(words[n.name], left - 1)
+        gone -= 1
+    }
+    Change { added, gone }
+}
+
+/// What the earlier recording `e` says about the launch `now`, until `mark`. `names` and `objects` are those of the question, and `by_path` says where in `codes` a binary is. Its file and
+/// its build are for others to say.
+priv fn since(e: Earlier, now: Way, mark: ir.LaunchMark, codes: [Code], by_path: Map<str, u64>, names: [str], objects: [str], words: [u64]) -> ir.LaunchSince {
+    let paths: Map<str, u64> = Map.new()
+    let (old_binaries, new_binaries) = ([number(mut paths, b) for b in e.way.binaries], [number(mut paths, b) for b in now.binaries])
+    let (old, new) = (needs_until(e.way, phase_at(mark)), needs_until(now, phase_at(mark)))
+    let apart = nameless_in(e.way, now, old_binaries, new_binaries)
+    old.retain { n => !apart.contains(binary_among(old_binaries, n)) }
+    new.retain { n => !apart.contains(binary_among(new_binaries, n)) }
+    let change = change(old, new, old_binaries, new_binaries, words)
+    let out = ir.LaunchSince { path: "", called: e.way.called.clone(), version: .None, build: .None, functions_before: old.len(), functions: new.len(), added: change.added.len(), gone: change.gone, modules: [], modules_total: 0, files: [], files_total: 0, new_functions: [], not_compared: [paths.keys_view()[i].clone() for i in 0..paths.len() if apart.contains(i)] }
+    let (at, file_at): (Map<str, u64>, Map<str, u64>) = (Map.new(), Map.new())
+    for n in change.added {
+        let path: str = now.binaries.get_cloned(n.binary) ?? ""
+        // What this build does not have has no module here.
+        let (module, whole_module): (Option<str>, bool) = (.None, false)
+        if by_path.lookup_str(path) is .Some(b) && find(codes[b], n) is .Some(k) {
+            let f = codes[b].functions[k.function]
+            let from = codes[b].objects[f.object.to_u64()]
+            let name = parsers.linkmap.module_of(from)
+            // What a target of the project compiles lies in a folder of its own, and one of a library has that in front.
+            whole_module = from.ends_with("/$name.o") && !parsers.linkmap.is_own(from)
+            let next = out.modules.len()
+            let m = at.ensure("$b/$name", next)
+            if m == next { out.modules.push(ir.NewAtLaunch { name: name.clone(), binary: path.clone(), owner: .None, added: 0, code_bytes: 0 }) }
+            out.modules[m].added += 1
+            out.modules[m].code_bytes += f.bytes
+            module = .Some(name)
+        }
+        let next = out.files.len()
+        let file = file_at.ensure("${n.binary}/${module ?? ""}/${n.object}", next)
+        if file == next { out.files.push(ir.NewInFile { module: module.clone(), binary: path.clone(), object: objects[n.object].clone(), whole_module, added: 0 }) }
+        out.files[file].added += 1
+        if out.new_functions.len() < MOST_ADDED { out.new_functions.push(ir.NewFunction { module, binary: path, object: objects[n.object].clone(), name: names[n.name].clone() }) }
+    }
+    out.modules.sort_by { a, b => b.added.cmp(a.added).then(b.code_bytes.cmp(a.code_bytes)).then(a.name.cmp(b.name)).then(a.binary.cmp(b.binary)) }
+    out.modules_total = out.modules.len()
+    out.files.sort_by { a, b => b.added.cmp(a.added).then(a.object.cmp(b.object)).then((a.module ?? "").cmp(b.module ?? "")).then(a.binary.cmp(b.binary)) }
+    out.files_total = out.files.len()
+    out
+}

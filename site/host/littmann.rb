@@ -23,6 +23,8 @@ cask "littmann" do
 
   zap trash: [
     "~/Library/Application Support/Littmann",
+    "~/Library/Caches/Littmann",
+    "~/Library/Caches/littmann-ipatool.lock",
     "~/Library/Preferences/dev.littmann.viewer.plist",
     "~/Library/Saved Application State/dev.littmann.viewer.savedState",
   ]

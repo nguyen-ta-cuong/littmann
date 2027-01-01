@@ -41,3 +41,14 @@ The sizes of an app need a build. This one needs no team and no signature:
 xcodebuild -scheme Ferry -destination generic/platform=iOS -archivePath /tmp/Ferry.xcarchive CODE_SIGNING_ALLOWED=NO archive
 littmann summary /tmp/Ferry.xcarchive --project . --format markdown
 ```
+
+What runs when it starts takes a build for the simulator with its linker map, and a simulator. This one is there for nothing else:
+
+```sh
+xcodebuild build -scheme Ferry -configuration Release -destination 'generic/platform=iOS Simulator' -derivedDataPath /tmp/ferry LD_GENERATE_MAP_FILE=YES
+map=$(find /tmp/ferry -name Ferry-LinkMap-normal-arm64.txt)
+xcrun simctl create Ferry 'iPhone 17'
+littmann record /tmp/ferry/Build/Products/Release-iphonesimulator/Ferry.app --linkmap $map --simulator Ferry --output /tmp/ferry.launch.json
+littmann launch /tmp/ferry/Build/Products/Release-iphonesimulator/Ferry.app --linkmap $map --recording /tmp/ferry.launch.json --format markdown
+xcrun simctl delete Ferry
+```

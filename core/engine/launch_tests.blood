@@ -1,0 +1,1108 @@
+/// How a build starts, from an app with its LinkMaps and recordings to the document that `launch` prints, and back: what a recorder saw becomes a recording.
+namespace engine
+
+/// An app in a folder, as Xcode leaves it for the simulator.
+priv layer Unpacked(move files: Vec<(str, Vec<u8>)>): ir.ArtifactSource {
+    fn list(dir: str) -> Vec<ir.SourceItem> fails { ir.SourceError } {
+        let out: Vec<ir.SourceItem> = []
+        for f in files {
+            let rest = if dir.is_empty() { f.0.clone() } else { std.text.strip_prefix(f.0, "$dir/") ?? "" }
+            let end = rest.find("/") ?? rest.len()
+            let item = ir.SourceItem { name: rest[0..end].clone(), kind: if end < rest.len() { .Folder } else { .File }, bytes: if end < rest.len() { 0 } else { f.1.len() } }
+            if !rest.is_empty() && !out.contains(item) { out.push(item) }
+        }
+        out
+    }
+    fn size(path: str) -> u64 fails { ir.SourceError } {
+        for f in files { if f.0 == path { return f.1.len() } }
+        fail ir.SourceError { path: path.clone(), reason: "no such file" }
+    }
+    fn read_at(path: str, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { ir.SourceError } {
+        for f in files {
+            if f.0 != path { continue }
+            let (from, to) = (std.num.min(at, f.1.len()), std.num.min(std.u64.saturating_add(at, len), f.1.len()))
+            into.push_bytes(f.1.view_of()[from..to])
+            return to - from
+        }
+        fail ir.SourceError { path: path.clone(), reason: "no such file" }
+    }
+}
+
+/// The LinkMap of `binary` with `count` functions of `bytes` bytes each, called `_<front>0` and so on, and `_main` in the place of the second one when it is the main executable.
+priv fn code_map(binary: str, front: str, object: str, count: u64, bytes: u64) -> harness.LinkMap {
+    harness.LinkMap { path: "/b/$binary", objects: [object.clone()], symbols: [("__text", 1, bytes, if i == 1 && front == "app" { "_main" } else { "_$front$i" }) for i in 0..count] }
+}
+
+/// The binary that `m` is about: it has as many bytes of code.
+priv fn code_of_map(m: harness.LinkMap, platform: u32) -> Vec<u8> {
+    let bytes: u64 = 0
+    for s in m.symbols { if s.0 == "__text" { bytes += s.2 } }
+    harness.Macho { platform, sections: [("__text", bytes)], text_bytes: bytes + 4_096 }.bytes()
+}
+
+priv const KIT: str = "Frameworks/Kit.framework/Kit"
+
+/// The LinkMaps of Nimbus: an executable with 40 functions of a quarter of a page, and a framework with 12.
+priv fn app_map() -> harness.LinkMap { code_map("Nimbus.app/Nimbus", "app", "/b/Nimbus.build/Objects-normal/arm64/Home.o", 40, 4_096) }
+
+priv fn kit_map() -> harness.LinkMap { code_map("Nimbus.app/$KIT", "kit", "/b/libMaps.a[2](Tile.o)", 12, 4_096) }
+
+/// Its files, built for `platform`.
+priv fn nimbus_files(platform: u32) -> Vec<(str, Vec<u8>)> {
+    let info = harness.bplist([("CFBundleExecutable", "Nimbus"), ("CFBundleIdentifier", "com.example.nimbus"), ("CFBundleShortVersionString", "7.4.0"), ("CFBundleVersion", "4120")])
+    [("Info.plist", info), ("Nimbus", code_of_map(app_map(), platform)), (KIT.clone(), code_of_map(kit_map(), platform)), ("a.json", b"{}")]
+}
+
+priv fn given(name: str, move data: Vec<u8>) -> Companion { Companion { name: name.clone(), data } }
+
+priv fn both_maps() -> Vec<Companion> { [given("maps/Nimbus-LinkMap.txt", app_map().bytes()), given("maps/Kit-LinkMap.txt", kit_map().bytes())] }
+
+/// What is known about the launch of Nimbus as an `.ipa`.
+priv fn nimbus_launch(move linkmaps: Vec<Companion>, move recordings: Vec<Companion>, owners: Option<str>, move follows: Option<Companion>) -> ir.LaunchScan needs { std.tasks.Tasks } fails { Error } { nimbus_launch_in(nimbus_files(harness.IOS), linkmaps, recordings, owners, follows)? }
+
+priv fn nimbus_launch_in(files: Vec<(str, Vec<u8>)>, move linkmaps: Vec<Companion>, move recordings: Vec<Companion>, owners: Option<str>, move follows: Option<Companion>) -> ir.LaunchScan needs { std.tasks.Tasks } fails { Error } {
+    let request = LaunchRequest { artifact: ArtifactRef { kind: .Ipa, name: "Nimbus.ipa" }, linkmaps, recordings, owners: if owners is .Some(o) { .Some(given("owners.json", std.bytes.of_str(o))) } else { .None }, follows }
+    provide { ir.ArtifactSource.Memory(harness.ipa("Nimbus.app", files, harness.ZipStyle {})), ir.ProjectSource.Absent } { read_launch(request, Options {})? }
+}
+
+/// A recording of Nimbus: `launches` have the numbers of the functions of the executable and, from 100 on, of the framework. In each, two ran before `main`, half until the app had launched, and
+/// all but the last one until it was active.
+priv fn recorded(launches: Vec<Vec<u64>>) -> ir.Recording {
+    let r = ir.Recording {
+        schema_version: ir.SCHEMA_VERSION, tool_version: "0.0.0", called: "", launches: [], bundle_id: .Some("com.example.nimbus"), version: .None, build: .None, ios: "26.5",
+        binaries: [ir.RecordedBinary { path: "Nimbus", functions: 40, left_alone: 0, named: true }, ir.RecordedBinary { path: KIT.clone(), functions: 12, left_alone: 0, named: true }], functions: [],
+    }
+    for l in launches {
+        let ran: Vec<u64> = []
+        for n in l {
+            let name = if n == 1 { "_main" } else if n < 100 { "_app$n" } else { "_kit${n - 100}" }
+            let at = r.functions.find_index({ f => f.name == name }) ?? r.functions.len()
+            if at == r.functions.len() { r.functions.push(ir.RecordedFunction { binary: if n < 100 { 0 } else { 1 }, object: if n < 100 { "Home.o" } else { "libMaps.a(Tile.o)" }, name, bytes: 4_096 }) }
+            ran.push(at)
+        }
+        let all = ran.len()
+        r.launches.push(ir.RecordedLaunch { main: std.num.min(2, all), launched: std.num.max(all / 2, std.num.min(2, all)), active: std.num.max(std.u64.saturating_sub(all, 1), std.num.min(2, all)), ran })
+    }
+    r
+}
+
+priv fn recording_file(r: ir.Recording) -> Companion { given("recordings/cold.launch.json", std.bytes.of_str(std.json.encode(r))) }
+
+/// Starts Nimbus with functions on six pages of the executable, and one of the framework.
+priv fn cold() -> ir.Recording { recorded([[0, 100, 1, 9, 13, 104, 17, 21], [0, 100, 1, 9, 13, 104, 17, 21]]) }
+
+priv fn launch_warnings(s: ir.LaunchScan) -> Vec<str> { ["${w.code} ${w.message}" for w in s.warnings] }
+
+test "how a build starts is known from the app, its LinkMaps and a recording" {
+    provide { std.tasks.PoolTasks } {
+        let owners = "{\"rules\": [{\"bundle\": \"Nimbus\", \"owner\": \"@app\"}, {\"module\": \"Maps\", \"owner\": \"@maps\"}, {\"bundle\": \"Frameworks\", \"owner\": \"@nobody-asked\"}]}"
+        let s = nimbus_launch(both_maps(), [recording_file(cold())], .Some(owners), .None)?
+        assert s.app == ir.LaunchApp { name: "Nimbus.ipa", bundle_id: .Some("com.example.nimbus"), version: .Some("7.4.0"), build: .Some("4120"), platform: .Device }
+        assert s.recordings == [ir.RecordingRow { path: "recordings/cold.launch.json", called: "", version: .None, build: .None, ios: "26.5", launches: 2, same_pct: 100, functions: 8, found: 8, found_pct: 100, pages: 6, pages_in_order: 3 }]
+        assert [m.totals.pages for m in s.marks] == [3, 6, 7] && [m.totals.pages_in_order for m in s.marks] == [2, 3, 3]
+        assert [b.path.clone() for b in s.marks[1].binaries] == ["Nimbus", KIT]
+        // A rule about the module comes before one about the binary that it is in.
+        assert ["${m.name} ${m.binary} ${m.owner ?? "-"}" for m in s.marks[1].modules] == ["Nimbus Nimbus @app", "Maps $KIT @maps"]
+        assert s.order.len() == 8 && s.order[0].name == "_app0" && s.order_left_out == 0 && s.follows.is_none()
+        assert s.warnings.is_empty()
+        // Without owners nobody owns anything, and with rules about something else it is nobody.
+        assert nimbus_launch(both_maps(), [recording_file(cold())], .None, .None)?.marks[1].modules[0].owner == .None
+        assert nimbus_launch(both_maps(), [recording_file(cold())], .Some("{\"rules\": [{\"path\": \"Nimbus\", \"owner\": \"@x\"}]}"), .None)?.marks[1].modules[0].owner == .Some("@unowned")
+    }
+}
+
+test "the LinkMap of an object file says nothing about a launch, and nobody hears of it beside others" {
+    provide { std.tasks.PoolTasks } {
+        let maps = both_maps()
+        let part = given("p.txt", code_map("Products/Kit.o", "kit", "Tile.o", 12, 4_096).bytes())
+        let alone = nimbus_launch(both_maps(), [recording_file(cold())], .None, .None)?
+        maps.insert(0, part.clone())?
+        maps.push(part.clone())
+        assert nimbus_launch(maps, [recording_file(cold())], .None, .None)? == alone
+        assert launch_warnings(nimbus_launch([part], [], .None, .None)?)[0] == "W_LINKMAP_UNMATCHED p.txt: describes Kit.o, and the app has no such binary"
+    }
+}
+
+test "without a recording and without LinkMaps, the app alone is described" {
+    provide { std.tasks.PoolTasks } {
+        let s = nimbus_launch([], [], .None, .None)?
+        assert s.marks.is_empty() && s.recordings.is_empty() && s.order.is_empty() && s.app.version == .Some("7.4.0")
+        assert s.before_main.own_libraries_total == s.before_main.own_libraries.len()
+        assert launch_warnings(s)[0] == "W_LINKMAP_MISSING Nimbus is loaded at the start and has no LinkMap here, so nobody knows what a launch reads of it"
+    }
+}
+
+test "a LinkMap of another build is left out, and says so as in every report" {
+    provide { std.tasks.PoolTasks } {
+        let other = code_map("Nimbus.app/Nimbus", "app", "A.o", 41, 4_096)
+        let elsewhere = code_map("Tram.app/Tram", "app", "A.o", 1, 8)
+        let intel = harness.LinkMap { arch: "x86_64", ..kit_map() }
+        let s = nimbus_launch([given("a.txt", other.bytes()), given("b.txt", elsewhere.bytes()), given("c.txt", intel.bytes()), given("d.txt", kit_map().bytes()), given("e.txt", kit_map().bytes())], [recording_file(cold())], .None, .None)?
+        assert [w.code.clone() for w in s.warnings] == ["W_LINKMAP_UNMATCHED", "W_LINKMAP_UNMATCHED", "W_LINKMAP_ARCH_MISMATCH", "W_LINKMAP_UNMATCHED", "W_LINKMAP_MISSING"]
+        assert s.warnings[0].message == "a.txt: from another build of Nimbus: __text is 167936 bytes there and 163840 in the app" && s.warnings[3].message == "e.txt: $KIT has a LinkMap already"
+        // What is left is the framework. Two of the eight functions are in there.
+        assert s.marks[2].totals.functions == 12 && s.recordings[0].found == 2
+        assert s.warnings[4].message == "cold.launch.json: 6 of its 8 functions are in Nimbus, which has no LinkMap here. LD_GENERATE_MAP_FILE=YES behind xcodebuild makes one"
+    }
+}
+
+/// What a recording comes to in a build: how many functions it is about, how many of these nobody can look up, how many are found, and as a percentage.
+priv fn numbers_of(r: ir.RecordingRow) -> (u64, u64, u64, u64) {
+    let pct: u64 = r.found_pct
+    (r.functions, r.unmapped, r.found, pct)
+}
+
+/// The LinkMap of the executable alone, as where the setting is in the target of the app.
+priv fn app_alone() -> Vec<Companion> { [given("a.txt", app_map().bytes())] }
+
+test "a recording is not of another build because a LinkMap is missing, and whoever records again would hear the same" {
+    provide { std.tasks.PoolTasks } {
+        // All eight functions are in this very build. Two of them are in the framework.
+        let how = "LD_GENERATE_MAP_FILE=YES behind xcodebuild makes"
+        for (maps, numbers, said) in [
+            (both_maps(), (8u64, 0u64, 8u64, 100u64), ""), (app_alone(), (8, 2, 6, 100), "2 of its 8 functions are in Kit, which has no LinkMap here. $how one"),
+            // Without any LinkMap, nobody can say whether this is a recording of something else, and so nobody says it.
+            ([given("k.txt", kit_map().bytes())], (8, 6, 2, 100), "6 of its 8 functions are in Nimbus, which has no LinkMap here. $how one"), ([], (8, 8, 0, 0), "8 of its 8 functions are in 2 binaries that have no LinkMap here. $how one for each"),
+        ] {
+            let s = nimbus_launch(maps.clone(), [recording_file(cold())], .None, .None)?
+            assert numbers_of(s.recordings[0]) == numbers && launch_warnings(s) == (if said.is_empty() { [] } else { ["W_LINKMAP_MISSING cold.launch.json: $said"] })
+        }
+        // One in ten may be gone all the same, as in any recording: of 14 functions, 4 are in the framework.
+        let worn = recorded([[0, 1, 9, 13, 17, 21, 25, 29, 33, 37, 100, 101, 102, 103]])
+        worn.functions[2].name = "_gone"
+        assert [w.code.clone() for w in nimbus_launch(app_alone(), [recording_file(worn)], .None, .None)?.warnings] == ["W_LINKMAP_MISSING"]
+        // When half of the executable is gone as well, no LinkMap makes up for that.
+        let old = cold()
+        for i in [0u64, 3, 4] { old.functions[i].name = "_gone$i" }
+        let s = nimbus_launch(app_alone(), [recording_file(old)], .None, .None)?
+        assert numbers_of(s.recordings[0]) == (8, 2, 3, 50) && launch_warnings(s) == ["W_RECORDING_OTHER_BUILD cold.launch.json: only 3 of the 6 functions of it that can be looked up are in this build (50%), so it is time to record again", "W_LINKMAP_MISSING cold.launch.json: 2 of its 8 functions are in Kit, which has no LinkMap here. $how one"]
+        // Without any LinkMap it can be one of another version all the same.
+        let before = ir.Recording { version: .Some("7.3.1"), ..cold() }
+        assert [w.code.clone() for w in nimbus_launch([], [recording_file(before)], .None, .None)?.warnings] == ["W_RECORDING_OTHER_VERSION", "W_LINKMAP_MISSING"]
+    }
+}
+
+test "what ran without a name is a part of the recording that nobody can look up, and no reason to call it one of another build" {
+    provide { std.tasks.PoolTasks } {
+        // Somebody has recorded with the LinkMap of the executable alone.
+        let blind = recorded([[0, 1, 9, 13, 17, 21]])
+        blind.binaries[1] = ir.RecordedBinary { named: false, unnamed_ran: 2, ..blind.binaries[1].clone() }
+        let s = nimbus_launch(both_maps(), [recording_file(blind)], .None, .None)?
+        assert numbers_of(s.recordings[0]) == (8, 2, 6, 100) && s.unmapped == [ir.Unmapped { recording: 0, binary: KIT.clone(), has_linkmap: true, functions: 2 }]
+        assert launch_warnings(s) == ["W_LINKMAP_MISSING cold.launch.json: the 2 functions that ran in Kit have no names, because it had no LinkMap when that was recorded"]
+        // A framework that somebody else has built never has one, neither then nor here.
+        let closed = nimbus_launch(app_alone(), [recording_file(blind)], .None, .None)?
+        assert numbers_of(closed.recordings[0]) == (8, 2, 6, 100) && !closed.unmapped[0].has_linkmap
+        assert launch_warnings(closed) == ["W_LINKMAP_MISSING cold.launch.json: 2 of its 8 functions have no names. Kit had no LinkMap when that was recorded, and has none here"]
+        // Nothing ran in it, and so nothing is missing.
+        blind.binaries[1].unnamed_ran = 0
+        assert launch_warnings(nimbus_launch(both_maps(), [recording_file(blind)], .None, .None)?).is_empty()
+        blind.binaries[1].unnamed_ran = 1
+        assert launch_warnings(nimbus_launch(both_maps(), [recording_file(blind)], .None, .None)?).view_of().any({ w => w.contains(": the 1 function that ran in Kit has no name, because it had") })
+        assert launch_warnings(nimbus_launch(app_alone(), [recording_file(blind)], .None, .None)?) == ["W_LINKMAP_MISSING cold.launch.json: 1 of its 7 functions has no name. Kit had no LinkMap when that was recorded, and has none here"]
+        let one = nimbus_launch(app_alone(), [recording_file(recorded([[0, 1, 9, 100]]))], .None, .None)?
+        assert launch_warnings(one) == ["W_LINKMAP_MISSING cold.launch.json: 1 of its 4 functions is in Kit, which has no LinkMap here. LD_GENERATE_MAP_FILE=YES behind xcodebuild makes one"] && refused_for(one, LaunchBudgets { pages: .Some(9) }).contains(" nobody can look up 1 of the 4 functions in recordings/cold.launch.json. $KIT has no LinkMap here. ")
+        blind.binaries[1].unnamed_ran = std.u64.MAX
+        assert nimbus_launch(both_maps(), [recording_file(blind)], .None, .None)?.recordings[0].functions == std.u64.MAX
+    }
+}
+
+test "a binary that is loaded at the start and has no LinkMap is a warning, unless a recording says more about it" {
+    provide { std.tasks.PoolTasks } {
+        let files = nimbus_files(harness.IOS)
+        files[1].1 = linked_with(files[1].1.clone(), ["@rpath/Kit.framework/Kit"], false)
+        let unknown = "W_LINKMAP_MISSING $KIT is loaded at the start and has no LinkMap here, so nobody knows what a launch reads of it"
+        assert launch_warnings(nimbus_launch_in(files, app_alone(), [], .None, .None)?) == [unknown.clone()]
+        // Something ran in it, or it was watched and nothing did.
+        assert launch_warnings(nimbus_launch_in(files, app_alone(), [recording_file(cold())], .None, .None)?) == ["W_LINKMAP_MISSING cold.launch.json: 2 of its 8 functions are in Kit, which has no LinkMap here. LD_GENERATE_MAP_FILE=YES behind xcodebuild makes one"]
+        let quiet = recorded([[0, 1, 9, 13]])
+        assert nimbus_launch_in(files, app_alone(), [recording_file(quiet)], .None, .None)?.warnings.is_empty()
+        // One of two recordings has never heard of it, as from before it was there. And what ran in one launch of three can run in the next one.
+        let old = recorded([[0, 1, 9, 13]])
+        old.binaries.truncate(1)
+        assert launch_warnings(nimbus_launch_in(files, app_alone(), [recording_file(quiet), recording_file(old)], .None, .None)?) == [unknown.clone()]
+        assert launch_warnings(nimbus_launch_in(files, app_alone(), [recording_file(recorded([[0, 1, 100], [0, 1], [0, 1]]))], .None, .None)?).contains(unknown)
+    }
+}
+
+/// The executable of Nimbus, whose functions begin where `m` has them.
+priv fn telling_where(m: harness.LinkMap) -> Vec<u8> {
+    let (starts, bytes): (Vec<u64>, u64) = ([], 0)
+    for s in m.symbols {
+        starts.push(bytes)
+        bytes += s.2
+    }
+    harness.Macho { sections: [("__text", bytes)], text_bytes: bytes + 4_096, function_starts: starts }.bytes()
+}
+
+test "a LinkMap of the same functions in another order is of another build, although every size agrees" {
+    provide { std.tasks.PoolTasks } {
+        // What an order file does: it moves the last function to the front, and nothing gets larger.
+        let old = harness.LinkMap { path: "/b/Nimbus.app/Nimbus", objects: ["/b/Home.o"], symbols: [("__text", 1, 100 + 4 * i, "_app$i") for i in 0u64..40] }
+        let new = harness.LinkMap { path: "/b/Nimbus.app/Nimbus", objects: ["/b/Home.o"], symbols: old.symbols.clone() }
+        let last = new.symbols.pop()?
+        new.symbols.insert(0, last)?
+        let order = given("a.order", b"_app39\n")
+        let builds = [old, new]
+        for (app, map) in [(0u64, 1u64), (1, 0), (0, 0), (1, 1)] {
+            let (files, fits) = (nimbus_files(harness.IOS), app == map)
+            files[1].1 = telling_where(builds[app])
+            let s = nimbus_launch_in(files, [given("a.txt", builds[map].bytes())], [], .None, .Some(order.clone()))?
+            assert s.follows is .Some(f) && f.found == (if fits { 1 } else { 0 })
+            if !fits { assert launch_warnings(s)[0] == "W_LINKMAP_UNMATCHED a.txt: from another build of Nimbus: 39 of its 40 functions begin elsewhere in the app" }
+            // The right one is taken, also behind the wrong one.
+            let both = nimbus_launch_in(files, [given("a.txt", builds[map].bytes()), given("b.txt", builds[app].bytes())], [], .None, .Some(order.clone()))?
+            assert both.follows is .Some(f) && f.found == 1 && !both.warnings.any({ w => w.message.contains("a.txt: Nimbus has a LinkMap already") })
+        }
+        // Nobody records with a wrong one either.
+        let files = nimbus_files(harness.IOS_SIMULATOR)
+        files[1].1 = telling_where(builds[0])
+        let request = RecordingRequest { artifact: ArtifactRef { kind: .App, name: "Nimbus.app" }, linkmaps: [given("a.txt", builds[1].bytes())] }
+        assert provide { Unpacked(files.clone()) } { nameless(request)? } == .Some("a.txt: from another build of Nimbus: 39 of its 40 functions begin elsewhere in the app")
+        // Lines that nobody could read are no reason to say so.
+        let text = builds[0].bytes()
+        let at = std.bytes.find(text, 0, text.len(), "_app7\n")
+        for i in at - 20..at { text[i] = '?' }
+        let odd = nimbus_launch_in(files, [given("a.txt", text)], [], .None, .None)?
+        assert [w.code.clone() for w in odd.warnings] == ["W_LINKMAP_MALFORMED"]
+    }
+}
+
+test "LinkMaps with more code than an app can have are of another build" {
+    provide { std.tasks.PoolTasks } {
+        // Nothing in these binaries says how much code they have, so nothing else speaks against any LinkMap.
+        let files = [("Nimbus", harness.Macho {}.bytes()), (KIT.clone(), harness.Macho {}.bytes()), ("Info.plist", harness.bplist([("CFBundleExecutable", "Nimbus")]))]
+        let limits = parsers.bundle.Limits { max_install_bytes: 100_000 }
+        let (app, kit) = (code_map("Nimbus.app/Nimbus", "app", "A.o", 15, 4_096), code_map("Nimbus.app/$KIT", "kit", "K.o", 15, 4_096))
+        let tried: Vec<(Vec<Companion>, str, u64)> = [
+            ([given("a.txt", app_map().bytes())], "W_LINKMAP_UNMATCHED W_LINKMAP_MISSING", 0), ([given("a.txt", app.bytes())], "W_LINKMAP_MISSING", 15),
+            // Each of these two would be possible, and both together are not.
+            ([given("k.txt", kit.bytes()), given("a.txt", app.bytes())], "W_LINKMAP_UNMATCHED W_LINKMAP_MISSING", 15),
+        ]
+        for (maps, codes, functions) in move tried {
+            let request = LaunchRequest { artifact: ArtifactRef { kind: .Ipa, name: "Nimbus.ipa" }, linkmaps: maps, recordings: [recording_file(cold())] }
+            let s = provide { ir.ArtifactSource.Memory(harness.ipa("Nimbus.app", files, harness.ZipStyle {})), ir.ProjectSource.Absent } { read_launch(request, Options { limits })? }
+            assert std.text.join([w.code.clone() for w in s.warnings if w.code.starts_with("W_LINKMAP")], " ") == codes && s.marks[0].totals.functions == functions
+            assert s.warnings.view_of().all({ w => w.code != "W_LINKMAP_UNMATCHED" || w.message == "a.txt: from another build of Nimbus: no app has that much code" })
+        }
+    }
+}
+
+test "lines of a LinkMap that cannot be read are counted" {
+    provide { std.tasks.PoolTasks } {
+        let text = app_map().bytes()
+        text.push_bytes(b"0x1 broken\n")
+        assert launch_warnings(nimbus_launch([given("maps/a.txt", text), given("k.txt", kit_map().bytes())], [], .None, .None)?) == ["W_LINKMAP_MALFORMED a.txt: 1 line could not be read"]
+    }
+}
+
+test "a file that somebody named and that cannot be read stops the run" {
+    provide { std.tasks.PoolTasks } {
+        assert (try nimbus_launch([given("x.txt", b"no")], [], .None, .None)).err() is .Some(.Companion { name, reason }) && name == "x.txt" && reason.contains("linker map")
+        assert (try nimbus_launch([], [recording_file(cold()), given("old.json", b"no")], .None, .None)).err() is .Some(.Companion { name, reason }) && name == "old.json" && !reason.is_empty()
+        assert (try nimbus_launch([], [], .Some("{"), .None)).err() is .Some(.Companion { name, .. }) && name == "owners.json"
+        let request = LaunchRequest { artifact: ArtifactRef { kind: .Ipa, name: "x.ipa" } }
+        provide { ir.ArtifactSource.Memory(b"no archive"), ir.ProjectSource.Absent } { assert (try read_launch(request, Options {})).err() is .Some(.Archive) }
+    }
+}
+
+test "a recording that says little about this build is a warning" {
+    provide { std.tasks.PoolTasks } {
+        // Nine of ten functions are enough, and eight of ten are not.
+        let whole = recorded([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]])
+        whole.functions[9].name = "_gone"
+        assert launch_warnings(nimbus_launch(both_maps(), [recording_file(whole)], .None, .None)?).is_empty()
+        whole.functions[8].name = "_gone too"
+        assert launch_warnings(nimbus_launch(both_maps(), [recording_file(whole)], .None, .None)?) == ["W_RECORDING_OTHER_BUILD cold.launch.json: only 8 of its 10 functions are in this build (80%), so it is time to record again"]
+        // The same for launches that differ: nine of ten functions ran in both of these, and then eight.
+        assert launch_warnings(nimbus_launch(both_maps(), [recording_file(recorded([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [0, 1, 2, 3, 4, 5, 6, 7, 8]]))], .None, .None)?).is_empty()
+        assert launch_warnings(nimbus_launch(both_maps(), [recording_file(recorded([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [0, 1, 2, 3, 4, 5, 6, 7]]))], .None, .None)?) == ["W_RECORDING_UNEVEN cold.launch.json: only 80% of the functions that ran in one of its launches ran in all of them"]
+        // One in which nothing ran is no recording of another build, and not uneven either.
+        assert launch_warnings(nimbus_launch(both_maps(), [recording_file(recorded([[]]))], .None, .None)?) == ["W_RECORDING_OTHER_BUILD cold.launch.json has no function that ran in half of its launches, so it says nothing about this build"]
+        // Three launches with nothing in common need nothing, and that they differ is why.
+        assert [w.code.clone() for w in nimbus_launch(both_maps(), [recording_file(recorded([[0], [1], [2]]))], .None, .None)?.warnings] == ["W_RECORDING_OTHER_BUILD", "W_RECORDING_UNEVEN"]
+    }
+}
+
+test "what a recording has of a binary without a LinkMap is told apart from what this build does not have" {
+    provide { std.tasks.PoolTasks } {
+        // Six of the functions are in the executable, and two in the framework.
+        let (app, kit) = (both_maps()[0].clone(), both_maps()[1].clone())
+        let without_kit = [f.clone() for f in nimbus_files(harness.IOS) if f.0 != KIT]
+        let twice = recorded([[0, 100, 1], [0, 100, 1]])
+        let whole = nimbus_files(harness.IOS)
+        let cases: Vec<(Vec<(str, Vec<u8>)>, Vec<Companion>, Vec<ir.Recording>, str)> = [
+            (whole.clone(), both_maps(), [cold()], ""), (whole.clone(), [app.clone()], [cold()], "0 $KIT 2"), (whole.clone(), [kit], [cold()], "0 Nimbus 6"),
+            // Without any LinkMap it is all of it, the binary with the most first. And each recording has its own.
+            (whole, [], [cold(), twice], "0 Nimbus 6, 0 $KIT 2, 1 Nimbus 2, 1 $KIT 1"),
+            // A framework that is gone has no LinkMap either, and what it had is really not here.
+            (without_kit, [app], [cold()], ""),
+        ]
+        for (files, maps, recordings, says) in cases {
+            let s = nimbus_launch_in(files, maps.clone(), [recording_file(r) for r in recordings], .None, .None)?
+            assert std.text.join(["${x.recording} ${x.binary} ${x.functions}" for x in s.unmapped], ", ") == says
+            if says.is_empty() { continue }
+            // Whatever is not found is there, as long as the rest is.
+            let missing: u64 = 0
+            for x in s.unmapped { if x.recording == 0 { missing += x.functions } }
+            assert s.recordings[0].found + missing == s.recordings[0].functions
+        }
+    }
+}
+
+test "what a build without LinkMaps has lost is no reason to record again until that is a large part of the recording" {
+    provide { std.tasks.PoolTasks } {
+        let files = [f.clone() for f in nimbus_files(harness.IOS) if f.0 != KIT]
+        // Two of these functions ran in a framework that this build does not have. Of all others, nobody knows here whether they are gone.
+        for (others, said) in [(18u64, ["W_LINKMAP_MISSING"].to_vec()), (17, ["W_RECORDING_OTHER_BUILD", "W_LINKMAP_MISSING"].to_vec())] {
+            let ran = [i for i in 0..others]
+            ran.append_move([100, 101])
+            let s = nimbus_launch_in(files, [], [recording_file(recorded([ran]))], .None, .None)?
+            assert numbers_of(s.recordings[0]) == (others + 2, others, 0, 0) && [w.code.clone() for w in s.warnings] == said
+        }
+    }
+}
+
+test "a recording of another version is a warning, once and with both versions" {
+    provide { std.tasks.PoolTasks } {
+        let old = ir.Recording { version: .Some("7.3.1"), build: .Some("4098"), ..recorded([[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]]) }
+        let s = nimbus_launch(both_maps(), [recording_file(old)], .None, .None)?
+        assert launch_warnings(s) == ["W_RECORDING_OTHER_VERSION cold.launch.json was recorded with 7.3.1 (4098), and this is 7.4.0 (4120): what differs is not in it"]
+        assert s.recordings[0].version == .Some("7.3.1") && s.recordings[0].build == .Some("4098") && ir.is_other_version(s.recordings[0], s.app)
+        // That it is time to record again says more, and one such word is enough.
+        for i in [8u64, 9] { old.functions[i].name = "_gone$i" }
+        assert [w.code.clone() for w in nimbus_launch(both_maps(), [recording_file(old)], .None, .None)?.warnings] == ["W_RECORDING_OTHER_BUILD"]
+        // Whoever wrote the file can have written anything into it.
+        let long = ir.Recording { version: .Some(std.text.repeat("9", 5_000)), build: .Some(std.text.repeat("1", 5_000)), ..recorded([[0, 1]]) }
+        let hostile = nimbus_launch(both_maps(), [recording_file(long)], .None, .None)?
+        assert hostile.recordings[0].version is .Some(v) && v.len() == 256 && hostile.recordings[0].build is .Some(b) && b.len() == 256
+        assert hostile.warnings[0].message == "cold.launch.json was recorded with ${std.text.repeat("9", 21)}..., and this is 7.4.0 (4120): what differs is not in it"
+    }
+}
+
+/// An order file with the functions `numbers` of the executable and those of the framework from 100 on.
+priv fn an_order(numbers: [u64]) -> Companion {
+    given("orders/Nimbus.order", std.bytes.of_str(std.text.join([if n == 1 { "_main" } else if n < 100 { "_app$n" } else { "_kit${n - 100}" } for n in numbers], "\n")))
+}
+
+test "a binary that the linker has not used an order file for is a warning, when the file names enough of it" {
+    provide { std.tasks.PoolTasks } {
+        // The first twelve of the executable are where the file puts them, and of the framework ten and then nine others.
+        let front = [i for i in 0u64..12]
+        let kit = [100 + i for i in 2u64..12]
+        front.append_copy(kit)
+        let s = nimbus_launch(both_maps(), [], .None, .Some(an_order(front)))?
+        assert s.follows == .Some(ir.Followed { path: "orders/Nimbus.order", names: 22, found: 22, found_pct: 100, binaries: [ir.FollowedBinary { path: "Nimbus", found: 12, in_place: 12, followed: true }, ir.FollowedBinary { path: KIT.clone(), found: 10, in_place: 8, followed: true }] })
+        assert s.warnings.is_empty()
+        let last = nimbus_launch(both_maps(), [], .None, .Some(an_order([i for i in 30u64..40])))?
+        assert launch_warnings(last) == ["W_ORDER_NOT_FOLLOWED Nimbus: the linker did not use Nimbus.order (0 of 10 functions in place). A setting of a project does not reach packages"]
+        assert launch_warnings(nimbus_launch(both_maps(), [], .None, .Some(an_order([i for i in 30u64..39])))?).is_empty()
+    }
+}
+
+test "of extensions and an app for the watch, nothing is a part of the launch" {
+    provide { std.tasks.PoolTasks } {
+        let files = nimbus_files(harness.IOS)
+        let share = code_map("Share.appex/Share", "share", "S.o", 20, 4_096)
+        files.push(("PlugIns/Share.appex/Share", code_of_map(share, harness.IOS)))
+        let maps = both_maps()
+        maps.push(given("s.txt", share.bytes()))
+        let s = nimbus_launch_in(files, maps, [recording_file(cold())], .None, .Some(an_order([0])))?
+        assert s.marks[1].totals.functions == 52 && s.marks[1].binaries.len() == 2 && s.warnings.is_empty()
+    }
+}
+
+test "of a binary for several processors, the slice for a phone counts" {
+    provide { std.tasks.PoolTasks } {
+        let intel = harness.LinkMap { arch: "x86_64", ..code_map("Nimbus.app/Nimbus", "app", "Home.o", 20, 4_096) }
+        let other = harness.Macho { cpu: harness.CPU_X86_64, platform: harness.IOS_SIMULATOR, sections: [("__text", 81_920)], text_bytes: 90_000 }.bytes()
+        let files = nimbus_files(harness.IOS)
+        files[1].1 = harness.universal([(harness.CPU_X86_64, other), (harness.CPU_ARM64, code_of_map(app_map(), harness.IOS))], false)
+        for first in [0u64, 1] {
+            let maps: Vec<Companion> = [given("intel.txt", intel.bytes()), given("arm.txt", app_map().bytes()), given("k.txt", kit_map().bytes())]
+            if first == 1 { maps.swap(0, 1) }
+            let s = nimbus_launch_in(files, maps, [recording_file(cold())], .None, .None)?
+            assert s.marks[1].totals.functions == 52 && s.app.platform == .Device && s.warnings.is_empty()
+        }
+        // What the slice that runs is built for is what the app is built for. That can be the only one, whatever it is for.
+        let odd = nimbus_files(harness.IOS)
+        odd[1].1 = harness.universal([(harness.CPU_ARM64E, harness.Macho { cpu: harness.CPU_ARM64E }.bytes()), (harness.CPU_ARM64, harness.Macho { platform: harness.IOS_SIMULATOR }.bytes())], false)
+        assert nimbus_launch_in(odd, [], [], .None, .None)?.app.platform == .Simulator
+        odd[1].1 = harness.Macho { cpu: harness.CPU_ARM64E }.bytes()
+        assert nimbus_launch_in(odd, [], [], .None, .None)?.app.platform == .Device
+        // When there is only the other one, it is better than nothing.
+        assert nimbus_launch_in(files, [given("intel.txt", intel.bytes())], [recording_file(cold())], .None, .None)?.marks[1].totals.functions == 20
+    }
+}
+
+/// A binary that is linked with `libraries`.
+priv fn starting(move libraries: Vec<str>, initializers: u64, load_methods: u64, old_fixups: bool) -> parsers.macho.Start { parsers.macho.Start { arch: .Arm64, platform: .Device, libraries, initializers, load_methods, old_fixups } }
+
+test "what is loaded at the start is followed from the main executable, each binary once" {
+    let binaries: Vec<str> = ["Frameworks/A.framework/A", "Frameworks/A.framework/Frameworks/Inner.framework/Inner", "Frameworks/B.framework/B", "Frameworks/Later.framework/Later", "Nimbus", "PlugIns/S.appex/S", "libs/c.dylib"]
+    let all = loaded_at_start("Nimbus", binaries) { path =>
+        match path {
+            "Nimbus" => .Some(starting(["/usr/lib/libobjc.A.dylib", "@rpath/B.framework/B", "/System/Library/Frameworks/UIKit.framework/UIKit", "@rpath/A.framework/A", "@executable_path/libs/c.dylib", "@rpath/libswiftCore.dylib"], 3, 1, true)),
+            "Frameworks/A.framework/A" => .Some(starting(["@rpath/Inner.framework/Inner", "@loader_path/../B.framework/B", "@executable_path/Nimbus"], 10, 0, false)),
+            "Frameworks/B.framework/B" => .Some(starting(["@rpath/A.framework/A", "@rpath/B.framework/B"], 0, 20, true)),
+            _ => .None,
+        }
+    }
+    assert [x.0.clone() for x in all] == ["Nimbus", "Frameworks/B.framework/B", "Frameworks/A.framework/A", "libs/c.dylib", "Frameworks/A.framework/Frameworks/Inner.framework/Inner"]
+    let b = before_main(all)
+    assert b.initializers == 13 && b.load_methods == 21 && b.own_libraries_total == 4 && b.own_libraries[0] == "Frameworks/B.framework/B" && b.own_libraries[3] == "Frameworks/A.framework/Frameworks/Inner.framework/Inner"
+    assert b.old_fixups == ["Nimbus", "Frameworks/B.framework/B"]
+    // Without a main executable that can be read, nobody knows anything.
+    let none = loaded_at_start("Gone", binaries) { _ => .Some(starting([], 1, 1, true)) }
+    assert none.is_empty() && before_main(none) == ir.BeforeMain { initializers: 0, load_methods: 0, own_libraries: [], own_libraries_total: 0, old_fixups: [] }
+}
+
+test "a library is in the app when its path leads there, and else a part of the system" {
+    let binaries: Set<str> = Set.new()
+    for b in ["Frameworks/A.framework/A", "Frameworks/A.framework/Frameworks/A.framework/A", "Nimbus.debug.dylib", "Odd/Place/C.framework/C", "PlugIns/S.appex/Frameworks/D.framework/D", "One/E.dylib", "Two/E.dylib", "Nimbus"] { let _ = binaries.insert(b.clone()) }
+    for (library, from, place) in [
+        ("@rpath/A.framework/A", "Nimbus", "Frameworks/A.framework/A"), ("@rpath/A.framework/A", "Frameworks/A.framework/A", "Frameworks/A.framework/A"), ("@rpath/Nimbus.debug.dylib", "Nimbus", "Nimbus.debug.dylib"),
+        ("@executable_path/Frameworks/A.framework/A", "Frameworks/B.framework/B", "Frameworks/A.framework/A"), ("@loader_path/Frameworks/A.framework/A", "Frameworks/A.framework/A", "Frameworks/A.framework/Frameworks/A.framework/A"),
+        ("@loader_path/../A.framework/./A", "Frameworks/B.framework/B", "Frameworks/A.framework/A"),
+        // A folder that only this app has is found when there is one, and what only an extension has is not for the app.
+        ("@rpath/C.framework/C", "Nimbus", "Odd/Place/C.framework/C"), ("@rpath/E.dylib", "Nimbus", "-"), ("@rpath/D.framework/D", "Nimbus", "-"),
+        ("/System/Library/Frameworks/A.framework/A", "Nimbus", "-"), ("/usr/lib/A", "Nimbus", "-"), ("A", "Nimbus", "-"), ("", "Nimbus", "-"), ("@rpath/", "Nimbus", "-"), ("@executable_path/../../etc/passwd", "Nimbus", "-"), ("@loader_path/C.framework/C", "Nimbus", "-"),
+    ] { assert "$library of $from is at ${place_in_app(library, from, "Nimbus", binaries) ?? "-"}" == "$library of $from is at $place" }
+}
+
+test "of the slices of a binary, the one that runs says how it starts" {
+    let device = starting([], 1, 0, false)
+    let simulator = parsers.macho.Start { platform: .Simulator, ..starting([], 2, 0, false) }
+    let intel = parsers.macho.Start { arch: .X86_64, platform: .Simulator, ..starting([], 3, 0, false) }
+    assert running_start([intel.clone(), simulator.clone(), device]) is .Some(s) && s.initializers == 1
+    // Libraries often come with both halves for the simulator, and that of a Mac with Apple silicon starts the one for `arm64`.
+    assert running_start([intel.clone(), simulator]) is .Some(s) && s.initializers == 2
+    assert running_start([intel]) is .Some(s) && s.initializers == 3
+    assert running_start([]).is_none()
+}
+
+/// `image` with a load command for each of `libraries` and, for one that was linked long ago, the one for its pointers. They go behind those that are there, over what fills the room until the
+/// code, as tools do that change an app.
+priv fn linked_with(move image: Vec<u8>, libraries: [str], old_fixups: bool) -> Vec<u8> {
+    let more = std.bytes.Bytes.new()
+    for l in libraries {
+        let end = more.len() + (24 + l.len() + 8) / 8 * 8
+        for word in [0x0cu64, end - more.len(), 24, 2, 0, 0x1_0000] { more.push_u32_le(word.to_u32()) }
+        more.push_str(l)
+        more.resize(end, 0)
+    }
+    if old_fixups { for word in [0x8000_0022u32, 48, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] { more.push_u32_le(word) } }
+    let count = std.bytes.load_u32_le(image, 16).to_u64() + libraries.len() + (if old_fixups { 1 } else { 0 })
+    let bytes = std.bytes.load_u32_le(image, 20).to_u64()
+    for i in 0..more.len() { image[32 + bytes + i] = more.view_of()[i] }
+    let words = [count, bytes + more.len()]
+    for i in 0u64..8 { image[16 + i] = (words[i / 4] >> i % 4 * 8 & 0xff).to_u8() }
+    image
+}
+
+/// A binary with this many initializers and `+load` methods.
+priv fn image_with(cpu: (u32, u32), platform: u32, initializers: u64, load_methods: u64) -> Vec<u8> {
+    harness.Macho { cpu, platform, sections: [("__text", 4_096), ("__init_offsets", initializers * 4), ("__objc_nlclslist", load_methods * 8)], text_bytes: 16_384 }.bytes()
+}
+
+test "what runs before main is added up from the headers of all that is loaded" {
+    provide { std.tasks.PoolTasks } {
+        let files = nimbus_files(harness.IOS_SIMULATOR)
+        files[1].1 = linked_with(image_with(harness.CPU_ARM64, harness.IOS_SIMULATOR, 3, 1), ["/usr/lib/libobjc.A.dylib", "@rpath/Kit.framework/Kit"], false)
+        // The framework comes with code for both simulators, and only that for Apple silicon runs.
+        let (intel, arm) = (image_with(harness.CPU_X86_64, harness.IOS_SIMULATOR, 50, 60), image_with(harness.CPU_ARM64, harness.IOS_SIMULATOR, 7, 4))
+        files[2].1 = harness.universal([(harness.CPU_X86_64, intel), (harness.CPU_ARM64, linked_with(arm, ["@loader_path/../../libs/c.dylib"], true))], false)
+        files.push(("libs/c.dylib", linked_with(image_with(harness.CPU_ARM64, harness.IOS_SIMULATOR, 20, 0), ["@executable_path/Nimbus"], false)))
+        files.push(("Frameworks/Later.framework/Later", image_with(harness.CPU_ARM64, harness.IOS_SIMULATOR, 100, 100)))
+        let b = nimbus_launch_in(files, [], [], .None, .None)?.before_main
+        assert b == ir.BeforeMain { initializers: 30, load_methods: 5, own_libraries: [KIT.clone(), "libs/c.dylib"], own_libraries_total: 2, old_fixups: [KIT.clone()] }
+    }
+}
+
+/// A scan of Nimbus until each mark, and its report.
+priv fn reported(s: ir.LaunchScan, until: ir.LaunchMark, page: Page, budgets: LaunchBudgets) -> ir.LaunchReport fails { Unmeasured } { launch_report(s, until, page, budgets, .None, "0.0.0")? }
+
+test "a report is about one mark, and shows a page of each list" {
+    provide { std.tasks.PoolTasks } {
+        let second = recorded([[0, 1, 100, 101]])
+        second.called = "signed in"
+        let s = nimbus_launch(both_maps(), [recording_file(cold()), recording_file(second)], .None, .Some(an_order([0, 100])))?
+        s.before_main.own_libraries = ["a", "b", "c"]
+        s.before_main.own_libraries_total = 3
+        s.before_main.old_fixups = ["Nimbus", "a"]
+        let r = reported(s, .Active, Page { rows: 1 }, LaunchBudgets {})?
+        assert r.schema_version == ir.SCHEMA_VERSION && r.tool_version == "0.0.0" && r.until == .Active && r.app == s.app && r.warnings == s.warnings
+        assert r.totals == .Some(s.marks[1].totals) && r.phases == s.marks[1].phases
+        assert [b.path.clone() for b in r.binaries] == ["Nimbus"] && r.binaries_total == 2 && [m.name.clone() for m in r.modules] == ["Nimbus"] && r.modules_total == 2
+        assert r.before_main.own_libraries == ["a"] && r.before_main.own_libraries_total == 3 && r.before_main.old_fixups == ["Nimbus"]
+        assert r.follows is .Some(f) && f.binaries.len() == 1 && f.found == 2
+        assert r.budgets.is_empty() && r.budget_violations.is_empty() && r.order_file.is_none()
+        // The pages of each recording are those until the mark of the report.
+        for (mark, pages) in [(ir.LaunchMark.Launched, [3u64, 1]), (.Active, [6, 2]), (.End, [7, 2])] {
+            let x = reported(s, mark, Page {}, LaunchBudgets {})?
+            assert [row.pages for row in x.recordings] == pages && x.totals is .Some(t) && t.pages == pages[0] && x.binaries.len() == 2
+        }
+        let none = launch_report(nimbus_launch(both_maps(), [], .None, .None)?, .End, Page {}, LaunchBudgets {}, .Some(ir.WrittenOrder { path: "x.order", names: 1, with_object: 0, left_out: 0 }), "1")?
+        assert none.totals.is_none() && none.phases.is_empty() && none.binaries.is_empty() && none.binaries_total == 0 && none.follows.is_none() && none.order_file is .Some(o) && o.path == "x.order"
+    }
+}
+
+test "a report has a page of what nobody can look up, and says how many binaries that are" {
+    provide { std.tasks.PoolTasks } {
+        let second = recorded([[0, 1, 100, 101]])
+        second.called = "signed in"
+        let s = nimbus_launch([], [recording_file(cold()), recording_file(second)], .None, .None)?
+        let r = reported(s, .Active, Page { rows: 3 }, LaunchBudgets {})?
+        assert ["${u.recording} ${u.binary} ${u.functions} ${u.before_main ?? 9} ${u.launched ?? 9} ${u.active ?? 9}" for u in r.unmapped] == ["0 Nimbus 6 1 3 5", "0 $KIT 2 1 1 2", "1 $KIT 2 0 0 1"] && r.unmapped_total == 4
+        assert [x.unmapped for x in r.recordings] == [8, 4]
+        let known = reported(nimbus_launch(both_maps(), [recording_file(cold())], .None, .None)?, .Active, Page {}, LaunchBudgets {})?
+        assert known.unmapped.is_empty() && known.unmapped_total == 0
+    }
+}
+
+test "a report says which recording its numbers are about" {
+    provide { std.tasks.PoolTasks } {
+        // Until it has launched the second one reads the most, and after that the first.
+        let long = recorded([[0, 1, 9, 13, 17, 21, 25, 29]])
+        long.launches[0].launched = 2
+        let wide = recorded([[0, 1, 9, 13]])
+        wide.launches[0].launched = 4
+        wide.launches[0].active = 4
+        let s = nimbus_launch(both_maps(), [recording_file(long), recording_file(wide)], .None, .None)?
+        for (mark, which) in [(ir.LaunchMark.Launched, 1u64), (.Active, 0), (.End, 0)] {
+            let r = reported(s, mark, Page {}, LaunchBudgets {})?
+            assert r.recording == .Some(which) && r.totals is .Some(t) && t.pages == r.recordings[which].pages && t.pages > r.recordings[1 - which].pages
+        }
+        assert reported(nimbus_launch(both_maps(), [], .None, .None)?, .Active, Page {}, LaunchBudgets {})?.recording.is_none()
+    }
+}
+
+test "a report has as many warnings as rows, and those that all else depends on first" {
+    let all = [ir.Warning { code: c.clone(), message: "" } for c in [ir.W_LINKMAP_MISSING, ir.W_MACHO_MALFORMED, ir.W_LINKMAP_UNMATCHED, ir.W_ORDER_NOT_FOLLOWED, ir.W_LINKMAP_MISSING, ir.W_RECORDING_UNEVEN, ir.W_RECORDING_OTHER_SYSTEM, ir.W_RECORDING_OTHER_BUILD, ir.W_RECORDING_OTHER_VERSION]]
+    let weighed = [ir.W_ORDER_NOT_FOLLOWED, ir.W_RECORDING_OTHER_SYSTEM, ir.W_RECORDING_OTHER_BUILD, ir.W_RECORDING_OTHER_VERSION, ir.W_MACHO_MALFORMED, ir.W_RECORDING_UNEVEN, ir.W_LINKMAP_MISSING, ir.W_LINKMAP_UNMATCHED, ir.W_LINKMAP_MISSING]
+    for rows in [0u64, 1, 3, 6, 9, 100] { assert [x.code.clone() for x in weightiest(all, rows)] == weighed[0..std.num.min(rows, 9)] }
+}
+
+/// What is known about the launch of Nimbus with `recordings`, and what is new in it since the recording `earlier`.
+priv fn compared(recordings: Vec<Companion>, earlier: Companion, owners: Option<str>) -> ir.LaunchScan needs { std.tasks.Tasks } fails { Error } {
+    let request = LaunchRequest { artifact: ArtifactRef { kind: .Ipa, name: "Nimbus.ipa" }, linkmaps: both_maps(), recordings: recordings.clone(), since: .Some(earlier.clone()), owners: if owners is .Some(o) { .Some(given("owners.json", std.bytes.of_str(o))) } else { .None } }
+    provide { ir.ArtifactSource.Memory(harness.ipa("Nimbus.app", nimbus_files(harness.IOS), harness.ZipStyle {})), ir.ProjectSource.Absent } { read_launch(request, Options {})? }
+}
+
+test "an earlier recording says what is new in the launch, whose it is, and which build it was" {
+    provide { std.tasks.PoolTasks } {
+        // Until it is active, all but the last one count: 3 of 4 then, and 7 of 8 now.
+        let old = recorded([[0, 1, 30, 9]])
+        old.version = .Some("7.3.1")
+        old.build = .Some("4098")
+        let before = given("recordings/old.launch.json", std.bytes.of_str(std.json.encode(old)))
+        let s = compared([recording_file(cold())], before, .Some("{\"rules\": [{\"module\": \"Maps\", \"owner\": \"@maps\"}, {\"bundle\": \"Nimbus\", \"owner\": \"@app\"}]}"))?
+        assert s.marks.view_of().all({ m => m.since is .Some(x) && x.path == "recordings/old.launch.json" && x.version == .Some("7.3.1") && x.build == .Some("4098") && x.called == "" })
+        assert s.marks[1].since is .Some(x) && (x.functions_before, x.functions, x.added, x.gone) == (3, 7, 5, 1)
+        assert s.marks[1].since is .Some(x) && [f.name.clone() for f in x.new_functions] == ["_kit0", "_app9", "_app13", "_kit4", "_app17"]
+        assert s.marks[1].since is .Some(x) && ["${m.name} ${m.binary} ${m.owner ?? "-"} ${m.added}" for m in x.modules] == ["Nimbus Nimbus @app 3", "Maps $KIT @maps 2"]
+        // The report has a page of each list, and all numbers.
+        let r = reported(s, .Active, Page { rows: 1 }, LaunchBudgets {})?
+        assert r.since is .Some(x) && x.added == 5 && x.new_functions.len() == 1 && x.modules.len() == 1 && x.modules_total == 2 && x.path == "recordings/old.launch.json"
+        assert r.since is .Some(x) && x.files_total == 2 && ["${f.object} ${f.module ?? "?"} ${f.added}" for f in x.files] == ["Home.o Nimbus 3"]
+        assert reported(s, .Launched, Page {}, LaunchBudgets {})?.since is .Some(x) && (x.functions_before, x.functions, x.added, x.gone) == (2, 4, 2, 0)
+        // Nobody owns anything without rules, and without an earlier recording there is nothing to compare.
+        assert compared([recording_file(cold())], before, .None)?.marks[1].since is .Some(x) && x.modules.view_of().all({ m => m.owner.is_none() })
+        let plain = nimbus_launch(both_maps(), [recording_file(cold())], .None, .None)?
+        assert plain.marks.view_of().all({ m => m.since.is_none() }) && reported(plain, .Active, Page {}, LaunchBudgets {})?.since.is_none()
+    }
+}
+
+/// `r` as a file, about the start that is called `called`.
+priv fn file_about(r: ir.Recording, called: str) -> Companion {
+    let named = ir.Recording { called: called.clone(), ..r.clone() }
+    given("$called.json", std.bytes.of_str(std.json.encode(named)))
+}
+
+/// Why the earlier recording was not compared.
+priv fn why(r: Result<ir.LaunchScan, Error>) -> str { if r is .Err(.Companion { name, reason }) { "$name: $reason" } else { "" } }
+
+test "an earlier recording is compared with the one about the same way to start, or not at all" {
+    provide { std.tasks.PoolTasks } {
+        let old = recorded([[0, 1, 30, 9]])
+        let both: Vec<Companion> = [file_about(cold(), "first start"), file_about(recorded([[0, 1, 30, 9, 13]]), "signed in")]
+        assert compared(both, file_about(old, "signed in"), .None)?.marks[1].since is .Some(x) && x.called == "signed in" && (x.added, x.gone) == (1, 0)
+        assert compared(both, file_about(old, "first start"), .None)?.marks[1].since is .Some(x) && x.called == "first start" && (x.added, x.gone) == (5, 1)
+        assert why(try compared(both, file_about(old, "as a guest"), .None)) == "as a guest.json: it is about the start 'as a guest', and no other recording is"
+        assert why(try compared(both, file_about(old, ""), .None)) == ".json: its way to start has no name, and each of the other recordings is about one with a name"
+        assert why(try compared([], file_about(old, ""), .None)) == ".json: there is no other recording that it could be compared with"
+        assert why(try compared(both, given("old.json", b"no"), .None)).starts_with("old.json: ")
+    }
+}
+
+/// The usual start of Nimbus in a simulator with this iOS and of this model.
+priv fn cold_on(ios: str, device: str) -> ir.Recording { ir.Recording { ios: ios.clone(), device: device.clone(), ..cold() } }
+
+test "an earlier recording from another iOS or another kind of device is compared, and a warning says that this alone can make a difference" {
+    provide { std.tasks.PoolTasks } {
+        for (ios, device, said) in [
+            ("26.4", "iPhone 16e", ""), ("18.6", "iPhone 16e", "iPhone 16e (iOS 18.6)"), ("26.5", "iPad mini", "iPad mini (iOS 26.5)"), ("", "iPad mini", "iPad mini"),
+            // One from before that was written down.
+            ("18.6", "", ""),
+        ] {
+            let s = compared([given("now.launch.json", std.bytes.of_str(std.json.encode(cold_on("26.5", "iPhone 17 Pro"))))], given("old/before.launch.json", std.bytes.of_str(std.json.encode(cold_on(ios, device)))), .None)?
+            assert launch_warnings(s) == (if said.is_empty() { [] } else { ["W_RECORDING_OTHER_SYSTEM before.launch.json was made with $said, and now.launch.json with iPhone 17 Pro (iOS 26.5): other code can run there"] })
+            assert (s.recordings[0].ios.clone(), s.recordings[0].device.clone()) == ("26.5", "iPhone 17 Pro")
+            assert s.marks.view_of().all({ m => m.since is .Some(x) && x.ios == ios && x.device == device })
+        }
+        // Of several ways to start, it is about the one that is compared.
+        let (phone, tablet) = (cold_on("26.5", "iPhone 17"), cold_on("26.5", "iPad mini"))
+        let both: Vec<Companion> = [file_about(phone, "first start"), file_about(tablet, "signed in")]
+        assert compared(both, file_about(phone, "first start"), .None)?.warnings.is_empty() && launch_warnings(compared(both, file_about(phone, "signed in"), .None)?).len() == 1
+        // A file can say anything, and a page has room for a little of it.
+        let long = std.text.repeat("9", 5_000)
+        let odd = compared([file_about(cold_on(long, "iPhone $long"), "a")], file_about(cold_on("18", "iPad $long"), "a"), .None)?
+        assert odd.warnings.len() == 1 && odd.warnings[0].message.len() <= MAX_TEXT && odd.recordings[0].ios.len() == 256 && odd.recordings[0].device.len() == 256 && odd.marks[0].since is .Some(x) && x.device.len() == 256
+    }
+}
+
+test "budgets hold the pages until the mark, and the functions before main" {
+    provide { std.tasks.PoolTasks } {
+        let s = nimbus_launch(both_maps(), [recording_file(cold())], .None, .None)?
+        let kept = reported(s, .Active, Page {}, LaunchBudgets { pages: .Some(6), before_main: .Some(2) })?
+        assert kept.budgets == [ir.Budget { budget: "--budget-pages", limit: 6, actual: 6, kept: true }, ir.Budget { budget: "--budget-before-main", limit: 2, actual: 2, kept: true }] && kept.budget_violations.is_empty()
+        let broken = reported(s, .Active, Page {}, LaunchBudgets { pages: .Some(5), before_main: .Some(1) })?
+        assert broken.budgets.view_of().all({ b => !b.kept })
+        assert broken.budget_violations == [
+            ir.BudgetViolation { budget: "--budget-pages", limit: 5, actual: 6, message: "a launch reads 6 pages of code until the app is active, and the budget is 5 at most" },
+            ir.BudgetViolation { budget: "--budget-before-main", limit: 1, actual: 2, message: "2 functions run before main, and the budget is 1 at most" },
+        ]
+        assert reported(s, .Launched, Page {}, LaunchBudgets { pages: .Some(3) })?.budgets[0].kept && !reported(s, .End, Page {}, LaunchBudgets { pages: .Some(6) })?.budgets[0].kept
+        let one = recorded([[0, 1, 9, 13]])
+        one.launches[0].main = 1
+        assert reported(nimbus_launch(both_maps(), [recording_file(one)], .None, .None)?, .Active, Page {}, LaunchBudgets { before_main: .Some(0) })?.budget_violations[0].message == "1 function runs before main, and the budget is 0 at most"
+        assert reported(s, .End, Page {}, LaunchBudgets { pages: .Some(std.u64.MAX) })?.budgets[0] == ir.Budget { budget: "--budget-pages", limit: std.i64.MAX, actual: 7, kept: true }
+    }
+}
+
+test "a budget is held by every way to start, whichever of them comes first" {
+    provide { std.tasks.PoolTasks } {
+        // Both read the same pages, and in the second one three functions run before `main`.
+        let (one, two) = (recorded([[0, 9, 1, 13]]), recorded([[0, 9, 1, 13]]))
+        two.launches[0].main = 3
+        two.launches[0].launched = 3
+        for files in [[recording_file(one), recording_file(two)], [recording_file(two), recording_file(one)]] {
+            let s = nimbus_launch(both_maps(), files.to_vec(), .None, .None)?
+            assert reported(s, .Active, Page {}, LaunchBudgets { before_main: .Some(2) })?.budgets == [ir.Budget { budget: "--budget-before-main", limit: 2, actual: 3, kept: false }]
+            assert reported(s, .Active, Page {}, LaunchBudgets { before_main: .Some(3) })?.budgets[0].kept
+        }
+        // What runs before `main` in a framework without a LinkMap is known by its name, and counts here too.
+        let early = recorded([[0, 100, 1, 2, 3, 4, 5, 6, 7, 8]])
+        let blind = nimbus_launch(app_alone(), [recording_file(early)], .None, .None)?
+        assert reported(blind, .Active, Page {}, LaunchBudgets { before_main: .Some(1) })?.budgets == [ir.Budget { budget: "--budget-before-main", limit: 1, actual: 2, kept: false }]
+        // Of one that does not say where `main` begins, nobody knows whether it keeps this.
+        let blind = recorded([[5]])
+        blind.launches[0].main = 0
+        assert refused_for(nimbus_launch(both_maps(), [recording_file(one), recording_file(blind)], .None, .None)?, LaunchBudgets { before_main: .Some(9) }).starts_with("--budget-before-main needs a recording that says where main begins")
+    }
+}
+
+/// The project that Nimbus is made of: its own sources, and a package with maps. Its `CODEOWNERS` is `rules`.
+priv fn nimbus_project(rules: str) -> Vec<(str, Vec<u8>)> {
+    let target = harness.XcodeTarget { name: "Nimbus", folders: [("App", [])], packages: [("Maps", "")] }
+    [
+        ("Nimbus.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [target] }.bytes()), (".github/CODEOWNERS", text(rules)), ("App/Home.swift", text("@main struct A {}")),
+        ("Maps/Package.swift", text("let package = Package(name: \"Maps\", products: [.library(name: \"Maps\", targets: [\"Maps\"])], targets: [.target(name: \"Maps\")])")), ("Maps/Sources/Maps/Tile.swift", text("import UIKit")),
+    ]
+}
+
+/// The start of Nimbus with `linkmaps`, whose project has `files`. `owners` are rules that the user named.
+priv fn owned(linkmaps: Vec<Companion>, files: Vec<(str, Vec<u8>)>, owners: Option<str>) -> ir.LaunchScan needs { std.tasks.Tasks } fails { Error } {
+    let request = LaunchRequest { artifact: ArtifactRef { kind: .Ipa, name: "Nimbus.ipa" }, linkmaps: linkmaps.clone(), project: .Some("./Nimbus"), recordings: [recording_file(cold())], since: .Some(recording_file(recorded([[0, 1]]))), owners: if owners is .Some(o) { .Some(given("owners.json", text(o))) } else { .None } }
+    provide { ir.ArtifactSource.Memory(harness.ipa("Nimbus.app", nimbus_files(harness.IOS), harness.ZipStyle {})), ir.ProjectSource.Memory(files.clone()) } { read_launch(request, Options {})? }
+}
+
+/// Whose the modules are that run, and the binaries without a LinkMap.
+priv fn owners_in_scan(s: ir.LaunchScan) -> str {
+    let out = ["${m.name} ${m.owner ?? "-"}" for m in s.marks[2].modules]
+    for u in s.unmapped { out.push("(${u.binary}) ${u.owner ?? "-"}") }
+    std.text.join(out, ", ")
+}
+
+test "a project says whose the code is that runs, by the rules that an analysis finds in it" {
+    provide { std.tasks.PoolTasks } {
+        let rules = "/App/ @app\n/Maps/ @maps\n"
+        let s = owned(both_maps(), nimbus_project(rules), .None)?
+        assert owners_in_scan(s) == "Nimbus @app, Maps @maps" && s.warnings.is_empty() && s.marks[2].since is .Some(x) && ["${m.name} ${m.owner ?? "-"}" for m in x.modules] == ["Nimbus @app", "Maps @maps"]
+        // An analysis of both says the same.
+        let request = Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "Nimbus.ipa" }), project: .Some("./Nimbus"), linkmaps: both_maps() }
+        let a = provide { ir.ArtifactSource.Memory(harness.ipa("Nimbus.app", nimbus_files(harness.IOS), harness.ZipStyle {})), ir.ProjectSource.Memory(nimbus_project(rules)), parsers.assetutil.AssetCatalogTool.Absent } { analyze(request, Options {})? }
+        assert a.modules.len() == 2
+        for m in s.marks[2].modules { assert a.modules.view_of().any({ x => x.name == m.name && x.binary == m.binary && x.owner == m.owner }) }
+        // Without a LinkMap, a framework is the module that is called like it, and a rule about the file goes first. This one is called otherwise.
+        assert owners_in_scan(owned(app_alone(), nimbus_project(rules), .None)?) == "Nimbus @app, ($KIT) @unowned"
+        assert owners_in_scan(owned([], nimbus_project(rules), .None)?) == "(Nimbus) @app, ($KIT) @unowned"
+        assert owners_in_scan(owned([], nimbus_project(rules), .Some("{\"rules\": [{\"module\": \"Kit\", \"owner\": \"@kit\"}, {\"module\": \"Nimbus\", \"owner\": \"@core\"}, {\"bundle\": \"Nimbus\", \"owner\": \"@shell\"}]}"))?) == "(Nimbus) @shell, ($KIT) @kit"
+        // The rules that somebody names take the place of those in the project, and its files are still those that they are about.
+        assert owners_in_scan(owned(both_maps(), nimbus_project(rules), .Some("{\"rules\": [{\"path\": \"Maps\", \"owner\": \"@radar\"}, {\"bundle\": \"Nimbus\", \"owner\": \"@shell\"}]}"))?) == "Nimbus @shell, Maps @radar"
+        // Several owners of one module are none.
+        let files = nimbus_project("$rules/App/Cart.swift @cart")
+        files.push(("App/Cart.swift", text("let a = 1")))
+        assert owners_in_scan(owned(both_maps(), files, .None)?) == "Nimbus @unowned, Maps @maps"
+    }
+}
+
+test "an app for the Mac that makes a module of the same name does not say whose the one for a phone is" {
+    provide { std.tasks.PoolTasks } {
+        let phone = harness.XcodeTarget { name: "Nimbus-iOS", folders: [("App", [])], settings: [("PRODUCT_NAME", "Nimbus")] }
+        let mac = harness.XcodeTarget { name: "Nimbus-Mac", folders: [("Mac", [])], settings: [("PRODUCT_NAME", "Nimbus"), ("SDKROOT", "macosx")] }
+        let files = nimbus_project("* @app\n/Mac/ @mac\n")
+        files[0].1 = harness.XcodeProject { targets: [phone.clone(), mac.clone()] }.bytes()
+        files.push(("Mac/Home.swift", text("@main struct B {}")))
+        assert owners_in_scan(owned([], files, .None)?) == "(Nimbus) @app, ($KIT) @unowned"
+        let request = Request { artifact: .Some(ArtifactRef { kind: .Ipa, name: "Nimbus.ipa" }), project: .Some("./Nimbus") }
+        let a = provide { ir.ArtifactSource.Memory(harness.ipa("Nimbus.app", nimbus_files(harness.IOS), harness.ZipStyle {})), ir.ProjectSource.Memory(files.clone()), parsers.assetutil.AssetCatalogTool.Absent } { analyze(request, Options {})? }
+        assert a.files.view_of().any({ f => f.path == "Nimbus" && f.owner == .Some("@app") })
+        // Two teams that both work on this one are still no owner of all of it.
+        files.push(("App/Mac.swift", text("let a = 1")))
+        files[1].1 = text("* @app\n/Mac/ @mac\n/App/Mac.swift @mac\n")
+        assert owners_in_scan(owned([], files, .None)?) == "(Nimbus) @unowned, ($KIT) @unowned"
+        // When the LinkMap of this one has a library that only the other one is said to use, the sources of that say whose it is.
+        let library = harness.XcodeTarget { name: "Maps", kind: "library.static", folders: [("Radar", [])] }
+        files[0].1 = harness.XcodeProject { targets: [phone, harness.XcodeTarget { embeds: ["Maps"], ..mac }, library] }.bytes()
+        files[1].1 = text("* @app\n/Mac/ @mac\n/Radar/ @maps\n")
+        files.retain { f => !f.0.starts_with("Maps/") }
+        files.push(("Radar/Tile.swift", text("import UIKit")))
+        let app = harness.LinkMap { objects: ["/b/Nimbus.build/Release-iphoneos/Nimbus-iOS.build/Objects-normal/arm64/Home.o"], ..app_map() }
+        assert owners_in_scan(owned([given("a.txt", app.bytes()), both_maps()[1].clone()], files, .None)?) == "Nimbus-iOS @app, Maps @maps"
+    }
+}
+
+test "of two apps with one name in a folder, the one that somebody has opened says whose its code is" {
+    provide { std.tasks.PoolTasks } {
+        // Either of them can be the first in there.
+        for opened in ["rail", "tram"] {
+            let files: Vec<(str, Vec<u8>)> = [(".github/CODEOWNERS", text("/rail/ @rail\n/tram/ @tram\n"))]
+            for name in ["rail", "tram"] {
+                let app = harness.XcodeTarget { name: "Nimbus", folders: [("App", [])], settings: [("PRODUCT_BUNDLE_IDENTIFIER", if name == opened { "com.example.nimbus" } else { "com.example.other" })] }
+                files.push(("$name/Nimbus.xcodeproj/project.pbxproj", harness.XcodeProject { targets: [app] }.bytes()))
+                files.push(("$name/App/Home.swift", text("@main struct A {}")))
+            }
+            assert owners_in_scan(owned(both_maps(), files, .None)?).starts_with("Nimbus @$opened, ") && owners_in_scan(owned([], files, .None)?).starts_with("(Nimbus) @$opened, ")
+            for maps in [both_maps(), []] { assert owners_of_new(owned(maps, files, .None)?).starts_with("Home.o @$opened, ") }
+        }
+    }
+}
+
+/// Whose the files are that something new comes from, in the last mark of `s`.
+priv fn owners_of_new(s: ir.LaunchScan) -> str { if s.marks[2].since is .Some(x) { std.text.join(["${f.object} ${f.owner ?? "-"}" for f in x.files], ", ") } else { "" } }
+
+test "what is new is of whoever has the source file, also when several teams share a module or nobody has its LinkMap" {
+    provide { std.tasks.PoolTasks } {
+        // The app has a target that is called otherwise, one for the Mac with a file of the same name, and a package of which Xcode makes one object file.
+        let target = harness.XcodeTarget { name: "Nimbus-iOS", folders: [("App", [])], settings: [("PRODUCT_NAME", "Nimbus")], packages: [("Maps", "")] }
+        let mac = harness.XcodeTarget { name: "Nimbus-Mac", folders: [("Mac", [])], settings: [("PRODUCT_NAME", "Nimbus"), ("SDKROOT", "macosx")] }
+        let files = nimbus_project("/App/ @app\n/App/Cart.swift @cart\n/Mac/ @mac\n/Maps/ @maps\n/Maps/Sources/Maps/Maps.swift @tiles\n")
+        files[0].1 = harness.XcodeProject { targets: [target, mac] }.bytes()
+        for (path, code) in [("App/Cart.swift", "let a = 1"), ("App/Delegate.swift", "let b = 1"), ("Mac/Delegate.swift", "@main struct B {}"), ("Maps/Sources/Maps/Maps.swift", "let c = 1")] { files.push((path.clone(), text(code))) }
+        let folder = "/b/Nimbus.build/Release-iphoneos/Nimbus-iOS.build/Objects-normal/arm64"
+        let app = harness.LinkMap { objects: ["$folder/Home.o", "$folder/Cart.o", "$folder/Delegate.o", "/b/Build/Products/Release-iphoneos/Maps.o"], ..app_map() }
+        for i in 0..app.symbols.len() { app.symbols[i].1 = [1u64, 2, 3, 4][i % 4] }
+        // Every function of the executable is from the file that the LinkMap says.
+        let now = recorded([[0, 1, 2, 3, 6, 7]])
+        for f in mut now.functions { f.object = ["Home.o", "Cart.o", "Delegate.o", "Maps.o"][(std.num.parse_u64(f.name["_app".len()..]) ?? 1) % 4].clone() }
+        let request = LaunchRequest { artifact: ArtifactRef { kind: .Ipa, name: "Nimbus.ipa" }, linkmaps: [given("a.txt", app.bytes())], project: .Some("./Nimbus"), recordings: [recording_file(now)], since: .Some(recording_file(recorded([[]]))) }
+        let bytes = harness.ipa("Nimbus.app", nimbus_files(harness.IOS), harness.ZipStyle {})
+        let s = provide { ir.ArtifactSource.Memory(bytes.clone()), ir.ProjectSource.Memory(files.clone()) } { read_launch(request, Options {})? }
+        // Two teams share the package, so all of it is nobody's, and not of whoever has the one file that is called like it.
+        assert owners_of_new(s) == "Delegate.o @app, Maps.o @unowned, Cart.o @cart, Home.o @app" && owners_in_scan(s) == "Nimbus-iOS @unowned, Maps @unowned"
+        // Without the LinkMap it is the same, since the delegate of the app for the Mac is no part of this one.
+        let blind = provide { ir.ArtifactSource.Memory(bytes), ir.ProjectSource.Memory(files) } { read_launch(LaunchRequest { linkmaps: [], ..request }, Options {})? }
+        assert owners_of_new(blind) == "Delegate.o @app, Maps.o @unowned, Cart.o @cart, Home.o @app"
+        // Without rules, nobody owns anything.
+        assert owners_of_new(owned(both_maps(), [f.clone() for f in nimbus_project("") if f.0 != ".github/CODEOWNERS"], .None)?) == "Home.o -, libMaps.a(Tile.o) -"
+        // A rule about the module or the binary is as good as it was.
+        assert owners_of_new(owned(both_maps(), nimbus_project(""), .Some("{\"rules\": [{\"module\": \"Maps\", \"owner\": \"@maps\"}, {\"bundle\": \"Nimbus\", \"owner\": \"@shell\"}]}"))?) == "Home.o @shell, libMaps.a(Tile.o) @maps"
+    }
+}
+
+test "of a project, a launch says nothing but whose the code is" {
+    provide { std.tasks.PoolTasks } {
+        // Without rules nobody owns anything, and one that cannot be read is passed over with a word about it.
+        let bare = [f.clone() for f in nimbus_project("") if f.0 != ".github/CODEOWNERS"]
+        assert owners_in_scan(owned(both_maps(), bare, .None)?) == "Nimbus -, Maps -"
+        let broken = nimbus_project("* @all")
+        broken.push((".littmann-owners.json", text("{")))
+        let s = owned(both_maps(), broken, .None)?
+        assert owners_in_scan(s) == "Nimbus @all, Maps @all" && launch_warnings(s) == ["W_COMPANION_SKIPPED .littmann-owners.json: not a JSON object with a list of rules"]
+        // Rules about files need an Xcode project that says what is made of them. An analysis would say what else this folder lacks, and nobody has asked for that here.
+        let why = "W_PROJECT_PARTIAL no Xcode project in this folder says what a module is made of, so rules about files do not say whose it is. Give the folder that has one, or generate it first"
+        for (maps, says) in [(both_maps(), "Nimbus @unowned, Maps @unowned"), (app_alone(), "Nimbus @unowned, ($KIT) @unowned")] {
+            let empty = owned(maps, [("CODEOWNERS", text("* @all"))], .None)?
+            assert owners_in_scan(empty) == says && launch_warnings(empty).view_of().any({ w => w == why })
+        }
+        // Where other rules say whose all of it is, nothing is missing.
+        let named = owned(both_maps(), [(".littmann-owners.json", text("{\"rules\": [{\"module\": \"Nimbus\", \"owner\": \"@app\"}, {\"module\": \"Maps\", \"owner\": \"@maps\"}]}"))], .None)?
+        assert owners_in_scan(named) == "Nimbus @app, Maps @maps" && named.warnings.is_empty()
+        // Where the LinkMap knows of many more sources than are here, those that are not may be of somebody else.
+        let many = code_map("Nimbus.app/Nimbus", "app", "/b/Nimbus.build/Objects-normal/arm64/Home.o", 40, 4_096)
+        for i in 0..12 { many.objects.push("/b/Nimbus.build/Objects-normal/arm64/S$i.o") }
+        let maps: Vec<Companion> = [given("a.txt", many.bytes()), both_maps()[1].clone()]
+        assert owners_in_scan(owned(maps, nimbus_project("* @all"), .None)?) == "Nimbus @unowned, Maps @all"
+        let whole = nimbus_project("* @all")
+        for i in 0..12 { whole.push(("App/S$i.swift", text("let s$i = 1"))) }
+        assert owners_in_scan(owned(maps, whole, .None)?) == "Nimbus @all, Maps @all"
+        // A folder that cannot be read ends the run, and without a recording nobody looks.
+        assert (try owned(both_maps(), [], .None)) is .Err(.Source { .. })
+        let request = LaunchRequest { artifact: ArtifactRef { kind: .Ipa, name: "Nimbus.ipa" }, linkmaps: both_maps(), project: .Some("./Nimbus") }
+        assert provide { ir.ArtifactSource.Memory(harness.ipa("Nimbus.app", nimbus_files(harness.IOS), harness.ZipStyle {})), ir.ProjectSource.Absent } { read_launch(request, Options {})? }.warnings.is_empty()
+    }
+}
+
+/// Why nobody can say whether `s` stays within a budget.
+priv fn refused_for(s: ir.LaunchScan, budgets: LaunchBudgets) -> str { if (try reported(s, .Active, Page {}, budgets)) is .Err(e) { e.reason.clone() } else { "" } }
+
+test "a budget is never kept by a launch that nobody knows" {
+    provide { std.tasks.PoolTasks } {
+        let (pages, early) = (LaunchBudgets { pages: .Some(1_000) }, LaunchBudgets { before_main: .Some(1_000) })
+        let none = nimbus_launch(both_maps(), [], .None, .None)?
+        assert refused_for(none, pages) == "--budget-pages needs a recording" && refused_for(none, early) == "--budget-before-main needs a recording"
+        // Without the LinkMap of the executable, most of the launch is not here, and what is left would keep every budget.
+        let half = nimbus_launch([given("k.txt", kit_map().bytes())], [recording_file(cold())], .None, .None)?
+        let (unseen, linkmaps) = ("of the 8 functions in recordings/cold.launch.json", "LD_GENERATE_MAP_FILE=YES behind xcodebuild makes one for each framework and package that Xcode links, and --linkmap takes them")
+        // Whoever has given all of these and hears the same again has to know that one which came built never gets there.
+        let built = "A framework that came built has none"
+        assert refused_for(half, pages) == "--budget-pages needs the LinkMaps of what runs: nobody can look up 6 $unseen. Nimbus has no LinkMap here. $linkmaps. $built"
+        assert refused_for(half, early).starts_with("--budget-before-main needs the LinkMaps of what runs: nobody can look up 6 ")
+        // Of several binaries, the one with the most of it is named.
+        assert refused_for(nimbus_launch([], [recording_file(cold())], .None, .None)?, pages) == "--budget-pages needs the LinkMaps of what runs: nobody can look up 8 $unseen. 2 binaries, such as Nimbus, have no LinkMap here. $linkmaps. $built"
+        // One in ten that nobody can look up is not too much, and one more is.
+        for (more, held) in [(1u64, true), (2, false)] {
+            let ran = [i for i in 0u64..9]
+            for i in 0..more { ran.push(100 + i) }
+            let part = nimbus_launch(app_alone(), [recording_file(recorded([ran]))], .None, .None)?
+            assert refused_for(part, pages).is_empty() == held && refused_for(part, early).is_empty() == held
+        }
+        // Without names nobody can look anything up either, and then the LinkMaps are for the recording too.
+        let bare = recorded([[0, 1, 9, 13, 17, 21]])
+        bare.binaries[1] = ir.RecordedBinary { named: false, unnamed_ran: 2, ..bare.binaries[1].clone() }
+        let nameless = "$KIT had no LinkMap when that was recorded, so what ran there has no names"
+        // Nobody says of a LinkMap that somebody has just given that there is none.
+        for (maps, here) in [(both_maps(), ""), (app_alone(), "$KIT has no LinkMap here. ")] { assert refused_for(nimbus_launch(maps.clone(), [recording_file(bare)], .None, .None)?, pages) == "--budget-pages needs the LinkMaps of what runs: nobody can look up 2 $unseen. $here$nameless. $linkmaps, also for littmann record. $built" }
+        assert refused_for(nimbus_launch([], [recording_file(bare)], .None, .None)?, pages).contains(" nobody can look up 8 $unseen. 2 binaries, such as Nimbus, have no LinkMap here. $nameless. ")
+        // A file can claim any number of them, and that is no launch which somebody knows.
+        bare.binaries[1].unnamed_ran = std.u64.MAX
+        assert !refused_for(nimbus_launch(both_maps(), [recording_file(bare)], .None, .None)?, pages).is_empty()
+        // The same for a scan that lacks the mark.
+        let gone = nimbus_launch(both_maps(), [recording_file(cold())], .None, .None)?
+        gone.marks = []
+        assert refused_for(gone, pages) == "--budget-pages needs a recording" && refused_for(gone, early).starts_with("--budget-before-main needs")
+        // One of two ways to start that is not known is enough for that.
+        let two = nimbus_launch(both_maps(), [recording_file(cold()), recording_file(ir.Recording { binaries: [ir.RecordedBinary { path: "Tram", functions: 1, left_alone: 0, named: true }, ir.RecordedBinary { path: "x", functions: 1, left_alone: 0, named: true }], ..cold() })], .None, .None)?
+        assert refused_for(two, pages).contains("0% of the functions are here")
+        // A recording that does not say where `main` begins counts pages, and nothing before that.
+        let blind = recorded([[5, 6, 7]])
+        blind.launches[0].main = 0
+        let s = nimbus_launch(both_maps(), [recording_file(blind)], .None, .None)?
+        assert refused_for(s, pages) == "" && refused_for(s, early).starts_with("--budget-before-main needs a recording that says where main begins")
+    }
+}
+
+test "an order file says what it is about, on one line whatever the app is called" {
+    provide { std.tasks.PoolTasks } {
+        let s = nimbus_launch(both_maps(), [recording_file(cold()), recording_file(recorded([[0, 1, 2]]))], .None, .None)?
+        let text = order_file(s)
+        assert text.starts_with("# littmann:order 1\n# com.example.nimbus 7.4.0 (4120), 3 launches, 9 functions\n_app0\n_main\n")
+        assert parsers.orderfile.read(std.bytes.of_str(text))? == s.order
+        s.app.version = .Some("1\n_evil\r_evil")
+        s.app.bundle_id = .None
+        s.app.build = .None
+        let back = parsers.orderfile.read(std.bytes.of_str(order_file(s)))?
+        assert back == s.order && order_file(s).contains("\n# Nimbus.ipa 1 _evil _evil, 3 launches")
+        // The next build is asked whether it was followed, and this one was not linked with it.
+        let next = nimbus_launch(both_maps(), [], .None, .Some(given("n.order", std.bytes.of_str(text))))?
+        assert next.follows is .Some(f) && f.names == 9 && f.found == 9
+    }
+}
+
+/// Why the build in `files` cannot be recorded, or what is.
+priv fn recorded_as(kind: ir.ArtifactKind, name: str, files: Vec<(str, Vec<u8>)>) -> str {
+    provide { Unpacked(files.clone()) } {
+        try {
+            let a = recordable(RecordingRequest { artifact: ArtifactRef { kind, name: name.clone() } })?
+            "${a.name} ${a.bundle_id ?? "-"} ${a.version ?? "-"} ${ir.wire_name(a.platform)}"
+        } catch {
+            NotRecordable { reason } => reason,
+            e => e.message(),
+        }
+    }
+}
+
+test "only a Release build for the simulator can be recorded, and the sentence says why" {
+    let files = nimbus_files(harness.IOS_SIMULATOR)
+    assert recorded_as(.App, "Nimbus.app", files) == "Nimbus.app com.example.nimbus 7.4.0 simulator"
+    assert recorded_as(.App, "Nimbus.app", nimbus_files(harness.IOS)) == "Nimbus.app is built for devices, and the simulator needs a build of its own"
+    assert recorded_as(.App, "Nimbus.app", nimbus_files(1)) == "Nimbus.app is built for the Mac, and only the simulator can be recorded"
+    assert recorded_as(.App, "Nimbus.app", nimbus_files(99)) == "Nimbus.app does not say what it is built for"
+    assert recorded_as(.Ipa, "Nimbus.ipa", files) == "Nimbus.ipa is not an .app, and the simulator can start nothing else"
+    assert recorded_as(.Xcarchive, "Nimbus.xcarchive", files).starts_with("Nimbus.xcarchive is not an .app")
+    let intel = harness.Macho { cpu: harness.CPU_X86_64, platform: harness.IOS_SIMULATOR }.bytes()
+    let old = files.clone()
+    old[1].1 = intel.clone()
+    assert recorded_as(.App, "Nimbus.app", old) == "Nimbus.app has no code for arm64, and only that can be recorded"
+    // With both, the simulator of this Mac takes the one that it needs. An old build has the other half for phones.
+    old[1].1 = harness.universal([(harness.CPU_X86_64, intel.clone()), (harness.CPU_ARM64, harness.Macho { platform: harness.IOS_SIMULATOR }.bytes())], false)
+    assert recorded_as(.App, "Nimbus.app", old).ends_with(" simulator")
+    old[1].1 = harness.universal([(harness.CPU_X86_64, intel), (harness.CPU_ARM64, harness.Macho {}.bytes())], false)
+    assert recorded_as(.App, "Nimbus.app", old).contains("is built for devices")
+    // Xcode puts the code of a Debug build beside the executable. A library that is called otherwise is none.
+    let debug = files.clone()
+    debug.push(("Nimbus.debug.dylib", harness.Macho { platform: harness.IOS_SIMULATOR }.bytes()))
+    assert recorded_as(.App, "Nimbus.app", debug) == "Nimbus.app is a Debug build, with its code in Nimbus.debug.dylib. What runs in a Release build is something else, so record one of these"
+    debug[debug.len() - 1].0 = "Frameworks/Nimbus.debug.dylib"
+    assert recorded_as(.App, "Nimbus.app", debug).ends_with(" simulator")
+    assert recorded_as(.App, "Nimbus.app", [("Nimbus", b"#!/bin/sh and then some")]) == "Nimbus.app has no main executable that can be read"
+}
+
+test "an image is the binary that its path ends with in the app" {
+    let home = "/Users/me/Library/Developer/CoreSimulator/Devices/4F1/data/Containers/Bundle/Application/9A/Nimbus.app"
+    let at: Map<str, u64> = Map.new()
+    for b in ["Frameworks/Nimbus.framework/Nimbus", "Nimbus", "PlugIns/Share.appex/Frameworks/Nimbus.framework/Nimbus", "lib/a.dylib"] { at.insert(b.clone(), at.len()) }
+    for (image, found) in [
+        ("$home/Nimbus", "1"), ("$home/Frameworks/Nimbus.framework/Nimbus", "0"), ("$home/PlugIns/Share.appex/Frameworks/Nimbus.framework/Nimbus", "2"), ("$home/lib/a.dylib", "3"),
+        // A framework that is not among the binaries, because its header is broken, is not the main executable.
+        ("$home/Frameworks/Other.framework/Nimbus", "-"), ("$home/Frameworks/Nimbus.framework/Versions/A/Nimbus", "-"), ("/usr/lib/libobjc.A.dylib", "-"), ("", "-"), ("/", "-"),
+        // Somebody can keep apps in a folder that is called like one, and a path can come without its folder.
+        ("/x/Nimbus.app/old/Nimbus.app/Nimbus", "1"), ("Nimbus.app/Nimbus", "1"), ("Nimbus", "1"), ("/tmp/x/Frameworks/Nimbus.framework/Nimbus", "0"),
+    ] {
+        let n = if binary_of(image, "Nimbus.app", at) is .Some(b) { "$b" } else { "-" }
+        assert "$image is $n" == "$image is $found"
+    }
+}
+
+/// One launch of Nimbus, as the recorder has it: the functions of [[recorded]] in their order, with the addresses of [[app_map]] and [[kit_map]].
+priv fn hits_of(numbers: [u64], launched: u64, active: u64) -> parsers.hits.Hits {
+    let image = parsers.hits.Image { path: "/x/4F1/Nimbus.app/Nimbus", base: 0x1_0000_0000, text: 0x1_0000_4000, text_bytes: 163_840, functions: 40, left_alone: 0 }
+    parsers.hits.Hits { images: [image.clone(), parsers.hits.Image { path: "/x/4F1/Nimbus.app/$KIT", functions: 12, ..image }], hits: [parsers.hits.Hit { image: if n < 100 { 0 } else { 1 }, offset: n % 100 * 4_096 } for n in numbers], launched: .Some(launched), active: .Some(active) }
+}
+
+test "what a recorder saw becomes a recording, and that says all about the same build" {
+    provide { std.tasks.PoolTasks } {
+        let request = RecordingRequest { artifact: ArtifactRef { kind: .App, name: "Nimbus.app" }, linkmaps: both_maps(), called: "signed in", ios: "26.5", device: "iPhone 17 Pro" }
+        let runs = [hits_of([0, 100, 1, 9, 13, 104, 17, 21], 4, 7), hits_of([0, 100, 1, 9, 13, 104, 17, 21], 4, 7)]
+        let (r, warnings) = provide { Unpacked(nimbus_files(harness.IOS_SIMULATOR)) } { recording_of(request, runs, "1.2.3")? }
+        assert warnings.is_empty() && r.schema_version == ir.SCHEMA_VERSION && r.tool_version == "1.2.3" && r.called == "signed in" && r.ios == "26.5" && r.device == "iPhone 17 Pro"
+        assert r.bundle_id == .Some("com.example.nimbus") && r.version == .Some("7.4.0") && r.build == .Some("4120")
+        // It is the one that the other tests have written by hand, but for the order of the binaries, which is that of their paths.
+        let by_hand = cold()
+        assert r.launches == by_hand.launches && ["${f.object} ${f.name}" for f in r.functions] == ["${f.object} ${f.name}" for f in by_hand.functions]
+        assert [b.path.clone() for b in r.binaries] == [KIT, "Nimbus"]
+        // A recording that was saved reads as itself, and the build that it was made with has all of it. What says nothing about functions of one name means the first ones.
+        let text = std.json.encode(r)
+        assert parsers.recording.read(std.bytes.of_str(text))? == r && text.contains(",\"nth\":0")
+        assert parsers.recording.read(std.bytes.of_str(text.replace(",\"nth\":0", "")))? == r
+        let s = nimbus_launch(both_maps(), [recording_file(r)], .None, .None)?
+        assert s.recordings[0].found_pct == 100 && [m.totals.pages for m in s.marks] == [3, 6, 7]
+    }
+}
+
+/// Why what runs in Nimbus would have no name with these LinkMaps, or `-` when it has one.
+priv fn nameless_with(move linkmaps: Vec<Companion>) -> str needs { std.tasks.Tasks } fails { Error } {
+    provide { Unpacked(nimbus_files(harness.IOS_SIMULATOR)) } { nameless(RecordingRequest { artifact: ArtifactRef { kind: .App, name: "Nimbus.app" }, linkmaps })? ?? "-" }
+}
+
+test "whether what runs will have a name is known before anything is started" {
+    provide { std.tasks.PoolTasks } {
+        let odd = app_map().bytes()
+        odd.push_bytes(b"0x1 broken\n")
+        assert nameless_with(both_maps())? == "-" && nameless_with([given("a.txt", odd)])? == "-"
+        assert nameless_with([])? == "there is none" && nameless_with([given("k.txt", kit_map().bytes())])? == "none of those that were given is about Nimbus"
+        // Of several that do not fit, the one of the executable is the reason.
+        let kit = given("k.txt", code_map("Nimbus.app/$KIT", "kit", "K.o", 13, 4_096).bytes())
+        assert nameless_with([kit.clone()])? == "none of those that were given is about Nimbus"
+        assert nameless_with([kit, given("o.txt", code_map("Nimbus.app/Nimbus", "app", "A.o", 41, 4_096).bytes())])? == "o.txt: from another build of Nimbus: __text is 167936 bytes there and 163840 in the app"
+        assert nameless_with([given("i.txt", harness.LinkMap { arch: "x86_64", ..app_map() }.bytes())])? == "i.txt: for x86_64, and Nimbus is arm64"
+        assert (try nameless_with([given("x.txt", b"no")])) is .Err(.Companion { name, .. }) && name == "x.txt"
+    }
+}
+
+test "a recording without the LinkMap of a binary, or with launches that differ, says so" {
+    provide { std.tasks.PoolTasks } {
+        let request = RecordingRequest { artifact: ArtifactRef { kind: .App, name: "Nimbus.app" }, linkmaps: [given("a.txt", app_map().bytes())] }
+        let (r, warnings) = provide { Unpacked(nimbus_files(harness.IOS_SIMULATOR)) } { recording_of(request, [hits_of([0, 100, 1], 3, 3), hits_of([1, 101, 2, 100], 4, 4)], "")? }
+        assert ["${w.code} ${w.message}" for w in warnings] == [
+            "W_LINKMAP_MISSING $KIT has no LinkMap here, so what ran in it has no names",
+            "W_RECORDING_UNEVEN Nimbus.app: only 33% of the functions that ran in one of its launches ran in all of them",
+        ]
+        assert [(b.named, b.unnamed_ran) for b in r.binaries] == [(false, 2), (true, 0)] && r.functions.len() == 3
+        // One of another build is no help either.
+        let other = RecordingRequest { linkmaps: [given("o.txt", code_map("Nimbus.app/Nimbus", "app", "A.o", 41, 4_096).bytes())], ..request }
+        let (_, said) = provide { Unpacked(nimbus_files(harness.IOS_SIMULATOR)) } { recording_of(other, [hits_of([0], 1, 1)], "")? }
+        assert [w.code.clone() for w in said] == ["W_LINKMAP_UNMATCHED", "W_LINKMAP_MISSING", "W_LINKMAP_MISSING"]
+    }
+}
+
+test "no warning is longer than a warning may be" {
+    provide { std.tasks.PoolTasks } {
+        let long = std.text.repeat("VeryLongName", 9)
+        let files = nimbus_files(harness.IOS)
+        let map = code_map("Nimbus.app/Frameworks/$long.framework/$long", "kit", "T.o", 40, 4_096)
+        files[2] = ("Frameworks/$long.framework/$long", code_of_map(map, harness.IOS))
+        let r = recorded([[0], [1], [2], [3]])
+        let s = nimbus_launch_in(files, [given("m.txt", map.bytes())], [given("$long.json", std.bytes.of_str(std.json.encode(r)))], .None, .Some(given("$long.order", std.bytes.of_str(std.text.join(["_kit$i" for i in 28u64..40], "\n")))))?
+        assert [w.code.clone() for w in s.warnings] == ["W_RECORDING_OTHER_BUILD", "W_RECORDING_UNEVEN", "W_LINKMAP_MISSING", "W_ORDER_NOT_FOLLOWED"]
+        for w in s.warnings { assert w.message.len() <= MAX_TEXT }
+        // The same about a LinkMap that is missing: what has Xcode write one stands behind both names.
+        for named in [true, false] {
+            let blind = recorded([[0, 1, 100, 101]])
+            blind.binaries[1].path = files[2].0.clone()
+            if !named {
+                blind.functions.truncate(2)
+                blind.launches[0] = ir.RecordedLaunch { main: 0, launched: 0, active: 0, ran: [0, 1] }
+                blind.binaries[1] = ir.RecordedBinary { named: false, unnamed_ran: 12_345, ..blind.binaries[1].clone() }
+            }
+            for is_here in [false, true] {
+                let maps: Vec<Companion> = if is_here { [given("m.txt", map.bytes())] } else { [] }
+                let said = nimbus_launch_in(files, maps, [given("$long.json", std.bytes.of_str(std.json.encode(blind)))], .None, .None)?.warnings
+                for w in said { assert w.message.len() <= MAX_TEXT && (!w.message.contains(" LinkMap here. ") || w.message.contains("LD_GENERATE_MAP_FILE=YES behind xcodebuild")) && (!w.message.contains("have no names") || w.message.ends_with("none here") || w.message.ends_with("was recorded")) }
+                assert !said.is_empty()
+            }
+        }
+        // What to do about it is at the end of this one, so a name may not take its place.
+        assert s.warnings[3].message.starts_with("VeryLongName") && s.warnings[3].message.ends_with("(0 of 12 functions in place). A setting of a project does not reach packages")
+    }
+}
+
+/// `bytes` with a few of them changed, or without its end.
+priv fn damaged(mut t: std.Tape, bytes: Vec<u8>) -> Vec<u8> {
+    let out = bytes.clone()
+    for _ in 0..t.pick(5) {
+        if out.is_empty() { break }
+        let at = t.pick(out.len())
+        if t.pick(6) == 0 { out.truncate(at) } else { out[at] = [t.pick(256).to_u8(), '\n', '\t', '0', 'F', ']'][t.pick(6)] }
+    }
+    out
+}
+
+test "fuzz: whatever is given to launch, it answers or says why it cannot" (seed: u64, mut t: std.Tape) {
+    provide { std.tasks.Tasks.Deterministic } {
+        // Each case has all of its memory in the virtual machine, so everything is small.
+        let map = code_map("Nimbus.app/Nimbus", "app", "/b/A.o", 7, 40)
+        let main = harness.Macho { sections: [("__text", 280)], text_bytes: 1_200, data_bytes: 16, linkedit_bytes: 16 }.bytes()
+        let archive = harness.ipa("Nimbus.app", [("Info.plist", harness.bplist([("CFBundleExecutable", "Nimbus")])), ("Nimbus", main)], harness.ZipStyle {})
+        let recording = altered(mut t, std.json.encode(recorded([[0, 1, 2, 5], [0, 2, 1, 6]])))
+        let request = LaunchRequest {
+            artifact: ArtifactRef { kind: .Ipa, name: "Nimbus.ipa" }, linkmaps: [given("a.txt", damaged(mut t, map.bytes()))], recordings: [given("r.json", std.bytes.of_str(recording))],
+            follows: .Some(given("a.order", damaged(mut t, b"# littmann:order 1\n_app0\nA.o:_main\n_app5\n"))),
+        }
+        provide { ir.ArtifactSource.Memory(if t.pick(4) == 0 { damaged(mut t, archive) } else { archive }), ir.ProjectSource.Absent } {
+            match try read_launch(request, Options {}) {
+                .Ok(s) => {
+                    for mark in ir.LAUNCH_MARKS {
+                        let r = reported(s, mark, Page { rows: t.pick(3) }, LaunchBudgets {})?
+                        assert r.totals is .Some(x) && x.pages <= x.pages_total && x.ran <= x.functions && r.binaries.len() <= r.binaries_total
+                        // A budget is held or refused, and nothing in between.
+                        assert (try reported(s, mark, Page {}, LaunchBudgets { pages: .Some(t.pick(9)), before_main: .Some(t.pick(9)) })).is_ok() || refused_for(s, LaunchBudgets { pages: .Some(1), before_main: .Some(1) }).starts_with("--budget-")
+                    }
+                    assert parsers.orderfile.read(std.bytes.of_str(order_file(s)))?.len() == s.order.len() && s.warnings.view_of().all({ w => w.message.len() <= MAX_TEXT })
+                },
+                .Err(e) => { assert e.message().len() > 10 },
+            }
+        }
+    }
+}

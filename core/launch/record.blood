@@ -1,0 +1,140 @@
+/// Gives what the recorder saw its names. The recorder knows where a function begins, and the LinkMap of the very same build what begins there.
+namespace launch
+
+/// What of a recording comes from the recorder: all of it but the names of the app.
+pub struct Recorded {
+    pub binaries: Vec<ir.RecordedBinary>,
+    pub functions: Vec<ir.RecordedFunction>,
+    pub launches: Vec<ir.RecordedLaunch>,
+}
+
+/// What was recorded.
+pub struct Subject {
+    /// The paths of the binaries in the app, and which of them is the main executable.
+    pub binaries: Vec<str>,
+    pub executable: str,
+}
+
+/// Whether `text` can stand in a recording, whose names are one line each. What no order file can say, such as a `#`, is in there all the same: whoever asks what runs needs no order file.
+priv fn is_plain(text: [u8]) -> bool { !text.is_empty() && text.all({ b => b >= ' ' }) && std.bytes.is_valid_utf8(text) }
+
+/// `text` with a character that no name has in place of all that cannot stand in a recording. It fits nothing then, and a function that has a name of
+/// its own is found without its object file.
+priv fn made_plain(text: str) -> str {
+    if is_plain(text) { return text.clone() }
+    let out = std.bytes.Bytes.new()
+    let bytes: [u8] = text
+    for b in bytes { if b >= ' ' { out.push_byte(b) } else { out.push_str("\u{FFFD}") } }
+    if out.is_empty() { "\u{FFFD}" } else { std.text.from_utf8_lossy(out) }
+}
+
+/// What is known of the binaries of an app, while its launches get their names.
+priv struct Book {
+    /// For each binary, the position of its code, and what the recorder said about it once it was loaded.
+    code: Vec<Option<u64>>,
+    watched: Vec<Option<ir.RecordedBinary>>,
+    functions: Vec<ir.RecordedFunction>,
+    /// The position in `functions` of what is somewhere in a code, or `.None` when its name cannot be said.
+    known: Map<(u64, u64), Option<u64>>,
+}
+
+/// What a hit comes to.
+@derive(Copy)
+priv enum Met {
+    /// A function, by its position in the recording.
+    Function { number: u64 },
+    /// One without a name, and what tells it from the others in its binary.
+    Nameless { at: u64 },
+    /// No function begins there.
+    Nothing,
+}
+
+/// What begins `offset` bytes behind `text`, where `__text` begins in the file of the binary at `b`.
+priv fn meet(mut book: Book, codes: [Code], said: (u64, Function) -> [u8], b: u64, text: u64, offset: u64) -> Met {
+    let .Some(c) = book.code[b] else { return .Nameless(offset) }
+    // The system moves a binary as a whole, so everything in it stays as far apart as in its file.
+    let .Some(at) = codes[c].starting_at(std.u64.saturating_add(text, offset)) else { return .Nothing }
+    let f = codes[c].functions[at]
+    if !book.known.contains((c, at)) {
+        let name = said(c, f)
+        let number: Option<u64> = if is_plain(name) { .Some(book.functions.len()) } else { .None }
+        if number.is_some() { book.functions.push(ir.RecordedFunction { binary: b, object: made_plain(object_name(codes[c].objects[f.object.to_u64()])), name: std.text.from_utf8_lossy(name), bytes: f.bytes }) }
+        book.known.insert((c, at), number)
+    }
+    if book.known.lookup((c, at)) is .Some(.Some(number)) { .Function(number) } else { .Nameless(at) }
+}
+
+/// The recording of `runs`, one for each launch of `s`. `codes` is what the LinkMaps say about some of its binaries. `whose` answers which binary, by its position, the
+/// system has loaded from a path, and `said` the name of a function in one of `codes`.
+pub fn record(s: Subject, runs: [parsers.hits.Hits], codes: [Code], whose: str -> Option<u64>, said: (u64, Function) -> [u8]) -> Recorded {
+    let by_path: Map<str, u64> = Map.new()
+    for i in 0..s.binaries.len() { let _ = by_path.ensure(s.binaries[i].clone(), i) }
+    let book = Book { code: Vec.filled(s.binaries.len(), .None), watched: Vec.filled(s.binaries.len(), .None), functions: [], known: Map.new() }
+    for i in 0..codes.len() { if by_path.lookup_str(codes[i].path) is .Some(b) { book.code[b] = .Some(i) } }
+    let launches = [launch_of(run, mut book, [whose(i.path) for i in run.images], s, codes, said) for run in runs]
+    count_namesakes(mut book, codes, said)
+    // Only what was loaded is in a recording, and the numbers in there are those of what is in it.
+    let binaries: Vec<ir.RecordedBinary> = []
+    let numbers: Vec<u64> = Vec.filled(book.watched.len(), 0)
+    for b in 0..book.watched.len() {
+        if book.watched[b] is .Some(w) {
+            numbers[b] = binaries.len()
+            binaries.push(w.clone())
+        }
+    }
+    let functions = [ir.RecordedFunction { binary: numbers[f.binary], ..f.clone() } for f in book.functions]
+    Recorded { binaries, functions, launches }
+}
+
+/// Says of each function in `book` how many in front of it have its name, its object file and its size. Only the LinkMap knows that, and a recording is read without it.
+priv fn count_namesakes(mut book: Book, codes: [Code], said: (u64, Function) -> [u8]) {
+    let ran: Set<str> = Set.new()
+    for f in book.functions { let _ = ran.insert(f.name.clone()) }
+    for c in 0..codes.len() {
+        let times: Map<str, u64> = Map.new()
+        for at in 0..codes[c].functions.len() {
+            let f = codes[c].functions[at]
+            let name = said(c, f)
+            if !ran.contains_bytes(name) { continue }
+            let all = "${object_name(codes[c].objects[f.object.to_u64()])}\n${std.text.from_utf8_lossy(name)}\n${f.bytes}"
+            let before = times.lookup(all) ?? 0
+            let _ = times.put(all, before + 1)
+            if book.known.lookup((c, at)) is .Some(.Some(number)) { book.functions[number].nth = before }
+        }
+    }
+}
+
+/// One launch of `s`. `places` says which binary each image of `run` is.
+priv fn launch_of(run: parsers.hits.Hits, mut book: Book, places: Vec<Option<u64>>, s: Subject, codes: [Code], said: (u64, Function) -> [u8]) -> ir.RecordedLaunch {
+    for i in 0..places.len() {
+        let .Some(b) = places[i] else { continue }
+        if book.watched[b].is_none() { book.watched[b] = .Some(ir.RecordedBinary { path: s.binaries[b].clone(), functions: run.images[i].functions, left_alone: run.images[i].left_alone, named: book.code[b].is_some() }) }
+    }
+    let ran: Vec<u64> = []
+    // A function runs for the first time once. In a file that somebody has changed, it could do so again.
+    let is_there: Set<u64> = Set.new()
+    let is_met: Set<(u64, u64)> = Set.new()
+    let nameless: Vec<u64> = Vec.filled(places.len(), 0)
+    let (main, launched, active): (u64, Option<u64>, Option<u64>) = (0, .None, .None)
+    for h in 0..run.hits.len() {
+        if run.launched == .Some(h) { launched = .Some(ran.len()) }
+        if run.active == .Some(h) { active = .Some(ran.len()) }
+        let i = run.hits[h].image.to_u64()
+        let .Some(.Some(b)) = places.get_cloned(i) else { continue }
+        match meet(mut book, codes, said, b, run.images[i].text, run.hits[h].offset) {
+            .Function { number } => {
+                if !is_there.insert(number) { continue }
+                if book.functions[number].name == "_main" && s.binaries[b] == s.executable { main = ran.len() }
+                ran.push(number)
+            },
+            .Nameless { at } => if is_met.insert((b, at)) { nameless[i] += 1 },
+            .Nothing => {},
+        }
+    }
+    for i in 0..places.len() {
+        if places[i] is .Some(b) && book.watched[b] is .Some(w) && nameless[i] > w.unnamed_ran { book.watched[b] = .Some(ir.RecordedBinary { unnamed_ran: nameless[i], ..w.clone() }) }
+    }
+    // An app that never came to a mark did all of this before it.
+    let end = std.num.max(active ?? ran.len(), main)
+    ir.RecordedLaunch { main, launched: std.num.clamp(launched ?? end, main, end), active: end, ran }
+}

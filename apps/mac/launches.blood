@@ -1,0 +1,833 @@
+/// Launches for the window: how the app on screen starts, the recordings that say so, and the order file that comes of them. How a launch is
+/// looked into is in [[host.macos.LaunchJob]], and how one is recorded in [[host.macos.RecordJob]] and [[host.macos.BuildJob]]. Nothing is
+/// started or built before somebody has clicked.
+///
+/// Each recording is a file of its own, as `littmann record` writes one. Whoever deletes it loses that and nothing else.
+namespace viewer.mac
+
+/// The Xcode of this Mac, as far as a recording needs it. A test has one in its place that is done at once, or never.
+pub shareable service Xcode {
+    /// The folder with its platforms, or nothing when there is no Xcode with iOS.
+    fn platforms() -> str;
+    /// What it has to be asked for to get the app at `path` for the simulator, as [[host.macos.build_job]] says it.
+    fn job_for(home: str, path: str, project: Option<str>, workspace: Option<str>) -> Option<host.macos.BuildJob>;
+    /// Has it do `work` for the recording `job`, and tells `news` how long that takes by now. In a scope that is cancelled, nothing of it goes on when
+    /// this comes back.
+    fn build(work: host.macos.BuildJob, job: u64, news: std.sync.Channel<News>) -> Result<host.macos.SimulatorBuild, host.macos.BuildError>;
+}
+
+/// The real one. `chosen` is what `DEVELOPER_DIR` says, and the tools of Xcode go by that as well.
+pub layer Xcode.OfThisMac(chosen: Option<str>): Xcode needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks } {
+    fn platforms() -> str { host.macos.platforms(chosen) }
+    fn job_for(home: str, path: str, project: Option<str>, workspace: Option<str>) -> Option<host.macos.BuildJob> { if host.macos.build_job(home, path, project, workspace) is .Some(j) { .Some(host.macos.BuildJob { xcode: chosen.clone(), ..j }) } else { .None } }
+    fn build(work: host.macos.BuildJob, job: u64, news: std.sync.Channel<News>) -> Result<host.macos.SimulatorBuild, host.macos.BuildError> { provide { Telling(job, news.sink()) } { try work.run() } }
+}
+
+/// Tells the window at which step the recording `job` is.
+priv layer Telling(job: u64, move news: std.sync.Sink<News>): host.macos.Progress {
+    defer hang_up(move news)
+
+    fn say(step: host.macos.RecordStep) { let _ = news.send(.RecordingAt { job, step: step_of(step) }) }
+}
+
+priv fn hang_up(move news: std.sync.Sink<News>) { news.release() }
+
+priv fn step_of(step: host.macos.RecordStep) -> viewer.RecordStep {
+    match step {
+        .Building { minutes } => .Building { minutes },
+        .Preparing => .Preparing,
+        .Booting => .Booting,
+        .Installing => .Installing,
+        .Launching { launch, of } => .Launching { launch, of },
+        .Waiting { launch, of } => .Waiting { launch, of },
+        .Reading => .Reading,
+    }
+}
+
+// The recordings that are kept.
+
+priv fn launches_folder(home: str) -> str { "${own_folder(home)}/launches" }
+
+/// A recording that is kept.
+@derive(Eq, Show)
+priv struct Take {
+    path: str,
+    label: parsers.recording.Label,
+    /// When it was made.
+    made: std.time.Timestamp,
+}
+
+/// All of them, the latest first. What is no recording does not count, whatever it is called.
+priv fn kept_recordings(home: str) -> Vec<Take> needs { Dates, std.sys.Fs } {
+    let out: Vec<Take> = []
+    let folder = launches_folder(home)
+    for e in std.sys.Fs.list(folder) ?? [] {
+        // One that is just being written has such a name.
+        if e.name.starts_with(".") { continue }
+        let path = "$folder/${e.name}"
+        if parsers.recording.read_label(host.macos.start_of(path, parsers.recording.LABEL_BYTES)) is .Some(label) { out.push(Take { path: path.clone(), label, made: host.macos.changed(path) }) }
+    }
+    in_turn(mut out, Dates.now())
+    out
+}
+
+/// Puts the latest first. A clock that was wrong once must not hide what comes after that, so those from the future are the last.
+priv fn in_turn(mut all: Vec<Take>, now: u64) {
+    all.sort_by { a, b =>
+        let (x, y) = (seconds(a.made) > now + FRESH, seconds(b.made) > now + FRESH)
+        x.cmp(y).then(b.made.ns.cmp(a.made.ns)).then(a.path.cmp(b.path))
+    }
+}
+
+/// Those of the app with this `id`. One that does not say its id has none.
+priv fn takes_of(all: [Take], id: Option<str>) -> Vec<Take> { if id.is_some() { [t.clone() for t in all if t.label.bundle_id == id] } else { [] } }
+
+/// Which of `mine`, the recordings of one app with the latest first, says how the build `shown` starts: the last one of this very build, or else of its version, or else the last one of all.
+/// Whoever has just recorded something for what is on screen means the one at `taken`, whatever that is of.
+priv fn take_for(mine: [Take], shown: host.macos.Build, taken: Option<str>) -> u64 {
+    if taken is .Some(path) && mine.find_index({ t => t.path == path }) is .Some(i) { return i }
+    if mine.find_index({ t => ir.same_version(t.label.version, shown.version) && t.label.build == shown.number }) is .Some(i) { return i }
+    mine.find_index({ t => ir.same_version(t.label.version, shown.version) }) ?? 0
+}
+
+/// Which of `mine` the one at `now` is compared with: the last one of the build before it, of the same way to start. That goes by the version and the number, since people also go back to the
+/// last release and record that after the one that comes. When all have the same numbers, as on the Mac of somebody whose builds are counted elsewhere, it is the one right before.
+priv fn earlier_take(mine: [Take], now: u64) -> Option<u64> {
+    if now >= mine.len() { return .None }
+    for numbered in [true, false] {
+        let last: Option<u64> = .None
+        for i in 0..mine.len() {
+            if mine[i].label.called != mine[now].label.called || !comes_before(mine[i], mine[now]) { continue }
+            if (!ir.same_version(mine[i].label.version, mine[now].label.version) || mine[i].label.build != mine[now].label.build) != numbered { continue }
+            if last is .None || last is .Some(n) && comes_before(mine[n], mine[i]) { last = .Some(i) }
+        }
+        if last.is_some() { return last }
+    }
+    .None
+}
+
+/// Whether the build that `a` is of came before that of `b`, or it was recorded before when nothing else tells them apart.
+priv fn comes_before(a: Take, b: Take) -> bool { host.macos.build_order(host.macos.Build { version: a.label.version.clone(), number: a.label.build.clone() }, a.made, host.macos.Build { version: b.label.version.clone(), number: b.label.build.clone() }, b.made) == .Less }
+
+/// How many recordings stay whatever they are of. Of older ones the last of each version stays.
+priv const LAUNCHES_ROOM: u64 = 50
+
+/// How the names of the files end that this app has made: `2026-12-31 21.04.05.launch.json`.
+priv const STAMP: str = "0000-00-00 00.00.00"
+priv const RECORDING_END: str = ".launch.json"
+
+/// Whether this app has made the file at `path`. Somebody may have put another recording beside those, and it is not for the app to delete.
+priv fn is_own_take(path: str) -> bool {
+    let name = std.path.file_name(path) ?? ""
+    let end = STAMP.len() + RECORDING_END.len()
+    if name.len() < end || !name.ends_with(RECORDING_END) { return false }
+    let (said, form) = (std.bytes.of_str(name), std.bytes.of_str(STAMP))
+    for i in 0..form.len() {
+        let b = said[name.len() - end + i]
+        let fits = if form[i] == '0' { std.text.is_ascii_digit(b) } else { b == form[i] }
+        if !fits { return false }
+    }
+    true
+}
+
+/// Which of `all`, the latest first, can go.
+priv fn outdated_takes(all: [Take]) -> Vec<str> {
+    let out: Vec<str> = []
+    let versions: Set<str> = Set.new()
+    for i in 0..all.len() {
+        let l = all[i].label
+        let last = versions.insert("${l.bundle_id ?? ""}\n${l.called}\n${l.version ?? ""}")
+        if i >= LAUNCHES_ROOM && !last && is_own_take(all[i].path) { out.push(all[i].path.clone()) }
+    }
+    out
+}
+
+/// The name of the file for a recording of the app `name`, made at `at`: `Nimbus 7.4.0 (4120) 2026-12-31 21.04.05.launch.json`.
+priv fn take_name(name: str, r: ir.Recording, at: u64) -> str needs { Dates } {
+    let own = in_name(name, 60)
+    // With a dot in front, a file is one that nobody sees.
+    while own.starts_with(".") { own = own[1..].clone() }
+    let parts = [part.clone() for part in [own, in_name(ir.version_text(r.version, r.build), 60), stamp_text(at)] if !part.is_empty()]
+    "${std.text.join(parts, " ")}$RECORDING_END"
+}
+
+/// Keeps the recording `r` of the app `name`, and answers in which file, or why that did not work.
+priv fn keep_recording(home: str, name: str, r: ir.Recording) -> Result<str, str> needs { Dates, std.sys.Fs } {
+    let folder = launches_folder(home)
+    let data = std.bytes.of_str(std.json.encode(r))
+    // What could not be found again would lie there for ever.
+    if parsers.recording.read_label(data.view_of()[0..std.num.min(data.len(), parsers.recording.LABEL_BYTES)]).is_none() { return .Err("the recording cannot be kept: what $name says about itself is too long") }
+    let at = Dates.now()
+    // Two of one second would be one.
+    while std.sys.Fs.exists("$folder/${take_name(name, r, at)}") ?? false { at += 1 }
+    let file = "$folder/${take_name(name, r, at)}"
+    try {
+        std.sys.Fs.make_dir_all(folder)?
+        std.sys.Fs.write_atomic(file, data)?
+    } catch { std.sys.IoError { kind, .. } => return .Err("the recording cannot be kept in $folder: ${kind.message()}") }
+    // One that cannot be deleted now is tried again the next time.
+    for path in outdated_takes(kept_recordings(home)) { std.sys.Fs.remove(path) ?? () }
+    .Ok(file)
+}
+
+// Order files that were saved.
+
+/// The order file that was saved for an app. Builds that are made after that can be asked whether the linker has followed it.
+@derive(Eq, Show, std.Json)
+priv struct Ordered {
+    /// The bundle id of the app: any two builds of it have the same, whatever their files are called.
+    app: str,
+    path: str,
+    /// Seconds since 1970.
+    saved: u64,
+}
+
+/// How many are remembered, the latest first.
+priv const ORDERS: u64 = 50
+
+/// Where the order file of the app `id` was saved the last time, and when.
+priv fn ordered_for(m: Memory, id: Option<str>) -> Option<Ordered> {
+    let .Some(app) = id else { return .None }
+    let i = m.orders.find_index({ o => o.app == app }) ?? (return .None)
+    .Some(m.orders[i].clone())
+}
+
+/// Notes that an order file for the app `id` was saved at `path`, and answers whether it could. For an app that does not say its id nobody could tell which one it is for.
+priv fn note_order(home: str, id: Option<str>, path: str, now: u64) -> bool needs { std.sys.Fs } {
+    let .Some(app) = id else { return false }
+    let m = read_memory(home)
+    let orders: Vec<Ordered> = [Ordered { app: app.clone(), path: path.clone(), saved: now }]
+    for o in m.orders { if o.app != app && orders.len() < ORDERS { orders.push(o.clone()) } }
+    write_memory(home, Memory { orders, ..m })
+}
+
+/// Forgets where the order file of the app `id` was saved. The file stays where it is.
+priv fn forget_order(home: str, id: Option<str>) needs { std.sys.Fs } {
+    let .Some(app) = id else { return }
+    let m = read_memory(home)
+    m.orders.retain { o => o.app != app }
+    let _ = write_memory(home, m)
+}
+
+/// What the build setting has to say to name the file at `path`, when the Xcode project that makes the app is in `folder`. In that folder or below it, and anywhere else in its repository, it says so for everybody
+/// who has the project. Only this Mac knows other places.
+priv fn setting_for(folder: Option<str>, path: str) -> str needs { std.sys.Fs } {
+    let .Some(place) = folder else { return path.clone() }
+    let file = host.macos.real_path(path)
+    let (here, there) = (host.macos.comparable(place).split("/"), host.macos.comparable(file).split("/"))
+    let same: u64 = 0
+    while same < here.len() && same < there.len() && here[same] == there[same] { same += 1 }
+    let up = here.len() - same
+    if up > 0 && !host.macos.are_together(place, std.path.parent(file) ?? "") { return path.clone() }
+    // An accent can have another form in what Xcode has noted than in what a dialog gives, so only the number of folders on the way is the same.
+    let names = file.split("/")
+    "$$(SRCROOT)/${std.text.repeat("../", up)}${std.text.join(names.slice(same, names.len()), "/")}"
+}
+
+/// Writes the order file `text` to `path`, all of it or nothing, and answers why it is not there, or nothing. As with `littmann launch`, only an empty file or another order file of Littmann
+/// makes room for it: nobody could bring back anything else.
+priv fn write_order(path: str, text: str) -> str needs { std.sys.Fs } {
+    let name = std.path.file_name(path) ?? path.clone()
+    // What leads there from somewhere else goes on doing so.
+    let there = host.macos.real_path(path)
+    let is_free = if (try std.sys.Fs.stat(there)).ok() is .Some(s) { s.len == 0 || !(s.kind is .File) || parsers.own.is_order(host.macos.start_of(there, 64)) } else { true }
+    if !is_free { return "$name is no order file of ${viewer.APP}, so it stays as it is. Choose another name" }
+    match try std.sys.Fs.write_atomic(there, std.bytes.of_str(text)) { .Ok(_) => "", .Err(e) => "$name could not be saved: ${e.kind.message()}" }
+}
+
+/// The most files and folders that a project is looked for in.
+priv const SOURCES: u64 = 200_000
+
+/// The Xcode project in `folder` that makes the app at `artifact`: the one with its bundle id, or else the first with an app of that name, or else the only one with any app.
+priv fn project_in(folder: str, artifact: str) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (id, file) = (host.macos.build_at(artifact).bundle_id ?? "", "${host.macos.app_name(artifact)}.app")
+    let (best, likeness, others): (str, u64, u64) = ("", 0, 0)
+    provide { host.macos.DiskProject(folder) } {
+        for path in parsers.tree.walk(parsers.tree.Options { max_items: SOURCES }).files {
+            let project = std.text.strip_suffix(path, "/project.pbxproj") ?? continue
+            if !project.ends_with(".xcodeproj") { continue }
+            let found: u64 = 0
+            for app in engine.apps_in(project) { found = std.num.max(found, if !id.is_empty() && app.id == id { 3 } else if app.file == file { 2 } else { 1 }) }
+            if found == 1 { others += 1 }
+            if found > likeness {
+                best = project.clone()
+                likeness = found
+            }
+        }
+    }
+    if likeness == 0 || (likeness == 1 && others > 1) { .None } else { .Some(std.path.join(folder, best)) }
+}
+
+/// The folder with the Xcode project that makes the app of `i`, which its build settings call `$(SRCROOT)`, as far as anybody knows.
+priv fn project_folder(home: str, i: viewer.Inputs) -> Option<str> needs { std.sys.Fs, std.tasks.Tasks } {
+    let .Some(artifact) = i.artifact else { return .None }
+    let known = host.macos.project_file_of(home, artifact)
+    if i.project is .Some(given) {
+        let (here, theirs) = (host.macos.comparable(known ?? ""), host.macos.comparable(given))
+        // Of several copies of the sources, the user knows best which one it is. The folder with the code alone is a part of the one that Xcode knows.
+        if !parsers.tree.is_in(here, theirs) {
+            let other = project_in(given, artifact)
+            if other.is_some() || !parsers.tree.is_in(theirs, std.path.parent(here) ?? here) { known = other }
+        }
+    }
+    if known is .Some(p) { .Some(host.macos.source_root(p)) } else { .None }
+}
+
+// What a worker does.
+
+/// Something about launches that a worker finds out, or does.
+priv enum Chore {
+    /// How the app of `inputs` starts, as the answer to the question `turn`.
+    Look { turn: u64, inputs: viewer.Inputs, known: OnScreen },
+    /// What this Mac has for a recording of the app of `inputs`.
+    Seek { inputs: viewer.Inputs },
+    /// Whether the app of `inputs` can be recorded with the build at `path`, which somebody has chosen.
+    Check { inputs: viewer.Inputs, path: str },
+    /// Show the simulator with this UDID, and start it when it is off.
+    Show { udid: str },
+    Record(Session),
+    /// Where the project of the app of `inputs` is, for an order file `text` that is to be saved as `name`.
+    Place { inputs: viewer.Inputs, name: str, text: str },
+}
+
+/// What the window knows about the app on screen beside the files that were given for it.
+@derive(Eq, Show)
+priv struct OnScreen {
+    /// The LinkMaps that its analysis has found by itself.
+    maps: Vec<str> = [],
+    /// The recording that was made for it since it is open.
+    taken: Option<str> = Option<str>.None,
+    /// The build for the simulator that somebody has chosen for its recordings.
+    chosen: Option<str> = Option<str>.None,
+}
+
+/// A recording to make.
+@derive(Eq, Show)
+priv struct Session {
+    job: u64,
+    /// The bundle id of the app on screen, by which its recordings are found.
+    id: Option<str>,
+    /// What Xcode builds first. Without that, `app` is the build that is there.
+    first: Option<host.macos.BuildJob> = Option<host.macos.BuildJob>.None,
+    app: str = "",
+    /// The UDID of the simulator.
+    udid: str,
+    /// How often the app starts, and how many seconds each launch goes on once it is active.
+    launches: u64,
+    seconds: u64,
+}
+
+/// What came of a [[Chore]].
+priv enum Seen {
+    /// The window takes this in.
+    Told(viewer.Msg),
+    /// What the app at `artifact` can be recorded with, and what Xcode would have to be asked for to get another build of it.
+    Kit { artifact: str, kit: viewer.RecordingKit, job: Option<host.macos.BuildJob> },
+    /// How a recording ended. `kept` is its file, and `log` what Xcode has said when that is why there is none.
+    Recorded { job: u64, end: viewer.RecordEnd<str>, kept: Option<str> = Option<str>.None, log: str = "" },
+    Placed { artifact: str, folder: Option<str>, name: str, text: str },
+    /// Nobody wanted to know it anymore.
+    Nothing,
+}
+
+/// Does `chore` unless `stop` closes. When this answers, nothing of it goes on: no app in the simulator, no program and no file on its way.
+priv fn go_out(home: str, scratch: str, move chore: Chore, stop: std.sync.Channel<()>, news: std.sync.Channel<News>) -> Seen needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Xcode } {
+    if chore is .Record(s) { return record_launch(home, scratch, s, stop, news) }
+    if stop.is_closed() { return given_up(chore) }
+    // The first to come back cancels the other, and `race` waits for both.
+    race {
+        find_out(home, scratch, chore),
+        nobody_waits(chore, stop),
+    }
+}
+
+priv fn find_out(home: str, scratch: str, chore: Chore) -> Seen needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Xcode } {
+    match chore {
+        .Look { turn, inputs, known } => .Told(with_names(look_at(home, turn, inputs, known), scratch)),
+        .Seek { inputs } => {
+            let (kit, job) = kit_for(home, inputs)
+            .Kit { artifact: inputs.artifact.clone() ?? "", kit, job }
+        },
+        .Check { inputs, path } => .Told(check_build(home, inputs.artifact ?? "", path)),
+        .Show { udid } => match try host.macos.show_simulator(Xcode.platforms(), udid, scratch) { .Ok(_) => .Nothing, .Err(e) => .Told(.Say { note: with_capital(e.message()) }) },
+        .Place { inputs, name, text } => .Placed { artifact: inputs.artifact.clone() ?? "", folder: project_folder(home, inputs), name: name.clone(), text: text.clone() },
+        // That has a way of its own.
+        .Record(_) => .Nothing,
+    }
+}
+
+/// `text`, which begins with a letter of ours, as a sentence of its own.
+priv fn with_capital(text: str) -> str {
+    let first = text[0..std.num.min(text.len(), 1)].clone()
+    let out = std.text.ascii_upper_str(first).clone()
+    out.push(text[first.len()..])
+    out
+}
+
+/// The answer to `chore` when somebody has stopped it. Every question about a launch gets one.
+priv fn given_up(chore: Chore) -> Seen { if chore is .Look { turn, .. } { .Told(.NoLaunch { turn, why: "nobody waits for it anymore" }) } else { .Nothing } }
+
+/// Waits until `stop` closes, or until the chore is done and this scope with it.
+priv fn nobody_waits(chore: Chore, stop: std.sync.Channel<()>) -> Seen {
+    try {
+        stop.recv()?
+        given_up(chore)
+    } catch { std.sync.ChannelClosed => given_up(chore) }
+}
+
+/// The file that is to blame for `e`, if it is about one.
+priv fn blamed(e: host.macos.JobError) -> str {
+    match e {
+        .Missing { path, .. } | .Unreadable { path, .. } => path.clone(),
+        .Stopped { error: .Companion { name, .. }, .. } => name.clone(),
+        _ => "",
+    }
+}
+
+/// Whether another try can come to something else than `e`: what is not there now can be there again.
+priv fn can_pass(e: host.macos.JobError) -> bool { match e { .Missing { .. } | .Unreadable { .. } | .Stopped { error: .Source { .. }, .. } => true, _ => false } }
+
+/// How the app of `i` starts, for the question `turn`. What the user has given counts, and nothing beside it. Where they gave nothing, it is one of the recordings that were kept of this app and the order file
+/// that was saved for it before this build was made. Nobody has named those, so nothing fails because of them, and neither because of a LinkMap that Xcode is just writing. When most of what ran has no LinkMap here, the build
+/// for the simulator stands in for the app ([[build_beside]]).
+priv fn look_at(home: str, turn: u64, i: viewer.Inputs, known: OnScreen) -> viewer.Msg needs { Dates, std.sys.Fs, std.tasks.Tasks } {
+    let .Some(artifact) = i.artifact.clone() else { return .NoLaunch { turn, why: "there is no app on screen", again: false } }
+    let shown = host.macos.build_at(artifact)
+    let id = shown.bundle_id
+    let found: Vec<str> = if i.finds_maps { host.macos.linkmaps_for(home, artifact, i.linkmaps) } else { [] }
+    let lost_its_maps = known.maps.len() > 0 && found.is_empty() && i.linkmaps.is_empty()
+    let takes: Vec<Take> = if i.recordings.is_empty() { takes_of(kept_recordings(home), id) } else { [] }
+    let order: Option<Ordered> = if i.order_file.is_none() { ordered_for(read_memory(home), id) } else { .None }
+    loop {
+        let now = take_for(takes, shown, known.taken)
+        let earlier: Option<Take> = if earlier_take(takes, now) is .Some(n) { .Some(takes[n].clone()) } else { .None }
+        let j = host.macos.LaunchJob {
+            artifact: artifact.clone(),
+            linkmaps: i.linkmaps.clone(),
+            owners: i.owners.clone(),
+            // The analysis knows whose each module is, and not whose each source file in it. Without the folder nobody does, and all else is as it was.
+            project: if_there(i.project),
+            recordings: if takes.is_empty() { i.recordings.clone() } else { [takes[now].path.clone()] },
+            since: if earlier is .Some(t) { .Some(t.path.clone()) } else { .None },
+            follows: if i.order_file.is_some() { i.order_file.clone() } else { order_before(order, host.macos.built(artifact)) },
+        }
+        j.linkmaps.append_cloned(found)
+        let came = try j.run()
+        match move came {
+            .Ok(scan) => {
+                let made = if takes.len() > 0 { takes[now].made } else { last_of(i.recordings) }
+                let beside = build_beside(home, i, j, scan, known.chosen, made, order)
+                if beside.is_none() && lost_its_maps {
+                    let is_left = known.maps.any({ p => std.sys.Fs.exists(p) ?? false })
+                    return .NoLaunch { turn, why: if is_left { "Xcode has written the LinkMap of another build over the one of this build, so nobody knows anymore on which page a function is. Open the build that Xcode has made last" } else { "the LinkMap of this build is gone, so nobody knows anymore on which page a function is. The next archive has one again" } }
+                }
+                let Beside { scan: whole, called: stand_in, made: remade } = beside ?? Beside { scan, called: "", made: std.time.Timestamp { ns: 0 } }
+                // Xcode can also have made the build again that stands in for it, in the same place.
+                let is_older = is_before(made, artifact) || made.ns < remade.ns
+                return .HaveLaunch {
+                    turn,
+                    scan: whole,
+                    when: if made.ns > 0 { time_text(made) } else { "" },
+                    earlier: if earlier is .Some(t) { time_text(t.made) } else { "" },
+                    stand_in,
+                    // One that was made for an app that Xcode has built again since then is as old as any other.
+                    just_made: takes.len() > 0 && known.taken == .Some(takes[now].path.clone()) && !is_older,
+                    is_older,
+                    file: if takes.len() > 0 { takes[now].path.clone() } else { "" },
+                }
+            },
+            .Err(e) => {
+                let bad = blamed(e)
+                // What the user has given is what they have to hear about. All else can go, one after the other.
+                if !(found.contains(bad) || takes.any({ t => t.path == bad }) || order is .Some(o) && o.path == bad) { return .NoLaunch { turn, why: e.message(), again: can_pass(e) } }
+                found.retain { p => p != bad }
+                takes.retain { t => t.path != bad }
+                if order is .Some(o) && o.path == bad { order = .None }
+            },
+        }
+    }
+}
+
+/// Where the order file `o` is, when it is there and was saved before something that was made at `made`. The linker can have followed it then.
+priv fn order_before(o: Option<Ordered>, made: std.time.Timestamp) -> Option<str> needs { std.sys.Fs } { if o is .Some(x) && x.saved < seconds(made) { if_there(.Some(x.path.clone())) } else { .None } }
+
+/// Whether a recording that was made at `made` is older than the app at `artifact`. There is none when that is 0. An `.ipa` has the time at which somebody has downloaded or copied it, which says nothing about that.
+priv fn is_before(made: std.time.Timestamp, artifact: str) -> bool needs { std.sys.Fs } { made.ns > 0 && ir.ArtifactKind.of_path(artifact) != .Some(.Ipa) && made.ns < host.macos.built(artifact).ns }
+
+/// When more than this share of what ran is in binaries without a LinkMap, in percent, the pages of an app say too little about its launch.
+priv const MOST_UNSEEN: u64 = 10
+
+/// How many of the functions that ran are in binaries of `scan` that have no LinkMap, and how many there are. What has no name in the recording is not among the first, since no LinkMap could say anything about it anymore.
+priv fn unseen(scan: ir.LaunchScan) -> (u64, u64) {
+    let (lost, all): (u64, u64) = (0, 0)
+    for x in scan.unmapped { if !x.is_nameless() && !x.has_linkmap { lost = std.u64.saturating_add(lost, x.functions) } }
+    for r in scan.recordings { all = std.u64.saturating_add(all, r.functions) }
+    (lost, all)
+}
+
+/// A build for the simulator that stands in for the app on screen: what the tab shows then, which one it is, and when it was made.
+priv struct Beside {
+    scan: ir.LaunchScan,
+    called: str,
+    made: std.time.Timestamp,
+}
+
+/// How many builds are looked into to find the one that was recorded. Each takes as long as the app itself.
+priv const MOST_BESIDE: u64 = 3
+
+/// What `scan` would say with the build for the simulator in the place of the app of `i`. An archive has a LinkMap only when its project asks for one, and then often that of the app itself alone, while what Xcode
+/// has built for a recording has all of its own. So the code, the modules and the pages are those of the build that was recorded, as long as it is there and more of what ran has a LinkMap in it. Of several that it can be, it is the one
+/// with the most of what ran. `j` is the job that `scan` came of, and `made` the time of the recording.
+///
+/// What the headers of the app say stays, and so does what it says about the order file, when it can say something: that of the user, or the one at `order` that was saved for it. `.None` when the app says enough itself, or nothing
+/// else knows more.
+priv fn build_beside(home: str, i: viewer.Inputs, j: host.macos.LaunchJob, scan: ir.LaunchScan, chosen: Option<str>, made: std.time.Timestamp, order: Option<Ordered>) -> Option<Beside> needs { std.sys.Fs, std.tasks.Tasks } {
+    let (lost, all) = unseen(scan)
+    if std.u64.saturating_mul(lost, 100) <= std.u64.saturating_mul(all, MOST_UNSEEN) { return .None }
+    let r = scan.recordings.get_cloned(0) ?? (return .None)
+    let best: Option<(ir.LaunchScan, host.macos.SimulatorBuild)> = .None
+    let looks: u64 = 0
+    for b in host.macos.recorded_builds(home, j.artifact, chosen, r.version, r.build, made) {
+        let linkmaps = host.macos.linkmaps_to_record(home, b.app)
+        if linkmaps.is_empty() { continue }
+        // The analysis of an app without LinkMaps has no modules, so it cannot say whose they are. The project can.
+        let other = host.macos.LaunchJob { artifact: b.app.clone(), linkmaps, project: i.project.clone(), follows: if i.order_file.is_some() { i.order_file.clone() } else { order_before(order, b.made) }, ..j.clone() }
+        let came = (try other.run()).ok()
+        // Its folder can be gone by now, and then nobody hears whose the code is. All else is as it was.
+        if came.is_none() && i.project.is_some() { came = (try host.macos.LaunchJob { project: .None, ..other }.run()).ok() }
+        let .Some(there) = came else { continue }
+        looks += 1
+        let (left, here) = (unseen(there).0, there.recordings[0].clone())
+        if left < lost && !(best is .Some(x) && x.0.recordings[0].found >= here.found) { best = .Some((there, b.clone())) }
+        // The very build that was recorded has a LinkMap and a function for each name.
+        if looks == MOST_BESIDE || left == 0 && std.u64.saturating_add(here.found, here.unmapped) >= here.functions { break }
+    }
+    let .Some((there, b)) = best else { return .None }
+    // Whoever looks at it every week still needs it.
+    host.macos.note_use(b.app)
+    let answers: bool = scan.follows is .Some(f) && f.found > 0
+    let warnings = [w.clone() for w in scan.warnings if is_kept_note(w.code) || answers && w.code == ir.W_ORDER_NOT_FOLLOWED]
+    for w in there.warnings { if !warnings.contains(w) && !(answers && w.code == ir.W_ORDER_NOT_FOLLOWED) { warnings.push(w.clone()) } }
+    let whole = ir.LaunchScan { app: scan.app.clone(), before_main: scan.before_main.clone(), follows: if answers { scan.follows.clone() } else { there.follows.clone() }, warnings, ..there.clone() }
+    // Somebody can have opened that very build.
+    let is_same = host.macos.comparable(b.app) == host.macos.comparable(j.artifact)
+    .Some(Beside { scan: whole, called: if is_same { "" } else if b.build.text().is_empty() { std.path.file_name(b.app) ?? b.app.clone() } else { b.build.text() }, made: b.made })
+}
+
+/// Whether a warning with this code is about the app on screen and the files that were given for it, also when another build stands in for its code.
+priv fn is_kept_note(code: str) -> bool { code == ir.W_MACHO_MALFORMED || code == ir.W_INFO_PLIST_UNREADABLE || code == ir.W_LINKMAP_UNMATCHED || code == ir.W_LINKMAP_ARCH_MISMATCH || code == ir.W_LINKMAP_MALFORMED || code == ir.W_RECORDING_OTHER_VERSION }
+
+/// `msg` with the names of the new functions as people read them, when it has some.
+priv fn with_names(move msg: viewer.Msg, scratch: str) -> viewer.Msg needs { std.sys.Fs, std.sys.Process, Xcode } {
+    match move msg {
+        .HaveLaunch { turn, scan, when, earlier, stand_in, just_made, is_older, file, .. } => {
+            let raw = viewer.new_names(scan)
+            // On a Mac without the tools of Xcode, `xcrun` would open a dialog about them.
+            let names = if Xcode.platforms().is_empty() { raw } else { host.macos.readable_names(raw, scratch) }
+            .HaveLaunch { turn, scan, when, earlier, stand_in, just_made, is_older, file, names }
+        },
+        other => move other,
+    }
+}
+
+/// When the last of the files at `paths` was written.
+priv fn last_of(paths: [str]) -> std.time.Timestamp needs { std.sys.Fs } {
+    let out = std.time.Timestamp { ns: 0 }
+    for p in paths { if host.macos.changed(p).ns > out.ns { out = host.macos.changed(p) } }
+    out
+}
+
+/// What the folder of a platform is called that has simulators for iOS.
+priv const SIMULATORS: str = "iPhoneSimulator.platform"
+
+/// What this Mac has for a recording of the app of `i`, and what Xcode has to be asked for to get another build. `xcrun` opens a dialog of the system on a Mac without the tools of Xcode, so this
+/// asks for simulators only where there are some.
+priv fn kit_for(home: str, i: viewer.Inputs) -> (viewer.RecordingKit, Option<host.macos.BuildJob>) needs { Dates, std.sys.Fs, std.sys.Process, Xcode } {
+    let artifact = i.artifact ?? ""
+    let platforms = Xcode.platforms()
+    if platforms.is_empty() || !host.macos.is_folder("$platforms/$SIMULATORS") {
+        let why = if platforms.is_empty() { "there is no Xcode on this Mac, and only that has simulators for iOS" } else { "the Xcode of this Mac has no simulators for iOS" }
+        return (viewer.RecordingKit { build: build_to_offer(home, artifact), why }, .None)
+    }
+    let job = Xcode.job_for(home, artifact, i.project, i.workspace)
+    let kit = viewer.RecordingKit { build: build_to_offer(home, artifact), command: host.macos.simulator_build_command(home, artifact) }
+    if job is .Some(j) { kit.plan = .Some(viewer.BuildPlan { project: std.path.file_name(j.container) ?? j.container.clone(), scheme: j.scheme.clone(), command: j.command() }) }
+    match try host.macos.simulators(artifact) {
+        .Ok(all) => kit.simulators = [viewer.Simulator { udid: s.udid.clone(), name: s.name.clone(), ios: s.ios.clone(), is_running: s.is_running } for s in all],
+        .Err(e) => kit.why = e.message(),
+    }
+    (kit, job)
+}
+
+/// Whether the version of `b` comes before that of the app at `artifact`, or after it.
+priv fn version_beside(b: host.macos.Build, artifact: str) -> std.Ordering needs { std.sys.Fs } {
+    let shown = host.macos.build_at(artifact)
+    if b.version.is_none() || shown.version.is_none() { return .Equal }
+    let same = std.time.Timestamp { ns: 0 }
+    host.macos.build_order(host.macos.Build { version: b.version.clone() }, same, host.macos.Build { version: shown.version }, same)
+}
+
+/// The newest build for the simulator of the app at `artifact`. Without the LinkMap of its executable it has none, and the window says what is missing.
+priv fn build_to_offer(home: str, artifact: str) -> Option<viewer.SimulatorBuild> needs { Dates, std.sys.Fs } {
+    let .Some(b) = host.macos.simulator_build(home, artifact) else { return .None }
+    .Some(viewer.SimulatorBuild { app: b.app.clone(), linkmaps: host.macos.linkmaps_to_record(home, b.app), version: b.build.text(), when: time_text(b.made), beside: version_beside(b.build, artifact) })
+}
+
+/// Why the build at `path` cannot be recorded, or nothing when it can.
+priv fn unfit(path: str) -> str needs { std.sys.Fs } {
+    let name = std.path.file_name(path) ?? path.clone()
+    let .Some(kind) = ir.ArtifactKind.of_path(path) else { return "$name is not an .app, and the simulator can start nothing else" }
+    try {
+        let _ = provide { host.macos.DiskFolder(path) } { engine.recordable(engine.RecordingRequest { artifact: engine.ArtifactRef { kind, name: name.clone() } })? }
+        ""
+    } catch {
+        engine.NotRecordable { reason } => reason,
+        e => e.about(name),
+    }
+}
+
+/// The build at `path`, which somebody has chosen for a recording of the app at `artifact`, or a word about why it cannot be that.
+priv fn check_build(home: str, artifact: str, path: str) -> viewer.Msg needs { Dates, std.sys.Fs } {
+    let why = unfit(path)
+    if !why.is_empty() { return .Say { note: why } }
+    let build = host.macos.build_at(path)
+    if build.bundle_id != host.macos.build_at(artifact).bundle_id { return .Say { note: "${std.path.file_name(path) ?? path} is another app than the one on screen" } }
+    .HaveBuild { artifact: artifact.clone(), build: viewer.SimulatorBuild { app: path.clone(), linkmaps: host.macos.linkmaps_to_record(home, path), version: build.text(), when: time_text(host.macos.changed(path)), beside: version_beside(build, artifact) } }
+}
+
+/// What a recording came to, before anything of it is kept.
+priv enum Made {
+    Whole(host.macos.Recorded),
+    /// There is none, and why. `log` is the file with what Xcode has said about it.
+    Not { why: str, log: str = "" },
+    Stopped,
+}
+
+/// Records a launch unless `stop` closes.
+priv fn record_launch(home: str, scratch: str, s: Session, stop: std.sync.Channel<()>, news: std.sync.Channel<News>) -> Seen needs { Dates, std.sys.Fs, std.sys.Process, std.tasks.Tasks, Xcode } {
+    if stop.is_closed() { return .Recorded { job: s.job, end: .Stopped } }
+    let made = race {
+        make_recording(home, scratch, s, news),
+        nobody_listens(stop),
+    }
+    end_of(home, s.job, move made, stop.is_closed())
+}
+
+/// How the recording `job` ends that has come to `made`. One that somebody has stopped is not kept, not even when it was done in time.
+priv fn end_of(home: str, job: u64, move made: Made, is_stopped: bool) -> Seen needs { Dates, std.sys.Fs } {
+    if is_stopped { return .Recorded { job, end: .Stopped } }
+    match move made {
+        .Whole(r) => match keep_recording(home, std.text.strip_suffix(r.app.name, ".app") ?? r.app.name.clone(), r.recording) {
+            .Ok(file) => .Recorded { job, end: .Done, kept: .Some(file.clone()) },
+            .Err(why) => .Recorded { job, end: .Failed { error: why.clone() } },
+        },
+        .Not { why, log } => .Recorded { job, end: .Failed { error: why }, log },
+        .Stopped => .Recorded { job, end: .Stopped },
+    }
+}
+
+/// The same for a recording.
+priv fn nobody_listens(stop: std.sync.Channel<()>) -> Made {
+    try {
+        stop.recv()?
+        .Stopped
+    } catch { std.sync.ChannelClosed => .Stopped }
+}
+
+/// The build, when Xcode has to make it first, and then the launches.
+priv fn make_recording(home: str, scratch: str, s: Session, news: std.sync.Channel<News>) -> Made needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks, Xcode } {
+    let (app, linkmaps): (str, Vec<str>) = (s.app.clone(), [])
+    if s.first is .Some(work) {
+        match Xcode.build(work, s.job, news) {
+            .Ok(b) => {
+                app = b.app.clone()
+                linkmaps = b.linkmaps.clone()
+            },
+            .Err(.Stopped) => return .Stopped,
+            .Err(.Failed { reason, log }) => return .Not { why: reason.clone(), log: log.clone() },
+        }
+    } else {
+        // Somebody may have built the app once more since it was looked at here, and then it has other LinkMaps.
+        linkmaps = host.macos.linkmaps_to_record(home, app)
+    }
+    let name = std.path.file_name(app) ?? app.clone()
+    if std.sys.Fs.exists(app) ?? false {
+        // Its recordings are found by this.
+        if host.macos.build_at(app).bundle_id != s.id { return .Not { why: "$name is another app than the one on screen" } }
+        if linkmaps.is_empty() { return .Not { why: "$name has no LinkMap of its own, so nobody could say what its functions are called. Build it again" } }
+    }
+    let j = host.macos.RecordJob { app, linkmaps, simulator: .Some(s.udid.clone()), launches: s.launches, seconds: s.seconds }
+    let r = try { provide { Telling(s.job, news.sink()) } { j.run(scratch, ir.TOOL_VERSION)? } } catch { e => return if e is .Stopped { .Stopped } else { .Not { why: e.message() } } }
+    if r.recording.binaries.view_of().any({ b => b.named && !b.path.contains("/") }) { .Whole(r) } else { .Not { why: "the LinkMap of $name is of another build, so nobody can say what its functions are called. Build it again" } }
+}
+
+// What the window orders.
+
+/// What an errand about launches is for.
+@derive(Eq, Show, Copy)
+priv enum Aim {
+    /// The answer to this question.
+    Look { turn: u64 },
+    Seek,
+    Check,
+    Place,
+    /// Showing a simulator.
+    Show,
+    /// This recording.
+    Record { job: u64 },
+}
+
+/// How many plans are remembered that the window has shown.
+priv const OFFERS: u64 = 20
+
+/// Sends a worker out for `chore`.
+priv fn send_out(mut d: Desk, todo: std.sync.Channel<Errand>, aim: Aim, move chore: Chore) {
+    let stop = std.sync.Channel.new<()>(1)
+    d.errands += 1
+    d.away.push((d.errands, aim, stop.sink()))
+    send(todo, .Launch { number: d.errands, chore, stop })
+}
+
+/// Whether a worker is at something about a launch that is done in a moment.
+priv fn is_soon_back(d: Desk) -> bool {
+    for x in d.away { if x.1 is .Look { .. } | .Check | .Place { return true } }
+    false
+}
+
+/// Whether one is out for just this already. A second click would open a second dialog.
+priv fn is_out_for(d: Desk, aim: Aim) -> bool {
+    for x in d.away { if x.1 == aim { return true } }
+    false
+}
+
+/// Does what the state ordered about launches.
+priv fn see_to_launch(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, todo: std.sync.Channel<Errand>, order: viewer.Order) needs { std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    let inputs = d.state.inputs.clone()
+    match order {
+        .LookAtLaunch { turn } => {
+            let maps: Vec<str> = if d.state.report() is .Some(x) { x.linkmaps.clone() } else { [] }
+            let taken: Option<str> = if d.taken is .Some((artifact, file)) && inputs.artifact == .Some(artifact.clone()) { .Some(file.clone()) } else { .None }
+            let chosen: Option<str> = if d.state.launch.chosen is .Some(b) { .Some(b.app.clone()) } else { .None }
+            send_out(mut d, todo, .Look { turn }, .Look { turn, inputs, known: OnScreen { maps, taken, chosen } })
+        },
+        .LookForBuilds => {
+            // The one before was about another app, and nobody waits for it.
+            for x in d.away { if x.1 is .Seek { x.2.close() } }
+            send_out(mut d, todo, .Seek, .Seek { inputs })
+        },
+        .Record { job, build, udid } => start_session(mut d, todo, Session { job, id: .None, app: build.app.clone(), udid: udid.clone(), launches: d.launches, seconds: d.seconds }),
+        .BuildAndRecord { job, command, udid } => {
+            // The very one that somebody has read, and nothing that came after it.
+            let artifact = inputs.artifact ?? ""
+            let i = d.offered.view_of().find_index({ o => o.0 == artifact && o.1.command() == command }) ?? (return tell(mut d, mut r, .Recorded { job, end: .Failed { error: "Xcode would do something else by now than what is shown. Try again" } }))
+            start_session(mut d, todo, Session { job, id: .None, first: .Some(d.offered[i].1.clone()), udid: udid.clone(), launches: d.launches, seconds: d.seconds })
+        },
+        .StopRecording { job } => for x in d.away { if x.1 is .Record { job: n } && n == job { x.2.close() } },
+        .ShowSimulator { udid } => {
+            if is_out_for(d, .Show) && d.showing == udid { return }
+            // Its start can take a minute, and by now somebody wants to see this one.
+            for x in d.away { if x.1 is .Show { x.2.close() } }
+            d.showing = udid.clone()
+            send_out(mut d, todo, .Show, .Show { udid: udid.clone() })
+        },
+        .ForgetOrder => {
+            forget_order(d.home, host.macos.build_at(inputs.artifact ?? "").bundle_id)
+            look_once_more(mut d, mut r)
+        },
+        .SaveOrder { name, text } => if !is_out_for(d, .Place) { send_out(mut d, todo, .Place, .Place { inputs, name: name.clone(), text: text.clone() }) },
+        .PickBuild => {
+            if is_out_for(d, .Check) { return }
+            // People do not see this folder in a dialog, because the one around it is hidden.
+            let builds = if_there(.Some("${d.home}/Library/Developer/Xcode/DerivedData"))
+            match try ui.desktop.open_files(ui.desktop.OpenFileOptions { title: .Some("Choose a Release build of the app for the simulator"), prompt: .Some("Choose"), directory: builds, can_choose_directories: true }) {
+                .Ok(.Some(paths)) => if paths.get_cloned(0) is .Some(path) { send_out(mut d, todo, .Check, .Check { inputs, path }) },
+                .Ok(.None) => {},
+                .Err(_) => tell(mut d, mut r, .Say { note: "The dialog did not open" }),
+            }
+        },
+        _ => {},
+    }
+}
+
+/// Looks at the launch again, because something has changed that an answer on its way does not know yet.
+priv fn look_once_more(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>) needs { ui.WindowHost } { if d.state.launch.recorder.due.is_some() { d.looks_again = true } else { tell(mut d, mut r, .LookAgain) } }
+
+priv fn start_session(mut d: Desk, todo: std.sync.Channel<Errand>, move s: Session) needs { std.sys.Fs } {
+    s.id = host.macos.build_at(d.state.inputs.artifact ?? "").bundle_id
+    send_out(mut d, todo, .Record { job: s.job }, .Record(s))
+}
+
+/// Takes in what a worker comes back with from the errand `number`.
+priv fn have_seen(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, number: u64, move seen: Seen) needs { Dates, std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    if d.away.find_index({ x => x.0 == number }) is .Some(i) {
+        match try d.away.swap_remove(i) {
+            .Ok((_, _, stop)) => stop.release(),
+            .Err(_) => {},
+        }
+    }
+    match move seen {
+        .Told(msg) => {
+            tell(mut d, mut r, move msg)
+            if d.looks_again && d.state.launch.recorder.due.is_none() {
+                d.looks_again = false
+                tell(mut d, mut r, .LookAgain)
+            }
+        },
+        .Kit { artifact, kit, job } => {
+            if job is .Some(j) {
+                d.offered.retain { o => !(o.0 == artifact && o.1.command() == j.command()) }
+                d.offered.push((artifact.clone(), j.clone()))
+                if d.offered.len() > OFFERS { d.offered.drop_front(1) }
+            }
+            tell(mut d, mut r, .OfferRecording { artifact, kit })
+        },
+        .Recorded { job, end, kept, log } => {
+            // Somebody can have stopped it, or gone to another app, in the moment in which it was done.
+            let is_wanted = d.state.launch.recorder.phase is .Recording { job: now, .. } && now == job
+            if kept is .Some(file) {
+                let artifact = d.state.inputs.artifact.clone() ?? ""
+                if is_wanted { d.taken = .Some((artifact, file.clone())) } else { std.sys.Fs.remove(file) ?? () }
+            }
+            tell(mut d, mut r, .Recorded { job, end: if is_wanted { end } else { .Stopped }, log })
+            // While Xcode is at work, the build before it is not there to stand in for the app. And by now, another one can be in its place.
+            if !d.state.launch.recorder.is_busy() && d.state.sheet().is_some() && d.state.launch.taking is .Some((origin, _)) && origin is .Planned(_) { look_once_more(mut d, mut r) }
+        },
+        .Placed { artifact, folder, name, text } => if d.state.inputs.artifact == .Some(artifact.clone()) { save_order(mut d, mut r, artifact, folder, name, text) },
+        .Nothing => {},
+    }
+}
+
+/// Asks the user where the order file `text` for the app at `artifact` goes, and puts it there. `folder` has the project that makes the app.
+priv fn save_order(mut d: Desk, mut r: ui.app.Runner<ui.app.Main, viewer.Msg>, artifact: str, folder: Option<str>, name: str, text: str) needs { Dates, std.sys.Fs, ui.WindowHost, ui.desktop.Host } {
+    let id = host.macos.build_at(artifact).bundle_id
+    // An archive has the time in its name, and the file is for all builds that come.
+    let (place, called) = (if folder.is_some() { folder.clone() } else { d.state.inputs.project.clone() }, if is_archive(artifact) { "${host.macos.app_name(artifact)}.order" } else { name.clone() })
+    // A new one goes where the last one is, because a setting names that already.
+    if ordered_for(read_memory(d.home), id) is .Some(o) && if_there(.Some(o.path.clone())).is_some() {
+        place = (try std.path.parent(o.path)).ok()
+        called = std.path.file_name(o.path) ?? called
+    }
+    let path = match try ui.desktop.save_file(ui.desktop.SaveFileOptions { title: .Some("Save the order file with the project of the app"), directory: if_there(place), default_name: .Some(called) }) {
+        .Ok(.Some(path)) => path.clone(),
+        .Ok(.None) => return,
+        .Err(_) => return tell(mut d, mut r, .Say { note: "The dialog did not open" }),
+    }
+    let why = write_order(path, text)
+    if !why.is_empty() { return tell(mut d, mut r, .Say { note: why }) }
+    let _ = note_order(d.home, id, path, Dates.now())
+    tell(mut d, mut r, .OrderSaved { artifact: artifact.clone(), setting: setting_for(folder, path), path })
+}
+
+/// Stops each look at a launch that nobody waits for anymore, because another app is on its way or other files count. And keeps the Mac awake for as long as a recording takes, which can be as long as Xcode needs
+/// for a build: macOS slows an app down that nobody sees, and then the seconds in which somebody watches a launch would be longer ones.
+priv fn mind_launches(mut d: Desk) needs { Extras } {
+    let is_recording: bool = false
+    for x in d.away {
+        if x.1 is .Look { turn } && d.state.launch.recorder.due != .Some(turn) { x.2.close() }
+        if x.1 is .Record { .. } { is_recording = true }
+    }
+    if is_recording != d.awake {
+        d.awake = is_recording
+        Extras.stay_awake(if is_recording { 1 } else { 0 })
+    }
+}

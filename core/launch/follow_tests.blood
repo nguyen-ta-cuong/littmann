@@ -1,0 +1,74 @@
+/// Whether the linker has used an order file.
+namespace launch
+
+/// The lines of an order file with these names, each with the object file in front of it or without one.
+priv fn lines_of(all: [(str, str)]) -> Vec<ir.OrderLine> { [ir.OrderLine { object: if l.0.is_empty() { .None } else { .Some(l.0.clone()) }, name: l.1.clone() } for l in all] }
+
+priv fn followed(move lines: Vec<ir.OrderLine>, builds: [(str, Vec<u8>)]) -> ir.Followed needs { std.tasks.Tasks } fails { parsers.linkmap.Error } {
+    let .Some(f) = answered([], .Some(lines), builds)?.follows else { assert false }
+    f
+}
+
+/// Each binary with its functions in place, of how many, and whether it followed.
+priv fn verdicts(f: ir.Followed) -> str { std.text.join(["${b.path} ${b.in_place}/${b.found} ${if b.followed { "yes" } else { "no" }}" for b in f.binaries], ", ") }
+
+test "the linker has followed when 80 of 100 functions are among the first ones" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // Twenty functions are named. In front there are first some of them, then others, and the rest is behind those.
+        for (front, verdict) in [(20u64, "Nimbus 20/20 yes"), (16, "Nimbus 16/20 yes"), (15, "Nimbus 15/20 no"), (0, "Nimbus 0/20 no")] {
+            let functions = [("A.o", 8u64, "_$i") for i in 0..front]
+            for i in 0u64..22 { functions.push(("A.o", 8, "_other$i")) }
+            for i in front..20 { functions.push(("A.o", 8, "_$i")) }
+            let f = followed(lines_of([("", "_$i") for i in 0..20]), [("Nimbus", map_of(functions).bytes())])?
+            assert verdicts(f) == verdict && f.names == 20 && f.found == 20 && f.found_pct == 100
+        }
+    }
+}
+
+test "the order among the first functions does not matter, because that is no sign of a setting" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let f = followed(lines_of([("", "_a"), ("", "_b"), ("", "_c")]), [("Nimbus", map_of([("A.o", 8, "_c"), ("A.o", 8, "_a"), ("A.o", 8, "_b"), ("A.o", 8, "_d")]).bytes())])?
+        assert verdicts(f) == "Nimbus 3/3 yes"
+    }
+}
+
+test "a line with an object file fits only that one, and a name alone fits all" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let builds = [("Nimbus", map_of([("A.o", 8, "_same"), ("/b/B.o", 8, "_same"), ("/k/libKit.a[4](A.o)", 8, "_same"), ("A.o", 8, "_x")]).bytes())]
+        assert verdicts(followed(lines_of([("A.o", "_same")]), builds)?) == "Nimbus 1/1 yes"
+        assert verdicts(followed(lines_of([("libKit.a(A.o)", "_same")]), builds)?) == "Nimbus 0/1 no"
+        assert verdicts(followed(lines_of([("", "_same")]), builds)?) == "Nimbus 3/3 yes"
+        // Both are found, and the function that both name counts once.
+        let both = followed(lines_of([("", "_same"), ("B.o", "_same"), ("C.o", "_same"), ("", "_gone")]), builds)?
+        assert verdicts(both) == "Nimbus 3/3 yes" && both.names == 4 && both.found == 2 && both.found_pct == 50
+    }
+}
+
+test "every binary that has something of the file is there, and what was not followed comes first" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let builds = [
+            ("Nimbus", map_of([("A.o", 8, "_a"), ("A.o", 8, "_b"), ("A.o", 8, "_x")]).bytes()), ("Frameworks/One.framework/One", map_of([("B.o", 8, "_x"), ("B.o", 8, "_a")]).bytes()),
+            ("Frameworks/Two.framework/Two", map_of([("C.o", 8, "_x"), ("C.o", 8, "_y"), ("C.o", 8, "_c"), ("C.o", 8, "_d")]).bytes()), ("Frameworks/None.framework/None", map_of([("D.o", 8, "_x")]).bytes()),
+            ("Frameworks/Also.framework/Also", map_of([("E.o", 8, "_a")]).bytes()),
+        ]
+        let f = followed(lines_of([("", "_a"), ("", "_b"), ("", "_c"), ("", "_d")]), builds)?
+        assert verdicts(f) == "Frameworks/Two.framework/Two 0/2 no, Frameworks/One.framework/One 0/1 no, Nimbus 2/2 yes, Frameworks/Also.framework/Also 1/1 yes"
+        assert f.names == 4 && f.found == 4
+        let none = followed([], builds)?
+        assert none.binaries.is_empty() && none.names == 0 && none.found_pct == 0
+    }
+}
+
+test "a function that came along by another name is where the file puts it" {
+    provide { std.tasks.Tasks.Deterministic } {
+        // The linker folded the `_x` of another file into `_b`, so the line `_x` has moved both, and both are in front now.
+        let builds = [("Nimbus", map_of([("B.o", 0, "_x"), ("B.o", 8, "_b"), ("C.o", 4, "_x"), ("A.o", 16, "_a"), ("C.o", 12, "_c")]).bytes())]
+        let f = followed(lines_of([("", "_x")]), builds)?
+        assert verdicts(f) == "Nimbus 2/2 yes" && f.names == 1 && f.found == 1
+        // Named twice, it still is one function. A line with an object file finds nothing that was folded, and what is left of `_y` is found by its name.
+        assert verdicts(followed(lines_of([("", "_x"), ("", "_b")]), builds)?) == "Nimbus 2/2 yes" && followed(lines_of([("B.o", "_x")]), [("Nimbus", map_of([("A.o", 4, "_a")]).bytes())])?.found == 0
+        let folded = harness.LinkMap { path: "/b/Nimbus.app/Nimbus", objects: ["A.o"], symbols: [("__text", 0, 0, "_y"), ("__text", 1, 8, "_a"), ("__text", 1, 8, "_b")] }.bytes()
+        assert verdicts(followed(lines_of([("", "_y")]), [("Nimbus", folded.clone())])?) == "Nimbus 1/1 yes"
+        assert followed(lines_of([("A.o", "_y")]), [("Nimbus", folded)])?.binaries.is_empty()
+    }
+}

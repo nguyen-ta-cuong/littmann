@@ -1,0 +1,124 @@
+/// What the recorder leaves of a launch: of one that went well, of one that ended early, and of an app that writes over all of it.
+namespace parsers.hits
+
+/// Nimbus with a framework, in which five functions ran.
+priv fn sample() -> harness.HitsFile {
+    harness.HitsFile {
+        images: [harness.HitsImage { left_alone: 2 }, harness.HitsImage { path: "/Nimbus.app/Frameworks/Radar.framework/Radar", base: 0, text: 0x4000, text_bytes: 900, functions: 7 }],
+        hits: [(1, 0), (0, 16), (0, 4_096), (1, 64), (0, 0)], launched: .Some(2), active: .Some(4),
+    }
+}
+
+priv fn mark(m: Option<u64>) -> str { if m is .Some(n) { "$n" } else { "none" } }
+
+/// `f` in short: the hits, and behind them how many of them came before each mark.
+priv fn told(f: harness.HitsFile) -> str {
+    match try read(f.bytes()) {
+        .Ok(h) => "${std.text.join(["${x.image}+${x.offset}" for x in h.hits], " ")} / ${mark(h.launched)} / ${mark(h.active)}",
+        .Err(e) => e.message(),
+    }
+}
+
+/// `data` with the 32 bits at `at` set to `value`.
+priv fn with(move data: Vec<u8>, at: u64, value: u32) -> Vec<u8> {
+    for i in 0..4u64 { data[at + i] = (value >> (8 * i.to_u32()) & 0xff).to_u8() }
+    data
+}
+
+test "a launch is read as the recorder has written it" {
+    let h = read(sample().bytes())?
+    assert h.images == [
+        Image { path: "/Nimbus.app/Nimbus", base: 0x1_0000_0000, text: 0x1_0000_4000, text_bytes: 65_536, functions: 100, left_alone: 2 },
+        Image { path: "/Nimbus.app/Frameworks/Radar.framework/Radar", base: 0, text: 0x4000, text_bytes: 900, functions: 7, left_alone: 0 },
+    ]
+    assert h.hits == [Hit { image: 1, offset: 0 }, Hit { image: 0, offset: 16 }, Hit { image: 0, offset: 4_096 }, Hit { image: 1, offset: 64 }, Hit { image: 0, offset: 0 }]
+    assert h.launched == .Some(2) && h.active == .Some(4)
+}
+
+test "the head alone says how far a launch is" {
+    let begun = harness.HitsFile { launched: .None, active: .None, ..sample() }.bytes()
+    let h = head(begun.view_of()[0..HEAD_BYTES])?
+    assert h == Head { hits: 5, images: 2, launched: .None, active: .None, trouble: 0, bytes: 64 + 4 * 1_088 + 5 * 16 }
+    assert head(harness.HitsFile { active: .None, trouble: 5, ..sample() }.bytes())? == Head { launched: .Some(2), trouble: 5, ..h }
+    // A mark can be there before anything ran.
+    assert head(harness.HitsFile { hits: [], launched: .Some(0), active: .Some(0), ..sample() }.bytes())? == Head { hits: 0, launched: .Some(0), active: .Some(0), bytes: 64 + 4 * 1_088, ..h }
+}
+
+test "nothing is read before the recorder has begun, or of anything else" {
+    let whole = sample().bytes()
+    assert told(harness.HitsFile { begun: false, ..sample() }) == "the recorder has not begun"
+    for (at, value) in [(0u64, 0u32), (4, 0x0200_7374), (0, 0xffff_ffff)] { assert (try head(with(whole.clone(), at, value))).err() == .Some(Error.NotOfRecorder) }
+    for len in 0..HEAD_BYTES { assert (try head(whole.view_of()[0..len])).err() == .Some(Error.NotOfRecorder) && (try read(whole.view_of()[0..len])).err() == .Some(Error.NotOfRecorder) }
+}
+
+test "a hit that is counted and not written is passed over, and the marks behind it go down" {
+    assert told(sample()) == "1+0 0+16 0+4096 1+64 0+0 / 2 / 4"
+    assert told(harness.HitsFile { torn: [4], ..sample() }) == "1+0 0+16 0+4096 1+64 / 2 / 4"
+    assert told(harness.HitsFile { torn: [3], ..sample() }) == "1+0 0+16 0+4096 0+0 / 2 / 3"
+    assert told(harness.HitsFile { torn: [2], ..sample() }) == "1+0 0+16 1+64 0+0 / 2 / 3"
+    assert told(harness.HitsFile { torn: [0, 3], ..sample() }) == "0+16 0+4096 0+0 / 1 / 2"
+    assert told(harness.HitsFile { torn: [0, 1, 2, 3, 4], ..sample() }) == " / 0 / 0"
+    // A mark that has all hits in front of it.
+    assert told(harness.HitsFile { torn: [1], launched: .Some(5), active: .Some(5), ..sample() }) == "1+0 0+4096 1+64 0+0 / 4 / 4"
+    assert told(harness.HitsFile { torn: [1], launched: .None, active: .None, ..sample() }) == "1+0 0+4096 1+64 0+0 / none / none"
+}
+
+test "a head that names more than there is room for is cut to the room" {
+    // The recorder counts on when it is full.
+    let full = harness.HitsFile { lost: 1_000, hit_room: .Some(5), active: .Some(900), ..sample() }
+    assert told(full) == "1+0 0+16 0+4096 1+64 0+0 / 2 / 5" && head(full.bytes())?.hits == 5
+    let crowded = harness.HitsFile { image_room: 2, ..sample() }
+    assert read(with(crowded.bytes(), 24, 70_000))? == read(crowded.bytes())?
+}
+
+test "no app is active before it has launched" {
+    // Anybody in the app can send itself the notification that says so.
+    assert told(harness.HitsFile { launched: .Some(4), active: .Some(1), ..sample() }) == "1+0 0+16 0+4096 1+64 0+0 / 1 / 1"
+    assert told(harness.HitsFile { launched: .None, active: .Some(1), ..sample() }) == "1+0 0+16 0+4096 1+64 0+0 / none / 1"
+}
+
+test "what does not add up is refused" {
+    let (whole, no) = (sample().bytes(), Option.Some(Error.Damaged))
+    // A path that is longer than its place, a hit in an image that is not there, and room for more than anybody loads or runs.
+    let first_hit = HEAD_BYTES + 4 * IMAGE_BYTES
+    assert (try read(with(whole.clone(), HEAD_BYTES + 32, 1_049))).err() == no && (try read(with(whole.clone(), HEAD_BYTES + 32, 0xffff_ffff))).err() == no
+    assert (try read(with(whole.clone(), HEAD_BYTES + 32, 1_048))).is_ok()
+    assert (try read(with(whole.clone(), first_hit, 2))).err() == no && (try read(with(whole.clone(), first_hit, 0xffff_ffff))).err() == no
+    assert (try head(with(whole.clone(), 28, 0xffff_ffff))).err() == no && (try head(with(with(whole.clone(), 12, 0xffff_ffff), 20, 0xffff_ffff))).err() == no
+    // A file that is shorter than its head says.
+    let end = head(whole)?.bytes
+    for len in HEAD_BYTES..end { assert (try read(whole.view_of()[0..len])).err() == no }
+    assert read(whole.view_of()[0..end])? == read(whole)?
+}
+
+test "only a mark of 1 says that a hit is written" {
+    let first_hit = HEAD_BYTES + 4 * IMAGE_BYTES
+    for mark in [0u32, 2, 0x0100_0000, 0xffff_ffff] { assert read(with(sample().bytes(), first_hit + 4, mark))?.hits.len() == 4 }
+}
+
+test "fuzz: whatever an app does to the file, what is read of it adds up" (seed: u64, mut t: std.Tape) {
+    let count = t.pick(12)
+    let f = harness.HitsFile {
+        hits: [(t.pick(2).to_u32(), t.pick(5_000)) for _ in 0..count], torn: [t.pick(12) for _ in 0..t.pick(4)], lost: t.pick(3), image_room: 2 + t.pick(3).to_u32(),
+        launched: if t.bool() { .Some(t.pick(14)) } else { .None }, active: if t.bool() { .Some(t.pick(14)) } else { .None }, ..sample()
+    }
+    let data = f.bytes()
+    let edges: [u32; 8] = [0, 1, 2, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff, 1_048, 1_049]
+    for _ in 0..t.pick(5) {
+        // The head and the numbers of an image are where a byte says the most.
+        let at = match t.pick(3) { 0 => t.pick(60), 1 => HEAD_BYTES + t.pick(40), _ => t.pick(data.len() - 4) }
+        if t.bool() { data = with(move data, at, edges[t.pick(8)]) } else { data[at] = t.pick(256).to_u8() }
+    }
+    if t.pick(4) == 0 { data.truncate(t.pick(data.len())) }
+    match try read(data) {
+        .Ok(h) => {
+            let far = head(data)?
+            assert h.images.len() == far.images && h.hits.len() <= far.hits && far.bytes <= data.len()
+            for x in h.hits { assert x.image.to_u64() < h.images.len() }
+            for m in [h.launched, h.active] { assert (m ?? 0) <= h.hits.len() }
+            if h.launched is .Some(l) && h.active is .Some(a) { assert l <= a }
+            assert h.launched.is_some() == far.launched.is_some() && h.active.is_some() == far.active.is_some()
+        },
+        .Err(e) => { assert e.message().len() > 10 },
+    }
+}

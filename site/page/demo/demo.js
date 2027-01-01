@@ -39,6 +39,20 @@ function showAgain(ms) {
   working = setTimeout(() => { lend(files, (...at) => wasm.demo_show(handle, ...at)); draw() }, ms)
 }
 
+const load = async name => new Uint8Array(await (await fetch(`data/${name}`)).arrayBuffer())
+
+// How the app starts is a file of its own, because most visitors never open that tab. The window asks for it with every picture until it has
+// an answer. When the file cannot be had, it offers to try again.
+let coming = false
+async function bringLaunch() {
+  if (coming) return
+  coming = true
+  const file = await load('launch.json').catch(() => new Uint8Array())
+  coming = false
+  lend([file], (...at) => wasm.demo_launch(handle, ...at))
+  draw()
+}
+
 // Does what the window ordered in the last frame, as far as a page can.
 let tab = 0
 function perform() {
@@ -51,7 +65,8 @@ function perform() {
     if (wish.what === 'copy') navigator.clipboard?.writeText(wish.text).catch(() => {})
     if (wish.what === 'work' || wish.what === 'other') showAgain(2400)
     if (wish.what === 'stop') showAgain(300)
-    if (wish.what === 'work' || wish.what === 'stop') continue
+    if (wish.what === 'launch') bringLaunch()
+    if (['work', 'stop', 'launch'].includes(wish.what)) continue
     tell({ wish: wish.what, text: wish.text })
   }
   const now = wasm.demo_shown(handle)
@@ -125,7 +140,6 @@ async function copiesTheLast() {
 
 let files
 try {
-  const load = async name => new Uint8Array(await (await fetch(`data/${name}`)).arrayBuffer())
   const [copies, ...all] = await Promise.all([navigator.gpu ? copiesTheLast().catch(() => false) : true, ...['head.json', 'head.json.symbols', 'base.json', 'history.txt', 'code.json'].map(load)])
   files = all
   // Without WebGPU the host draws on a plain canvas, which looks the same.
