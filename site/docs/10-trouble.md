@@ -71,6 +71,7 @@ When something else is wrong, try the same in a terminal, such as `ipatool auth 
 - **Nothing has a name.** The recording needs the linker map of the very build that is started, and not that of your archive. `LD_GENERATE_MAP_FILE=YES` behind `xcodebuild` makes Xcode write one.
 - **Binaries have no linker map.** Frameworks have [their own](/docs/launch/#linkmaps). What runs in one without is counted, and you need no new recording for it.
 - **It is a Debug build.** Those run other code. Build for **Release**.
+- **“… was built again while it was recorded …”** Xcode has put another build into its place meanwhile. Wait until Xcode is done, and record once more.
 - **“the recorder cannot watch …”** The app copies its own code while it runs, as some SDKs do to change it. Nobody can record it here.
 - **There is no build for the simulator,** because a library of the app has none. Then nobody can record it here.
 - **The numbers differ from start to start.** An app that shows its welcome screens once, or asks a server what to show, does not do the same each time. Bring it to where people are when they start it, and record more launches.
