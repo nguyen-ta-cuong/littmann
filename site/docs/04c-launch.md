@@ -54,6 +54,8 @@ When iOS asks something at the start, such as whether the app may send notificat
 
 The first start of an app that was never in the simulator does things that no later one does, so it does not count. With `--launches 1` it is the one that counts.
 
+**Leave the app alone while it is recorded.** When Xcode or an agent puts another build of it into the same simulator meanwhile, there is no recording, and Littmann says why.
+
 ## Linker maps of frameworks {#linkmaps}
 
 Each framework has a linker map of its own, and many projects make only that of the app.
