@@ -600,7 +600,10 @@ priv fn next_sign(text: [u8], at: u64) -> u64 {
     i
 }
 
-/// Where the bracket is that ends the format whose colon is at `at`, `{:0>4}`, `{:#x}`, `{:*^8.3f}` and `{:%Y-%m-%d}`, or nothing when that says something else, such as `{color:#fff}` and `{color:#333}`.
+/// What a style gives a color to: `border-color`.
+priv const OF_COLORS: [str; 6] = ["color", "background", "fill", "stroke", "border", "shadow"]
+
+/// Where the bracket is that ends the format whose colon is at `at`, `{:0>4}`, `{:#x}`, `{:*^8.3f}` and `{:%Y-%m-%d}`, or nothing when that says something else, such as `{color:#fff}` and `{color:#333}`. In `{:#06b}`, it is a number.
 priv fn format_end(text: [u8], at: u64) -> Option<u64> {
     // What fills the room, and on which side of it.
     let i = at + 1 + (if at + 2 < text.len() && text[at + 2] is '<' | '>' | '^' | '=' { 2 } else if at + 1 < text.len() && text[at + 1] is '<' | '>' | '^' | '=' { 1 } else { 0 })
@@ -610,7 +613,7 @@ priv fn format_end(text: [u8], at: u64) -> Option<u64> {
         if std.text.is_ascii_alpha(text[i]) { letters += 1 }
         i += 1
     }
-    let is_color: bool = text[from - 1] == '#' && i - from > 2 && text[from..i].all({ c => std.text.is_ascii_hexdigit(c) })
+    let is_color: bool = text[from - 1] == '#' && i - from > 2 && text[from..i].all({ c => std.text.is_ascii_hexdigit(c) }) && OF_COLORS[..].any({ w => text[..at].ends_with(std.bytes.of_str(w)) })
     if i < text.len() && text[i] == '}' && !is_color && (is_date || letters < 3) { .Some(i) } else { .None }
 }
 
@@ -895,9 +898,10 @@ priv fn use_joined(data: [u8], from: u64, to: u64, code: bool, names: Names, mut
     let after = adds_behind(data, to)
     if before || after { use_ends(text, within, before, after, names, mut out) }
     if !(before || after) || next_sign(text, 0) < text.len() || says_enough(text, before, after) { use_made(text, within, before, after, names, mut out) }
-    if !code || before || after || text.len() == 0 || weight(text) < MIN_WEIGHT { return }
-    if is_joint(text[0]) { use_made(text, within, true, false, names, mut out) }
-    if is_joint(text[text.len() - 1]) { use_made(text, within, false, true, names, mut out) }
+    if !code || after || text.len() == 0 || weight(text) < MIN_WEIGHT { return }
+    if !before && is_joint(text[0]) { use_made(text, within, true, false, names, mut out) }
+    // `path += 'map_'`, and then `path += harbor`.
+    if if before { text[text.len() - 1] is '-' | '_' } else { is_joint(text[text.len() - 1]) } { use_made(text, within, before, true, names, mut out) }
 }
 
 /// The same for the text that begins with the quote at `from`, when the one at `to` does not end it, but begins a text within a hole: `"${codes["de"]}_flag"`.
@@ -1259,16 +1263,28 @@ priv fn tag_behind(data: [u8], at: u64) -> Option<u64> {
     if next + 1 < end && (data[next + 1] == '/' || std.text.is_ascii_alpha(data[next + 1])) { .Some(next) } else { .None }
 }
 
-/// Where the code ends of a line from `from` to `end`: in front of the comment of `width: 24, // in points`, or of the one that `at` is in. In a text and in a comment that ends before that, two slashes begin none.
+/// Where the code ends of a line from `from` to `end`: in front of the comment of `width: 24, // in points`, or of the one that `at` is in.
 priv fn code_end(data: [u8], from: u64, end: u64, at: u64) -> u64 {
+    for (i, close) in comments_in(data, from, end) { if close > at { return i } }
+    end
+}
+
+/// The comments in a line from `from` to `end`, each with the position behind it. Behind the last one with two slashes stands nothing. In a text and in another comment, two slashes begin none.
+priv fn comments_in(data: [u8], from: u64, end: u64) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
     // Up to `slash`, nobody finds the other end of a regular expression, and up to one of `quotes` no other quote of that kind.
     let (i, slash): (u64, u64) = (from, from)
     let quotes: [u64; 3] = [from, from, from]
     while i < end {
         if begins_comment(data, i) {
-            let close = past_comment(data, i, end)
-            if data[i + 1] == '*' && close > at { return i }
-            i = if data[i + 1] == '/' { tag_behind(data, i) ?? (return i) } else { close }
+            if data[i + 1] == '*' {
+                let close = past_comment(data, i, end)
+                out.push((i, close))
+                i = close
+            } else if tag_behind(data, i) is .Some(tag) { i = tag } else {
+                out.push((i, std.u64.MAX))
+                return out
+            }
             continue
         }
         let c = data[i]
@@ -1288,7 +1304,7 @@ priv fn code_end(data: [u8], from: u64, end: u64, at: u64) -> u64 {
             if close < end { i = close + 1 } else { quotes[kind] = close }
         }
     }
-    end
+    out
 }
 
 /// Where the text ends that begins at `at` with the quote `c` in front of it: at its other quote, or when it has none, at the end of the line or at `last`.
@@ -1338,8 +1354,13 @@ priv fn is_open(data: [u8], at: u64) -> bool {
     if word.eq(b"require") { return !(answer_end(data, i) is .Some(close)) || is_first_half(data, close) }
     if is_among(word, NO_NAME) { return next < data.len() && data[next] == '.' || is_first_half(data, end) }
     // The text of a constant is somewhere in the code, when that is all. A word with small letters can also be a type, `uri: Uri | null` and `uri: Maybe<string>`, which says nothing.
-    let is_all: bool = if is_in_capitals(word) { ends_there(data, end) } else { next >= data.len() || !(data[next] is '.' | '(' | '[' | '+' | '?' | '>' || ["||", "&&", "==", "!=", "< ", "<=", "% ", "- ", "is ", "switch ", "!."][..].any({ x => data[next..].starts_with(std.bytes.of_str(x)) })) }
+    let is_all: bool = if is_in_capitals(word) { ends_there(data, end) } else { next >= data.len() || !(data[next] is '.' | '(' | '[' | '+' | '?' | '>' || begins_with(data[next..], ["||", "&&", "==", "!=", "< ", "<=", "% ", "- ", "is ", "switch ", "!."])) }
     !(is_all && std.text.is_ascii_upper(word[0]))
+}
+
+/// Whether `text` begins with one of `all`. A blank at the end of one can be any, also a new line.
+priv fn begins_with(text: [u8], all: [str]) -> bool {
+    all.any({ x => if x.ends_with(" ") { text.len() >= x.len() && text.starts_with(std.bytes.of_str(x[0..x.len() - 1])) && std.bytes.is_space(text[x.len() - 1]) } else { text.starts_with(std.bytes.of_str(x)) } })
 }
 
 /// Whether `word` is written as a constant is: `APP_LOGO`.
@@ -1348,13 +1369,13 @@ priv fn is_in_capitals(word: [u8]) -> bool { word.len() > 1 && std.text.is_ascii
 /// Whether what ends at `at` is only compared, or only the first of two: `null == film ? 'day' : film`, `3 > hour ? night : 'day'`, `'uri' in film ? film : 'day'`, `false ? 'day' : film`, `'' || film`.
 priv fn is_first_half(data: [u8], at: u64) -> bool {
     let rest = data[skip_space(data, at)..]
-    rest.len() > 0 && rest[0] is '?' | '<' | '>' && !rest.starts_with(b"</") || ["==", "!=", "||", "&&", "in "][..].any({ x => rest.starts_with(std.bytes.of_str(x)) })
+    rest.len() > 0 && rest[0] is '?' | '<' | '>' && !rest.starts_with(b"</") || begins_with(rest, ["==", "!=", "||", "&&", "in "])
 }
 
 /// Whether an expression ends with the word or the text that ends at `at`: a bracket, a comma or another line stands behind it, or something that only speaks of its type, `LOGO as any` and `LOGO!!`. In `LOGO || name`, it goes on.
 priv fn ends_there(data: [u8], at: u64) -> bool {
     let next = skip_space(data, at)
-    if next >= data.len() || data[next] is ')' | '}' | ']' | ',' | ';' || data[next] == '!' && !data[next..].starts_with(b"!=") || ["as ", "satisfies ", "//", "/*"][..].any({ x => data[next..].starts_with(std.bytes.of_str(x)) }) { return true }
+    if next >= data.len() || data[next] is ')' | '}' | ']' | ',' | ';' || data[next] == '!' && !data[next..].starts_with(b"!=") || begins_with(data[next..], ["as ", "satisfies ", "//", "/*"]) { return true }
     // A sign at the beginning of a line belongs to the one above it.
     data.find_byte(at, next, '\n') < next && (is_of_word(data[next]) || data[next] is '"' | '\'' | '`' | '@' | '#' | '<')
 }
@@ -2492,7 +2513,7 @@ priv fn use_end(page: [u8], in_link: bool, names: Names, mut out: Found) {
     let is_address: bool = page[end] is '?' | '#' && end + 1 < page.len() && (std.text.is_ascii_alnum(page[end + 1]) || page[end + 1] == '#')
     let close = page.find_byte(next, page.len(), '>')
     let is_in_tag: bool = close < page.len() && !(page[close - 1] is '-' | '=') && page.find_byte(next, close, '<') == close
-    if is_address || is_in_tag || page[next] == ')' || word > next && word < page.len() && page[word] == '=' { use_form(page[0..end], .Text, false, false, !(in_link && page[end] == ')'), names, mut out) }
+    if is_address || is_in_tag || page[next] == ')' || word > next && word < page.len() && page[word] == '=' { use_form(page[0..end], .Text, false, false, !(in_link && page[end] is ')' | '>'), names, mut out) }
 }
 
 /// Reads one string: a name in full, or a pattern when part of it is only known at run time.
@@ -2573,13 +2594,15 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
         }
         if is_page && continues { use_end(page, s.in_link, names, mut out) }
     }
-    // `"![A flag](" + code + "_" + size + "_big)"`: what stands in between does not end the link.
+    // `"![A flag](" + code + "_" + size + "_big)"`: what stands in between does not end the link, and neither does a text in the code in between, `(code ?? "de")`.
     let open: Option<u64> = text.rfind_byte('(')
     let is_link: bool = if open is .Some(k) { k > 0 && text[k - 1] == ']' } else { continues && s.in_link }
-    s.in_link = is_link && (goes_on || beside || streams) && text.find_byte(open ?? 0, text.len(), ')') == text.len()
+    if open.is_some() || continues || goes_on || streams { s.in_link = is_link && (goes_on || beside || streams) && text.find_byte(open ?? 0, text.len(), ')') == text.len() }
     // The braces in `std::format("flag_{}.png", code)` of C++, also when the format is a constant, or another function takes it. Without an extension, somebody has to format something there.
     if language == .C && text.find_byte(0, text.len(), '{') < text.len() { use_form(text, .Text, false, false, !s.formats, names, mut out) }
     if goes_on || language == .C && joins_back(src, before, earlier, first, next, rest) { pattern.push_byte('*') }
+    // `path += "map_"`, and then `path += harbor`.
+    if added && !goes_on && !beside && !t.computed && weight(text) >= MIN_WEIGHT && text[text.len() - 1] is '-' | '_' { out.patterns.push("*${std.text.from_utf8_lossy(text)}*") }
     if !t.computed && weight(text) >= MIN_WEIGHT && pattern.len() == text.len() {
         // `let prefix = "article-"` is there to be added to, wherever that happens.
         if is_joint(text[0]) { out.patterns.push("*${std.text.from_utf8_lossy(text)}") }
