@@ -204,10 +204,10 @@ The address of your Apple Account is in every `.ipa` that comes this way, so do 
 | `2` | Something is wrong with the command line or a file, two states of a project cannot be compared, or a budget of `launch` cannot be judged |
 | `3` | `--strict-assets`, and a catalog could not be read |
 | `4` | `store` did not get what it was asked for. The code in the answer says why: `E_STORE_TOOL`, `E_STORE_SIGN_IN`, `E_STORE_LICENSE`, `E_STORE_NO_APP` or `E_STORE_FAILED` |
-| `5` | `record` has no recording (`E_LAUNCH_FAILED`): the app did not start, ended too early or never became active, or the simulator did not do its part. The message says what may be the reason |
+| `5` | `record` has no recording (`E_LAUNCH_FAILED`): the app did not start, ended too early or never became active, somebody has put another build of it into the simulator meanwhile, or the simulator did not do its part. The message says what may be the reason |
 | `70` | Littmann itself failed, or could not write a file |
 
-On an error, stdout has one line of JSON with a code and a message, and stderr says the same in words. With `--format markdown`, stdout stays empty then, but for `dead-code`: it says there what went wrong, since that is what the summary of a job shows. With `--format github` it is a note.
+On an error, stdout has one line of JSON with a code and a message, and stderr says the same in words. With `--format markdown`, stdout stays empty then, but for `dead-code`, `record` and `launch`: they say there what went wrong, since that is what the summary of a job shows. With `--format github` it is a note.
 
 ```json
 {"schema_version":"1.0","tool_version":"{{VERSION}}","error":{"code":"E_FILE_NOT_FOUND","exit_code":2,"message":"artifact not found: Gone.ipa"}}

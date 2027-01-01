@@ -762,7 +762,7 @@ A run that fails prints this in place of its document. stderr says the same as `
 
 After exit code 1, stdout has the usual document, and `budget_violations`, `gate.failed` or `verification.passed` says why.
 
-With `--format markdown`, an error leaves stdout empty. Only `dead-code` prints a sentence, since an empty page would look like good news. With `--format github`, it is a note.
+With `--format markdown`, an error leaves stdout empty. Only `dead-code`, `record` and `launch` print a sentence, since their pages go into the summary of a job, where an empty one would look like good news. With `--format github`, it is a note.
 
 ## Warnings
 

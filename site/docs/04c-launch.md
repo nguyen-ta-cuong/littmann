@@ -145,17 +145,17 @@ jobs:
         run: |
           PATH=$GITHUB_WORKSPACE/tools/littmann:$PATH
           cd "$RUNNER_TEMP"
-          app=sim/Build/Products/Release-iphonesimulator/MyApp.app
-          # The app and each of its frameworks have a linker map.
-          maps=()
-          while IFS= read -r map; do maps+=(--linkmap "$map"); done \
+          # The app, and the linker maps of it and of each of its frameworks.
+          app=(sim/Build/Products/Release-iphonesimulator/MyApp.app)
+          while IFS= read -r map; do app+=(--linkmap "$map"); done \
             < <(find sim -name '*-LinkMap-normal-arm64.txt')
-          littmann record "$app" "${maps[@]}" --simulator 'iPhone 17' --wait 300 \
-            --output head.launch.json
+          # The page says what runs, or why nobody knows it.
           code=0
-          littmann launch "$app" "${maps[@]}" --recording head.launch.json \
-            --project "$GITHUB_WORKSPACE" --budget-before-main 100 \
-            --format markdown > launch.md || code=$?
+          littmann record "${app[@]}" --simulator 'iPhone 17' --wait 300 \
+            --output head.launch.json --format markdown > launch.md &&
+            littmann launch "${app[@]}" --recording head.launch.json \
+              --project "$GITHUB_WORKSPACE" --budget-before-main 100 \
+              --format markdown > launch.md || code=$?
           cat launch.md >> "$GITHUB_STEP_SUMMARY"
           exit $code
 ```
