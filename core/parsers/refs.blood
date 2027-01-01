@@ -815,7 +815,8 @@ priv fn walk(data: [u8], at: u64, most: u64) -> (Option<u64>, u64) {
             if open.is_empty() { return (.Some(i), i - at) }
         } else if end is '"' | '\'' | '`' {
             let next: u8 = if i < last { data[i] } else { 0 }
-            if c == '\\' {
+            // `{{` stands for one brace in `$"{{\"icon\": \"flag_{code.ToLower()}\"}}"`.
+            if c == '\\' || is_filled && c == '{' && next == '{' {
                 i += 1
             } else if opens_hole(c, next, is_filled) {
                 open.push((ending(if c == '{' { c } else { next }), false))
@@ -1259,11 +1260,13 @@ priv fn use_whole(data: [u8], from: u64, to: u64, depth: u64, code: bool, mut in
     if at == text.len() { return }
     let (whole, steps) = walk(data, from, MAX_NAME)
     if !spend(mut out, steps) { return }
-    if whole is .Some(end) && end - 1 > to {
+    // What stands in quotes within `$"show('flag_{code.ToLower()}')"` does not say by itself that there is code in its braces.
+    if whole is .Some(end) && (end - 1 > to || is_filled && text.any({ c => c is '"' | '\'' })) {
         let shown = with_holes_shown(data[from + 1..end - 1], within_at(data, from), mut out)
         let others = parsers.escapes.others(shown)
         use_forms(shown, others, depth, names, mut out)
         use_joined(data, from, end - 1, shown, code, others, mut in_link, names, mut out)
+        if is_filled && has_quote(shown) { use_quoted(shown, .Inner(depth + 1), names, mut out) }
     }
 }
 
@@ -1275,10 +1278,15 @@ priv fn with_holes_shown(text: [u8], within: Within, mut out: Found) -> std.byte
         let at = next_sign(text, i)
         shown.push_bytes(text[i..at])
         if at == text.len() { return shown }
+        if within == .Filled && text[at..].starts_with(b"{{") {
+            shown.push_bytes(text[at..at + 2])
+            i = at + 2
+            continue
+        }
         let end = hole_end(text, at, within)
         if !spend(mut out, if end > at { end - at } else { price_of(text, at, within) }) { return shown }
         i = std.num.max(end, at + 1)
-        if has_quote(text[at..i]) { shown.push_str(parsers.escapes.UNKNOWN) } else { shown.push_bytes(text[at..i]) }
+        if has_quote(text[at..i]) || within == .Filled && end > at { shown.push_str(parsers.escapes.UNKNOWN) } else { shown.push_bytes(text[at..i]) }
     }
     shown
 }
@@ -1559,7 +1567,19 @@ priv fn skip_back(data: [u8], at: u64, mut out: Found) -> u64 {
 }
 
 /// Whether a comment begins at `at`. Behind these signs it is a part of an address, `file:///words`, or of a regular expression, `/[^/*]/`, or a tag ends there right behind another comment, `<Image /* wide *//>`.
-priv fn begins_comment(data: [u8], at: u64) -> bool { data[at] == '/' && at + 1 < data.len() && data[at + 1] is '/' | '*' && !(at > 0 && (data[at - 1] is ':' | '/' | '\\' | '*' || data[at + 1] == '*' && data[at - 1] is '[' | '^')) }
+priv fn begins_comment(data: [u8], at: u64) -> bool {
+    if data[at] != '/' || at + 1 >= data.len() || !(data[at + 1] is '/' | '*') { return false }
+    !(at > 0 && (data[at - 1] is ':' | '/' | '\\' | '*' || data[at + 1] == '*' && data[at - 1] is '[' | '^')) && !(data[at + 1] == '/' && is_between_tags(data, at))
+}
+
+/// Whether the two slashes at `at` are what people read between two tags: `<Text>See // there</Text>`. In `() => // the first`, no tag ends in front of them.
+priv fn is_between_tags(data: [u8], at: u64) -> bool {
+    let (from, last) = (at, std.num.min(data.len(), at + MAX_NAME))
+    while from > 0 && at - from < MAX_NAME && !(data[from - 1] is '<' | '>' | '{' | '}' | '\n') { from -= 1 }
+    if from < 2 || data[from - 1] != '>' || data[from - 2] is '=' | ' ' { return false }
+    let next = data.find_byte(at, std.num.min(last, data.find_byte(at, last, '\n')), '<')
+    next + 1 < last && data[next] == '<' && data[next + 1] == '/'
+}
 
 /// Where the code ends of a line from `from` to `end`: in front of the comment of `width: 24, // in points`, or of the one that `at` is in. In a text and in a comment that ends before that, two slashes begin none.
 priv fn code_end(data: [u8], from: u64, end: u64, at: u64) -> u64 {
@@ -1612,7 +1632,7 @@ priv fn is_open(data: [u8], at: u64) -> bool {
     // Behind a type of TypeScript stands no dot, and behind that of C# in `string.Join("_", parts)` one does.
     if is_among(word, NO_NAME) { return next < data.len() && data[next] == '.' }
     // The text of a constant is somewhere in the code, when that is all. A word with small letters can also be a type, `uri: Uri | null` and `uri: Maybe<string>`, which says nothing.
-    let is_all: bool = if is_in_capitals(word) { ends_there(data, end) } else { next >= data.len() || !(data[next] is '.' | '(' | '[' | '+' | '?' | '>' || ["||", "&&", "==", "!=", "< "][..].any({ x => data[next..].starts_with(std.bytes.of_str(x)) })) }
+    let is_all: bool = if is_in_capitals(word) { ends_there(data, end) } else { next >= data.len() || !(data[next] is '.' | '(' | '[' | '+' | '?' | '>' || ["||", "&&", "==", "!=", "< ", "<=", "% ", "- ", "is ", "switch ", "!."][..].any({ x => data[next..].starts_with(std.bytes.of_str(x)) })) }
     !(is_all && std.text.is_ascii_upper(word[0]))
 }
 
@@ -2471,8 +2491,8 @@ priv fn read_word(src: [u8], before: parsers.lexer.Token, earlier: parsers.lexer
         if before.mark == '+' && !s.frames[last].goes_on { open_all(src, mut s) }
         // `imageNamed:kBrand kLogo` are two constants that C joins.
         if language == .C && before.kind == .Word && next.mark != ':' && !s.frames[last].by_text { open_all(src, mut s) }
-        // `dark ? "hero" : name`
-        if chooses(before, earlier, language) && !word.eq(b"nil") {
+        // `dark ? "hero" : name`. Without an ending, `all ? nil : "json"`, every file is listed.
+        if chooses(before, earlier, language) && s.frames[last].listing { open_all(src, mut s) } else if chooses(before, earlier, language) && !word.eq(b"nil") {
             if !is_constant(word) || makes_text(word) || is_translated(word) && !has_key(next, rest) { open_all(src, mut s) } else if is_translated(word) { s.frames[last].by_text = true } else {
                 match constant_at(src, t, next, rest) {
                     .Some(name) => if !name.is_empty() { out.constants.push((name, kind)) },
@@ -2956,8 +2976,8 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     if !t.computed && std.bytes.eq(pattern, text) {
         if weight(text) >= MIN_WEIGHT {
             // `let prefix = "article-"` is there to be added to, wherever that happens.
-            if is_joint(text[0]) { note_pattern(readings_of(std.bytes.of_str("*${std.text.from_utf8_lossy(text)}")), false, names, mut out) }
-            if is_joint(text[text.len() - 1]) { note_pattern(readings_of(std.bytes.of_str("${std.text.from_utf8_lossy(text)}*")), false, names, mut out) }
+            if is_joint(text[0]) { note_pattern(readings_of(std.bytes.of_str("*${std.text.from_utf8_lossy(text)}")), false, false, names, mut out) }
+            if is_joint(text[text.len() - 1]) { note_pattern(readings_of(std.bytes.of_str("${std.text.from_utf8_lossy(text)}*")), false, false, names, mut out) }
         }
         settle(src, false, mut s)
         // `"HERO".lowercased()` is another name.
@@ -2976,7 +2996,7 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     if looking && next.mark == '.' && !goes_on { open_all(src, mut s) }
     // Long texts of C are written in several pieces, one on each line, and so are those of an assembler. That says nothing about the names of code, and neither does data between three quotes.
     let is_piece: bool = (front || back) && !looking && !added && !goes_on && !t.computed
-    note_pattern(readings, is_piece || t.end > t.to + 1 + t.pounds, names, mut out)
+    note_pattern(readings, is_piece || t.end > t.to + 1 + t.pounds, t.computed, names, mut out)
 }
 
 /// Where the extension begins in `shape`, or its end when nobody can tell.
@@ -3001,11 +3021,14 @@ priv fn readings_of(pattern: [u8]) -> Vec<std.bytes.Bytes> {
     out
 }
 
-/// Notes such a name in each of these ways, unless nothing is left of it. When it is only a piece of a longer text, it has to look like a name.
-priv fn note_pattern(readings: [std.bytes.Bytes], is_piece: bool, names: Names, mut out: Found) {
+/// Notes such a name in each of these ways, unless nothing is left of it. When it is only a piece of a longer text, it has to look like a name. Something `is_filled` in there when the text itself has a hole.
+priv fn note_pattern(readings: [std.bytes.Bytes], is_piece: bool, is_filled: bool, names: Names, mut out: Found) {
     for x in readings {
         if weight(x) == 0 { continue }
         if !is_piece { out.patterns.push(std.text.from_utf8_lossy(x)) } else if is_name_like(x) && names.may_be(x) { out.made.push(std.text.from_utf8_lossy(x)) }
+        // An address has more around the name of its file: `"app:flag_\(code).png"`, `"flag_\(code).png?v=2"`. `"Is it " + name + ".png?"` is none.
+        let shape = x.view_of()
+        if (is_filled || shape[0] != '*') && shape.any({ c => c is '?' | '#' | ':' }) && shape.rfind_byte('*') is .Some(star) { use_shape(shape, star, true, names, mut out) }
     }
 }
 
