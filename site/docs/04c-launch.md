@@ -160,6 +160,7 @@ jobs:
           exit $code
 ```
 
+- **Recording takes about six minutes there.** Most of that is the first start of a simulator on a new machine, for which there are ten minutes. On your own Mac, all of it takes one.
 - **Let Xcode sign the build,** which takes no certificate for a simulator. With `CODE_SIGNING_ALLOWED=NO`, as people build for sizes, some apps end at once.
 - **Nobody can answer a question.** An app that asks for notifications right at its start never becomes active in a new simulator, and the job fails. Have yours leave that out when it gets an argument (`--launch-arg`) or a variable (`--env`) from the job.
 - **Nobody is signed in.** The job records how the app starts for somebody who has just installed it. Compare that only with recordings from there.
