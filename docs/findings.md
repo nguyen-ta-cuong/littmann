@@ -131,6 +131,7 @@ A letter can also be written as something else: `"caf\u{e9}"` in Swift, `@"caf\x
 | `icon_$(BRAND)` in a property list or a setting, `icon_$BRAND.png` in a script, `` `icon_${id}` `` in JavaScript, `"icon_$id"` in Kotlin, `icon_{{id}}` in a page | The same, also with a text in the braces: `"icon_${ids["de"]}_big"` |
 | `"<img src='icon_\(id).png'>"`, `"show('icon_\(id)')"`, `"{\"icon\": \"icon_\(id)\"}"` and `"![Icon](icon_\(id))"` in Swift, where a text is a page, a script, data or Markdown, and the same in Objective-C, Kotlin, C#, Dart, JavaScript and Python with what they have for `\(id)` | The same, on one line as on many |
 | `"Flags/\(code)"` | All images in the folder `Flags` of a catalog are `low`, when that provides a namespace |
+| `"\(theme)/home.png"`, `"Dark\(n)/home"`, or `$(THEME)/home` in a property list | An image `home` in a folder that fits is `low`, when the catalog makes that a part of its name. A file is found by what stands behind the folder, so `home.png` is in use, and so is an image `home` without a folder in its name |
 | `SKTextureAtlas(named: "Level_\(n)")` | All sprites in an atlas that fits are `low` |
 | `"onboarding"`, for a candidate `onboarding_backup` | `low`, because code may add the rest. The beginning needs eight characters, except for images in a numbered series |
 | `"badge@\(scale).png"`, `"badge@2x\(suffix)"` | The image or file `badge` is `low`, and so is whatever fits as it stands, such as `badge@2xDark` |
