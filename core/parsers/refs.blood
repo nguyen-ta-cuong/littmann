@@ -1391,9 +1391,36 @@ priv fn gives_value(data: [u8], at: u64, mut out: Found) -> bool {
         // One of several in a list or in a call. When that begins too far in front of this, nobody knows.
         let bracket: Option<u64> = if data[i - 1] == '(' { .Some(i - 1) } else { opening(data, i - 1, mut out) }
         let .Some(open) = bracket else { return true }
-        return data[open] == '[' || data[open] == '(' && !takes_apart(data, at, open, mut out)
+        return data[open] == '[' && !is_in_pattern(data, at, mut out) || data[open] == '(' && !takes_apart(data, at, open, mut out)
     }
-    data[i - 1] is '{' | '=' | ':' | '?' | '&' | '|' | '[' || ["return", "default", "..."][..].any({ w => ends_in(data[..i], w) })
+    if data[i - 1] is ':' | '[' { return !is_in_pattern(data, at, mut out) }
+    data[i - 1] is '{' | '=' | '?' | '&' | '|' || ["return", "default", "yield", "..."][..].any({ w => ends_in(data[..i], w) })
+}
+
+/// Whether the object that begins at `at` lies in something that is taken apart: `const [{uri}] = all`, `const {film: {uri}} = props`, `({item: {uri}}) => 3`. What stands behind the brackets around it says that.
+priv fn is_in_pattern(data: [u8], at: u64, mut out: Found) -> bool {
+    let i = at
+    for _ in 0..MAX_NESTING {
+        let .Some(open) = opening(data, i, mut out) else { return false }
+        if data[open] == '(' { return takes_apart(data, i, open, mut out) }
+        if !(data[open] is '{' | '[') { return false }
+        let front = data[..skip_back(data, open, mut out)]
+        let last = std.num.min(data.len(), open + MAX_IMPORT)
+        let end = if data[open] == '[' { data.find_byte(past_code(data, i, last), last, ']') + 1 } else { bracket_end(data, open, mut out) ?? last }
+        if end >= last { return false }
+        let next = skip_ahead(data, end, mut out)
+        if next + 1 < data.len() && data[next] == '=' && !(data[next + 1] is '=' | '>') || ["const", "let", "var"][..].any({ w => ends_in(front, w) }) { return true }
+        // Behind anything else, `source = [{uri}]`, the bracket is a value itself.
+        if front.len() == 0 || !(front[front.len() - 1] is '(' | ',' | '[' | ':') { return false }
+        i = open
+    }
+    false
+}
+
+/// Where the bracket at `open` ends, one behind it, as far as the steps last.
+priv fn bracket_end(data: [u8], open: u64, mut out: Found) -> Option<u64> {
+    let (end, steps) = walk(data, open, MAX_IMPORT)
+    if spend(mut out, steps) { end } else { .None }
 }
 
 /// Whether the object that begins at `at` is what a function gets that somebody writes down there, whose names begin at `open`: a type or a value stands behind it, `({uri}: Props) => 3`, or the code of that function behind all
@@ -1403,15 +1430,17 @@ priv fn takes_apart(data: [u8], at: u64, open: u64, mut out: Found) -> bool {
     if !spend(mut out, end - at + MAX_NAME) { return false }
     let next = skip_ahead(data, end, mut out)
     if next == data.len() { return false }
-    if data[next] is ':' | '=' { return true }
-    let close = next + 1
-    if data[next] != ')' {
-        let (bracket, steps) = walk(data, open, MAX_IMPORT)
-        if !spend(mut out, steps) { return false }
-        close = bracket ?? data.len()
-    }
-    let code = data[past_type(data, skip_ahead(data, close, mut out))..]
-    code.starts_with(b"{") || code.starts_with(b"=>")
+    if data[next] == '=' { return true }
+    // Its type can stand behind it, `({uri}: Props) => 3`, and in Flow also that of an object that gives something, `uri => ({uri}: ImageSource)`. There, no function follows.
+    let close = if data[next] == ')' { next + 1 } else { bracket_end(data, open, mut out) ?? data.len() }
+    let then = skip_ahead(data, close, mut out)
+    // Behind `=>` and `?`, brackets with a colon behind them have a value in them: `local ? uri => ({uri}) : id => find(id)`.
+    let front = data[..skip_back(data, open, mut out)]
+    if then < data.len() && data[then] == ':' && (front.ends_with(b"=>") || front.ends_with(b"?")) { return false }
+    let code = data[past_type(data, then)..]
+    // What has a name in front of its bracket is a method or a call, and never begins `({uri}) => 3`: `local ? resolve({uri}) : id => find(id)`.
+    let is_named: bool = word_in_front(front, front.len()).len() > 0 && !is_among(word_in_front(front, front.len()), KEYWORDS) && !ends_in(front, "async")
+    code.starts_with(b"{") || code.starts_with(b"=>") && !is_named
 }
 
 /// Where that ends which TypeScript says at `at` about what a function gives back, `: Promise<void>`, or `at` itself. In `on ? show({uri}) : <Icon />` and in `on ? show({uri}) : {uri: name}`, no type stands behind the colon.
@@ -1569,16 +1598,32 @@ priv fn skip_back(data: [u8], at: u64, mut out: Found) -> u64 {
 /// Whether a comment begins at `at`. Behind these signs it is a part of an address, `file:///words`, or of a regular expression, `/[^/*]/`, or a tag ends there right behind another comment, `<Image /* wide *//>`.
 priv fn begins_comment(data: [u8], at: u64) -> bool {
     if data[at] != '/' || at + 1 >= data.len() || !(data[at + 1] is '/' | '*') { return false }
-    !(at > 0 && (data[at - 1] is ':' | '/' | '\\' | '*' || data[at + 1] == '*' && data[at - 1] is '[' | '^')) && !(data[at + 1] == '/' && is_between_tags(data, at))
+    if at > 0 && data[at - 1] == '[' { return data[at + 1] == '/' && !is_in_set(data, at) }
+    !(at > 0 && (data[at - 1] is ':' | '/' | '\\' | '*' || data[at + 1] == '*' && data[at - 1] == '^'))
 }
 
-/// Whether the two slashes at `at` are what people read between two tags: `<Text>See // there</Text>`. In `() => // the first`, no tag ends in front of them.
-priv fn is_between_tags(data: [u8], at: u64) -> bool {
-    let (from, last) = (at, std.num.min(data.len(), at + MAX_NAME))
-    while from > 0 && at - from < MAX_NAME && !(data[from - 1] is '<' | '>' | '{' | '}' | '\n') { from -= 1 }
-    if from < 2 || data[from - 1] != '>' || data[from - 2] is '=' | ' ' { return false }
-    let next = data.find_byte(at, std.num.min(last, data.find_byte(at, last, '\n')), '<')
-    next + 1 < last && data[next] == '<' && data[next + 1] == '/'
+/// Whether the two slashes at `at` stand among the signs of a regular expression, `/[//]/`, which begins and ends on one line, and begin no comment, as in `return [// the first`.
+priv fn is_in_set(data: [u8], at: u64) -> bool {
+    let (from, end) = (at, data.find_byte(at, std.num.min(data.len(), at + MAX_NAME), '\n'))
+    while from > 0 && at - from < MAX_NAME && data[from - 1] != '\n' { from -= 1 }
+    data.find_byte(from, at, '/') < at && data.find_byte(at, end, ']') < end
+}
+
+/// Where code goes on behind the comment that seems to begin at `at`, on the same line, when that can be a text. Two slashes in front of a tag can be what people read, `<Text>{title} // <Image source={{uri}} /></Text>`. And in
+/// a text over several lines, its end stands there, "// b`; return {uri}", or code of its own, `// ${show({uri})}`. Nobody can tell the first from code that somebody has put away, but there, each text between backticks is a whole one.
+priv fn code_behind(data: [u8], at: u64) -> Option<u64> {
+    let end = data.find_byte(at, std.num.min(data.len(), at + MAX_NAME), '\n')
+    let (tag, tick, hole) = (data.find_byte(at, end, '<'), data.find_byte(at, end, '`'), std.bytes.find(data, at, end, "$${"))
+    let is_tag: bool = data[at + 1] == '/' && tag + 1 < end && (data[tag + 1] == '/' || std.text.is_ascii_alpha(data[tag + 1]))
+    let next = std.num.min(if is_tag { tag } else { end }, std.num.min(if hole < tick { hole } else { end }, if ends_text(data[at..end]) { tick + 1 } else { end }))
+    if next < end { .Some(next) } else { .None }
+}
+
+/// Whether a text between backticks that began further up ends on `line`: it has an odd number of them.
+priv fn ends_text(line: [u8]) -> bool {
+    let is_odd: bool = false
+    for c in line { if c == '`' { is_odd = !is_odd } }
+    is_odd
 }
 
 /// Where the code ends of a line from `from` to `end`: in front of the comment of `width: 24, // in points`, or of the one that `at` is in. In a text and in a comment that ends before that, two slashes begin none.
@@ -1587,13 +1632,13 @@ priv fn code_end(data: [u8], from: u64, end: u64, at: u64) -> u64 {
     while i < end {
         if begins_comment(data, i) {
             let close = past_comment(data, i, end)
-            if data[i + 1] == '/' || close > at { return i }
-            i = close
+            i = if data[i + 1] == '/' || close > at { code_behind(data, i) ?? (return i) } else { close }
             continue
         }
         let c = data[i]
         i += 1
-        if c is '"' | '\'' | '`' && !is_behind_word(data, i - 1) {
+        // The quote of `<Text>Don't</Text>` begins no text, and that of `return'//'` does.
+        if c is '"' | '`' || c == '\'' && !is_behind_word(data, i - 1) {
             let close = text_end(data, i - 1, end)
             if close < end { i = close + 1 }
         }
@@ -1616,12 +1661,14 @@ priv fn is_open(data: [u8], at: u64) -> bool {
     let i = at
     // `$"flag_{code}"` and `@"flag"` of C#.
     while i + 1 < data.len() && data[i] is '$' | '@' && data[i + 1] is '$' | '@' | '"' { i += 1 }
-    if i >= data.len() || data[i] is ')' | '}' | ',' | ';' || std.text.is_ascii_digit(data[i]) { return false }
+    if i >= data.len() || data[i] is ')' | '}' | ',' | ';' { return false }
+    if std.text.is_ascii_digit(data[i]) { return is_first_half(data, parsers.lexer.word_end(data, i)) }
     if data[i] is '"' | '\'' | '`' {
         let end = i + 1
         while end < data.len() && end - i <= MAX_NAME && data[end] != data[i] { end += if data[end] == '\\' { 2 } else { 1 } }
         // Nobody knows where it ends.
         if end >= data.len() || data[end] != data[i] { return false }
+        if is_first_half(data, end + 1) { return true }
         // This quote may end nothing, and begin a text within a hole: `"FLAG_${codes["de"]}".lowercase()`.
         return is_open_text(data, i, end) || end_of(data, i) is .Some(whole) && whole - 1 > end && is_open_text(data, i, whole - 1)
     }
@@ -1630,7 +1677,9 @@ priv fn is_open(data: [u8], at: u64) -> bool {
     let word = data[i..end]
     let next = skip_space(data, end)
     // Behind a type of TypeScript stands no dot, and behind that of C# in `string.Join("_", parts)` one does.
-    if is_among(word, NO_NAME) { return next < data.len() && data[next] == '.' }
+    // A file of the script, `require('./day.mp4')`, is known, unless something else can take its place.
+    if word.eq(b"require") { return !(answer_end(data, i) is .Some(close)) || is_first_half(data, close) }
+    if is_among(word, NO_NAME) { return next < data.len() && data[next] == '.' || is_first_half(data, end) }
     // The text of a constant is somewhere in the code, when that is all. A word with small letters can also be a type, `uri: Uri | null` and `uri: Maybe<string>`, which says nothing.
     let is_all: bool = if is_in_capitals(word) { ends_there(data, end) } else { next >= data.len() || !(data[next] is '.' | '(' | '[' | '+' | '?' | '>' || ["||", "&&", "==", "!=", "< ", "<=", "% ", "- ", "is ", "switch ", "!."][..].any({ x => data[next..].starts_with(std.bytes.of_str(x)) })) }
     !(is_all && std.text.is_ascii_upper(word[0]))
@@ -1638,6 +1687,12 @@ priv fn is_open(data: [u8], at: u64) -> bool {
 
 /// Whether `word` is written as a constant is: `APP_LOGO`.
 priv fn is_in_capitals(word: [u8]) -> bool { word.len() > 1 && std.text.is_ascii_upper(word[0]) && word.all({ c => std.text.is_ascii_upper(c) || std.text.is_ascii_digit(c) || c == '_' }) }
+
+/// Whether what ends at `at` is only compared, or only the first of two: `null == film ? 'day' : film`, `3 > hour ? night : 'day'`, `'uri' in film ? film : 'day'`, `false ? 'day' : film`, `'' || film`.
+priv fn is_first_half(data: [u8], at: u64) -> bool {
+    let rest = data[skip_space(data, at)..]
+    ["==", "!=", "||", "&&", "??", "? ", "< ", "<=", "> ", ">=", "in "][..].any({ x => rest.starts_with(std.bytes.of_str(x)) })
+}
 
 /// Whether an expression ends with the word or the text that ends at `at`: a bracket, a comma or another line stands behind it, or something that only speaks of its type, `LOGO as any` and `LOGO!!`. In `LOGO || name`, it goes on.
 priv fn ends_there(data: [u8], at: u64) -> bool {
@@ -2969,6 +3024,7 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     let shown = if t.computed { as_shown(src, t) } else { std.bytes.Bytes.new() }
     let page: [u8] = if t.computed { shown.view_of() } else { text }
     use_line(page, continues, follows, names, mut out)
+    ask_for_files(page, mut out)
     use_link(page, continues, follows, mut s.in_link, names, mut out)
     // The braces in `std::format("flag_{}.png", code)` of C++, also when the format is a constant, or another function takes it. Without an extension, somebody has to format something there.
     if language == .C && text.find_byte(0, text.len(), '{') < text.len() { use_form(text, .Text, false, false, !s.formats, names, mut out) }
@@ -3062,11 +3118,11 @@ pub fn can_be(pattern: [u8], text: [u8]) -> bool {
 /// How deep expressions inside strings are read.
 priv const MAX_NESTING: u64 = 8
 
-/// Whether `t` is a method that adds text to text.
+/// Whether `t` is a method that adds text to text, or stands in front of what it adds: `page.append(contentsOf: "_big.png'>")`.
 priv fn appends(src: [u8], t: parsers.lexer.Token) -> bool {
     if t.kind != .Word { return false }
     let word = src[t.from..t.to]
-    word.starts_with(b"append") || word.starts_with(b"stringByAppending")
+    word.starts_with(b"append") || word.starts_with(b"stringByAppending") || word.eq(b"contentsOf")
 }
 
 /// Whether the word after the `.` at `dot` is such a method.
