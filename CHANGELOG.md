@@ -23,6 +23,9 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ### Fixed
 
+- **An image is no longer certain to be unused when a script, a test or a list goes through its folder in the catalog,** as in `cp "$BRAND/logo.png" App/Assets.xcassets/Logo.imageset/brand.png`. It was `high` unless something named the image as well, and the script broke after one click. Now it is `medium`, and the finding names the file. What fits a path that is open in some part, `App/Assets.xcassets/${BRAND}_logo.imageset` or `App/Assets.xcassets/Flags/$CODE.imageset`, is `low`.
+- **What servers, hooks of git and tests of the screens have in folders with a dot in front counts as well,** such as `.circleci`, `.husky` and `.maestro`: a file by its name, and an image by its folder in the catalog.
+- In Kotlin, C# and Dart, `"home@${scale}x.png"` makes an image `Icons/home` `medium`, and so does `String.format("home@%dx.png", scale)` of Java, as `"home@2x.png"` did.
 - An app whose target is called otherwise than the app, such as `MyApp-iOS` for `MyApp`, has its owner. With a linker map, its own module and the bytes of it were `@unowned`, whatever the `CODEOWNERS` said. So was the executable of an app beside which the project makes another one of that name, as for the Mac, that belongs to another team.
 
 ## [0.2.3] - 2027-01-01
