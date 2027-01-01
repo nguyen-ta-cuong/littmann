@@ -25,15 +25,15 @@ priv fn is_in_comment(data: [u8], at: u64) -> bool {
     if from > 0 && data[from - 1] != '\n' { return false }
     // Where the line ends, so do its texts, `"https://$host/$bundlePath"`.
     let (line, end) = (data[skip_space(data, from)..at], data.find_byte(at, std.num.min(data.len(), at + MAX_NAME), '\n'))
-    // `* files() { ... }` is a function of JavaScript, and "* b`; return {uri}" ends a text.
-    code_end(data, from, end, at) <= at || line.starts_with(b"* ") && line.find_byte(line.find_byte(0, line.len(), '('), line.len(), '{') == line.len() && !ends_text(data[from..end])
+    // `* files() { ... }` is a function of JavaScript.
+    code_end(data, from, end, at) <= at || line.starts_with(b"* ") && line.find_byte(line.find_byte(0, line.len(), '('), line.len(), '{') == line.len()
 }
 
 /// What asks for an image or a file of the app by a name that comes first: Kotlin and Java as Objective-C calls it, C# as Xamarin and .NET MAUI do, and then react-native-file-access, react-native-blob-util,
 /// react-native-skia and expo-image. A word without a dot in front of it needs something in the same file that says whose it is, `with(NSBundle.mainBundle) { pathForResource(name, "json") }`.
 /// Others have those with a `true` as well, and what a script takes from a library has a dot only behind the name of all of it.
-priv const ASKERS: [(str, str, Lookup, bool); 16] = [
-    ("imageNamed", "UIImage", .Image, false), ("FromBundle", "UIImage", .Image, false), ("FromFile", "UIImage", .Image, false), ("NSDataAsset", "", .Data, false), ("pathForResource", "NSBundle", .File, false),
+priv const ASKERS: [(str, str, Lookup, bool); 18] = [
+    ("textureWithImageNamed", "SKTexture", .Image, false), ("FromImageNamed", "SKTexture", .Image, false), ("imageNamed", "UIImage", .Image, false), ("FromBundle", "UIImage", .Image, false), ("FromFile", "UIImage", .Image, false), ("NSDataAsset", "", .Data, false), ("pathForResource", "NSBundle", .File, false),
     ("PathForResource", "NSBundle", .File, false), ("URLForResource", "NSBundle", .File, false), ("GetUrlForResource", "NSBundle", .File, false), ("soundNamed", "UNNotificationSound", .File, false),
     ("OpenAppPackageFileAsync", "", .File, false), ("cpAsset", "", .File, false), ("fs.asset", "", .File, false), ("asset", "blob-util", .File, true), ("asset", "fetch-blob", .File, true),
     ("useImage", "react-native-skia", .Image, true), ("useImage", "expo-image", .Image, true),
@@ -67,8 +67,8 @@ priv fn ask_by_calls(data: [u8], mut owners: Map<str, bool>, mut constants: Vec<
                 // `useImage({ uri: name })` says by itself what it asks for.
                 if is_common && value < data.len() && data[value] == '{' && says_all(data, value) { continue }
                 if value > first && !data[first..parsers.lexer.word_end(data, first)].ends_with(b"ame") { out.blind.push(kind) } else { ask_at(data, value, kind, true, mut constants, mut out) }
-            } else if is_reference || is_member && next is ')' | ',' | ';' || is_common && data[bracket..].starts_with(b"as ") {
-                // Kotlin hands a function on as `UIImage::imageNamed`, and C# as `UIImage.FromBundle`. And a script can give it another name, `import { useImage as useLogo }`.
+            } else if is_reference || is_member && next is ')' | ',' | ';' || is_common && (data[bracket..].starts_with(b"as ") || next == ':' && taken_from(data, end).eq(b"require")) {
+                // Kotlin hands a function on as `UIImage::imageNamed`, and C# as `UIImage.FromBundle`. And a script can give it another name, `import { useImage as useLogo }` and `const { useImage: useLogo } = require(...)`.
                 out.blind.push(kind)
             }
         }
@@ -226,9 +226,9 @@ priv fn opens_any_file(data: [u8], mut owners: Map<str, bool>) -> bool {
     let at: u64 = 0
     loop {
         at = std.bytes.find(data, at, data.len(), "CFBundleCopy")
-        if at == data.len() { return has(data, "_NSGetExecutablePath") }
+        if at == data.len() { return next_use(data, "_NSGetExecutablePath", 0) < data.len() }
         let end = parsers.lexer.word_end(data, at)
-        if asks_as_c(data[at..end]) || is_home_of_files(data[at..end]) { return true }
+        if (asks_as_c(data[at..end]) || is_home_of_files(data[at..end])) && !is_in_comment(data, at) { return true }
         at = end
     }
 }
@@ -336,9 +336,11 @@ priv const COMPONENTS: [str; 6] = ["default", "Video", "VideoView", "LottieView"
 /// have another name there, and it can go on to other files. So a file says nothing only when it has a `source` for it and each of them can be read.
 priv fn ask_in_components(data: [u8], mut constants: Vec<(str, Lookup)>, mut out: Found) {
     let brought = [(library.clone(), kind) for (library, kind) in PLAYERS if brings(data, library, COMPONENTS[..])]
-    let is_native: bool = brings(data, "react-native", COMPONENTS[..0])
+    if brought.is_empty() && !has(data, "react-native") { return }
+    let taken = taken_in(data)
+    let is_native: bool = brings(data, "react-native", COMPONENTS[..0]) || taken.values().any({ x => x.0.starts_with("react-native-") })
     if brought.is_empty() && !is_native { return }
-    let (tags, taken, own) = (tags_in(data, mut out), taken_in(data), brought_along(data))
+    let (tags, own) = (tags_in(data, mut out), brought_along(data))
     // `<Image src={name} />` of React Native itself is another way to write `{uri: name}`.
     if is_native {
         let pictures = places_of([t for t in tags_of(data, tags, "react-native", taken) if has(data[t.from..t.to], "Image") || taken.lookup_bytes(data[t.from..t.to]) is .Some((_, name)) && name.contains("Image")])
@@ -354,8 +356,11 @@ priv fn ask_in_components(data: [u8], mut constants: Vec<(str, Lookup)>, mut out
         // Whether other files say what it gets.
         let is_elsewhere: bool = own_sources.is_empty() || mine.view_of().any({ t => t.is_spread })
         if is_elsewhere || own_sources.view_of().any({ g => is_unknown(data, g, own) }) { out.blind.push(kind) }
-        // What stands there before the film begins.
-        if kind == .Film && (is_elsewhere || posters.view_of().any({ g => (is_within(here, g.at) || !is_within(all, g.at)) && (is_unknown(data, g, own) || own_sources.view_of().any({ s => is_in_value(data, g, s.at) && is_unknown(data, s, own) })) })) { out.blind.push(.Image) }
+        // What stands there before the film begins, `poster={cover}` and `poster={{source: cover}}`.
+        let own_posters = [g for g in posters if kind == .Film && (is_within(here, g.at) || !is_within(all, g.at))]
+        let objects: Vec<(u64, u64)> = []
+        for g in own_posters { if g.value is .Some(value) && value < data.len() && data[value] == '{' && end_of(data, value) is .Some(close) { objects.push((value, close)) } }
+        if kind == .Film && (is_elsewhere || own_posters.view_of().any({ g => is_unknown(data, g, own) }) || own_sources.view_of().any({ s => is_within(objects, s.at) && is_unknown(data, s, own) })) { out.blind.push(.Image) }
         // `<LottieView source={{uri: name}} />` asks for an animation, by its path in the app.
         if kind != .Animation { continue }
         for g in own_sources {
@@ -375,7 +380,7 @@ priv fn brings(data: [u8], library: str, names: [str]) -> bool {
         if at == data.len() { return false }
         let (from, end) = (at, at + library.len())
         at = end
-        if from == 0 || end == data.len() || !(data[from - 1] is '"' | '\'' | '`') || !(data[end] == data[from - 1] || data[end] == '/') { continue }
+        if from == 0 || end == data.len() || !(data[from - 1] is '"' | '\'' | '`') || !(data[end] == data[from - 1] || data[end] == '/') || is_in_comment(data, from) { continue }
         let front = from - 1
         while front > 0 && data[front - 1] <= ' ' { front -= 1 }
         let before = data[front - std.num.min(front, MAX_IMPORT)..front]
@@ -547,17 +552,13 @@ priv fn past_code(data: [u8], at: u64, last: u64) -> u64 {
         } else if c == '`' {
             open.push('`')
         } else if c == '}' {
+            if open.len() < 2 { return i }
             open.truncate(open.len() - 1)
-            if open.is_empty() { return i }
         } else if c == '/' && (next == '*' || next == '/' && data[i - 2] != ':') {
             i = past_comment(data, i - 1, last)
-        } else if c == '/' && next != '>' && i > slash && begins_value(data, i - 1) {
-            let (end, is_set): (u64, bool) = (i, false)
-            while end < last && !(data[end] is '\n') && (is_set || data[end] != '/') {
-                if data[end] is '[' | ']' { is_set = data[end] == '[' }
-                end += if data[end] == '\\' { 2 } else { 1 }
-            }
-            if end < last && data[end] == '/' { i = end + 1 } else { slash = end }
+        } else if c == '/' && i > slash && begins_regex(data, i - 1, last) {
+            let (end, is_whole) = regex_end(data, i - 1, last)
+            if is_whole { i = end } else { slash = end }
         } else if c is '"' | '\'' && i > (if c == '"' { double } else { single }) && !is_behind_word(data, i - 1) {
             let end = text_end(data, i - 1, last)
             if end < last && data[end] == c { i = end + 1 } else if c == '"' { double = end } else { single = end }
@@ -566,10 +567,22 @@ priv fn past_code(data: [u8], at: u64, last: u64) -> u64 {
     last
 }
 
+/// Whether a regular expression begins with the slash at `at`, and neither a comment nor the end of a tag.
+priv fn begins_regex(data: [u8], at: u64, last: u64) -> bool { at + 1 < last && !(data[at + 1] is '/' | '*' | '>') && begins_value(data, at) }
+
+/// Where the regular expression ends that begins with the slash at `at`, one behind its other slash, and whether it has one on its line. In a set, `/[/*]/`, a slash ends nothing.
+priv fn regex_end(data: [u8], at: u64, last: u64) -> (u64, bool) {
+    let (end, is_set): (u64, bool) = (at + 1, false)
+    while end < last && !(data[end] is '\n') && (is_set || data[end] != '/') {
+        if data[end] is '[' | ']' { is_set = data[end] == '[' }
+        end += if data[end] == '\\' { 2 } else { 1 }
+    }
+    if end < last && data[end] == '/' { (end + 1, true) } else { (std.num.min(end, last), false) }
+}
+
 /// Whether a value begins at `at`, by the sign in front of it. Behind a name or a bracket that ends, a slash divides.
 priv fn begins_value(data: [u8], at: u64) -> bool {
-    let i = at
-    while i > 0 && data[i - 1] <= ' ' { i -= 1 }
+    let i = before_blanks(data, at)
     i > 0 && data[i - 1] is '(' | '[' | '{' | ',' | ';' | ':' | '=' | '!' | '?' | '&' | '|'
 }
 
@@ -667,9 +680,6 @@ priv fn is_in_type(data: [u8], at: u64, mut out: Found) -> bool {
 /// Whether the object that begins at `at` has in it whatever somebody gets there, and takes in no other one: `{uri: name}`, and not `{...film}`.
 priv fn says_all(data: [u8], at: u64) -> bool { end_of(data, at) is .Some(close) && !has(data[at..close], "...") }
 
-/// Whether `at` is in the object that `g` gets: `source` in `poster={{source: cover}}`.
-priv fn is_in_value(data: [u8], g: Given, at: u64) -> bool { g.value is .Some(value) && value < at && data[value] == '{' && end_of(data, value) is .Some(close) && at < close }
-
 /// Whether nobody can read what a component gets there: it is no text, no object that says itself what it is, and no file that the script brings along, as `own` has them.
 priv fn is_unknown(data: [u8], g: Given, own: Map<str, bool>) -> bool {
     let .Some(value) = g.value else { return false }
@@ -699,7 +709,7 @@ priv fn is_known_choice(data: [u8], at: u64) -> bool {
 /// Where the answer ends that begins at `at`, when it is a whole text or a file of the script: `'day'`, `require('./day.png')`.
 priv fn answer_end(data: [u8], at: u64) -> Option<u64> {
     let is_file: bool = at < data.len() && data[at..].starts_with(b"require(")
-    let .Some((_, end)) = whole_text(data, if is_file { at + b"require(".len() } else { at }) else { return .None }
+    let .Some((_, end)) = whole_text(data, if is_file { skip_space(data, at + b"require(".len()) } else { at }) else { return .None }
     if !is_file { return .Some(end) }
     let close = skip_space(data, end)
     if close < data.len() && data[close] == ')' { .Some(close + 1) } else { .None }
@@ -723,7 +733,7 @@ priv fn brought_along(data: [u8]) -> Map<str, bool> {
             let end = parsers.lexer.word_end(data, from)
             let i = skip_space(data, end)
             let (is_import, is_file): (bool, bool) = (data[i..].starts_with(b"from"), data[i..].starts_with(b"= require("))
-            let value = if is_import { skip_space(data, i + 4) } else if is_file { i + 10 } else if data[i..].starts_with(b"= ") { i + 2 } else { continue }
+            let value = if is_import { skip_space(data, i + 4) } else if is_file { skip_space(data, i + 10) } else if data[i..].starts_with(b"= ") { i + 2 } else { continue }
             let .Some((text, quote)) = whole_text(data, value) else { continue }
             // In `const film = require('./film.mp4') || other`, it can be the other one as well.
             let close = if is_file { answer_end(data, i + 2) ?? continue } else { quote }
