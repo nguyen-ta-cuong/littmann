@@ -2215,8 +2215,8 @@ priv enum Above {
 /// Who uses something. Above an extension, that only says what it is: `Texts that are used in several places`.
 priv const WHO_USES: [str; 3] = ["used ", "called ", "invoked "]
 
-/// The same for a heading: `Reminders`, `Save for later`. See [[asks]].
-priv const TELLING: [str; 12] = ["used ", "called ", "invoked ", "reminder", "for later", "at runtime", "debugger", "kept for", "by hand", "manually", "temporarily", "in the future"]
+/// The same for a heading: `Reminders`, `Save for later`. The last four say nothing above a list either: what `must stay visible` is on the screen. See [[asks]].
+priv const TELLING: [str; 15] = ["used ", "called ", "invoked ", "for later", "at runtime", "debugger", "kept for", "by hand", "manually", "temporarily", "in the future", "reminder", "must stay", "has to stay", "should stay"]
 
 /// Whether the line `low` of a comment, as [[spoken]] gives it, asks for code to stay. `above` says what the comment stands above.
 priv fn asks(low: str, above: Above) -> bool {
@@ -2226,11 +2226,14 @@ priv fn asks(low: str, above: Above) -> bool {
     if above is .Several | .Section && (low.contains("sourcery:") || KEEPERS[..].any({ w => low.contains(w) })) { return false }
     let telling: [str] = match above {
         .Within => WHO_USES[..],
-        .Several => ["reminder"],
+        .Several => TELLING[11..],
         .Section => if says_why(low) { TELLING[..0] } else { TELLING[..] },
         .Itself | .File | .Outer => TELLING[..0],
     }
-    [PLEAS[..], REASONS[..]][..].any({ all => all.any({ p => !telling.any({ t => p.starts_with(t) }) && has_phrase(low, p, above) }) }) || forbids(low, above) || can_go_later(low, above)
+    // The words in an address say nothing about the code, `https://nimbus.example/backwards-compatibility`.
+    let plain = if low.contains("://") { std.text.join([w.clone() for w in low.split(" ") if !w.contains("://")], " ") } else { low.clone() }
+    let has = [PLEAS[..].any({ p => !telling.any({ t => p.starts_with(t) }) && has_phrase(low, p, above) }), REASONS[..].any({ p => has_phrase(plain, p, above) })]
+    has[0] || has[1] || forbids(low, above) || can_go_later(plain, above)
 }
 
 /// Whether `low` has the phrase `p`. For a list and in a heading, its words have to stand there, and not only their letters: there is no `used in` in `the focused input`, and no `required for` in `required format`.
@@ -2474,6 +2477,11 @@ priv fn plea_in(src: [u8], from: u64, to: u64, above: Above) -> str {
         }
         // `/* a *//* b */` are two. In `/* a /* b *// c */`, the first one goes on, and what stands behind its last sign is read as well.
         let is_next: bool = block && end + 3 < to && src[end + 2] == '/' && src[end + 3] is '/' | '*'
+        // The second one can have another one in it, and then it goes on behind that: `/* a *//* b /* c */ d */`.
+        if is_next {
+            let found = plea_of(std.text.from_utf8_lossy(src[end + 1..std.num.min(line_end(src, end), to)]), above)
+            if !found.is_empty() { return found }
+        }
         at = if is_next { end + 2 } else { std.num.max(end, slash + 2) }
     }
     // `#pragma mark - Do not remove` is a comment of its own kind.
@@ -2494,15 +2502,18 @@ priv fn plea_in(src: [u8], from: u64, to: u64, above: Above) -> str {
 priv fn comment_end(src: [u8], from: u64, to: u64) -> u64 {
     let (at, is_text): (u64, bool) = (from, false)
     while at + 1 < to && (is_text || src[at] != '/' || !(src[at + 1] is '/' | '*')) {
-        if src[at] == '"' { is_text = !is_text } else if is_text && src[at] == '\\' { at += 1 }
+        // `'"'` is a sign of C, and begins no text.
+        if !is_text && src[at..].starts_with(b"'\"'") { at += 2 } else if src[at] == '"' { is_text = !is_text } else if is_text && src[at] == '\\' { at += 1 }
         at += 1
     }
     if at + 1 >= to { return from }
     let last = from
     while src[at + 1] == '*' {
-        let end = std.bytes.find(src, at + 2, src.len(), "*/") + 2
+        // Nobody reads on for longer than that, since there can be one behind each of thousands of conditions.
+        let limit = std.num.min(src.len(), at + MAX_LINE)
+        let end = std.bytes.find(src, at + 2, limit, "*/") + 2
         // Nobody ends it.
-        if end > src.len() { return last }
+        if end > limit { return last }
         last = end
         at = end
         while at < to && src[at] is ' ' | '\t' { at += 1 }
@@ -2737,6 +2748,9 @@ priv fn is_about_next(src: [u8], text: [u8], below: u64) -> bool {
     is_code_at(src, next_below(src, below).0)
 }
 
+/// Whether the line `low` of a header is nothing but the name of a file with one of these words in it: `//  PermissionReminderView.swift`.
+priv fn is_name_of_file(low: str) -> bool { ["permission", "agree"][..].any({ w => low.contains(w) }) && !std.text.trim_matches(low, "/ 	").contains(" ") }
+
 /// What the first line with two slashes says that asks for code to stay, as far as each line of `src` begins like a comment. [[head_of]] knows better what is about what, and this counts when it finds nothing: it does
 /// not know where `/* Prices /* in cents */ */` ends.
 priv fn said_first(src: [u8]) -> str {
@@ -2746,7 +2760,9 @@ priv fn said_first(src: [u8]) -> str {
         let line = std.bytes.trim_ascii(src[at..next])
         if line.starts_with(b"//") {
             let text = std.text.from_utf8_lossy(line)
-            let said = if is_legal(std.text.ascii_lower_str(text)) { "" } else { plea_of(text, .File) }
+            let low = std.text.ascii_lower_str(text)
+            // The first line can speak of `these` with a word of law in it.
+            let said = if (is_legal(low) || is_name_of_file(low)) && !(at == 0 && is_wide(low)) { "" } else { plea_of(text, .File) }
             if !said.is_empty() { return said }
         } else if !(line.is_empty() || line[0] == '*' || line.starts_with(b"/*")) { break }
         at = next
@@ -2789,7 +2805,7 @@ priv fn head_of(src: [u8], conditions: [Vec<(u64, u64)>], language: parsers.lexe
             let is_license: bool = is_block && is_law(src[from..end])
             for l in std.text.from_utf8_lossy(src[from..end]).split("\n") {
                 let low = std.text.ascii_lower_str(l)
-                let is_law: bool = is_license || is_legal(low)
+                let is_law: bool = is_license || is_legal(low) || !is_block && is_name_of_file(low)
                 // In a license, only a ban can be about the file, and none about its own words.
                 if is_law && ["header", "copyright", "licen", "disclaim"][..].any({ w => low.contains(w) }) { continue }
                 // In brackets, most files say what they are, `RemindersView.swift` or `A view used in the list of crossings`, as headings do.
@@ -2977,7 +2993,8 @@ priv fn plea_for_group(src: [u8], page: Page, o: parsers.outline.Outline, first:
     let text = src[own..docs]
     if !is_shared && called.contains(mine) && !says_one(src[top..docs], others, true) { return "" }
     let is_own: bool = is_about_values(text) || is_about_this(text) || !is_shared && says_it(text, mine) && !says_one(text, others, true)
-    plea_in(src, top, if is_own { own } else { docs }, above)
+    let end = if is_own { own } else { docs }
+    plea_in(src, open_from(src, top, end), end, above)
 }
 
 /// Whether `line` is a condition for the compiler, or its end. What stands above any other order, such as `#pragma clang diagnostic push`, is mostly about that.
@@ -3042,6 +3059,25 @@ priv fn top_of_comments(src: [u8], at: u64) -> u64 {
     comments_above(src, first, true)
 }
 
+/// Where those of the comments from `from` to `to` begin that no heading further down has ended: below `// MARK: - Do not remove` and `// MARK: - Others`, what comes next belongs to the others.
+priv fn open_from(src: [u8], from: u64, to: u64) -> u64 {
+    let start = from
+    // The level of each heading that is open, and where its line ends.
+    let open: Vec<(u64, u64)> = []
+    let at = from
+    while at < to {
+        let next = line_end(src, at)
+        let level = heading_level(std.bytes.trim_ascii(src[at..next]))
+        if level > 0 {
+            for x in open { if x.0 >= level { start = std.num.max(start, x.1) } }
+            open.retain { x => x.0 < level }
+            open.push((level, next))
+        }
+        at = next
+    }
+    std.num.min(start, to)
+}
+
 /// What the comment above the line at `at` says that speaks for what stands there. Empty lines may be between the two, and lines that begin a condition. One above the end of a condition is about what is in there.
 priv fn plea_next_to(src: [u8], page: Page, at: u64, above: Above) -> str {
     // What goes with an extension is about all in it, also a line between signs in there. Anything further up is about that as a heading is.
@@ -3059,6 +3095,8 @@ priv fn plea_next_to(src: [u8], page: Page, at: u64, above: Above) -> str {
     let from = if top > page.begins { top } else if lines > page.begins && lines < end { lines } else { page.head_end }
     // One that somebody has drawn on several lines is a heading as well. And a license in the middle of a file is about code that comes from somewhere else, `An acknowledgment is required.`
     let kind = if above != .Itself && from < end && end < at && is_law(src[from..end]) { Above.Outer } else if above == .Within || above == .Several && drawn_above(src, end) < end { Above.Section } else { above }
+    // Above one declaration, with nothing but empty lines between the two, each of them counts.
+    if from < end && (above != .Itself || end == at || !is_blank(src[end..at])) { from = open_from(src, from, end) }
     if from < end { plea_in(src, from, end, kind) } else { "" }
 }
 
@@ -3120,7 +3158,8 @@ priv fn plea_in_head(src: [u8], p: parsers.outline.Part, language: parsers.lexer
     // Behind a bracket, what stands further away on the line is about something in there.
     let end = if !has_body { comment_end(src, at, std.num.max(std.num.min(line_end(src, at), p.to), at)) } else if src[at..].starts_with(b"/") { comment_end(src, at, line_end(src, at)) } else { at }
     // `class Texts { // These are used by the old server`
-    let is_about_all: bool = is_wide(std.text.ascii_lower_str(std.text.from_utf8_lossy(src[at..end])))
+    let low = std.text.ascii_lower_str(std.text.from_utf8_lossy(src[at..end]))
+    let is_about_all: bool = is_wide(low) || low.contains("these ")
     let said = plea_in(src, at, end, if is_about_all { .Itself } else { .Section })
     // Between its attributes and its name, one is about it, as above it.
     if said.is_empty() { plea_in(src, p.from, at, if p.kind is .Extension | .Category { .Within } else { .Outer }) } else { said }
