@@ -117,13 +117,14 @@ littmann launch /tmp/launch/Build/Products/Release-iphonesimulator/MyApp.app --l
 
 `find /tmp/launch -name '*LinkMap*arm64.txt'` lists the linker maps of all binaries: give that of each framework too, to both commands. `xcrun simctl list devices available` has the UDIDs.
 
-- **To see what a change adds,** record the build before it and the one after it, in one simulator, and give the first one with `--since`. `since.files` has the sources that something new comes from. Read them, and say which of it could wait until the app is on screen. One with `whole_module` is all of a Swift package, and there `since.new_functions` says more.
+- **To see what a change adds,** record the build before it and the one after it, in one simulator, and give the first one with `--since`. `since.files` has the sources that something new comes from, and whose each is. Read them, and say which of it could wait until the app is on screen. One with `whole_module` is all of a Swift package, and there `since.new_functions` says more. Two recordings of one build differ in a few functions as well, so look for a handful in the change before you blame it.
+- **`@unowned` beside a module does not mean that nobody has it.** No rule is about it, or its sources are of several teams, as those of the main module often are. Who has to look at something new says `since.files`.
 - **A linker map that is missing is no reason to record again.** What ran in that binary is counted in `unmapped`, and is new or not like all else. Only its modules, its pages and a budget need the map.
-- **`record` installs the build in place of the app that is in that simulator,** and starts it. The data of the app stays. Ask before you use a simulator that somebody works with, or make one of your own.
+- **`record` installs the build in place of the app that is in that simulator,** and starts it. The data of the app stays. Ask before you use a simulator that somebody works with, or make one of your own: when another build of the app gets in there meanwhile, there is no recording.
 - **Leave signing alone.** With `CODE_SIGNING_ALLOWED=NO`, some apps end at once (`E_LAUNCH_FAILED`).
 - **What is recorded is the start that this simulator has.** When the app shows its welcome screens there, say so in your report.
 - **A recording is about the version that it was made with.** With `W_RECORDING_OTHER_VERSION`, what is new in this one is not in the numbers. Record again before you say what runs.
-- **An order file is worth little for most apps.** Write one (`--order-file`) only when somebody asks for it, or when 200 pages or more can go. `ORDER_FILE` in the target of the app takes it, and `--follows` says whether the next build has used it.
+- **An order file is worth little for most apps.** Write one (`--order-file`) only when somebody asks for it, or when 200 pages or more can go. `ORDER_FILE` in the target of the app takes it, and `--follows` says whether the next build has used it, with the linker maps of its frameworks too: the setting often reaches the app alone.
 - Say how many functions and pages it is, and never how much quicker: nothing here has measured time.
 
 ## The App Store

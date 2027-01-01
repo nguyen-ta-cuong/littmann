@@ -43,7 +43,7 @@ Other clients take this in the file with their servers:
 
 When the client does not find the program, write where it is: `/Applications/Littmann.app/Contents/Helpers/littmann`. **Copy agent setup** at the bottom of the screen [App Store](/docs/app/#store) copies the line for Claude Code with that in it.
 
-The server is started by your agent and ends with it. It runs on your Mac, and what it reads goes to that agent, and so to whoever runs it. It writes no file but those that a tool is asked for: a snapshot, a patch, a recording, an order file, a download. The tool `record` starts your app in a simulator. The skill is worth having beside it, because it says in which order things are done and how to prove a change.
+The server is started by your agent and ends with it. It runs on your Mac, and what it reads goes to that agent, and so to whoever runs it. It writes no file but those that a tool is asked for: a snapshot, a patch, a recording, an order file, a download. The tool `record` starts your app in a simulator, and that takes a minute or more. When your agent gives up before that, give its tools more time: in Codex with `tool_timeout_sec` for this server in `~/.codex/config.toml`, and in Claude Code with the variable `MCP_TOOL_TIMEOUT`, in milliseconds. The skill is worth having beside it, because it says in which order things are done and how to prove a change.
 
 ## What to ask {#ask}
 
