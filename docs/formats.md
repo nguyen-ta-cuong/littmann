@@ -550,7 +550,7 @@ The same app, compared with a recording from before that change:
 | `modules[]`, `modules_total` | `name`, `binary`, `owner?`, `ran`, `before_main` (how many of these run before `main`), `code_bytes`, `pages`. Two modules can share a page |
 | `since{}?` | What is new since `--since`, below. `null` without one |
 | `order_file{}?` | What `--order-file` has written: `path`, `names`, `with_object` (those with their object file in front), `left_out` (functions that no line can name) |
-| `follows{}?` | About `--follows`: `path`, its `names`, how many were `found` and as `found_pct`, and `binaries[]` with `binaries_total`, each that has some of them: `path`, `found`, `in_place` (how many of these are where the file puts them), `followed` (whether the linker has used the file there), those first where it has not. `without_linkmap` counts the binaries that iOS loads at the start and that have no LinkMap here. Names that were not found can be in these, and then nobody knows whether it has used the file there |
+| `follows{}?` | About `--follows`: `path`, its `names`, how many were `found` and as `found_pct`, and `binaries[]` with `binaries_total`, each that has some of them: `path`, `found`, `in_place` (how many of these are where the file puts them), `followed` (whether the linker has used the file there), those first where it has not. With fewer than ten `found`, `false` tells nobody anything, because some can have the names of others by chance. `without_linkmap` counts the binaries that iOS loads at the start and that have no LinkMap here. Names that were not found can be in these, and then nobody knows whether it has used the file there |
 | `budgets[]`, `budget_violations[]` | As in `diff` |
 | `warnings[]` | Below |
 
