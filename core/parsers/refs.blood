@@ -620,8 +620,8 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
     let ends: [u64; 3] = [0; 3]
     // Where the last text with such a quote in it ends that stands there twice.
     let doubled: u64 = 0
-    // Where the last text ends that can go on for many lines.
-    let block: u64 = 0
+    // Where the mark begins and ends that ends the last text which can go on for many lines.
+    let (close, block): (u64, u64) = (0, 0)
     // Whether a text within others is code, data or a page, once somebody has asked.
     let is_script: Option<bool> = .None
     // Whether the last text to which something is added leaves a link of Markdown open.
@@ -638,7 +638,11 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
                 use_phrases(data, word, last, names, mut out)
                 begin = end_word(data, begin, word, i, names, mut out)
             }
-            if whole == .File && !is_data && i >= block { block = use_block(data, i, names, mut out) }
+            if whole == .File && !is_data && i >= block {
+                let mark = use_block(data, i, names, mut out)
+                close = mark.0
+                block = mark.1
+            } else if i == close && i < block && !words { use_behind(data, close, block, names, mut out) }
             // A quote within such a text has the same end, so nobody looks for that again, and all files in there are known.
             let is_within: bool = ends[quote] > i
             if !is_within { ends[quote] = text_end(data, i, data.len()) }
@@ -718,12 +722,12 @@ priv fn use_bare_word(data: [u8], from: u64, end: u64, names: Names, mut out: Fo
     }
 }
 
-/// Reads the text over many lines that begins at `at`, `"""` of Kotlin and Python, a backtick of JavaScript or `@"` of C#, and answers where it ends. What stands in quotes there, as it is written, is read like everything else in
-/// the file.
-priv fn use_block(data: [u8], at: u64, names: Names, mut out: Found) -> u64 {
+/// Reads the text over many lines that begins at `at`, `"""` of Kotlin and Python, a backtick of JavaScript or `@"` of C#, and answers where the mark begins and ends that ends it. What stands in quotes there, as it is written,
+/// is read like everything else in the file.
+priv fn use_block(data: [u8], at: u64, names: Names, mut out: Found) -> (u64, u64) {
     let is_verbatim: bool = data[at] == '"' && (data[..at].ends_with(b"@") || data[..at].ends_with(b"@$"))
     let mark: [u8] = if data[at] == '`' || is_verbatim { data[at..at + 1] } else { data[at..std.num.min(at + 3, data.len())] }
-    if mark.len() != 1 && !(mark.len() == 3 && mark.all({ c => c == mark[0] })) { return at }
+    if mark.len() != 1 && !(mark.len() == 3 && mark.all({ c => c == mark[0] })) { return (at, at) }
     let end = std.bytes.find(data, at + mark.len(), data.len(), mark)
     // `@"say ""hi"""` has two of them for one.
     while is_verbatim && data[end..].starts_with(b"\"\"") { end = std.bytes.find(data, end + 2, data.len(), mark) }
@@ -733,14 +737,23 @@ priv fn use_block(data: [u8], at: u64, names: Names, mut out: Found) -> u64 {
         if within_at(data, at) == .Filled {
             let shown = with_holes_shown(text, .Filled, mut out)
             use_quoted(shown, .Block, names, mut out)
-            use_bare(shown, names, mut out)
+            use_links_in(shown, true, names, mut out)
+            use_unquoted(shown, names, mut out)
         }
         let others = parsers.escapes.others(text)
         use_readings(text, others, names, mut out)
         use_undone(others, .Block, names, mut out)
-        use_bare(text, names, mut out)
+        use_links_in(text, true, names, mut out)
+        use_unquoted(text, names, mut out)
     }
-    std.num.min(end + mark.len(), data.len())
+    (end, std.num.min(end + mark.len(), data.len()))
+}
+
+/// Reads what stands behind the mark from `at` to `from`, which ends such a text. In the braces of that, it can begin another one: `${all.map(x => `…`)}`. Mostly it is code, so only a name that something comes in counts.
+priv fn use_behind(data: [u8], at: u64, from: u64, names: Names, mut out: Found) {
+    let end = std.bytes.find(data, from, data.len(), data[at..from])
+    let text = data[from..end]
+    if end < data.len() && text.find_byte(0, text.len(), '\n') < text.len() { use_unquoted(text, names, mut out) }
 }
 
 /// Where the text ends that begins with the quote at `at`: at the next one, or when it has none, with the line or at `last`. A line that ends with a backslash goes on in the next one.
@@ -1077,7 +1090,7 @@ priv fn use_made(text: [u8], written: [u8], within: Within, before: bool, after:
 priv fn use_form(text: [u8], within: Within, before: bool, after: bool, only_files: bool, names: Names, mut out: Found) {
     if text.len() > MAX_NAME { return }
     use_text_made(text, within, before, after, only_files, names, mut out)
-    // No name begins or ends with a blank, and a `\\t` or `\\n` beside it is one.
+    // No name begins or ends with a blank, so a `\\t` or `\\n` beside what is put together goes.
     for plain in parsers.escapes.others(text) { use_text_made(std.bytes.trim_ascii(plain), within, before, after, only_files, names, mut out) }
 }
 
@@ -1365,13 +1378,17 @@ priv fn use_part(text: [u8], written: [u8], within: Within, before: bool, after:
     if if before { text[text.len() - 1] is '-' | '_' } else { is_joint(text[text.len() - 1]) } { use_made(text, written, within, before, true, names, mut out) }
 }
 
+/// Whether the quote at `at` is the last one of a mark that can begin a text over many lines: a backtick, three quotes, or `@"` of C#.
+priv fn opens_block(data: [u8], at: u64) -> bool { data[at] == '`' || at > 1 && data[at - 1] == data[at] && data[at - 2] == data[at] || data[at] == '"' && (data[..at].ends_with(b"@") || data[..at].ends_with(b"@$")) }
+
 /// Reads the text that begins with the quote at `from`, when the one at `to` does not end it, but begins a text within a hole: `"${codes["de"]}_flag"`.
 priv fn use_whole(data: [u8], from: u64, to: u64, depth: u64, code: bool, mut in_link: bool, names: Names, mut out: Found) {
     let (text, is_filled) = (data[from + 1..std.num.min(to, from + MAX_NAME)], within_at(data, from) == .Filled)
-    let at = next_sign(text, 0)
-    // What only the running app knows stands for all of its hole in a text of code. Behind a quote that nothing ends there, 0.2.2 went on in the next lines as well.
+    // A text that is made for many lines goes on in the next one, whatever stands on this. Behind any other quote that nothing ends here, something has to come in, as in 0.2.2. What only the running app knows stands for all of
+    // its hole in a text of code.
+    let (at, is_long): (u64, bool) = (next_sign(text, 0), opens_block(data, from))
     while at < text.len() && !(text[at..].starts_with(std.bytes.of_str(parsers.escapes.UNKNOWN)) || opens_hole(text[at], if at + 1 < text.len() { text[at + 1] } else { 0 }, is_filled)) { at = next_sign(text, at + 1) }
-    if at == text.len() { return }
+    if at == text.len() && !is_long { return }
     let (whole, steps) = walk(data, from, MAX_NAME)
     if !spend(mut out, steps) { return }
     // What stands in quotes within `$"show('flag_{code.ToLower()}')"` does not say by itself that there is code in its braces.
@@ -1380,6 +1397,7 @@ priv fn use_whole(data: [u8], from: u64, to: u64, depth: u64, code: bool, mut in
         let others = parsers.escapes.others(shown)
         use_forms(shown, others, depth, names, mut out)
         use_joined(data, from, end - 1, shown, code, others, mut in_link, names, mut out)
+        if is_long { use_unquoted(shown, names, mut out) }
         if is_filled && has_quote(shown) { use_quoted(shown, .Inner(depth + 1), names, mut out) }
     }
 }
@@ -3118,12 +3136,16 @@ priv fn use_piece(text: [u8], before: bool, after: bool, whole: Whole, names: Na
     for plain in others { use_end(plain, names, mut out) }
 }
 
-/// Notes the names in `page` that need no quotes: what a link leads to, and in a page `<img src=flag_%@.png>`. It takes an extension there, unless a page has the name of a file at that place.
+/// Notes the names in `page` that need no quotes: what a link leads to, and in a page `<img src=flag_%@.png>`. In any other text of Swift and C, `Saved as flag_%@.png` is there for people.
 priv fn use_bare(page: [u8], names: Names, mut out: Found) {
     use_links_in(page, true, names, mut out)
-    if !has_one(page, OF_PAGES) { return }
-    use_made_words(page, .Text, true, names, mut out)
-    use_attributes(page, .Text, .Open, names, mut out)
+    if has_one(page, OF_PAGES) { use_unquoted(page, names, mut out) }
+}
+
+/// Notes the names without quotes in `text`, a page, a script, settings or a list, that something comes in: `icon: flag_%@.png`. It takes an extension there, unless a page has the name of a file at that place.
+priv fn use_unquoted(text: [u8], names: Names, mut out: Found) {
+    use_made_words(text, .Text, true, names, mut out)
+    use_attributes(text, .Text, .Open, names, mut out)
 }
 
 /// Notes the name that ends in `page` and began in a text in front of it: `flag_` of `"<img src='flag_" + code + "_big.png'>"`. The first two characters of `page` stand for what comes in between. A quote with a letter
