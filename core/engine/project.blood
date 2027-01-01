@@ -29,6 +29,8 @@ priv enum State {
     /// Nothing that the scan can read names it, and `place` has the name in it: a file of a kind that nobody here knows, or one in which a sentence has it in quotes. When nobody has `seen` that,
     /// it is a library that may ask for it by a name which cannot be read there.
     Mentioned { place: str, seen: bool },
+    /// Nothing names it, and `place` has in it what stands behind the folder in its name: `close`, for `Icons/close`. Code can put the folder in front in ways that nobody can read here: `Path.Combine(theme, "close")`.
+    Bare { tail: str, place: str },
 }
 
 /// Whether code may ask for a resource by a name it puts together.
@@ -55,6 +57,10 @@ priv struct Resource {
     /// The number of its name without its last part, such as `onboarding` for `onboarding-en`, and
     /// that name. Code that has it in full may add the rest.
     stub: Option<(u64, str)>,
+    /// The same for what stands behind the folder in its name: `close` of `Icons/close`.
+    tail: Option<(u64, str)> = Option<(u64, str)>.None,
+    /// The number of that as a name when it has a blank in it. In a script, no quotes are around such a one, and only whole names are found there.
+    tail_as_name: Option<u64> = Option<u64>.None,
     state: State,
     /// Other apps in the project have it too, so that whether it can go is for their code to say as well.
     shared: bool = false,
@@ -75,6 +81,8 @@ priv struct Mentions {
     used: Vec<u64>,
     /// The same for whoever may only talk about it, [[parsers.refs.Found.quoted]].
     quoted: Vec<u64>,
+    /// The same for what is behind the folder in a name, [[parsers.refs.Found.alone]], in files that are not there for tests alone.
+    alone: Vec<u64>,
     /// Whether a list that a tool made has the name.
     listed: Vec<bool>,
     /// What the names look like that something builds, as far as they can be those of resources.
@@ -323,6 +331,8 @@ priv fn asset_resources(b: parsers.build.Build, sets: [parsers.xcassets.AssetSet
             numbers,
             texts,
             stub: match stub_of(inner, mut names) { .Some(x) => .Some(x), .None => stub_of(s.atlas, mut names) },
+            tail: if last.len() < s.name.len() { .Some((names.tail(last), last.clone())) } else { .None },
+            tail_as_name: if last.len() < s.name.len() && last.contains(" ") { .Some(names.text(last)) } else { .None },
             state: .Used,
         })
     }
@@ -524,7 +534,7 @@ priv const NOWHERE: u64 = std.u64.MAX
 
 /// What there is to say before any file was read.
 priv fn silence(names: parsers.refs.Names) -> Mentions {
-    Mentions { used: [NOWHERE for _ in 0..names.len()], quoted: [NOWHERE for _ in 0..names.len()], listed: [false for _ in 0..names.len()], shapes: [], built: [], endings: Set.new(), blind: [0; 8], constants: [], settings: [], blind_in: "", vague: Map.new() }
+    Mentions { used: [NOWHERE for _ in 0..names.len()], quoted: [NOWHERE for _ in 0..names.len()], alone: [NOWHERE for _ in 0..names.len()], listed: [false for _ in 0..names.len()], shapes: [], built: [], endings: Set.new(), blind: [0; 8], constants: [], settings: [], blind_in: "", vague: Map.new() }
 }
 
 /// What `files` mention, or with `apart` those that are not known to be part of other apps alone.
@@ -549,6 +559,7 @@ priv fn mentions_in(p: Project, found: [Option<Result<parsers.refs.Found, ir.Sou
         for n in f.quoted { if out.quoted[n] == NOWHERE && !(itself is .Some(r) && p.resources[r].numbers.contains(n)) { out.quoted[n] = i } }
         for n in f.listed { out.listed[n] = true }
         if is_only_for_tests(p.build, files, i) { continue }
+        if !is_file_list(files, i) { for n in f.alone { if out.alone[n] == NOWHERE { out.alone[n] = i } } }
         for e in f.endings { let _ = out.endings.insert(".${std.text.ascii_lower_str(e)}") }
         for x in f.patterns { note_file(mut patterns, x, i) }
         for x in f.made { note_file(mut made, x, i) }
@@ -854,7 +865,14 @@ priv fn settle_constants(mut p: Project, files: [str]) needs { ir.ProjectSource,
 /// others: that of a pod, of a framework or in one of the folders `packages`, what else is in the repository, and what a walk leaves out.
 priv fn look_closer(mut p: Project, packages: [str]) needs { ir.ProjectSource, std.tasks.Tasks } {
     let suspects = suspects_in(p)
-    if suspects.is_empty() { return }
+    // What stands behind the folder in a name can be in a file of the project by itself. Who puts the folder in front of that, and how, nobody knows.
+    for (i, _) in suspects {
+        let (Some(tail), .Unused) = (p.resources[i].tail.clone(), p.resources[i].state.clone()) else { continue }
+        let at = if p.said.alone[tail.0] != NOWHERE { p.said.alone[tail.0] } else if p.resources[i].tail_as_name is .Some(n) { p.said.used[n] } else { NOWHERE }
+        if at < p.tree.files.len() { p.resources[i].state = .Bare { tail: tail.1, place: base_name(p.tree.files[at]) } }
+    }
+    // A text or a script that ships is no suspect, and what is read here says whether code can ask for any of them all the same.
+    if suspects.is_empty() && !p.resources.view_of().any({ r => r.kind == .Stray && r.state == .Unused && confidence_of(p, r) == .High }) { return }
     // The files, each with whether it is the code of somebody else. What a target lists was read as its code, wherever it lies.
     let places: Vec<(str, bool)> = [(f.clone(), false) for f in p.tree.files if may_use(f)]
     let read: Set<str> = Set.new()
@@ -934,7 +952,7 @@ priv fn look_closer(mut p: Project, packages: [str]) needs { ir.ProjectSource, s
     for k in 0..places.len() {
         // Who has the name in it says more than who may ask for it.
         for (i, seen) in hits[k].names { if p.resources[i].state == .Unused || seen && p.resources[i].state is .Mentioned { seen: false, .. } { p.resources[i].state = .Mentioned { place: base_name(places[k].0), seen } } }
-        for (i, x) in hits[k].built { if p.resources[i].state is .Unused | .Mentioned { seen: false, .. } { p.resources[i].state = .Built { pattern: x.clone(), place: base_name(places[k].0) } } }
+        for (i, x) in hits[k].built { if p.resources[i].state is .Unused | .Mentioned { seen: false, .. } | .Bare { .. } { p.resources[i].state = .Built { pattern: x.clone(), place: base_name(places[k].0) } } }
         p.said.heed(hits[k], places[k].0)
     }
     // Whoever asks for any name there can ask for what several apps of the project have.
