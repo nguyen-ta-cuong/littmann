@@ -88,7 +88,7 @@ Each finding is `high`, `medium` or `low`. When Littmann calls something unused,
 
 That is no proof. The search leaves out `node_modules` and most other folders that git ignores, and a framework without its sources can put a name together that no search finds. So build the app and use it before you ship.
 
-In 45 public projects, Littmann calls 2,682 declarations certain. Taken out of copies, they left no new error for Apple's parsers, and Xcode builds Wikipedia and NetNewsWire for iPhone without theirs ([how that was tried](docs/testing.md#what-came-of-it)). Something in use that is called `high` is the worst bug this project can have. If you find one, please [report it](https://github.com/nguyen-ta-cuong/littmann/issues/new?template=wrongly-unused.yml). [Dead code](docs/dead-code.md) and [Findings](docs/findings.md#confidence) explain how this is decided, and name the gaps that are known.
+In 45 public projects, Littmann calls 2,674 declarations certain. Taken out of copies, they left no new error for Apple's parsers, and Xcode builds Wikipedia and NetNewsWire for iPhone without theirs ([how that was tried](docs/testing.md#what-came-of-it)). Something in use that is called `high` is the worst bug this project can have. If you find one, please [report it](https://github.com/nguyen-ta-cuong/littmann/issues/new?template=wrongly-unused.yml). [Dead code](docs/dead-code.md) and [Findings](docs/findings.md#confidence) explain how this is decided, and name the gaps that are known.
 
 ## Littmann and Periphery
 

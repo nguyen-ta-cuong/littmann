@@ -246,7 +246,7 @@ In the example, two sources are not missed, and nothing uses these two. In `GitH
 
 ### What came of it
 
-These numbers are from 2026-12-30, for the 45 projects in the list. Versions 0.2.0 to 0.2.2 call the same code certain in all of them.
+These numbers are from 2026-12-30, for the 45 projects in the list. Versions 0.2.0 to 0.2.2 call the same code certain in all of them. Version 0.2.3 leaves eight of these declarations alone, since a comment asks for them to stay, so 2,674 are certain.
 
 | | |
 | :--- | :--- |

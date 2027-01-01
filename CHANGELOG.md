@@ -6,6 +6,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ## [Unreleased]
 
+## [0.2.3] - 2027-01-01
+
 ### Changed
 
 - **esc** clears the search on the tabs **Symbols** and **Code** too.
@@ -200,7 +202,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 The first version: the map of an app, the rules about size, the comparison of two builds, and the command for the terminal, for agents and for CI.
 
-[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.2.2...main
+[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.2.3...main
+[0.2.3]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.3
 [0.2.2]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.2
 [0.2.1]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.1
 [0.2.0]: https://littmann.dev/docs/news/#v0-2-0
