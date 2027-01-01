@@ -18,15 +18,15 @@ priv fn next_use(data: [u8], word: str, at: u64) -> u64 {
     }
 }
 
-/// Whether the word at `at` is in a comment that has the line to itself: `// The bundlePath of old builds.`, or ` * The bundlePath of old builds.` in a longer one. Behind code, two slashes can also stand in a text,
-/// `"https://" + host`, so that counts. Nobody looks for the beginning of a line that is longer than this.
+/// Whether what stands at `at` is in a comment: `// The bundlePath of old builds.`, also behind code, or ` * The bundlePath of old builds.` in a longer one. Nobody looks for the beginning of a line that is longer than this.
 priv fn is_in_comment(data: [u8], at: u64) -> bool {
     let (from, first) = (at, at - std.num.min(at, MAX_NAME))
     while from > first && data[from - 1] != '\n' { from -= 1 }
     if from > 0 && data[from - 1] != '\n' { return false }
-    let line = data[skip_space(data, from)..at]
+    // Where the line ends, so do its texts, `"https://$host/$bundlePath"`.
+    let (line, end) = (data[skip_space(data, from)..at], data.find_byte(at, std.num.min(data.len(), at + MAX_NAME), '\n'))
     // `* files() { ... }` is a function of JavaScript.
-    line.starts_with(b"//") || line.starts_with(b"/*") && !has(line, "*/") || line.starts_with(b"* ") && line.find_byte(line.find_byte(0, line.len(), '('), line.len(), '{') == line.len()
+    code_end(data, from, end, at) <= at || line.starts_with(b"* ") && line.find_byte(line.find_byte(0, line.len(), '('), line.len(), '{') == line.len()
 }
 
 /// What asks for an image or a file of the app by a name that comes first: Kotlin and Java as Objective-C calls it, C# as Xamarin and .NET MAUI do, and then react-native-file-access, react-native-blob-util,
@@ -148,13 +148,17 @@ priv fn is_within_bundle(data: [u8]) -> bool {
     }
 }
 
-/// Notes what in `data` can ask for any file of the app, or for all of a kind.
-pub fn ask_for_files(data: [u8], mut out: Found) {
-    let owners: Map<str, bool> = Map.new()
-    ask_for_any(data, mut owners, mut out)
+/// Notes what in the scripts of `page` can ask for any file of the app, or for all of a kind. What people read there says the same words.
+pub fn ask_for_files(page: [u8], mut out: Found) {
+    let at = std.bytes.find(page, 0, page.len(), "<script")
+    while at < page.len() {
+        let (end, owners): (u64, Map<str, bool>) = (std.bytes.find(page, at, page.len(), "</script"), Map.new())
+        ask_for_any(page[at..end], mut owners, mut out)
+        at = std.bytes.find(page, end, page.len(), "<script")
+    }
 }
 
-/// The same, with what [[speaks_of]] knows by now.
+/// The same for code, with what [[speaks_of]] knows by now.
 priv fn ask_for_any(data: [u8], mut owners: Map<str, bool>, mut out: Found) {
     if opens_any_file(data, mut owners) { out.blind.push(.File) }
     for call in LISTERS {
@@ -334,22 +338,23 @@ priv fn ask_in_components(data: [u8], mut constants: Vec<(str, Lookup)>, mut out
         if given(data, "src", mut out).view_of().any({ g => is_within(pictures, g.at) && is_unknown(data, g, own) }) { out.blind.push(.Image) }
     }
     if brought.is_empty() { return }
-    let sources = given(data, "source", mut out)
-    let is_open: bool = sources.view_of().any({ g => is_unknown(data, g, own) })
+    let (sources, posters) = (given(data, "source", mut out), given(data, "poster", mut out))
     for (library, kind) in brought {
         let mine = tags_of(data, tags, library, taken)
         let (here, all) = (places_of(mine), places_of(tags))
-        // Whether other files say what the component gets. In a tag of somebody else, `source` says nothing about this one.
-        let is_elsewhere: bool = !sources.view_of().any({ g => is_within(here, g.at) || !is_within(all, g.at) }) || mine.view_of().any({ t => t.is_spread })
-        if is_elsewhere || is_open { out.blind.push(kind) }
+        // In a tag of somebody else, `source` says nothing about this component.
+        let own_sources = [g for g in sources if is_within(here, g.at) || !is_within(all, g.at)]
+        // Whether other files say what it gets.
+        let is_elsewhere: bool = own_sources.is_empty() || mine.view_of().any({ t => t.is_spread })
+        if is_elsewhere || own_sources.view_of().any({ g => is_unknown(data, g, own) }) { out.blind.push(kind) }
         // What stands there before the film begins.
-        if kind == .Film && (is_elsewhere || given(data, "poster", mut out).view_of().any({ g => is_unknown(data, g, own) })) { out.blind.push(.Image) }
-        // `<LottieView source={{uri: name}} />` asks for an animation, by its path in the app. In a tag of somebody else, the same is an image.
+        if kind == .Film && (is_elsewhere || posters.view_of().any({ g => (is_within(here, g.at) || !is_within(all, g.at)) && is_unknown(data, g, own) })) { out.blind.push(.Image) }
+        // `<LottieView source={{uri: name}} />` asks for an animation, by its path in the app.
         if kind != .Animation { continue }
-        for g in sources {
+        for g in own_sources {
             let .Some(value) = g.value else { continue }
-            if is_within(all, g.at) && !is_within(here, g.at) || value == data.len() || data[value] != '{' { continue }
-            if end_of(data, value) is .Some(close) { ask_by_address(data[g.at..close], kind, mut constants, mut out) }
+            if value == data.len() || data[value] != '{' { continue }
+            if end_of(data, value) is .Some(close) { ask_by_address(data[g.at..close], kind, true, mut constants, mut out) }
         }
     }
 }
@@ -370,16 +375,16 @@ priv fn brings(data: [u8], library: str) -> bool {
         if before.ends_with(b"require(") || before.ends_with(b"import(") { return true }
         if !(before.ends_with(b"from") || before.ends_with(b"import")) { continue }
         // Where the statement begins.
-        if !brings_types(before[std.num.max(last_of(before, b"import"), last_of(before, b"export"))..]) { return true }
+        if !brings_no_component(before[std.num.max(last_of(before, b"import"), last_of(before, b"export"))..]) { return true }
     }
 }
 
-/// Whether the statement `text`, up to where it says from where, is only about types: `import type { VideoRef } from`, `import { type VideoRef, type OnLoadData } from`.
-priv fn brings_types(text: [u8]) -> bool {
+/// Whether the statement `text`, up to where it says from where, is only about types, `import type { VideoRef } from` and `import { type VideoRef, type OnLoadData } from`, or about the hook that [[ASKERS]] has.
+priv fn brings_no_component(text: [u8]) -> bool {
     let rest = text[std.num.min(skip_space(text, b"import".len()), text.len())..]
     if rest.starts_with(b"type ") { return true }
     if !rest.starts_with(b"{") { return false }
-    std.text.from_utf8_lossy(rest[1..rest.find_byte(0, rest.len(), '}')]).split(",").view_of().all({ x => x.trim().is_empty() || x.trim().starts_with("type ") })
+    std.text.from_utf8_lossy(rest[1..rest.find_byte(0, rest.len(), '}')]).split(",").view_of().all({ x => x.trim().is_empty() || x.trim().starts_with("type ") || x.trim() == "useImage" && text.starts_with(b"import") })
 }
 
 /// An import with all of its names is no longer than this, and neither is an object in front of one of its names.
@@ -546,8 +551,7 @@ priv fn past_code(data: [u8], at: u64, last: u64) -> u64 {
             }
             if end < last && data[end] == '/' { i = end + 1 } else { slash = end }
         } else if c is '"' | '\'' && i > (if c == '"' { double } else { single }) && !is_behind_word(data, i - 1) {
-            let end = i
-            while end < last && !(data[end] is '\n') && data[end] != c { end += if data[end] == '\\' { 2 } else { 1 } }
+            let end = text_end(data, i - 1, last)
             if end < last && data[end] == c { i = end + 1 } else if c == '"' { double = end } else { single = end }
         }
     }
@@ -615,34 +619,40 @@ priv struct Given {
     value: Option<u64>,
 }
 
-/// All places where `what` gets something.
+/// All places where `what` gets something, as far as the steps last.
 priv fn given(data: [u8], what: str, mut out: Found) -> Vec<Given> {
     let all: Vec<Given> = []
-    let next: u64 = 0
-    loop {
-        let at = std.bytes.find(data, next, data.len(), what)
-        next = at + what.len()
-        if at == data.len() { return all }
-        if !is_apart(data, at, next) { continue }
-        let sign = skip_space(data, next)
+    let at = next_use(data, what, 0)
+    while at < data.len() && !out.is_cut {
+        let sign = skip_ahead(data, at + what.len(), mut out)
         if sign == data.len() { return all }
         let value = skip_space(data, sign + 1)
-        if is_short(data, at, next, mut out) { all.push(Given { at, value: .Some(at) }) } else if data[sign] == ':' {
-            if !is_type_there(data, value) { all.push(Given { at, value: .Some(value) }) }
+        if is_short(data, skip_back(data, at, mut out), sign, true, mut out) { all.push(Given { at, value: .Some(at) }) } else if data[sign] == ':' {
+            if !is_type_there(data, value, mut out) { all.push(Given { at, value: .Some(value) }) }
         } else if data[sign] == '=' && value < data.len() && data[value] is '"' | '\'' | '{' {
             all.push(Given { at, value: if data[value] == '{' { .Some(skip_space(data, value + 1)) } else { .None } })
         }
+        at = next_use(data, what, at + what.len())
     }
+    all
 }
 
 /// Whether what stands at `at` in an object of TypeScript only says what can come there: `{ source: VideoSource; muted: boolean }`, `source: VideoSource | number`, `source: string`.
-priv fn is_type_there(data: [u8], at: u64) -> bool {
+priv fn is_type_there(data: [u8], at: u64, mut out: Found) -> bool {
     let end = parsers.lexer.word_end(data, std.num.min(at, data.len()))
     let next = skip_space(data, end)
     if is_among(data[at..end], ["string", "number", "object", "any", "unknown", "never"]) { return true }
     if next == data.len() || !is_type(data[at..end]) || is_in_capitals(data[at..end]) { return false }
     let rest = data[next..]
-    data[next] is ';' | '=' | '<' || rest.starts_with(b"[]") || data[next] is '|' | '&' && !(rest.starts_with(b"||") || rest.starts_with(b"&&")) || data.find_byte(end, next, '\n') < next && is_of_word(data[next])
+    data[next] is ';' | '=' | '<' || rest.starts_with(b"[]") || data[next] is '|' | '&' && !(rest.starts_with(b"||") || rest.starts_with(b"&&")) || data.find_byte(end, next, '\n') < next && is_of_word(data[next]) || data[next] is ',' | '}' && is_in_type(data, at, mut out)
+}
+
+/// Whether the braces around `at` are those of a type: of `type Props = { source: VideoSource }`, of `interface Props { … }`, or of what stands behind a colon, `({ muted }: { … }) => 3`.
+priv fn is_in_type(data: [u8], at: u64, mut out: Found) -> bool {
+    let end = skip_back(data, opening(data, at, mut out) ?? (return false), mut out)
+    let front = data[end - std.num.min(end, MAX_NAME)..end]
+    let line = std.bytes.trim_ascii(front[front.rfind_byte('\n') ?? 0..])
+    line.ends_with(b":") || ["type", "interface"][..].any({ w => is_type(line[skip_space(line, std.num.min(next_use(line, w, 0) + w.len(), line.len()))..]) })
 }
 
 /// Whether nobody can read what a component gets there: it is no text, no object that says itself what it is, and no file that the script brings along, as `own` has them.
@@ -655,7 +665,16 @@ priv fn is_unknown(data: [u8], g: Given, own: Map<str, bool>) -> bool {
     let is_name: bool = close > value && !std.text.is_ascii_digit(data[value]) && !is_among(data[value..close], NO_NAME)
     if is_name && ends_there(data, close) { return own.lookup_bytes(data[value..close]) != .Some(true) }
     // `Film || other`
-    is_open(data, value) || says_only_ending(data, value, true) || is_name && is_type(data[value..close])
+    !is_known_choice(data, value) && (is_open(data, value) || says_only_ending(data, value, true) || is_name && is_type(data[value..close]))
+}
+
+/// Whether both answers of the choice at `at` stand there, each as a text or as a file of the script: `dark ? require('./night.png') : require('./day.png')`. In `film || (dark ? 'a' : 'b')`, it is a part of something else.
+priv fn is_known_choice(data: [u8], at: u64) -> bool {
+    let (i, last) = (at, std.num.min(data.len(), at + MAX_NAME))
+    // `theme?.isDark` and `isDark ?? false` choose nothing.
+    while i + 1 < last && !(data[i] is ',' | ';' | '{' | '}' | '[' || data[i] == '?' && !(data[i + 1] is '.' | '?')) { i = std.num.min(last, if data[i] == '(' { end_of(data, i) ?? last } else if data[i] == '?' { i + 2 } else { i + 1 }) }
+    let answers = [skip_space(data, i + 1), skip_space(data, data.find_byte(i, last, ':') + 1)]
+    i < last && data[i] == '?' && answers[..].all({ x => x < last && whole_text(data, if data[x..].starts_with(b"require(") { x + 8 } else { x }) is .Some((_, end)) && !adds_behind(data, end - 1) })
 }
 
 /// The names that a script has for files of its own, `import film from './film.mp4'` and `const film = require('./film.mp4')`, and for texts, `const wave = 'wave_1'`, each with whether it means nothing else there. A function

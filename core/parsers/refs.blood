@@ -209,6 +209,8 @@ pub enum Syntax {
     Quoted,
     /// Code in other languages, and lists of texts. A quote can stand in a comment there, so each of them may begin a string.
     Other,
+    /// The same in Kotlin, Java, Dart and C#, where `{id, uri}` is no object as in JavaScript.
+    Native,
     /// Strings in quotes, and words without any.
     Words,
     /// A text that the app shows. It names its pictures in links, in quotes or with their extension, and every other word in it is only a word.
@@ -230,7 +232,8 @@ pub fn syntax_of(path: str) -> Option<Syntax> {
         // The last two are models and maps of games, which name their pictures.
         "xib" | "storyboard" | "plist" | "stringsdict" | "xml" | "entitlements" | "intentdefinition" | "dae" | "tmx" => .Some(.Xml),
         "json" | "xcstrings" | "geojson" | "gltf" => .Some(.Quoted),
-        "strings" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "kt" | "kts" | "java" | "dart" | "cs" => .Some(.Other),
+        "strings" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" => .Some(.Other),
+        "kt" | "kts" | "java" | "dart" | "cs" => .Some(.Native),
         // A page can leave out the quotes around the name of a picture: `src=hero.png` and `url(hero.png)`.
         "html" | "htm" | "xhtml" | "css" | "scss" | "sass" | "less" | "svg" | "vue" | "svelte" | "php" | "mustache" | "hbs" | "ejs" => .Some(.Words),
         // A build looks for every file in an `.xcfilelist`, and CocoaPods for those in a `.podspec`.
@@ -293,9 +296,9 @@ pub fn scan(data: [u8], syntax: Syntax, names: Names) -> Found {
             if !is_tagged(data) { scan_list(data, names, mut out) }
         },
         .Quoted => scan_quoted(data, .Quoted, .File, names, mut out),
-        .Other => {
+        .Other | .Native => {
             scan_quoted(data, .Other, .File, names, mut out)
-            ask_elsewhere(data, mut out)
+            ask_elsewhere(data, syntax == .Other, mut out)
             // Translations can be a property list with tags.
             if is_tagged(data) { scan_xml(data, names, mut out) }
         },
@@ -304,7 +307,7 @@ pub fn scan(data: [u8], syntax: Syntax, names: Names) -> Found {
             use_names_in(data, names, mut out)
             for plain in parsers.escapes.others(data) { use_names_in(plain, names, mut out) }
             scan_quoted(data, .Other, .File, names, mut out)
-            ask_elsewhere(data, mut out)
+            ask_elsewhere(data, false, mut out)
         },
         .Archive => if data.len() > 0 && data[0] == '<' { scan_xml(data, names, mut out) } else { parsers.plist.each_text(data, MAX_NAME) { text => use_text(text, 0, names, mut out) } },
     }
@@ -618,7 +621,7 @@ priv fn scan_quoted(data: [u8], syntax: Syntax, whole: Whole, names: Names, mut 
             if whole == .File && !is_data && i >= block { block = use_block(data, i, names, mut out) }
             // A quote within such a text has the same end, so nobody looks for that again, and all files in there are known.
             let is_within: bool = ends[quote] > i
-            if !is_within { ends[quote] = text_end(data, i) }
+            if !is_within { ends[quote] = text_end(data, i, data.len()) }
             let end = ends[quote]
             let text = data[i + 1..end]
             if whole != .File {
@@ -692,15 +695,15 @@ priv fn use_block(data: [u8], at: u64, names: Names, mut out: Found) -> u64 {
     std.num.min(end + mark.len(), data.len())
 }
 
-/// Where the text ends that begins with the quote at `at`: at the next one, or with the line. A line that ends with a backslash goes on in the next one.
-priv fn text_end(data: [u8], at: u64) -> u64 {
+/// Where the text ends that begins with the quote at `at`: at the next one, or when it has none, with the line or at `last`. A line that ends with a backslash goes on in the next one.
+priv fn text_end(data: [u8], at: u64, last: u64) -> u64 {
     let i = at + 1
-    while i < data.len() {
-        i = data.find_byte3(i, data.len(), data[at], '\\', '\n')
-        if i == data.len() || data[i] != '\\' { return i }
+    while i < last {
+        i = data.find_byte3(i, last, data[at], '\\', '\n')
+        if i == last || data[i] != '\\' { return i }
         i += if data[i + 1..].starts_with(b"\r\n") { 3 } else { 2 }
     }
-    data.len()
+    last
 }
 
 /// Ends the word from `from` to `i`, of which only what stands behind `word` was looked up. Answers where the next one begins, or `from` again when the sign at `i` is a part of it: it is one behind a
@@ -791,14 +794,14 @@ priv fn within_at(data: [u8], at: u64) -> Within {
 
 /// Where the text or the bracket ends that begins at `at`, one behind it, or nothing when that is further away than any name is long. A quote within a hole begins a text of its own, a
 /// bracket within that ends nothing, and there can be holes in it again: `"flag_${codes.first { it != "}" }}"`.
-priv fn end_of(data: [u8], at: u64) -> Option<u64> { walk(data, at).0 }
+priv fn end_of(data: [u8], at: u64) -> Option<u64> { walk(data, at, MAX_NAME).0 }
 
 /// So many texts and brackets can be open within each other in a name. Nobody writes more.
 priv const MAX_OPEN: u64 = 12
 
-/// The same, and how many steps it took to find that out.
-priv fn walk(data: [u8], at: u64) -> (Option<u64>, u64) {
-    let (i, last): (u64, u64) = (at + 1, std.num.min(data.len(), at + MAX_NAME))
+/// The same, no further than `most` from there, and how many steps it took to find that out.
+priv fn walk(data: [u8], at: u64, most: u64) -> (Option<u64>, u64) {
+    let (i, last): (u64, u64) = (at + 1, std.num.min(data.len(), at + most))
     // Without the sign that ends it, nobody has to look any closer.
     if data.find_byte(i, last, ending(data[at])) == last { return (.None, 1) }
     // The signs that end what is open, and whether that is a text with code in all of its braces.
@@ -1249,7 +1252,7 @@ priv fn use_whole(data: [u8], from: u64, to: u64, depth: u64, code: bool, mut in
     let at = next_sign(text, 0)
     while at + 1 < text.len() && !opens_hole(text[at], text[at + 1], is_filled) { at = next_sign(text, at + 1) }
     if at + 1 >= text.len() { return }
-    let (whole, steps) = walk(data, from)
+    let (whole, steps) = walk(data, from, MAX_NAME)
     if !spend(mut out, steps) { return }
     if whole is .Some(end) && end - 1 > to {
         let shown = with_holes_shown(data[from + 1..end - 1], within_at(data, from), mut out)
@@ -1276,25 +1279,25 @@ priv fn with_holes_shown(text: [u8], within: Within, mut out: Found) -> std.byte
 }
 
 /// Notes the lookups in code of other languages whose name nobody can read: `UIImage.imageNamed(name)`, and `<Image source={{uri: name}}>` of React Native, which takes a
-/// name without a scheme for an image of the app. Its libraries do the same with films.
-pub fn ask_elsewhere(data: [u8], mut out: Found) {
+/// name without a scheme for an image of the app. Its libraries do the same with films. Whether it `is_script` says that `{width: 24, uri}` is an object there.
+pub fn ask_elsewhere(data: [u8], is_script: bool, mut out: Found) {
     // Constants that somebody asks for a name.
     let constants: Vec<(str, Lookup)> = []
     // Whose words are in there, as far as somebody asks.
     let owners: Map<str, bool> = Map.new()
     ask_by_calls(data, mut owners, mut constants, mut out)
-    ask_by_address(data, .Media, mut constants, mut out)
+    ask_by_address(data, .Media, is_script, mut constants, mut out)
     ask_in_components(data, mut constants, mut out)
     ask_by_constants(data, constants, mut out)
     ask_for_any(data, mut owners, mut out)
 }
 
 /// The same for `{uri: name}`, which asks for something of this kind.
-priv fn ask_by_address(data: [u8], kind: Lookup, mut constants: Vec<(str, Lookup)>, mut out: Found) {
+priv fn ask_by_address(data: [u8], kind: Lookup, is_script: bool, mut constants: Vec<(str, Lookup)>, mut out: Found) {
     let at: u64 = 0
     loop {
         at = std.bytes.find(data, at, data.len(), "uri")
-        if at == data.len() { return }
+        if at == data.len() || out.is_cut { return }
         let (from, end) = (at, at + 3)
         at = end
         // Its quotes, when it has any.
@@ -1303,7 +1306,7 @@ priv fn ask_by_address(data: [u8], kind: Lookup, mut constants: Vec<(str, Lookup
             end += 1
         }
         from = skip_back(data, from, mut out)
-        while end < data.len() && data[end] <= ' ' { end += 1 }
+        end = skip_ahead(data, end, mut out)
         if from == 0 || end == data.len() { continue }
         // `source.uri = name`
         if data[from - 1] == '.' && data[end] == '=' && end + 1 < data.len() && data[end + 1] != '=' { ask_at(data, skip_space(data, end + 1), kind, false, mut constants, mut out) }
@@ -1315,7 +1318,7 @@ priv fn ask_by_address(data: [u8], kind: Lookup, mut constants: Vec<(str, Lookup
         }
         if !(data[from - 1] is '{' | ',') { continue }
         // `source={{uri, width: 24}}` is short for `source={{uri: uri, width: 24}}`.
-        if is_short(data, from, end, mut out) { out.blind.push(kind) } else if data[end] == ':' && !is_optional_type(data, skip_space(data, end + 1)) { ask_at(data, skip_space(data, end + 1), kind, false, mut constants, mut out) }
+        if is_short(data, from, end, is_script, mut out) { out.blind.push(kind) } else if data[end] == ':' && !is_optional_type(data, skip_space(data, end + 1)) { ask_at(data, skip_space(data, end + 1), kind, false, mut constants, mut out) }
     }
 }
 
@@ -1327,20 +1330,24 @@ priv fn is_optional_type(data: [u8], at: u64) -> bool {
     next < data.len() && data[next] is ')' | ',' | '=' | '-' | '{'
 }
 
-/// Whether the word from `at` to `end` is all that an object says about it which something gets: `{uri}` and `{width: 24, uri, height: 24}` are short for `{uri: uri}`.
-priv fn is_short(data: [u8], at: u64, end: u64, mut out: Found) -> bool {
-    let (from, next) = (skip_back(data, at, mut out), skip_ahead(data, end, mut out))
+/// Whether a word is all that an object says about it which something gets, by what ends at `from` in front of it and what begins at `next` behind it: `{uri}` and `{width: 24, uri, height: 24}` are short for `{uri: uri}`.
+priv fn is_short(data: [u8], from: u64, next: u64, is_script: bool, mut out: Found) -> bool {
     if from == 0 || next == data.len() || !(data[from - 1] is '{' | ',') || !(data[next] is '}' | ',') { return false }
+    // `{headers: all, uri}}` ends what a tag gets, whatever stands in front of it there, also a bracket in a regular expression.
+    if data[from - 1] == ',' && data[next..].starts_with(b"}}") { return true }
+    // `String[] all = {id, uri, name};` of Java.
+    if data[from - 1] == ',' && !is_script || is_in_comment(data, from - 1) { return false }
     // When it begins too far in front of that, nobody knows.
     let .Some(open) = opening(data, from, mut out) else { return from > MAX_IMPORT }
     data[open] == '{' && gives_value(data, open, mut out)
 }
 
-/// The bracket around `at` that is still open there, as far as it does not stand too far in front of that: `{` of `{type: 'mp4', uri}`. One in a text or in a comment opens nothing.
+/// The bracket around `at` that is still open there, as far as it does not stand too far in front of that: `{` of `{type: 'mp4', uri}`. One in a text or in a comment opens nothing. In its place stands the beginning of the comment
+/// that `at` is in, and when there is no bracket, where a statement ends or begins: an object has none of its own.
 priv fn opening(data: [u8], at: u64, mut out: Found) -> Option<u64> {
     if out.is_cut { return .None }
     let (i, first, closed): (u64, u64, u64) = (at, at - std.num.min(at, MAX_IMPORT), 0)
-    let found: Option<u64> = .None
+    let (found, statement): (Option<u64>, Option<u64>) = (.None, .None)
     while i > first && found.is_none() {
         i = std.u64.saturating_sub(skip_back(data, i, mut out), 1)
         let c = data[i]
@@ -1349,9 +1356,17 @@ priv fn opening(data: [u8], at: u64, mut out: Found) -> Option<u64> {
             let from = i
             while from > first && !(data[from - 1] is '\n') && data[from - 1] != c { from -= 1 }
             if from > first && data[from - 1] == c { i = from - 1 }
-        }
+        } else if data[i + 1] == '*' && begins_comment(data, i) && spend(mut out, MAX_NAME) && is_in_comment(data, i) { found = .Some(i) } else if closed == 0 && c is ';' | 'c' | 'l' | 'v' | 'i' | 'e' && is_statement(data, i) { statement = .Some(i) }
     }
-    if spend(mut out, at - i) { found } else { .None }
+    if !spend(mut out, at - i) { .None } else if found.is_some() { found } else { statement }
+}
+
+/// Whether a statement ends or begins at `at`: with `;` at the end of a line, or with a word such as `const`. In a text for people, `a&nbsp;b`, there is no line behind it.
+priv fn is_statement(data: [u8], at: u64) -> bool {
+    if data[at] == ';' { return at + 1 < data.len() && data[at + 1] is '\n' | '\r' }
+    if at > 0 && is_of_word(data[at - 1]) { return false }
+    let end = parsers.lexer.word_end(data, at)
+    end < data.len() && data[end] <= ' ' && is_among(data[at..end], ["const", "let", "var", "import", "export"])
 }
 
 /// Whether the bracket at `at` begins an object that something gets: `const source = {uri}`, `icon && {uri}`, `return {uri}`, `names.map(uri => ({uri}))`, `setSource({uri})`. In `const {uri} = props` it takes one apart, and in
@@ -1376,9 +1391,25 @@ priv fn takes_apart(data: [u8], at: u64, open: u64, mut out: Found) -> bool {
     let next = skip_ahead(data, end, mut out)
     if next == data.len() { return false }
     if data[next] is ':' | '=' { return true }
-    let close = if data[next] == ')' { next + 1 } else { end_of(data, open) ?? data.len() }
-    let code = data[skip_ahead(data, close, mut out)..]
+    let close = next + 1
+    if data[next] != ')' {
+        let (bracket, steps) = walk(data, open, MAX_IMPORT)
+        if !spend(mut out, steps) { return false }
+        close = bracket ?? data.len()
+    }
+    let code = data[past_type(data, skip_ahead(data, close, mut out))..]
     code.starts_with(b"{") || code.starts_with(b"=>")
+}
+
+/// Where that ends which TypeScript says at `at` about what a function gives back, `: Promise<void>`, or `at` itself. In `on ? show({uri}) : <Icon />` and in `on ? show({uri}) : {uri: name}`, no type stands behind the colon.
+priv fn past_type(data: [u8], at: u64) -> u64 {
+    let (i, last, open): (u64, u64, u64) = (skip_space(data, std.num.min(at + 1, data.len())), std.num.min(data.len(), at + MAX_NAME), 0)
+    if i >= last || data[at] != ':' || !is_of_word(data[i]) { return at }
+    while i < last && (open > 0 || is_of_word(data[i]) || data[i] is ' ' | '.' | '[' | ']' || data[i] is '|' | '&' && i + 1 < last && data[i + 1] != data[i] || data[i] == '<' && is_of_word(data[i - 1])) {
+        if data[i] == '<' { open += 1 } else if data[i] == '>' && data[i - 1] != '=' { open -= 1 }
+        i += 1
+    }
+    i
 }
 
 /// Notes the lookups in a page or a script that the app ships, whose files lie beside it: `img.src = name`, `fetch(name)`, `<img src="{{name}}">`, and `url(${name})`.
@@ -1510,7 +1541,7 @@ priv fn skip_back(data: [u8], at: u64, mut out: Found) -> u64 {
         if data[i - 1] == '\n' {
             let from = i - 1
             while from > first && data[from - 1] != '\n' { from -= 1 }
-            i = code_end(data, from, i - 1)
+            i = code_end(data, from, i - 1, i)
         } else if data[i - 1] <= ' ' {
             i -= 1
         } else if i - first > 3 && data[..i].ends_with(b"*/") {
@@ -1522,16 +1553,23 @@ priv fn skip_back(data: [u8], at: u64, mut out: Found) -> u64 {
     i
 }
 
-/// Where the code ends of a line from `from` to `end`: in front of the comment of `width: 24, // in points`. In a text, two slashes begin none, and neither do they behind a colon, `https://nimbus.app`, behind the
-/// backslash of a regular expression, or where a tag ends right behind another comment, `<Image /* wide *//>`.
-priv fn code_end(data: [u8], from: u64, end: u64) -> u64 {
+/// Whether a comment begins at `at`. Behind these signs it is a part of an address, `file:///words`, or of a regular expression, `/[^/*]/`, or a tag ends there right behind another comment, `<Image /* wide *//>`.
+priv fn begins_comment(data: [u8], at: u64) -> bool { data[at] == '/' && at + 1 < data.len() && data[at + 1] is '/' | '*' && !(at > 0 && (data[at - 1] is ':' | '/' | '\\' | '*' || data[at + 1] == '*' && data[at - 1] is '[' | '^')) }
+
+/// Where the code ends of a line from `from` to `end`: in front of the comment of `width: 24, // in points`, or of the one that `at` is in. In a text and in a comment that ends before that, two slashes begin none.
+priv fn code_end(data: [u8], from: u64, end: u64, at: u64) -> u64 {
     let i = from
     while i < end {
+        if begins_comment(data, i) {
+            let close = past_comment(data, i, end)
+            if data[i + 1] == '/' || close > at { return i }
+            i = close
+            continue
+        }
         let c = data[i]
-        if c == '/' && data[i..end].starts_with(b"//") && (i == from || !(data[i - 1] is ':' | '\\' | '*')) { return i }
         i += 1
         if c is '"' | '\'' | '`' && !is_behind_word(data, i - 1) {
-            let close = data.find_byte(i, end, c)
+            let close = text_end(data, i - 1, end)
             if close < end { i = close + 1 }
         }
     }
@@ -1568,8 +1606,8 @@ priv fn is_open(data: [u8], at: u64) -> bool {
     let next = skip_space(data, end)
     // Behind a type of TypeScript stands no dot, and behind that of C# in `string.Join("_", parts)` one does.
     if is_among(word, NO_NAME) { return next < data.len() && data[next] == '.' }
-    // The text of a constant is somewhere in the code, when that is all. A word with small letters can also be a type, `uri: Uri | null`, which says nothing.
-    let is_all: bool = if is_in_capitals(word) { ends_there(data, end) } else { next >= data.len() || !(data[next] is '.' | '(' | '[' | '+' | '?') }
+    // The text of a constant is somewhere in the code, when that is all. A word with small letters can also be a type, `uri: Uri | null` and `uri: Maybe<string>`, which says nothing.
+    let is_all: bool = if is_in_capitals(word) { ends_there(data, end) } else { next >= data.len() || !(data[next] is '.' | '(' | '[' | '+' | '?' | '>' || ["||", "&&", "==", "!=", "< "][..].any({ x => data[next..].starts_with(std.bytes.of_str(x)) })) }
     !(is_all && std.text.is_ascii_upper(word[0]))
 }
 
@@ -1579,7 +1617,7 @@ priv fn is_in_capitals(word: [u8]) -> bool { word.len() > 1 && std.text.is_ascii
 /// Whether an expression ends with the word or the text that ends at `at`: a bracket, a comma or another line stands behind it, or something that only speaks of its type, `LOGO as any` and `LOGO!!`. In `LOGO || name`, it goes on.
 priv fn ends_there(data: [u8], at: u64) -> bool {
     let next = skip_space(data, at)
-    if next >= data.len() || data[next] is ')' | '}' | ']' | ',' | ';' | '!' || ["as ", "satisfies ", "//", "/*"][..].any({ x => data[next..].starts_with(std.bytes.of_str(x)) }) { return true }
+    if next >= data.len() || data[next] is ')' | '}' | ']' | ',' | ';' || data[next] == '!' && !data[next..].starts_with(b"!=") || ["as ", "satisfies ", "//", "/*"][..].any({ x => data[next..].starts_with(std.bytes.of_str(x)) }) { return true }
     // A sign at the beginning of a line belongs to the one above it.
     data.find_byte(at, next, '\n') < next && (is_of_word(data[next]) || data[next] is '"' | '\'' | '`' | '@' | '#' | '<')
 }
@@ -2832,7 +2870,7 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
         // Data or a page written into the code, with something in it that only the running app knows.
         let page = as_shown(src, t)
         use_readings(page, parsers.escapes.others(page), names, mut out)
-        ask_elsewhere(page, mut out)
+        ask_elsewhere(page, true, mut out)
         // The lines with its quotes are no part of it.
         let end = page.len()
         while end > 0 && page.byte(end - 1) is ' ' | '\t' { end -= 1 }
@@ -2855,6 +2893,8 @@ priv fn read_text(src: [u8], t: parsers.lexer.Token, before: parsers.lexer.Token
     // What the compiler makes of it. All others are what stands there. Of a letter, half of the bytes can be in the text beside this one.
     let whole = if t.escaped && !t.computed { compiled(src[t.from..t.to], t.pounds, if front || back { .C } else { .Code }) } else { std.bytes.Bytes.new() }
     let text: [u8] = if t.escaped && !t.computed { whole.view_of() } else { src[t.from..t.to] }
+    // An empty one lists all files, whatever else it can be: `all ? "" : "json"`.
+    if text.len() == 0 && s.frames.len() > 0 && s.frames[s.frames.len() - 1].listing { open_up(mut s) }
     if s.deeper == 0 && s.frames.len() > 0 {
         if s.frames[s.frames.len() - 1].empty { begin_argument(src, mut s) }
         if s.frames[s.frames.len() - 1].system { return }
