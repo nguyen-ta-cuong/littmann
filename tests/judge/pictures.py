@@ -5,8 +5,9 @@ Asks Apple's tools two questions about the search for images and files, and comp
 
 1. Which symbol stands for a picture? `actool` writes one for each of N names that chance has made from letters of many alphabets, digits, signs and emoji, for Swift and for Objective-C. An app
    that says such a symbol uses the picture, so littmann may not list it. One whose symbol nobody says has to be listed, or this proves nothing.
-2. Which functions of iOS take the name of a picture or of a file as a text? This reads the headers and interfaces of the SDK. Called with a variable, each function whose name speaks of such a thing
-   can ask for anything, so nothing may be certain beside it. Those that take something else are in OTHERS, where somebody has looked at each of them.
+2. Which functions of iOS take the name of a picture or of a file as a text, or several of them in a list, and which of Core Foundation give a folder of the app? This reads the headers and
+   interfaces of the SDK. Called with a variable, each function whose name speaks of such a thing can ask for anything, so nothing may be certain beside it. Those that take something else are in OTHERS,
+   where somebody has looked at each of them.
 
 The exit code is 1 when the two do not agree. With 300 names, as without --names, it takes about 15 seconds. It takes the program from $LITTMANN, or from build/littmann.
 """
@@ -32,22 +33,34 @@ OTHERS = {
     # Of a file on the disk, whose path or type is known.
     'canExportFileExtension:extension', 'canImportFileExtension:extension', 'fileNameExtensionForType:typeName', 'filesOfType:fileUTType', 'forFileType:fileType', 'persistentStoreTypeForFileType:fileType',
     'textAttachmentViewProviderClassForFileType:fileType', 'typeWithFilenameExtension:filenameExtension', 'fileDesignator:fileDesignator', 'file:fileName', 'preferredFilename:fileName', 'preferredFilename:filename',
-    'suggestedFilename:suggestedFilename', 'fileName:filename', 'filename:filename', 'forLocalizedResourcesOfType:ext',
+    'suggestedFilename:suggestedFilename', 'fileName:filename', 'filename:filename', 'forLocalizedResourcesOfType:ext', 'UTType(filenameExtension:)', 'newLibraryWithFile:filepath', 'unarchiveObjectWithFile:path',
     # What comes from elsewhere, or goes there.
     'resourceDidFailLoadingWithReason:reason', 'didFinishReceivingResourceWithName:resourceName', 'didStartReceivingResourceWithName:resourceName', 'creationRequestForAssetCollectionWithTitle:title', 'assetTitle:title',
     'addAssetsGroupAlbumWithName:name', 'localizedAssetPacksForLanguage:languageIdentifier', 'canResolveAssetNamed:name', 'resolveAssetNamed:name', 'suggestedResourceName:name',
-    # An icon of the app, which is none of these resources, and files that a model learns from.
-    'setAlternateIconName:alternateIconName', 'read(_:)',
-    # Something within a scene, a model or an intent.
+    'withAlternateFilename:alternateFilename', 'withAlternateFilename:filename', 'fileExporter(defaultFilename:)', 'suggestedFileName(_:)', 'MMSPartContent(fileName:)', 'IntentFile(filename:)',
+    # An icon of the app and pictures that a camera looks for, which are none of these resources, and files that a model learns from.
+    'setAlternateIconName:alternateIconName', 'referenceImagesInGroupNamed:name', 'ImageAnchoringSource(name:)', 'read(_:)',
+    # What a resource is called from now on.
+    'TextureResource(withName:)', 'texture2DArray(named:)', 'texture3D(named:)', 'EnvironmentResource(withName:)', 'AudioFileResource(withName:)',
+    # Something within a scene, a film, a model, a shader or an intent.
+    'scene(_:)', 'makeScene(named:)', 'assetRef(named:)', 'AudioMixGroup(name:)', 'AudioGeneratorConfiguration(mixGroupName:)', 'PlayAudioAction(audioResourceName:)', 'textureLocation(named:)',
+    'ImmersiveImageMask(name:)', 'ImmersiveCameraCalibration(environmentFilename:)', 'MLModelImageFeatureExtractor(inputName:)', 'MLModelImageFeatureExtractor(outputName:)',
     'imageForParameterNamed:parameterName', 'imageByApplyingFilter:filterName', 'addUnwrappedTextureCoordinatesForAttributeNamed:textureCoordinateAttributeName', 'addOrthTanBasisForTextureCoordinateAttributeNamed:textureCoordinateAttributeName',
     'addTangentBasisForTextureCoordinateAttributeNamed:textureCoordinateAttributeName', 'flipTextureCoordinatesInAttributeNamed:textureCoordinateAttributeName', 'textureCoordinateAttributeNamed:textureCoordinateAttributeName',
-    # A color, a pack of files that a server has, and a number that a profiler shows.
-    'ColorResource(name:)', 'remove(assetPackWithID:)', 'status(ofAssetPackWithID:)', '__frameProfilerAddCustomStatistic(_:)',
+    # What a film knows about itself, titles for people, kinds of files, and where a call stands in the sources.
+    'automaticallyLoadedAssetKeys:automaticallyLoadedAssetKeys', 'imageTitles:imageTitles', 'initForOpeningFilesWithContentTypes:allowedContentTypes', 'localizableTextProviderWithStringsFileTextKey:textKey',
+    'SymbolicatedFrame(sourceFile:)', 'withValueNonisolatedNonsending(file:)', '_checkIllegalTaskLocalBindingWithinWithTaskGroup(file:)',
+    # Folders in an app that hold programs, and one that no app for iOS has.
+    'CFBundleCopyPrivateFrameworksURL()', 'CFBundleCopySharedFrameworksURL()', 'CFBundleCopyBuiltInPlugInsURL()', 'CFBundleCopySharedSupportURL()',
+    # A color.
+    'ColorResource(name:)',
 }
 
-THING = re.compile(r'image|icon|texture|picture|photo|atlas|sound|audio|movie|video|film|scene|particle|resource|asset|file', re.I)
+THING = re.compile(r'image|icon|texture|picture|photo|atlas|sound|audio|movie|video|film|scene|particle|resource|asset|(?<!pro)file', re.I)
+# What a parameter of a method can say in front of its type.
+MARKS = r'(?:nullable |_Nonnull |_Nullable |const )*'
 # A path, an identifier or an address is no name.
-NO_NAME = re.compile(r'path|identifier|url|contentsof|tofile|mappedfile|bundleid|format|system', re.I)
+NO_NAME = re.compile(r'path|identifier|withid|url|contentsof|tofile|mappedfile|bundleid|format|system', re.I)
 
 
 def png():
@@ -77,8 +90,10 @@ def listed(folder):
     if r.returncode:
         sys.exit(f'littmann ended with {r.returncode}: {r.stderr[:400]}')
     with open(os.path.join(folder, 'snapshot.json'), encoding='utf-8') as f:
-        found = json.load(f)['findings']
-    return {os.path.splitext(os.path.basename(x['source_paths'][0]))[0]: x['confidence'] for x in found if x['rule'] in ('unused_xcasset', 'unused_loose_resource')}
+        report = json.load(f)
+    if report['capabilities']['project_scan'] != 'ok':
+        sys.exit(f'littmann misses a part of {folder}, so nothing is certain in it, and it proves nothing: {report["warnings"]}')
+    return {os.path.splitext(os.path.basename(x['source_paths'][0]))[0]: x['confidence'] for x in report['findings'] if x['rule'] in ('unused_xcasset', 'unused_loose_resource')}
 
 
 def made_names(chance, count):
@@ -137,38 +152,54 @@ def judge_symbols(own, chance, count):
 
 
 def functions(there):
-    """The calls of the SDK that take a text and speak of a picture or a file, each with what it is called."""
-    out = {}
+    """The calls of the SDK that take a text and speak of a picture or a file, each with code for one that littmann finds whole: it misses a type that is nowhere, and is certain of nothing then."""
+    out, modules, interfaces = {}, set(), []
     for root, _, files in os.walk(there):
+        module = os.path.basename(root).removesuffix('.swiftmodule') if root.endswith('.swiftmodule') else ''
+        modules.add(module)
         for name in files:
             path = os.path.join(root, name)
-            if name.endswith('.h') and '.framework/' in path:
-                with open(path, encoding='utf-8', errors='replace') as f:
-                    text = f.read()
-                for method in re.findall(r'^[-+]\s*\([^)]*\)\s*([^;{]*);', text, re.M):
-                    for label, given in re.findall(r'(\w+):\s*\(\s*(?:nullable |_Nonnull |_Nullable |const )*NSString\s*\*\s*(?:_Nullable|_Nonnull)?\s*\)\s*(\w+)', method):
-                        if THING.search(label) and not NO_NAME.search(label):
-                            out[f'{label}:{given}'] = f'id use(NSString *name) {{ return [Thing {label}:name]; }}'
-            elif re.match(r'arm64e?-apple-ios\.swiftinterface$', name):
-                kind = ''
-                with open(path, encoding='utf-8', errors='replace') as f:
-                    for line in f:
-                        # Since Xcode 27, a type of another module is `Foundation::URL`, and before that it was `Foundation.URL`.
-                        line = line.replace('::', '.')
-                        begins = re.search(r'\b(?:extension|struct|class|enum|protocol)\s+([\w.]+)', line)
-                        if begins and '{' in line:
-                            kind = begins.group(1).split('.')[-1]
-                        said = re.search(r'\b(?:func\s+(\w+)|init)\S*?\((.*)', line)
-                        if not said:
-                            continue
-                        # A `file` that is `#fileID` by itself is where the call stands.
-                        for label, given in re.findall(r'(\w+)(?: (\w+))?: (?:Swift\.String|S)\b(?=[,)? ])(?! = #file)', said.group(2)):
-                            asks = label if label != '_' else given
-                            about = f'{said.group(1) or kind} {asks}'
-                            # `URL(fileReferenceLiteralResourceName:)` makes an address of a name.
-                            if THING.search(about) and not NO_NAME.search(about if said.group(1) else asks) and re.search('name|image|icon|resource|asset|file', f'{label} {given}', re.I):
-                                call = said.group(1) or kind
-                                out[f'{call}({label}:)'] = f'import SwiftUI\nfunc use(name: String) {{ _ = {call}({"" if label == "_" else label + ": "}name) }}\n'
+            if re.match(r'arm64e?-apple-ios\.swiftinterface$', name):
+                interfaces.append((module, path))
+            if not name.endswith('.h') or '.framework/' not in path:
+                continue
+            with open(path, encoding='utf-8', errors='replace') as f:
+                text = f.read()
+            for method in re.findall(r'^[-+]\s*\([^)]*\)\s*([^;{]*);', text, re.M):
+                for label, several, given in re.findall(rf'(\w+):\s*\(\s*{MARKS}(NSArray\s*<\s*)?NSString\s*\*\s*>?\s*\*?\s*(?:_Nullable|_Nonnull)?\s*\)\s*(\w+)', method):
+                    if THING.search(label) and not NO_NAME.search(label):
+                        out[f'{label}:{given}'] = f'id use(id thing, {"NSArray" if several else "NSString"} *name) {{ return [thing {label}:name]; }}'
+            # Core Foundation and Core Text. In an app for iOS, any file lies beside its program.
+            for call, takes in re.findall(r'\b(?:CF|CT)_EXPORT\s+[\w\s*]*?\b(C[FT]\w+)\s*\(([^;{}]*)\)[^;{}()]*;', text):
+                for given in re.findall(r'\b(?:CFStringRef|CFArrayRef)\s+(?:_Nullable\s+|_Nonnull\s+)?(\w+Names?)\b', takes):
+                    if THING.search(given.replace('executable', 'file')) and not NO_NAME.search(given):
+                        places = ['name' if re.search(rf'\b{given}$', x.strip()) else 'NULL' for x in takes.split(',')]
+                        out[f'{call}({given})'] = f'void use(CFTypeRef name) {{ {call}({", ".join(places)}); }}'
+            for call in re.findall(r'\bCFURLRef\s+(CFBundleCopy\w+URL)\(CFBundleRef bundle\)', text):
+                out[f'{call}()'] = f'void use(void) {{ enter({call}(CFBundleGetMainBundle())); }}'
+    for module, path in interfaces:
+        # The types around a line, by how far it is indented.
+        around = []
+        with open(path, encoding='utf-8', errors='replace') as f:
+            for line in f:
+                # Since Xcode 27, a type of another module is `Foundation::URL`, and before that it was `Foundation.URL`.
+                line = line.replace('::', '.')
+                level = (len(line) - len(line.lstrip())) // 2
+                begins = re.search(r'\b(?:extension|struct|class|enum|protocol|actor)\s+([\w.]+)', line)
+                if begins and '{' in line:
+                    around = around[:level] + ['.'.join(x for x in begins.group(1).split('.') if x not in modules)]
+                said = re.search(r'\b(?:func\s+(\w+)|init)\S*?\((.*)', line)
+                if not said:
+                    continue
+                kind = '.'.join(around[:level])
+                call = said.group(1) or kind.split('.')[-1]
+                # A `file` that is `#fileID` by itself is where the call stands.
+                for label, given in re.findall(r'(\w+)(?: (\w+))?: (?:Swift\.String|S)\b(?=[,)? ])(?! = #file)', said.group(2)):
+                    asks = label if label != '_' else given
+                    # `URL(fileReferenceLiteralResourceName:)` makes an address of a name.
+                    if THING.search(f'{call} {asks}') and not NO_NAME.search(f'{call} {asks}' if said.group(1) else asks) and re.search('name|image|icon|resource|asset|file', f'{label} {given}', re.I):
+                        thing, maker = (f'thing: {kind}, ', f'thing.{call}') if said.group(1) and kind else ('', said.group(1) or kind)
+                        out[f'{call}({label}:)'] = f'import {module}\nfunc use({thing}name: String) {{ _ = {maker}({"" if label == "_" else label + ": "}name) }}\n'
     return out
 
 
@@ -178,7 +209,7 @@ def judge_functions(own):
     def certain(item):
         i, (_, code) = item
         folder = os.path.join(own, f'call{i}')
-        project(folder, 'App/Use.m' if code.startswith('id ') else 'App/Use.swift', code, 'iOS', '')
+        project(folder, 'App/Use.swift' if code.startswith('import ') else 'App/Use.m', code, 'iOS', '')
         add_set(folder, 'picture')
         add_set(folder, 'words', 'dataset', b'{}', 'a.json')
         write(folder, 'App/film.mp4', 'film')
@@ -188,7 +219,7 @@ def judge_functions(own):
         return all(x == 'high' for x in found.values())
     with concurrent.futures.ThreadPoolExecutor(4) as pool:
         wrong = [f'{name} is not known as a lookup' for (name, _), is_wrong in zip(calls.items(), pool.map(certain, enumerate(calls.items()))) if is_wrong]
-    print(f'{len(calls)} functions of the SDK that take the name of a picture or a file: {len(wrong)} are not known')
+    print(f'{len(calls)} functions of the SDK that take the name of a picture or a file, or give the folder of the app: {len(wrong)} are not known')
     return wrong
 
 

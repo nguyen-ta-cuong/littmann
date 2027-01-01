@@ -35,6 +35,8 @@ EXACT = 70
 THINGS = {
     'picture': ['sun', 'flag_de', 'icon-home', 'cardBack', 'Flags/de', 'Cards/c3', 'level_12', 'ic_a', 'Weather/01d', 'big photo', 'icon.close', 'tab_bar_on', 'TAB_3', '7'], 'data': ['words', 'prices_de', 'Levels/7'],
     'photo': ['IMG_1.JPG', 'photo.png', 'back-2.jpg', 'badge@2x.png'], 'file': ['intro_de.json', 'level-3.json', 'Inter-Bold.ttf', 'film7.mp4', 'map_a.svg', 'bill.pdf'],
+    'page': ['IMG_1.JPG', 'photo.png', 'back-2.jpg', 'badge@2x.png', 'level-3.json', 'map_a.svg', 'film7.mp4'], 'film': ['film7.mp4', 'intro_de.mov'],
+    'script': ['photo.png', 'back-2.jpg', 'level-3.json', 'map_a.svg', 'film7.mp4'], 'wave': ['wave_1.json', 'intro_de.json', 'sun.lottie'],
 }
 
 # How each language writes it, with three spaces between two forms. `<x>` is code for all of a text, `<a>` and `<b>` for its halves, and so on (`Case.parts`), and a capital, `<A>`, is that part as it
@@ -43,7 +45,7 @@ THINGS = {
 LANGUAGES = {
     'swift': {
         'paths': ('App/Use.swift', 'App/Known.swift'),
-        'source': 'import SpriteKit\nimport SwiftUI\n\n$constants\nstruct Screen$number {\n    let on = known(0) == "yes", off = known(1) == "yes", chosen = perhaps(2)\n    $fields\n    func ask() -> Any? {\n        $lines\n        return $call\n    }\n}\n',
+        'source': 'import ModelIO\nimport SpriteKit\nimport SwiftUI\n\n$constants\nstruct Screen$number {\n    let on = known(0) == "yes", off = known(1) == "yes", chosen = perhaps(2)\n    $fields\n    func ask() -> Any? {\n        $lines\n        return $call\n    }\n}\n',
         'known': 'import Foundation\nstruct Row { let name: String }\nfunc perhaps(_ i: Int) -> String? { UserDefaults.standard.string(forKey: String(i)) }\nfunc known(_ i: Int) -> String { perhaps(i) ?? "" }\nfunc clean(_ text: String) -> String { text.trimmingCharacters(in: .newlines) }\n',
         'texts': '"<X>"',
         'constants': r'''let kName<0> = "<X>" ==> kName<0>   enum Names<0> { static let first = "<X>" } ==> Names<0>.first   enum Names<0> { static var first: String { "<X>" } } ==> Names<0>.first   enum Icon<0>: String { case first = "<X>" } ==> Icon<0>.first.rawValue   enum Icon<0>: String { case <J> } ==> Icon<0>.<J>.rawValue''',
@@ -55,15 +57,20 @@ LANGUAGES = {
             let name<0> = if on { <x> } else { <o> } ==> name<0>   let name<0>: String\nswitch on {\ncase true: name<0> = <x>\ncase false: name<0> = <o>\n} ==> name<0>   <u.>.lowercased()   <s.>.replacingOccurrences(of: " ", with: "_")   <p.>.trimmingCharacters(in: .whitespaces)   String(<q.>.dropFirst())
             (<e.> as NSString).deletingPathExtension   <e.>.components(separatedBy: ".")[0]   (<x>)   String(<x>)   clean(<x>)   let name<0> = <x> ==> name<0>   { <x> }()   NSLocalizedString(<x>, comment: "")   enum Kind<0> { case <J> } ==> String(describing: Kind<0>.<J>)''',
         'picture': r'''Image(<x>)   Image(<x>, bundle: .main)   Image(decorative: <x>)   Label("a", image: <x>)   Button(action: {}) { Image(<x>) }   UIImage(named: <x>)   UIImage(named: <x>)!   UIImage(named: .init(<x>))   UIImage(named: <z>)   UIImage(named: <x>, in: .main, with: nil)   UIImage(imageLiteralResourceName: <x>)
-            Image(ImageResource(name: <x>, bundle: .main))   SKTexture(imageNamed: <x>)   UIApplicationShortcutIcon(templateImageName: <x>)   [<x>].compactMap(UIImage.init(named:))   [<x>].map { Image($0) }   UIImageView(image: UIImage(named: <x>))''',
+            Image(ImageResource(name: <x>, bundle: .main))   SKTexture(imageNamed: <x>)   UIApplicationShortcutIcon(templateImageName: <x>)   [<x>].compactMap(UIImage.init(named:))   [<x>].map { Image($0) }   UIImageView(image: UIImage(named: <x>))   MDLTexture(cubeWithImagesNamed: ["sky", <x>])''',
         'data': 'NSDataAsset(name: <x>)   NSDataAsset(name: <x>, bundle: .main)?.data',
         'photo': 'UIImage(named: <f>)   UIImage(contentsOfFile: Bundle.main.bundlePath + "/" + <f.>)',
         'file': r'''Bundle.main.url(forResource: <x>, withExtension: "<Y>")   Bundle.main.path(forResource: <x>, ofType: "<Y>")   Bundle.main.url(forResource: <x>, withExtension: <y>)   Bundle.main.url(forResource: <f>, withExtension: nil)   Bundle.main.path(forResource: <f>, ofType: nil)
             Bundle.main.bundleURL.appendingPathComponent(<f>)   Bundle.main.resourceURL?.appendingPathComponent(<x>).appendingPathExtension("<Y>")   Bundle.main.bundlePath + "/" + <f.>''',
+        # What a web view gets. The name has its extension there, or three of its letters stand there (`script`), since nothing is known of a name that comes in as a whole.
+        'page': r'''"<img src=\"<C>\(<d>).<Y>\">"   "show('<C>\(<d>).<Y>')"   "p { background: url(<C>\(<d>).<Y>) }"   String(format: "<img src='<C>%@.<Y>' width=24>", <d>)   "<img src='<C>" + <d.> + ".<Y>'>"   "fetch('<C>" + <d.> + ".<Y>')"   "img.src = '<C>' + '\(<d>)' + '.<Y>'"
+            "show(\"\(on)'s map\", '<C>\(<d>).<Y>')"   "show('" + String(on) + "', '<C>\(<d>).<Y>')"   "say('Let\\'s go!'); show('<C>\(<d>).<Y>')"   "function f(){return'<C>\(<d>).<Y>'}"   "fetch('<C>\(<d>).<Y>?v=1.2')"   "show('<C>\(<d>).<Y>' + '?v=' + Date.now())"   "<svg><use href='<C>\(<d>).<Y>#pin'/></svg>"   "<a onclick=\"show(&quot;<C>\(<d>).<Y>&quot;)\">"
+            "<img src=<C>\(<d>).<Y> width=24>"   "<video poster=" + <c.> + "<D>.<Y> controls>"   "<img srcset='sky.png 1x, " + <c.> + "<D>.<Y> 2x'>"   "![A map](" + <c.> + "<D>.<Y> \"A map\")"   "<div>Hi</div><img src='" + <c.> + """\n<D>.<Y>'>\n<div>Bye</div>\n"""''',
+        'script': r'''"map.src = '<C>\(<r>)'"   "<img src = <C>\(<r>)>"   "<video poster='<C>\(<r>)'>"   "{\"icon\": \"<C>\(<r>)\"}"   "show('<C>\(<d>).\(<y>)')"   "show('<C>" + <r.> + "')"   "<img srcset='<C>\(<r>) 1x, other.png 2x'>"   """\n<img src="<C>\(<r>)">\n"""''',
     },
     'objc': {
         'paths': ('App/Use.m', 'App/Known.h'),
-        'source': '#import <SpriteKit/SpriteKit.h>\n#import <UIKit/UIKit.h>\n#import "Known.h"\n\n$constants\n@interface LGScreen$number : NSObject\n@end\n@implementation LGScreen$number\n+ (void)load { [[self new] ask]; }\n$fields\n- (id)ask {\n    BOOL on = [known(0) isEqual:@"yes"], off = [known(1) isEqual:@"yes"];\n    NSString *chosen = perhaps(2);\n    $lines\n    return $call;\n}\n@end\n',
+        'source': '#import <ModelIO/ModelIO.h>\n#import <SpriteKit/SpriteKit.h>\n#import <UIKit/UIKit.h>\n#import "Known.h"\n\n$constants\n@interface LGScreen$number : NSObject\n@end\n@implementation LGScreen$number\n+ (void)load { [[self new] ask]; }\n$fields\n- (id)ask {\n    BOOL on = [known(0) isEqual:@"yes"], off = [known(1) isEqual:@"yes"];\n    NSString *chosen = perhaps(2);\n    $lines\n    return $call;\n}\n@end\n',
         'known': '#import <Foundation/Foundation.h>\nstatic inline NSString *perhaps(int i) { return [NSUserDefaults.standardUserDefaults stringForKey:@(i).stringValue]; }\nstatic inline NSString *known(int i) { return perhaps(i) ?: @""; }\nstatic inline NSString *clean(NSString *text) { return [text stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]; }\n',
         'texts': '@"<X>"',
         'constants': 'static NSString *const kName<0> = @"<X>"; ==> kName<0>   NSString *const LGName<0> = @"<X>"; ==> LGName<0>   #define kName<0> @"<X>" ==> kName<0>',
@@ -78,11 +85,15 @@ LANGUAGES = {
             [<q.> substringFromIndex:1]   [<e.> stringByDeletingPathExtension]   [<e.> componentsSeparatedByString:@"."].firstObject   (<x>)   [NSString stringWithString:<x>]   [<x.> copy]   clean(<x>)   NSString *name<0> = <x>; ==> name<0>   NSString *key<0> = <x>; ==> NSLocalizedString(key<0>, nil)
             NSLocalizedString(@"<X>", nil)   NSStringFromSelector(@selector(<J>))''',
         'picture': r'''[UIImage imageNamed:<x>]   [UIImage imageNamed:<z>]   [UIImage imageNamed:<x> inBundle:nil compatibleWithTraitCollection:nil]   [UIImage imageNamed:<x> inBundle:nil withConfiguration:nil]   [SKTexture textureWithImageNamed:<x>]   [UIApplicationShortcutIcon iconWithTemplateImageName:<x>]
-            [[UIImageView alloc] initWithImage:[UIImage imageNamed:<x>]]''',
+            [[UIImageView alloc] initWithImage:[UIImage imageNamed:<x>]]   [MDLTexture textureCubeWithImagesNamed:@[@"sky", <x>]]''',
         'data': '[[NSDataAsset alloc] initWithName:<x>]   [[NSDataAsset alloc] initWithName:<x> bundle:NSBundle.mainBundle].data',
         'photo': '[UIImage imageNamed:<f>]   [UIImage imageWithContentsOfFile:[NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:<f>]]',
         'file': r'''[[NSBundle mainBundle] URLForResource:<x> withExtension:@"<Y>"]   [NSBundle.mainBundle pathForResource:<x> ofType:@"<Y>"]   [[NSBundle mainBundle] pathForResource:<x> ofType:<y>]   [[NSBundle mainBundle] pathForResource:<f> ofType:nil]
-            [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:<f>]   [NSBundle.mainBundle.bundleURL URLByAppendingPathComponent:<f>]''',
+            [[[NSBundle mainBundle] resourcePath] stringByAppendingPathComponent:<f>]   [NSBundle.mainBundle.bundleURL URLByAppendingPathComponent:<f>]   [CFBridgingRelease(CFBundleCopyResourcesDirectoryURL(CFBundleGetMainBundle())) URLByAppendingPathComponent:<f>]''',
+        'page': r'''[NSString stringWithFormat:@"<img src=\"<C>%@.<Y>\">", <d>]   [NSString stringWithFormat:@"show('<C>%@.<Y>')", <d>]   [@"<img src='<C>" stringByAppendingFormat:@"%@.<Y>'>", <d>]
+            [NSString stringWithFormat:@"show(\"%@'s map\", '<C>%@.<Y>')", @"a", <d>]   [@"show('" stringByAppendingFormat:@"%@', '<C>%@.<Y>')", @"a", <d>]   [NSString stringWithFormat:@"<p style='width:100%%'></p><img src='<C>%@.<Y>?v=%d'>", <d>, 2]
+            [[@"<img src=" stringByAppendingString:<c>] stringByAppendingString:@"<D>.<Y> width=24>"]   [[@"![A map](" stringByAppendingString:<c>] stringByAppendingString:@"<D>.<Y>?v=2)"]''',
+        'script': r'''[NSString stringWithFormat:@"map.src = '<C>%@'", <r>]   [NSString stringWithFormat:@"show('<C>%@.%@')", <d>, <y>]   [@"show('<C>" stringByAppendingFormat:@"%@')", <r>]   [NSString stringWithFormat:@"{\"icon\": \"<C>%@\"}", <r>]''',
     },
     'js': {
         'paths': ('src/Use.tsx', 'src/known.ts'),
@@ -95,7 +106,11 @@ LANGUAGES = {
         'forms': r'''<a.> + <b.>   <h.> + <m.> + <t.>   `<A>${<b>}`   `${<a>}<B>`   `${<a>}${<b>}`   `<H>${<m>}<T>`   `<H>${<m>}<G>${<v>}`   `<K>${<n>}`   <k.> + <n>   <a.>.concat(<b>)   [<a>, <b>].join('')   [<l>, <r>].join('_')   let name<0> = <a>\nname<0> += <b> ==> name<0>   const named<0> = code => '<A>' + code ==> named<0>(<b>)   on ? <x> : <o>
             off ? <o> : <x>   chosen || <x.>   chosen ?? <x.>   perhaps(<0>) || <o.>   ({ a: <x>, b: <o> })[on ? 'a' : 'b']   [<o>, <x>][on ? 1 : 0]   <u.>.toLowerCase()   <s.>.replace(/ /g, '_')   <p.>.trim()   <q.>.slice(1)   <e.>.split('.')[0]   (<x>)   String(<x>)   clean(<x>)   const name<0> = <x> ==> name<0>
             const { icon: name<0> } = { icon: <x> } ==> name<0>   (() => <x>)()   Object.keys({ <J>: 1 })[0]''',
-        'picture': r'''<Image source={{uri: <x>}} />   <Image source={{ uri: <x>, width: 24, height: 24 }} />   <Image source={{width: 24, uri: <x>}} />   <Image source={on ? {uri: <x>} : null} />   [{uri: <x>}].map(one => <Image source={one} />)''',
+        'picture': r'''<Image source={{uri: <x>}} />   <Image source={{ uri: <x>, width: 24, height: 24 }} />   <Image source={{width: 24, uri: <x>}} />   <Image source={on ? {uri: <x>} : null} />   [{uri: <x>}].map(one => <Image source={one} />)
+            <Image source={{uri: <z>}} />   [<x>].map(uri => <Image source={{width: 24, uri, height: 24}} />)   [<x>].map(uri => <Image source={useState({ uri, width: 24 })[0]} />)   <Image source={{ width: 24, // It's in points (\n  uri: <x> }} />   <Photo src={<x>} />   Skia.useImage(<x>)''',
+        'film': '<Video source={{uri: <x>}} />   <Video source={{ uri: <x>, type: "<Y>" }} muted />   <Video muted source={on ? {uri: <x>} : null} />',
+        'wave': '<LottieView source={<x>} />   <LottieView autoPlay source={<x>} style={{width: 3}} />   <LottieView source={{uri: <f>}} />',
+        'file': "RNFS.readFile(RNFS.MainBundlePath + '/' + <f.>)   `${RNFS.MainBundlePath}/${<f>}`   new File(Paths.bundle, <f>)   new File(Paths['bundle'], <f>)   FileSystem.bundleDirectory + <f.>   fs.readFile(fs.asset(<f>))   FileSystem.cpAsset(<f>, 'x')",
     },
     'kotlin': {
         'paths': ('shared/Use.kt', 'shared/Known.kt'),
@@ -108,11 +123,13 @@ LANGUAGES = {
         'forms': r'''<a.> + <b.>   <h.> + <m.> + <t.>   "<A>${<b>}"   "${<a>}<B>"   "${<a>}${<b>}"   "<H>${<m>}<T>"   "<H>${<m>}<G>${<v>}"   "<C>${<d>}.${<y>}"   "<K>${<n>}"   val name<0> = <b> ==> "<A>$name<0>"   <a.>.plus(<b>)   listOf(<a>, <b>).joinToString("")   listOf(<l>, <r>).joinToString("_")   buildString { append(<a>); append(<b>) }
             var name<0> = <a>\nname<0> += <b> ==> name<0>   fun named<0>(code: String) = "<A>" + code ==> named<0>(<b>)   if (on) <x> else <o>   if (off) <o> else <x>   chosen ?: <x.>   perhaps(<0>) ?: <o.>   listOf(<o>, <x>)[if (on) 1 else 0]   <u.>.lowercase()   <s.>.replace(" ", "_")   <p.>.trim()   <q.>.drop(1)
             <e.>.removeSuffix(".png")   <e.>.substringBeforeLast(".")   (<x>)   clean(<x>)   val name<0> = <x> ==> name<0>''',
-        'picture': 'UIImage.imageNamed(<x>)   UIImage.imageNamed(name = <x>)   UIImage.imageNamed(<x>, inBundle = null, compatibleWithTraitCollection = null)',
-        'file': 'NSBundle.mainBundle.pathForResource(<x>, "<Y>")   NSBundle.mainBundle.pathForResource(name = <x>, ofType = "<Y>")   NSBundle.mainBundle.URLForResource(<x>, withExtension = "<Y>")   NSBundle.mainBundle.pathForResource(<f>, null)',
+        'picture': 'UIImage.imageNamed(<x>)   UIImage.imageNamed(name = <x>)   UIImage.imageNamed(<x>, inBundle = null, compatibleWithTraitCollection = null)   UIImage.imageNamed(<z>)',
+        'file': 'NSBundle.mainBundle.pathForResource(<x>, "<Y>")   NSBundle.mainBundle.pathForResource(name = <x>, ofType = "<Y>")   NSBundle.mainBundle.URLForResource(<x>, withExtension = "<Y>")   NSBundle.mainBundle.pathForResource(<f>, null)   NSBundle.mainBundle.resourcePath + "/" + <f.>   "${NSBundle.mainBundle.bundlePath}/${<f>}"   with(NSBundle.mainBundle) { pathForResource(<x>, "<Y>") }   NSBundle.mainBundle.pathForResource(ofType = "<Y>", name = <x>)',
     },
 }
 PLACE = re.compile(r'<(\w)(\.?)>')
+# What a script takes from a library. One that takes it and never says what it is for could use it for anything.
+TAKEN = {'LottieView': "import LottieView from 'lottie-react-native'\n", 'Paths': "import { File, Paths } from 'expo-file-system'\n", 'Photo': "import { Image as Photo } from 'react-native'\n", 'Skia': "import * as Skia from '@shopify/react-native-skia'\n"}
 
 
 def is_one(form):
@@ -131,14 +148,18 @@ class Case:
         self.count, self.answers, self.lines = 100 * seed + 10, {0: 'yes', 1: 'no'}, {'constants': [], 'fields': [], 'lines': []}
         # Some people begin a new line at each operator.
         self.is_plain, self.is_long = seed % 5 == 0, self.chance.random() < 0.2
-        kind = self.chance.choice([x for x in ('picture', 'picture', 'picture', 'file', 'file', 'photo', 'data') if x in LANGUAGES[language]])
+        kinds = ('picture', 'picture', 'picture', 'file', 'file', 'photo', 'data', 'film', 'wave', *(() if self.is_plain else ('page', 'script')))
+        kind = self.chance.choice([x for x in kinds if x in LANGUAGES[language]])
         thing = self.chance.choice(THINGS[kind])
-        stem, ending = os.path.splitext(thing) if kind in ('file', 'photo') else (thing, '')
+        stem, ending = (thing, '') if kind in ('picture', 'data') else os.path.splitext(thing)
         # What it asks for, what else it names now and then, and what nobody asks for.
         self.things, self.kind = [stem + ending, 'other' + ending, 'zebra' + ending], {'picture': 'imageset', 'data': 'dataset'}.get(kind)
         self.paths = [f'App/M.xcassets/{x}.{self.kind}' if self.kind else 'App/' + x for x in self.things]
         # `UIImage(named: "sun.png")` finds the image `sun` of a catalog, and the file `sun@2x.png`.
         parts, steps = {'x': stem, 'f': thing.replace('@2x', ''), 'y': ending[1:] or 'png', 'z': stem + '.png'}, 0 if self.is_plain else self.chance.randint(1, 3)
+        if kind in ('page', 'script'):
+            at = self.chance.randint(3 if kind == 'script' else 0, len(stem))
+            parts.update(c=stem[:at], d=stem[at:], r=stem[at:] + ending)
         call = self.pick(kind)
         # The code for each name in the call, and the text that it has to come to.
         self.asked = [(self.say(parts[what], steps, dot), parts[what]) for what, dot in PLACE.findall(call) if what.islower()]
@@ -208,7 +229,7 @@ class Case:
         return PLACE.sub(place, code)
 
     def source(self, call):
-        text = Template(LANGUAGES[self.language]['source']).substitute(number=self.seed, call=call, **{k: '\n'.join(v) for k, v in self.lines.items()})
+        text = ''.join(taken for word, taken in TAKEN.items() if self.language == 'js' and word in call) + Template(LANGUAGES[self.language]['source']).substitute(number=self.seed, call=call, **{k: '\n'.join(v) for k, v in self.lines.items()})
         # In Kotlin, a line that begins with a `+` is a new statement, and in Swift, no text in quotes goes on in the next line.
         broken = lambda line: line if re.search(r'\\\(|\$\{', line) else re.sub(r' (\?\?|\|\||\?:|\?|:) ', r'\n            \1 ', line.replace(' + ', ' +\n            '))
         return '\n'.join(map(broken, text.split('\n'))) if self.is_long else text
