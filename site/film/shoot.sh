@@ -131,7 +131,7 @@ take)
       archive) # The app looks for new archives every two seconds. The next look comes just after the one in the take has arrived.
         # The first time it takes half a second to arrive, and would miss that look.
         sh site/film/shoot/arrive.sh; forget
-        begin $latest; sleep 1.45 ;;
+        begin $latest; sleep 1.2 ;;
     esac
     $tools/stage $(pid) $work/takes/$t.mov site/film/shoot/takes/$t.txt
     if [[ $t == trash && ! -d $home/Developer/nimbus-ios/App/Assets.xcassets/sunrise-hero.imageset ]]; then

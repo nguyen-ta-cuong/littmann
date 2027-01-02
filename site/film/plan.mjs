@@ -31,15 +31,16 @@ export const WORDS = [
 ]
 
 /** The takes: from bar, to bar, name, and which second of it is on at which bar. `side` makes the dark side for the words wider.
- * Two times at nearly the same bar leave out what is between them: in `open` the loading screen, which is there for three pictures. */
+ * Two times at nearly the same bar leave out what is between them: in `open` the loading screen, which is there for five pictures, and in `trash` and
+ * `code` a part of the half second in which the app looks at the project once more, so that things are gone with the word and the bells. */
 export const TAKES = [
-  { from: 7.98, to: 11.8, name: 'open', time: [[7.98, 3.42], [9.38, 6.12], [9.545, 6.44], [9.5451, 6.495], [11.8, 10.8]],
+  { from: 7.98, to: 11.8, name: 'open', time: [[7.98, 3.42], [9.38, 6.12], [9.524, 6.4], [9.5241, 6.503], [11.8, 10.8]],
     camera: [[7.98, 570, 205, 7.2, 960, 540], [8.95, 620, 390, 1.24, 1010, 540, 'out'], [9.05, 620, 390, 1.24, 1010, 540], [9.4, 240, 284, 2.1, 1160, 520, 'both'], [9.62, 240, 284, 2.1, 1160, 520], [10.15, 565, 215, 1.8, 1215, 530, 'both'], [11.8, 575, 205, 1.86, 1215, 530]] },
   { from: 11.8, to: 15.2, name: 'finding', time: [[11.8, .85], [15.2, 7.43]],
     camera: [[11.8, 1010, 250, 1.95, 1250, 470], [12.3, 1010, 252, 1.98, 1250, 470], [12.85, 800, 470, 1.5, 1230, 545, 'both'], [13.5, 800, 480, 1.52, 1230, 545], [14.0, 760, 640, 1.64, 1335, 600, 'both'], [15.2, 760, 642, 1.68, 1335, 600]] },
-  { from: 15.2, to: 19.2, name: 'trash', side: 1.15, time: [[15.2, 2.69], [16.25, 4.72], [18.0, 7.98], [19.2, 10.3]],
+  { from: 15.2, to: 19.2, name: 'trash', side: 1.15, time: [[15.2, 2.69], [16.25, 4.72], [16.31, 4.84], [16.3101, 5.26], [18.0, 7.98], [19.2, 10.3]],
     camera: [[15.2, 965, 342, 1.97, 1344, 608], [16.8, 965, 342, 2.03, 1340, 616], [17.35, 667, 589, 2.1, 1415, 560, 'both'], [19.2, 667, 589, 2.14, 1415, 560]] },
-  { from: 19.2, to: 22.7, name: 'code', time: [[19.2, 3.14], [20.25, 5.175], [21.25, 7.045], [22.7, 9.85]],
+  { from: 19.2, to: 22.7, name: 'code', time: [[19.2, 3.14], [20.25, 5.175], [21.25, 7.045], [21.36, 7.258], [21.3601, 7.505], [22.7, 10.1]],
     camera: [[19.2, 541, 200, 1.98, 1378, 488], [20.4, 541, 200, 2.03, 1378, 488], [20.95, 940, 300, 1.95, 1315, 540, 'both'], [21.65, 940, 300, 1.98, 1315, 540], [22.15, 593, 585, 1.7, 1360, 540, 'both'], [22.7, 593, 585, 1.72, 1360, 540]] },
   { from: 22.7, to: 26.1, name: 'changes', time: [[22.7, .72], [26.1, 7.3]],
     camera: [[22.7, 238, 348, 2.15, 1170, 540], [22.98, 238, 348, 2.15, 1170, 540], [23.55, 560, 410, 1.4, 1230, 540, 'both'], [24.8, 560, 420, 1.44, 1230, 540], [25.4, 470, 560, 1.95, 1200, 560, 'both'], [26.1, 470, 560, 2, 1200, 560]] },
