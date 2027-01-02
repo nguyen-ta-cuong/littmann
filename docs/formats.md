@@ -625,7 +625,7 @@ CocoaLumberjack.o:___copy_helper_block_e8_32s
 ```js
 // littmann store search nimbus --country us --limit 1
 {
-  "schema_version": "1.0", "tool_version": "0.2.2", "country": "us", "asked": "nimbus",
+  "schema_version": "1.0", "tool_version": "0.3.0", "country": "us", "asked": "nimbus",
   "rows": [
     {
       "app_id": 6400000001, "bundle_id": "com.example.nimbus", "name": "Nimbus: Weather & Radar", "developer": "Example Weather", "version": "7.3.2", "released": "2026-12-18T16:40:00Z",
