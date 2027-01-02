@@ -5,9 +5,13 @@ package cmd
 // the same names in the same folder as there.
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	gohttp "net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -15,6 +19,7 @@ import (
 	"time"
 
 	"github.com/majd/ipatool/v2/pkg/appstore"
+	"github.com/majd/ipatool/v2/pkg/http"
 )
 
 type madeUpStore struct{ home string }
@@ -46,6 +51,10 @@ func (s *madeUpStore) Login(input appstore.LoginInput) (appstore.LoginOutput, er
 		return appstore.LoginOutput{}, errors.New("Your Apple Account or password was incorrect.")
 	}
 	if input.AuthCode == "" {
+		// Whoever is signed in and only has to prove it once more needs no code on a Mac that Apple knows.
+		if known, err := s.AccountInfo(); err == nil {
+			return appstore.LoginOutput{Account: known.Account}, nil
+		}
 		return appstore.LoginOutput{}, appstore.ErrAuthCodeRequired
 	}
 	if input.AuthCode != "123456" {
@@ -63,8 +72,11 @@ func (s *madeUpStore) AccountInfo() (appstore.AccountInfoOutput, error) {
 		// What the library for keychains says, github.com/byteness/keyring, and what ipatool puts around it.
 		return appstore.AccountInfoOutput{}, fmt.Errorf("failed to get account: %w", fmt.Errorf("failed to get item: %w", errors.New("The specified item could not be found in the keyring")))
 	}
-	return appstore.AccountInfoOutput{Account: appstore.Account{Email: string(email), Name: "Robin Example"}}, nil
+	return appstore.AccountInfoOutput{Account: appstore.Account{Email: string(email), Name: "Robin Example", Password: "right", PasswordToken: "a token", DirectoryServicesID: madeUpPerson, StoreFront: "143441-1,29"}}, nil
 }
+
+// The number by which Apple knows whoever is signed in.
+const madeUpPerson = "7001"
 
 func (s *madeUpStore) Revoke() error { return os.Remove(s.file("account")) }
 
@@ -95,15 +107,80 @@ func (s *madeUpStore) OwnedApps(input appstore.OwnedAppsInput) (appstore.OwnedAp
 
 func (s *madeUpStore) owned(id int64) string { return "owned-" + strconv.FormatInt(id, 10) }
 
+// The real code does this, and asks Apple below.
 func (s *madeUpStore) Purchase(input appstore.PurchaseInput) error {
-	if input.App.Price > 0 {
-		return errors.New("purchasing paid apps is not supported")
+	return appstore.PurchaseFrom(s, input)
+}
+
+// The latest version of the terms that Apple has here.
+const madeUpTerms = 290462
+
+// Send answers for Apple when somebody gets an app: whether the account has it then, where the terms are, which ones there are, and whether a yes to them counts. The
+// file `terms` says that there are new ones, and a word in it what goes wrong, as in tests/store/ipatool.
+func (s *madeUpStore) Send(request http.Request, body []byte) (*gohttp.Response, error) {
+	at, err := url.Parse(request.URL)
+	if err != nil {
+		return nil, err
 	}
-	// With its number alone, ipatool does not know the price, and Apple refuses it.
-	if input.App.ID == 6400000002 {
-		return fmt.Errorf("failed to purchase item with param '%s': %w", appstore.PricingParameterAppStore, errors.New("something went wrong"))
+	word, _ := os.ReadFile(s.file("terms"))
+	wrong := string(word)
+	switch at.Hostname() + at.Path {
+	case appstore.PrivateAppStoreAPIDomain + appstore.PrivateAppStoreAPIPathPurchase:
+		id, _ := request.Payload.(*http.XMLPayload).Content["salableAdamId"].(int64)
+		// With its number alone, ipatool does not know the price, and Apple refuses it.
+		if id == 6400000002 {
+			return answer(200, `<plist version="1.0"><dict><key>failureType</key><string>2019</string></dict></plist>`), nil
+		}
+		if s.has("terms") {
+			return answer(200, `<plist version="1.0"><dict><key>jingleDocType</key><string>buyProductFailure</string><key>action</key><dict><key>kind</key><string>Goto</string><key>url</key><string>https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/com.apple.jingle.app.finance.DirectAction/termsPage</string></dict></dict></plist>`), nil
+		}
+		if err := os.WriteFile(s.file(s.owned(id)), nil, 0o600); err != nil {
+			return nil, err
+		}
+		return answer(200, `<plist version="1.0"><dict><key>jingleDocType</key><string>purchaseSuccess</string><key>status</key><integer>0</integer></dict></plist>`), nil
+	case appstore.PrivateInitDomain + appstore.PrivateInitPath:
+		return answer(200, `<plist version="1.0"><dict><key>storeFrontId</key><string>143441</string><key>currentStorefrontCountryCodeISO2A</key><string>US</string><key>urlBag</key><dict><key>getTermsByCountryAndTypeSrv</key><string>https://amp-account.itunes.apple.com/account/terms/info</string><key>terms-check</key><string>https://buy.itunes.apple.com/account/terms</string></dict></dict></plist>`), nil
+	case "amp-account.itunes.apple.com/account/terms/info":
+		if wrong == "offline" {
+			// What Go says then, and what ipatool puts in front of that.
+			gone := &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "no such host", Name: at.Hostname(), IsNotFound: true}}
+			return nil, fmt.Errorf("store request: %w", fmt.Errorf("store HTTP transport: %w", &url.Error{Op: "Get", URL: request.URL, Err: gone}))
+		}
+		if wrong == "expired" {
+			return answer(401, ""), nil
+		}
+		return answer(200, fmt.Sprintf(`{"status":0,"termsVersionId":%d,"latestTermsVersionId":%d}`, madeUpTerms-1, madeUpTerms)), nil
+	case "buy.itunes.apple.com/account/terms":
+		var yes struct {
+			ID       string `json:"id"`
+			Accepted int    `json:"accepted"`
+		}
+		// A yes counts for whoever gives it, and for what there is now.
+		if json.Unmarshal(body, &yes) != nil || request.Method != http.MethodPOST || yes.ID != madeUpPerson || yes.Accepted != madeUpTerms || wrong == "unconfirmed" {
+			return answer(200, `{"status":0,"isCurrent":false}`), nil
+		}
+		if wrong == "" {
+			if err := os.Remove(s.file("terms")); err != nil {
+				return nil, err
+			}
+		}
+		note, err := os.OpenFile(s.file("accepted"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			return nil, err
+		}
+		defer note.Close()
+		_, err = fmt.Fprintln(note, yes.Accepted)
+		return answer(200, `{"status":0,"isCurrent":true}`), err
 	}
-	return os.WriteFile(s.file(s.owned(input.App.ID)), nil, 0o600)
+	return nil, errors.New("nobody here answers for " + request.URL)
+}
+
+func (s *madeUpStore) Do(*gohttp.Request) (*gohttp.Response, error) {
+	return nil, errors.New("nobody here answers for that")
+}
+
+func answer(status int, text string) *gohttp.Response {
+	return &gohttp.Response{StatusCode: status, Header: gohttp.Header{}, Body: io.NopCloser(strings.NewReader(text))}
 }
 
 func (s *madeUpStore) licensed(id int64) error {

@@ -643,7 +643,7 @@ CocoaLumberjack.o:___copy_helper_block_e8_32s
 | `versions` | `app_id?` or `bundle_id?`, the one that was asked for, `rows_total`, `next_cursor?`, and `rows[]` of `version_id`, `version?` and `released?`, the latest first. About some versions Apple says nothing anymore, and those only have their number |
 | `purchases` | `page`, `rows_total`, `next_page?` and `rows[]` as in `search`. The account knows only `app_id`, `bundle_id?`, `name`, `version?` and `is_free?` |
 | `download` | `path`, `file_bytes`, `install_bytes`, and what the app in the file says about itself: `name`, `bundle_id?`, `version?`, `build?`. `version_id?` as it was asked for, `license_added` (whether the account got the app only now), and `summary_cmd`, ready for a shell |
-| `status` | Apple is not asked for this, so a session that has expired only shows with the next question. `ready`, `ipatool{}?` (`path`, `version?`), `signed_in`, and `next_step?`, a sentence for a person. It never says whose account it is |
+| `status` | Apple is not asked for this, so a session that has expired only shows with the next question. `ready`, `ipatool{}?` (`path`, `version?`), `signed_in`, and `next_step?`, a sentence for a person. `ipatool` is `null` when there is none, or only one that is too old. Nobody can ask that whether somebody is signed in, so `signed_in` is `false` then. It never says whose account it is |
 
 | Member of a row | Meaning |
 | :--- | :--- |
@@ -756,7 +756,7 @@ A run that fails prints this in place of its document. stderr says the same as `
 | `E_STORE_SIGN_IN` | 4 | No Apple Account is signed in, Apple wants that once more, or macOS keeps the keychain shut |
 | `E_STORE_LICENSE` | 4 | The account does not have the app. A free one comes with `--purchase` |
 | `E_STORE_NO_APP` | 4 | The App Store of the account does not have the app |
-| `E_STORE_FAILED` | 4 | The App Store cannot be reached, took too long, or said something else. Or another `ipatool` was still at work after a minute |
+| `E_STORE_FAILED` | 4 | The App Store cannot be reached, took too long, or said something else. Or Apple has new terms that `ipatool` could not accept, or another `ipatool` was still at work after a minute |
 | `E_LAUNCH_FAILED` | 5 | `record`: the app could not be started, it ended too early, or it was not active in time (`--wait`). Or it was built again meanwhile, or somebody has put another build of it into the simulator. Or Xcode or the simulator did not do what they were asked for |
 | `E_INTERNAL` | 70 | The program failed, or could not write its output or a file that was asked for |
 

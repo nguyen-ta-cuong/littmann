@@ -5,6 +5,9 @@ Asks whether tests/store/ipatool, which stands in for ipatool in all tests, stil
 made-up App Store in the place of Apple's (made_up_store.go), and builds that. So the commands, their questions and their words are the real ones, and nobody needs an account. Then both get the same
 command lines in the same state, and somebody types the same into both to sign in. The exit code is 1 when they differ in a byte that littmann reads: the JSON, the questions, and how they end.
 
+Getting an app for an account is the real code all the way down to what Apple answers (made_up_purchase.go), and so is accepting new terms of Apple, which the real one does then since v2.8.2. So this
+builds no version before that one. What goes out to Apple is checked as well: only a yes to the latest terms, from whoever is signed in, counts.
+
 Run it when a new ipatool is out: what differs then is what `core/parsers/store.blood` and `apps/mac/signin.m` have to learn. What Apple itself answers is not tried here, nor what macOS says when it
 keeps the keychain shut or there is no network.
 
@@ -39,6 +42,10 @@ QUESTIONS = [
     (OWNER, f'download --app-id {NIMBUS} --output OUT'), ({**OWNER, 'cut': ''}, f'download --app-id {NIMBUS} --output OUT'), ({**OWNER, 'app.ipa': 'an app that is as large as two pieces are' * 400}, f'download --app-id {NIMBUS} --output OUT'), (OWNER, f'download --app-id {NIMBUS} --output OUT --external-version-id 870001000'), ({**SIGNED_IN, 'app.ipa': 'an app'}, f'download --app-id {NIMBUS} --output OUT'),
     ({**SIGNED_IN, 'app.ipa': 'an app'}, f'download --app-id {NIMBUS} --output OUT --purchase'), ({**SIGNED_IN, 'app.ipa': 'an app'}, 'download --bundle-identifier com.example.ferry --output OUT --purchase'),
     ({**SIGNED_IN, 'app.ipa': 'an app'}, f'download --app-id {FERRY} --output OUT --purchase'),
+    # New terms: without a yes to the app, nobody accepts them, and whoever has the app already needs not. Then once as it should be, and each way in which it can go wrong.
+    ({**SIGNED_IN, 'app.ipa': 'an app', 'terms': ''}, f'download --app-id {NIMBUS} --output OUT'), ({**OWNER, 'terms': ''}, f'download --app-id {NIMBUS} --output OUT --purchase'),
+    *(({**SIGNED_IN, 'app.ipa': 'an app', 'terms': wrong}, f'download --app-id {NIMBUS} --output OUT --purchase') for wrong in ('', 'unconfirmed', 'again', 'offline', 'expired')),
+    ({**SIGNED_IN, 'app.ipa': 'an app', 'terms': ''}, 'download --bundle-identifier com.example.nimbus --output OUT --purchase'),
     ({**SIGNED_IN, f'owned-{NIMBUS}': ''}, f'download --app-id {NIMBUS} --output OUT'), ({}, f'download --app-id {NIMBUS} --output OUT'),
 ]
 # What somebody types to sign in, one answer after the other.
@@ -49,7 +56,7 @@ def built(version, source):
     """The real commands with the made-up store behind them."""
     folder = ROOT / 'build' / f'ipatool-{version}'
     program = folder / 'made-up'
-    if program.exists() and program.stat().st_mtime > max(p.stat().st_mtime for p in (HERE / 'made_up_store.go', pathlib.Path(__file__))):
+    if program.exists() and program.stat().st_mtime > max(p.stat().st_mtime for p in (HERE / 'made_up_store.go', HERE / 'made_up_purchase.go', pathlib.Path(__file__))):
         return program
     if not shutil.which('go'):
         sys.exit('store.py: there is no Go here, which builds the real ipatool: brew install go')
@@ -65,6 +72,7 @@ def built(version, source):
         sys.exit('store.py: this ipatool makes its App Store in another place than cmd/common.go. Look where, and correct this script')
     common.write_text(text)
     shutil.copy(HERE / 'made_up_store.go', folder / 'cmd/made_up_store.go')
+    shutil.copy(HERE / 'made_up_purchase.go', folder / 'pkg/appstore/made_up_purchase.go')
     subprocess.run(['go', 'build', '-o', str(program), '.'], cwd=folder, check=True)
     return program
 
@@ -87,7 +95,9 @@ def asked(program, state, line):
         run = subprocess.run([str(program), *line.replace('OUT', str(room / 'got.ipa')).split(), *rest], env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=60)
         # As bytes, because the returns in them would become new lines.
         run.stdout, run.stderr = run.stdout.decode(), run.stderr.decode()
-        return {'out': same(run.stdout, room), 'err': same(run.stderr, room), 'code': run.returncode, 'got': (room / 'got.ipa').exists(), 'account': (room / 'account').exists(), 'owned': (room / f'owned-{NIMBUS}').exists()}
+        accepted = room / 'accepted'
+        return {'out': same(run.stdout, room), 'err': same(run.stderr, room), 'code': run.returncode, 'got': (room / 'got.ipa').exists(), 'account': (room / 'account').exists(), 'owned': (room / f'owned-{NIMBUS}').exists(),
+                'terms': (room / 'terms').exists(), 'accepted': accepted.read_text() if accepted.exists() else ''}
 
 
 def signed_in(program, answers):

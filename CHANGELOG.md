@@ -6,8 +6,14 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ## [Unreleased]
 
+### Changed
+
+- **Getting a free app also works when Apple has new terms.** ipatool accepts them for you then, and the question before that now says so: in the window, in the help of `--purchase`, in the error for an app that your account does not have, and in what an agent reads before it asks you. This takes ipatool 2.8.2 or later. **Update ipatool** on the screen **App Store** brings that, and so does `brew upgrade ipatool`. An older one cannot do it, and ended with an error from which nobody learned that it is about terms.
+
 ### Fixed
 
+- When ipatool could not accept new terms, the app, `littmann store` and the tools for agents say so, and what helps: get any free app in the App Store itself, where Apple shows them, and try again. Until now they passed on a sentence such as `failed to purchase item with param 'STDQ': …`.
+- `littmann store status --format markdown` no longer says of an ipatool that is too old that it is not on this Mac, and that nobody is signed in.
 - **When the simulator goes off in the middle of a recording, Littmann says so.** Quitting Device Hub does that to every simulator. Littmann said that the build has no signature, or sent people to a crash report that was not there.
 - On the tab **Launch**, the list says at once that a simulator runs which **Show simulator** has started. Until somebody came back to the window, it said that it shuts down after the recording, and it does not.
 

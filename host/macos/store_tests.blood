@@ -82,7 +82,8 @@ test "which ipatool there is, and whether somebody is signed in" {
         let at = dir.path()
         assert (try StorePrograms.of("/none", "", .Some(at.clone())).tool()).err() == .Some(StoreError.NoTool)
         let p = made_up(at)?
-        for (version, good) in [("2.6.9", false), ("2.7.0", true), ("2.8.3", true), ("3.0.0", true), ("dev", true)] {
+        // 2.8.1 still downloads, but it accepts no new terms.
+        for (version, good) in [("2.3.0", false), ("2.7.0", false), ("2.8.1", false), ("2.8.2", true), ("2.8.3", true), ("3.0.0", true), ("dev", true)] {
             std.sys.write_text("$at/version", version)?
             assert "$version ${(try p.tool()).is_ok()}" == "$version $good"
         }
@@ -217,6 +218,52 @@ test "a download is an app, and nobody gets one without a word" {
     }
 }
 
+/// How often somebody has accepted new terms in the made-up App Store.
+priv fn times_accepted(at: str) -> u64 needs { std.sys.Fs } { (std.sys.Fs.read_text("$at/accepted") ?? "").lines().len() }
+
+test "new terms of Apple are accepted with the yes to an app, once, and never without it" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let tool = made_up(at)?.tool()?
+        signed_in(at, false)?
+        std.sys.Fs.write("$at/app.ipa", nimbus_ipa())?
+        std.sys.write_text("$at/terms", "")?
+        let room = arrival_room(at, 1)?
+        // Neither a download without that yes nor a look at the versions has a word about them.
+        assert (try fetch_app(tool, .Id(NIMBUS), .None, false, room)).err() == .Some(StoreError.NoLicense) && (try versions_of(tool, .Id(NIMBUS))).err() == .Some(StoreError.NoLicense)
+        assert times_accepted(at) == 0 && std.sys.Fs.exists("$at/terms")?
+        assert fetch_app(tool, .Id(NIMBUS), .None, true, room)?.license_added && times_accepted(at) == 1
+        // The next app finds them accepted.
+        assert fetch_app(tool, .Bundle("com.example.tides"), .None, true, arrival_room(at, 2)?)?.license_added && times_accepted(at) == 1
+        // Whoever has the app already is asked for nothing.
+        std.sys.write_text("$at/terms", "")?
+        assert !fetch_app(tool, .Id(NIMBUS), .None, true, arrival_room(at, 3)?)?.license_added && times_accepted(at) == 1
+    }
+}
+
+test "terms that could not be accepted bring no app, and the reason says what helps" {
+    provide { Mac } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        let tool = made_up(at)?.tool()?
+        signed_in(at, false)?
+        std.sys.Fs.write("$at/app.ipa", nimbus_ipa())?
+        let room = arrival_room(at, 1)?
+        for (wrong, why) in [("unconfirmed", StoreError.NewTerms), ("again", .NewTerms), ("offline", .Offline), ("expired", .SignedOut)] {
+            std.sys.write_text("$at/terms", wrong)?
+            assert "$wrong ${(try fetch_app(tool, .Id(NIMBUS), .None, true, room)).err() == .Some(why.clone())}" == "$wrong true"
+            assert bytes_below(room) == 0 && !(std.sys.Fs.exists("$at/owned-$NIMBUS")?)
+        }
+        assert StoreError.NewTerms.message() == "Apple has new terms that ipatool could not accept. Get any free app with the same account in the App Store itself, where Apple shows them, and try again"
+        // That is what somebody has done then.
+        std.sys.Fs.remove("$at/terms")?
+        assert fetch_app(tool, .Id(NIMBUS), .None, true, room)?.license_added
+    }
+}
+
 /// Looks at the download in `room` until `percent` of it are here, for a minute at most.
 priv fn comes_to(room: str, percent: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } {
     let seen = Arrival {}
@@ -336,9 +383,11 @@ test "who types the password reads why it did not work, and nothing about progra
 }
 
 test "every reason is one sentence that a person can go on with" {
-    for e in [StoreError.NoTool, .OldTool { version: "2.3.0" }, .SignedOut, .NoLicense, .NoApp, .Paid, .Locked, .Offline, .Busy, .InUse, .TimedOut { seconds: 30 }, .Failed { why: "ipatool failed: no" }] {
+    for e in [StoreError.NoTool, .OldTool { version: "2.3.0" }, .SignedOut, .NoLicense, .NoApp, .Paid, .Locked, .NewTerms, .Offline, .Busy, .InUse, .TimedOut { seconds: 30 }, .Failed { why: "ipatool failed: no" }] {
         let text = e.message()
         assert text.len() > 10 && !text.contains("\n") && !text.ends_with(".") && !text.contains("robin")
+        // The smallest window has three lines for it.
+        assert text.len() <= 160
     }
-    assert StoreError.OldTool { version: "2.3.0" }.message().contains("2.3.0")
+    assert StoreError.OldTool { version: "2.8.1" }.message() == "ipatool 2.8.1 is too old to accept new terms of Apple, and 2.8.2 or later is needed: brew upgrade ipatool"
 }

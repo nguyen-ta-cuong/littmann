@@ -58,9 +58,15 @@ test "what stands in the way of a download is said before anything is fetched" {
         assert !none.ready && none.ipatool.is_none() && !none.signed_in && none.next_step is .Some(step) && step.contains("brew install ipatool")
         assert refusal(ask_store(at, ["versions", "com.example.nimbus"])) == "E_STORE_TOOL 4"
         open_store(at)?
-        std.sys.write_text("$at/version", "2.3.0")?
-        assert refusal(ask_store(at, ["purchases"])) == "E_STORE_TOOL 4" && std.json.decode<ir.StoreStatusReport>(ask_store(at, ["status"]).out)?.next_step is .Some(step) && step.contains("brew upgrade ipatool")
-        std.sys.Fs.remove("$at/version")?
+        // The last one that cannot accept new terms of Apple is too old, also for whoever is signed in with it, and the next one is not.
+        std.sys.write_text("$at/version", "2.8.1")?
+        sign_in(at)?
+        assert refusal(ask_store(at, ["purchases"])) == "E_STORE_TOOL 4" && std.json.decode<ir.StoreStatusReport>(ask_store(at, ["status"]).out)?.next_step == .Some("ipatool 2.8.1 is too old to accept new terms of Apple, and 2.8.2 or later is needed: brew upgrade ipatool.")
+        // It is on this Mac, and nobody has asked it who is signed in.
+        assert ask_store(at, ["status", "--format", "markdown"]).out.contains("| ipatool | none that can be used |\n| Account | - |\n\nipatool 2.8.1 is too old")
+        std.sys.write_text("$at/version", "2.8.2")?
+        assert std.json.decode<ir.StoreStatusReport>(ask_store(at, ["status"]).out)?.ready
+        for name in ["version", "account"] { std.sys.Fs.remove("$at/$name")? }
         let out = std.json.decode<ir.StoreStatusReport>(ask_store(at, ["status"]).out)?
         assert !out.ready && out.ipatool == .Some(ir.StoreTool { path: "$at/ipatool", version: .Some("2.8.3") }) && out.next_step is .Some(step) && step.starts_with("Sign in under App Store in the Littmann app")
         let r = ask_store(at, ["download", "com.example.nimbus", "--output", "$at/out"])
@@ -72,7 +78,7 @@ test "what stands in the way of a download is said before anything is fetched" {
         assert now.ready && now.signed_in && now.next_step.is_none() && !ready.contains("robin")
         assert ask_store(at, ["status", "--format", "markdown"]).out.contains("| Downloads | ready |\n")
         let license = ask_store(at, ["download", "com.example.nimbus", "--output", "$at/out"])
-        assert refusal(license) == "E_STORE_LICENSE 4" && error_of(license)?.message.contains("littmann store download --purchase")
+        assert refusal(license) == "E_STORE_LICENSE 4" && error_of(license)?.message == "the Apple Account does not have this app yet: littmann store download --purchase gets it for free, as the button in the App Store does. It stays among the purchases of the account, and ipatool accepts new terms of Apple, if there are any"
         // The list of versions has no such option, and says which command has it.
         assert error_of(ask_store(at, ["versions", "com.example.nimbus"]))?.message == error_of(license)?.message
         assert refusal(ask_store(at, ["download", "com.example.ferry", "--output", "$at/out", "--purchase"])) == "E_STORE_LICENSE 4"
@@ -110,6 +116,48 @@ test "a download can be measured, and never takes the place of another file" {
             let wrong = ask_store(at, ["download", "6400000001", "--output", output.clone()])
             assert "$output ${refusal(wrong)} ${error_of(wrong)?.message.contains(why)}" == "$output E_INVALID_ARGS 2 true"
         }
+    }
+}
+
+test "with the yes to an app, new terms of Apple are accepted, and when that fails, the answer says what helps" {
+    provide { Mac, std.sys.SystemEnv } {
+        let dir = std.test.TempDir.new()?
+        defer dir.close_quiet()
+        let at = dir.path()
+        open_store(at)?
+        sign_in(at)?
+        let get: Vec<str> = ["download", "com.example.nimbus", "--output", "$at/out"]
+        let yes = get.clone()
+        yes.push("--purchase")
+        for (wrong, code, why) in [("unconfirmed", "E_STORE_FAILED 4", "Get any free app with the same account in the App Store itself"), ("again", "E_STORE_FAILED 4", "Get any free app"), ("offline", "E_STORE_FAILED 4", "the App Store cannot be reached"), ("expired", "E_STORE_SIGN_IN 4", "ipatool auth login")] {
+            std.sys.write_text("$at/terms", wrong)?
+            let r = ask_store(at, yes)
+            assert "$wrong: ${refusal(r)} ${error_of(r)?.message.contains(why)} ${r.err.contains("STDQ")}" == "$wrong: $code true false"
+        }
+        std.sys.Fs.remove("$at/accepted")?
+        std.sys.write_text("$at/terms", "")?
+        // Without the yes, nobody accepts anything.
+        assert refusal(ask_store(at, get)) == "E_STORE_LICENSE 4" && !(std.sys.Fs.exists("$at/accepted")?)
+        let r = ask_store(at, yes)
+        assert r.code == 0 && std.json.decode<ir.StoreDownloadReport>(r.out)?.license_added && std.sys.Fs.read_text("$at/accepted")?.lines().len() == 1
+        assert [e.name.clone() for e in std.sys.Fs.list("$at/out")?] == ["Sample 4.12.0.ipa"]
+    }
+}
+
+/// `text` without the breaks of its lines.
+priv fn unbroken(text: str) -> str { std.text.join(std.text.split_whitespace(text), " ") }
+
+test "whoever can say yes to an app, or has to ask a person for that, reads that it is one to new terms of Apple too" {
+    let (help, guide) = provide { TestHost } { (run("store download --help").out, section(run("agent-guide store").out, "STORE WORKFLOW")) }
+    assert unbroken(help).contains("It stays among the purchases, and ipatool accepts new terms of Apple, if there are any")
+    assert unbroken(guide).contains("ask the person before you add --purchase, and say what comes with a yes: the app stays among the purchases of that account, and ipatool accepts new terms of Apple for them, if there are any.")
+    let skill = provide { std.sys.SystemFs } { std.sys.Fs.read_text("skills/littmann/SKILL.md")? }
+    assert unbroken(skill).contains("**Ask the developer before you add `--purchase`,** and say what comes with a yes: the app stays among the purchases of that account, and `ipatool` accepts new terms of Apple for them, if there are any.")
+}
+
+test "the pages name the first ipatool that the program takes" {
+    provide { std.sys.SystemFs } {
+        for page in ["docs/app-store.md", "site/docs/05-cli.md", "site/docs/10-trouble.md"] { assert "$page ${std.sys.Fs.read_text(page)?.contains(" ${host.macos.LEAST_IPATOOL}")}" == "$page true" }
     }
 }
 
