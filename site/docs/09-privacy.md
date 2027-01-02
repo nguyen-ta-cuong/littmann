@@ -55,11 +55,11 @@ What the compiler does not check is Objective-C and C, the languages of macOS: t
 strings /Applications/Littmann.app/Contents/MacOS/Littmann | grep "://"
 ```
 
-Beside this website, there are the App Store, and the pages of ipatool and Homebrew, which open in your browser when you click on them. Two lines without an address belong to the check of a picture’s address and to a message of the library that opens the window.
+Beside this website, there are the App Store, and the pages of ipatool and Homebrew, which open in your browser when you click on them. `devices://` has Xcode show a simulator on your Mac. The rest leads nowhere: `http://`, `https://`, `ws://`, `wss://`, `ftp://`, `bundle-assets://` and `cdvfile://` are what Littmann looks for in your code and in the answers of the App Store, and one line is a message of the library that opens the window.
 
 ## What it reads {#reads}
 
-The apps and folders that you open, the packages and files in other folders that your project refers to, and what Xcode leaves on your Mac: archives, and the build folders in `DerivedData`. When your project is one folder of a git repository, the code in the rest of that repository is read as well, because it may use yours. What iOS has by itself is read in the SDK of your Xcode. The command changes nothing in there, and writes a file only where you tell it to. The app changes something there only when you click [Move to Trash](/docs/app/#trash) or [Remove code](/docs/dead-code/#app), or save an [order file](/docs/launch/#order-file).
+The apps and folders that you open, the packages and files in other folders that your project refers to, and what Xcode leaves on your Mac: archives, and the build folders in `DerivedData`. When your project is one folder of a git repository, the code in the rest of that repository is read as well, because it may use yours. What iOS has by itself is read in the SDK of your Xcode. The command changes nothing in there, and writes a file only where you tell it to. The app changes something there only when you click [Move to Trash](/docs/app/#trash) or [Remove code](/docs/dead-code/#app), or save an [order file](/docs/launch/#order-file). For **Build and record**, Xcode builds your project, and may write there what it writes in [any build](/docs/launch/#record).
 
 ## What it keeps {#keeps}
 
