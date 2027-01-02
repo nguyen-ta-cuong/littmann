@@ -130,7 +130,7 @@ The app takes the same two, with a home folder that is made up as well. The pass
 open -n -g build/Littmann.app --env HOME=/tmp/somebody --env MADE_UP_STORE=/tmp/store --env LITTMANN_STORE_PROGRAMS=$PWD/tests/store
 ```
 
-The first lines of [the made-up `ipatool`](../tests/store/ipatool) say which files in that folder make it slow, offline, locked or signed out, and with which one that App Store has new terms. [`ui sample`](mac-app.md#seeing-a-change-without-a-window) writes `Nimbus.ipa`.
+The first lines of [the made-up `ipatool`](../tests/store/ipatool) say which files in that folder make it slow, offline, locked or signed out, and with which one that App Store has new terms. An `apps.jsonl` there brings other apps, as [the one of the film](../site/film/shoot/store.jsonl) does. [`ui sample`](mac-app.md#seeing-a-change-without-a-window) writes `Nimbus.ipa`.
 
 ## When a new ipatool is out
 

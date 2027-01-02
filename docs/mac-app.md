@@ -238,7 +238,7 @@ mkdir -p /tmp/shots
 | `ui shots FOLDER dark` | Draws every scene to a PNG. `light` draws the other mode |
 | `ui shots FOLDER dark app 06` | Draws only the part `app`, and with `06` only scenes whose names begin like that. `ui` alone lists the parts |
 | `ui shots FOLDER dark APP [BASE]` | Draws an app of yours, and with a second build also how the two differ |
-| `ui sample FOLDER` | Writes Nimbus, the made-up app of these pictures, with its project, its LinkMaps, its owners and an older build. Open that to try the app |
+| `ui sample FOLDER` | Writes Nimbus, the made-up app of these pictures, with its project, its LinkMaps, its owners and an older build. Open that to try the app. In `launch` is what a recording of it takes, for the film |
 | `ui launch FILE` | Writes how Nimbus starts, for the live window on the website (`site/page/demo/data/launch.json`) |
 | `ui film FOLDER dark` | Draws what moves, picture by picture |
 | `ui frames`, `ui frames red` | Times the map, the lists, the pages of a launch and the sidebars, or only a map full of red cells |

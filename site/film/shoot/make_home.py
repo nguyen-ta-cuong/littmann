@@ -11,6 +11,7 @@ import math
 import os
 import plistlib
 import shutil
+import struct
 import subprocess
 import sys
 import zipfile
@@ -82,6 +83,15 @@ def disk_sizes(car):
         if r.get("AssetType") == "Image":
             out[r["Name"]] = out.get(r["Name"], 0) + r.get("SizeOnDisk", 0)
     return out
+
+
+def encrypted(path):
+    """Has the binary at `path` say what each one from the App Store says: that Apple has encrypted its code. Then nobody can tell which module is how large."""
+    data = bytearray(path.read_bytes())
+    count, size = struct.unpack_from("<II", data, 16)
+    struct.pack_into("<II", data, 16, count + 1, size + 24)
+    struct.pack_into("<6I", data, 32 + size, 0x2C, 24, 16_384, 4_096, 1, 0)
+    path.write_bytes(data)
 
 
 def main():
@@ -207,7 +217,10 @@ def main():
         shutil.copytree(work / "app.xcassets" / f"{name}.imageset", into / f"{name}.imageset")
     used = [n for n in sides if n not in ("sunrise-hero", "onboarding-map", "paywall-globe")]
     (project / "App/Weather/Home.swift").write_text("import SwiftUI\n\nstruct Home: View {\n    let kind: String\n\n    var body: some View {\n        VStack {\n            Text(kind)\n" + "".join(f'            Image("{n}")\n' for n in used) + "        }\n    }\n}\n")
-    shutil.copy(sample / "owners.json", project / ".littmann-owners.json")
+    # Whose the frameworks are, and the libraries that have other names in the take about the launch (bench/ui/filmed.blood).
+    owners = json.loads((sample / "owners.json").read_text())
+    owners["rules"] += [{"module": name, "owner": owner} for name, owner in (("Realm", "@platform"), ("NimbusKit", "@platform"), ("Turf", "@maps"), ("NimbusAds", "@growth"), ("NimbusMeasurement", "@growth"))]
+    (project / ".littmann-owners.json").write_text(json.dumps(owners))
 
     build = home / "Library/Developer/Xcode/DerivedData/Nimbus-fzqwhkxotbnevrdlaymcpgsuijok"
     maps = build / "Build/Intermediates.noindex/ArchiveIntermediates/Nimbus/IntermediateBuildFilesPath/Nimbus.build/Release-iphoneos/Nimbus.build"
@@ -215,7 +228,27 @@ def main():
     shutil.copy(sample / "Nimbus-LinkMap-normal-arm64.txt", maps / "Nimbus-LinkMap-normal-arm64.txt")
     (build / "info.plist").write_bytes(plistlib.dumps({"WorkspacePath": str(project / "Nimbus.xcodeproj")}))
 
+    # The same build for the simulator, which is the one that the tab Launch has Xcode start.
+    products = build / "Build/Products/Release-iphonesimulator/Nimbus.app"
+    shutil.copytree(sample / "launch/Nimbus.app", products)
+    for path in (sample / "launch").glob("*-LinkMap-normal-arm64.txt"):
+        at = build / "Build/Intermediates.noindex/Nimbus.build/Release-iphonesimulator" / f"{path.name.split('-LinkMap')[0]}.build"
+        at.mkdir(parents=True)
+        shutil.copy(path, at)
+    built = (noon - timedelta(minutes=36)).timestamp()
+    os.utime(products, (built, built))
+
     shutil.copy(sample / "Nimbus-7.3.2-LinkMap-normal-arm64.txt", home.parent / "home-work" / "old-LinkMap.txt")
+
+    # The same release as the App Store gives it out, for the take in which somebody gets it from there.
+    shop = work / "store-app/Payload/Nimbus.app"
+    shutil.rmtree(shop.parent.parent, ignore_errors=True)
+    shop.parent.mkdir(parents=True)
+    run("cp", "-cR", old, shop)
+    for path in ("Nimbus", *(f"Frameworks/{n}.framework/{n}" for n in ("Realm", "NimbusKit", "Turf")), *(f"PlugIns/{n}.appex/{n}" for n in ("NimbusWidget", "NotificationService"))):
+        encrypted(shop / path)
+    (work / "app.ipa").unlink(missing_ok=True)
+    run("zip", "-q", "-0", "-r", "-X", work / "app.ipa", "Payload", cwd=shop.parent.parent)
 
     # The build after the advice was taken: no picture twice, none that nobody uses, one font. It is kept
     # aside until the film needs an archive that Xcode makes while the app is open.

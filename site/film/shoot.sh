@@ -5,13 +5,14 @@
 #                  somebody who makes an app named Nimbus. Nothing in it is real
 #   icons          puts the icon of the app into site/page/assets
 #   data           has `littmann` measure both builds, for the app in the page, and writes how it starts: site/page/demo/data
-#   take [TAKE …]  films takes, or all of them. A take is a script in shoot/takes
+#   take [TAKE …]  films takes, or all of them. A take is a script in shoot/takes, and with `-light` behind its name the window is light
 #   stills         photographs all tabs but Launch, dark and light, for whoever gets pictures instead of the app, and does `drawings`
 #   drawings       draws the tab Launch and the App Store, and writes the launch for the app in the page. That opens no window, and
 #                  takes nothing of the other steps
-#   frames         makes pictures of the takes, 60 for each second, which the film is cut from (2 GB)
+#   frames [TAKE …] makes pictures of the takes, 60 for each second, which the film is cut from (3 GB)
 #   film           renders the film and the loops into site/page/media (two minutes, with eight browsers: FILM_WORKERS=4 on
 #                  a Mac that has other work)
+#   loops [NAME …] renders only the loops of the front page, for a dark page and for a light one
 #
 # After a change to the icon, the window or Nimbus, all of them in this order bring the website up to date.
 #
@@ -37,12 +38,13 @@ latest=($archives/*/Nimbus.xcarchive(N))
 app=$work/app/Littmann.app
 
 pid() { pgrep -f "^(/private)?$app" | head -1 }
-# Opens the copy without the focus, with the files after it, dark or as `look` says, whatever the Mac is: begin [FILE …]
+# Opens the copy without the focus, with the files after it, dark or as `look` says, whatever the Mac is, and with what is in `also`: begin [FILE …]
+also=()
 begin() {
   local old=$(pid || true)
   if [[ -n $old ]]; then kill $old; sleep .6; fi
   rm -f $PUPPET
-  open -g -n $app --env HOME=$home --env PUPPET=$PUPPET --env PUPPET_LOOK=${look:-Dark} --env DYLD_INSERT_LIBRARIES=$tools/puppet.dylib ${1:+--args} "$@"
+  open -g -n $app --env HOME=$home --env PUPPET=$PUPPET --env PUPPET_LOOK=${look:-Dark} --env DYLD_INSERT_LIBRARIES=$tools/puppet.dylib $also ${1:+--args} "$@"
   for i in {1..50}; do [[ -S $PUPPET ]] && break; sleep .1; done
   if [[ ! -S $PUPPET ]]; then
     kill -9 $(pid) 2> /dev/null || true
@@ -52,35 +54,68 @@ begin() {
   sleep 2.4
 }
 
-# The build that arrives in the take `archive` is not there yet, and the app has never seen it.
+# The build that arrives in the take `archive` is not there yet, and the app has never seen it. Nor has it got anything from the App Store.
 forget() {
   rm -rf $archives/*/*12.10.xcarchive(N) "$home/Library/Application Support/Littmann/builds/"*4125*(N)
   python3 -I - "$home/Library/Application Support/Littmann/"*.json(N) <<'PY'
-import json, sys
+import json, os, sys
+got = "/Littmann/store/"
 for path in sys.argv[1:]:
     known = json.load(open(path))
     for name, rows in known.items():
         if isinstance(rows, list):
-            known[name] = [r for r in rows if "12.10.xcarchive" not in json.dumps(r)]
+            known[name] = [r for r in rows if "12.10.xcarchive" not in json.dumps(r) and not (isinstance(r, dict) and got in str(r.get("path")))]
+            for r in known[name]:
+                if isinstance(r, dict) and got in str(r.get("base")):
+                    if r.get("base_kept") and os.path.exists(r["base_kept"]):
+                        os.remove(r["base_kept"])
+                    r["base"] = r["base_kept"] = None
     json.dump(known, open(path, "w"))
 PY
+  rm -rf "$home/Library/Application Support/Littmann/store"
 }
 
 # No window opens for what is made up from end to end.
 drawings() {
   mkdir -p $tools $work/stills
   blood $store build bench.ui.main -o $tools/uibench
-  $tools/uibench shots $work/stills dark store 88-store-versions-site
-  cwebp -quiet -q 86 -m 6 -sharp_yuv $work/stills/dark-88-store-versions-site.png -o site/page/media/store.webp
+  for look to in dark store light store-light; do
+    $tools/uibench shots $work/stills $look store 88-store-versions-site
+    cwebp -quiet -q 86 -m 6 -sharp_yuv $work/stills/$look-88-store-versions-site.png -o site/page/media/$to.webp
+  done
   # Nobody has recorded this launch, which the app in the page shows as well. All the small squares take less room when nothing is lost.
   $tools/uibench launch site/page/demo/data/launch.json
   for look in dark light; do $tools/uibench shots $work/stills $look launch 121-launch-site; done
-  for to from in launch dark-121-launch-site launch-light light-121-launch-site launch-clip dark-121-launch-site-clip; do
+  for to from in launch dark-121-launch-site launch-light light-121-launch-site launch-clip dark-121-launch-site-clip launch-clip-light light-121-launch-site-clip; do
     cwebp -quiet -lossless -z 9 -m 6 $work/stills/$from.png -o site/page/media/$to.webp
   done
 }
 
+media=site/page/media url=http://localhost:4398 server=
+# In a function, zsh would do this when the function ends.
+trap '[[ -z $server ]] || kill $server' EXIT
+serve() {
+  node site/serve.mjs site/film site/page build/site $work --port 4398 > /dev/null & server=$!
+  sleep .5
+}
+
+# What the front page shows of two takes, each as dark or as light as the page, and the picture that stands there until it plays: loops [NAME …]
+loops() {
+  local name still second jobs=()
+  [[ $# -eq 0 ]] && set -- changes changes-light archive archive-light
+  for name in "$@"; do
+    still=$name second=3.4; [[ $name == changes* ]] && still=${name/changes/changes-clip} second=4.6
+    { node site/film/render.mjs "$url/clip.html?name=$name" all $work/$name.mp4 2
+      ffmpeg -v error -y -i $work/$name.mp4 -an -c:v libx264 -preset slow -crf 24 -profile:v high -pix_fmt yuv420p -tune animation -movflags +faststart $media/$name.mp4
+      ffmpeg -v error -y -ss $second -i $media/$name.mp4 -frames:v 1 $work/$still.png
+      cwebp -quiet -q 86 -m 6 $work/$still.png -o $media/$still.webp } & jobs+=($!)
+  done
+  # Not for the server, which goes on.
+  wait $jobs
+}
+
 case ${1:-} in
+loops) shift; serve; loops "$@" ;;
 prepare)
   mkdir -p $tools $work/sample $work/takes
   blood $store build bench.ui.main -o $tools/uibench
@@ -94,6 +129,12 @@ prepare)
   clang -dynamiclib -fobjc-arc -O2 -w -framework AppKit site/film/shoot/puppet.m -o $tools/puppet.dylib
   codesign --force --sign - $tools/puppet.dylib
   python3 -I site/film/shoot/make_home.py $work/sample $home
+  # An Xcode with simulators that are made up, and an App Store with apps that are.
+  rm -rf $work/Xcode $work/store; mkdir -p $work/Xcode/usr/bin $work/store
+  cp site/film/shoot/xcrun $work/Xcode/usr/bin/xcrun; cp -R $work/sample/launch $work/Xcode/launch
+  ln -s "$(xcode-select -p)/Platforms" $work/Xcode/Platforms
+  cp site/film/shoot/store.jsonl $work/store/apps.jsonl; print -n sam@nimbus.example > $work/store/account; print 70 0.1 > $work/store/pieces; : > $work/store/owned-6400000001
+  mv $work/home-work/app.ipa $work/store/app.ipa
   $tools/icon $app $work/icon-1024.png 1024 ;;
 icons)
   # The icon is the 824 points in the middle, and the rest is room for its shadow, which a page does not need. The dots
@@ -119,10 +160,11 @@ PY
   $tools/uibench launch $root/site/page/demo/data/launch.json ;;
 take)
   shift
-  takes=("$@"); [[ $# -eq 0 ]] && takes=(open zoom finding trash code owners changes history symbols sides archive)
+  takes=("$@"); [[ $# -eq 0 ]] && takes=(open zoom finding trash code owners changes changes-light history symbols sides archive archive-light launch store)
   forget
   for t in $takes; do
-    case $t in
+    also=(); look=Dark; [[ $t == *-light ]] && look=Light
+    case ${t%-light} in
       open) # Somebody opens the app for the first time.
         rm -rf "$home/Library/Application Support/Littmann"; cp $work/sample/Nimbus-LinkMap-normal-arm64.txt $derived; begin ;;
       changes) # The app once saw 7.3.2 while its linker map was there, so it kept what it is made of.
@@ -132,12 +174,20 @@ take)
         # The first time it takes half a second to arrive, and would miss that look.
         sh site/film/shoot/arrive.sh; forget
         begin $latest; sleep 1.2 ;;
+      launch) forget # Somebody has recorded 7.3.2 when that came out. For a launch the linker maps have a line for each function, and every framework has one.
+        own="$home/Library/Application Support/Littmann/launches"; rm -rf $own; mkdir -p $own; rm -f $work/Xcode/launches
+        cp $work/sample/launch/before.launch.json "$own/Nimbus 7.3.2 (4087) 2026-12-18 16.52.05.launch.json"; touch -t 202612181652.05 $own/*
+        for name in Nimbus Realm NimbusKit Turf; do mkdir -p ${derived:h:h}/$name.build; cp $work/sample/launch/$name-LinkMap-normal-arm64.txt ${derived:h:h}/$name.build; done
+        also=(--env DEVELOPER_DIR=$work/Xcode); begin $latest ;;
+      store) forget; also=(--env LITTMANN_STORE_PROGRAMS=$root/tests/store --env MADE_UP_STORE=$work/store); begin $latest ;;
     esac
-    $tools/stage $(pid) $work/takes/$t.mov site/film/shoot/takes/$t.txt
+    $tools/stage $(pid) $work/takes/$t.mov site/film/shoot/takes/${t%-light}.txt
     if [[ $t == trash && ! -d $home/Developer/nimbus-ios/App/Assets.xcassets/sunrise-hero.imageset ]]; then
       print -u2 "Your Trash still has what this take moved there: sunrise-hero, onboarding-map and paywall-globe."
     elif [[ $t == code && ! -f $home/Developer/nimbus-ios/App/Weather/HourStrip.swift ]]; then
       print -u2 "Your Trash still has what this take moved there: HourStrip.swift."
+    elif [[ $t == launch ]]; then
+      rm -rf ${derived:h:h}/{Realm,NimbusKit,Turf}.build; cp $work/sample/Nimbus-LinkMap-normal-arm64.txt $derived
     fi
   done
   kill $(pid) ;;
@@ -169,19 +219,25 @@ stills)
   wait ;;
 drawings) drawings ;;
 frames)
+  shift; takes=("$@"); [[ $# -eq 0 ]] && takes=($work/takes/*.mov(:t:r))
   # While a window is filmed, macOS puts a sign over its buttons. This is how they look without it.
-  begin; $tools/stage $(pid) - =(print "size 1240 780\nplace 640 790\nwait 1500\nshot $work/window.png"); kill $(pid)
-  magick $work/window.png -crop 170x104+0+0 +repage $work/buttons.png
-  for t in $work/takes/*.mov; do
-    name=${t:t:r}; rm -rf $work/frames/$name; mkdir -p $work/frames/$name
-    ffmpeg -v error -y -i $t -i $work/buttons.png -filter_complex "[0:v]fps=60[v];[v][1:v]overlay=0:0" -q:v 2 $work/frames/$name/%05d.jpg &
+  for look in Dark Light; do
+    begin; $tools/stage $(pid) - =(print "size 1240 780\nplace 640 790\nwait 1500\nshot $work/window.png"); kill $(pid)
+    magick $work/window.png -crop 170x104+0+0 +repage $work/buttons-$look.png
+  done
+  # A photo has not quite the colors of a film, so what is around the buttons gets that of the bar in each take.
+  color() { magick $1 -crop 30x12+$2+80 +repage -resize '1x1!' -format '%[pixel:p{0,0}]' info: }
+  for name in $takes; do
+    t=$work/takes/$name.mov buttons=$work/buttons-Dark.png; [[ $name == *-light ]] && buttons=$work/buttons-Light.png
+    rm -rf $work/frames/$name; mkdir -p $work/frames/$name
+    { ffmpeg -v error -y -i $t -frames:v 1 $work/frames/$name.png
+      magick $buttons -fuzz 4% -fill "$(color $work/frames/$name.png 190)" -opaque "$(color $buttons 20)" $work/frames/$name-buttons.png
+      ffmpeg -v error -y -i $t -i $work/frames/$name-buttons.png -filter_complex "[0:v]fps=60[v];[v][1:v]overlay=0:0" -q:v 2 $work/frames/$name/%05d.jpg
+      rm $work/frames/$name.png $work/frames/$name-buttons.png } &
   done
   wait ;;
 film)
-  media=site/page/media; url=http://localhost:4398
-  node site/serve.mjs site/film site/page build/site $work --port 4398 > /dev/null & server=$!
-  trap "kill $server" EXIT
-  sleep .5
+  serve
   node site/film/sounds.mjs $work/takes > $work/sounds.json
   python=build/tools/python/bin/python3; [[ -x $python ]] || python=python3
   $python site/film/score.py $work/sounds.json $work/score.wav
@@ -202,15 +258,7 @@ about["sha256"] = digest
 with open(path, "w", encoding="utf-8") as f:
     f.write(json.dumps(about, indent=2, ensure_ascii=False) + "\n")
 PY
-  for name in changes archive; do
-    node site/film/render.mjs "$url/clip.html?name=$name" all $work/$name.mp4 2
-    ffmpeg -v error -y -i $work/$name.mp4 -an -c:v libx264 -preset slow -crf 24 -profile:v high -pix_fmt yuv420p -tune animation -movflags +faststart $media/$name.mp4
-  done
-  # What stands there until a loop plays.
-  ffmpeg -v error -y -ss 4.6 -i $media/changes.mp4 -frames:v 1 $work/changes.png
-  ffmpeg -v error -y -ss 3.4 -i $media/archive.mp4 -frames:v 1 $work/archive.png
-  cwebp -quiet -q 86 -m 6 $work/changes.png -o $media/changes-clip.webp
-  cwebp -quiet -q 86 -m 6 $work/archive.png -o $media/archive.webp
+  loops
   node site/film/render.mjs $url/film.html still $work/posters 5.15
   magick $work/posters/05.15.jpg -quality 84 $media/film.jpg
   magick $work/posters/05.15.jpg -resize 1200x675 -gravity center -crop 1200x630+0+0 +repage -quality 88 site/page/assets/card.jpg
