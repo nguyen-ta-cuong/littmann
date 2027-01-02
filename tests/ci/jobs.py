@@ -382,6 +382,7 @@ LAUNCHES = [
     ('without any linker map, in a shell that ends at unknown variables', ('cd "$RUNNER_TEMP"\n', 'set -u; cd "$RUNNER_TEMP"; rm -r sim/Build/Intermediates.noindex\n'), False, None, 2, ['**Nothing was recorded, E_INVALID_ARGS:** nothing that runs in sim/Build/Products/Release-iphonesimulator/Nimbus.app would have a name without the linker map of its executable: there is none.']),
     ('with a simulator that is not there', ("'iPhone 17'", "'iPhone 99'"), False, None, 2, ["**Nothing was recorded, E_INVALID_ARGS:** there is no simulator called 'iPhone 99'."]),
     ('with an app that does not start', None, False, ('"simctl launch") ', '"simctl launch") echo "The request was denied" >&2; exit 4; '), 5, ['**Nothing was recorded, E_LAUNCH_FAILED:** cannot start Nimbus.app: The request was denied.\n']),
+    ('with a simulator that goes off meanwhile', None, False, ('"simctl launch") ', '"simctl launch") echo Shutdown > "$at/state"; echo "Unable to lookup in current state: Shutdown" >&2; exit 4; '), 5, ['**Nothing was recorded, E_LAUNCH_FAILED:** iPhone 17 went off before the recording was done. ']),
 ]
 
 

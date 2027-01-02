@@ -91,7 +91,9 @@ at=$(dirname "$0")/../../..
 echo "$*" >> "$at/calls"
 case "$1 $2" in
   "--sdk iphonesimulator") while [ $# -gt 1 ]; do [ "$1" = -o ] && : > "$2"; shift; done ;;
-  "simctl list") cat "$at/list.json" ;;
+  "simctl list") sed "s/STATE/$(cat "$at/state" 2> /dev/null || echo Shutdown)/" "$at/list.json" ;;
+  "simctl boot") echo Booted > "$at/state" ;;
+  "simctl shutdown") echo Shutdown > "$at/state" ;;
   "simctl bootstatus") [ ! -e "$at/slow-start" ] || sleep 60 ;;
   "simctl launch") cp "$at/hits" "$SIMCTL_CHILD_LITTMANN_HITS"; sleep 1000 > /dev/null 2>&1 & echo $! > "$at/app"; echo "com.example.nimbus: $!" ;;
   "simctl terminate") kill -9 "$(cat "$at/app")" ;;
@@ -122,7 +124,7 @@ class Desk(Place):
         runtime = 'com.apple.CoreSimulator.SimRuntime.iOS-26-5'
         for name, text in {
             'Xcode/usr/bin/xcrun': XCRUN.encode(), 'hits': head + image.ljust(1088, b'\0') + struct.pack('<IIQ', 0, 1, 0).ljust(64, b'\0'),
-            'list.json': json.dumps({'runtimes': [{'identifier': runtime, 'version': '26.5'}], 'devices': {runtime: [{'udid': 'U', 'name': 'iPhone 17', 'state': 'Shutdown', 'isAvailable': True}]}}).encode(),
+            'list.json': json.dumps({'runtimes': [{'identifier': runtime, 'version': '26.5'}], 'devices': {runtime: [{'udid': 'U', 'name': 'iPhone 17', 'state': 'STATE', 'isAvailable': True}]}}).encode(),
             'Nimbus.app/Info.plist': plistlib.dumps({'CFBundleIdentifier': 'com.example.nimbus', 'CFBundleExecutable': 'Nimbus'}), 'Nimbus.app/Nimbus': a_program(4096),
             'map.txt': b'# Path: /b/Nimbus.app/Nimbus\n# Arch: arm64\n# Object files:\n[  0] linker synthesized\n[  1] /b/Home.o\n# Sections:\n# Address\tSize    \tSegment\tSection\n'
                        b'0x100004000\t0x00001000\t__TEXT\t__text\n# Symbols:\n# Address\tSize    \tFile  Name\n0x100004000\t0x00001000\t[  1] _main\n'}.items():
