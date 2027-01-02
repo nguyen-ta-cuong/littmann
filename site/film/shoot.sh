@@ -9,12 +9,13 @@
 #   stills         photographs all tabs but Launch, dark and light, for whoever gets pictures instead of the app, and does `drawings`
 #   drawings       draws the tab Launch and the App Store, and writes the launch for the app in the page. That opens no window, and
 #                  takes nothing of the other steps
-#   frames [TAKE …] makes pictures of the takes, 60 for each second, which the film is cut from (3 GB)
+#   frames [TAKE …] makes pictures of the takes, 60 for each second, which the film is cut from (4 GB)
 #   film           renders the film and the loops into site/page/media (two minutes, with eight browsers: FILM_WORKERS=4 on
 #                  a Mac that has other work)
 #   loops [NAME …] renders only the loops of the front page, for a dark page and for a light one
 #
-# After a change to the icon, the window or Nimbus, all of them in this order bring the website up to date.
+# After a change to the icon, the window or Nimbus, all of them in this order bring the website up to date. Between `frames` and
+# `film`, somebody measures the takes `launch` and `store`: they are cut on moments that are others each time (site/README.md).
 #
 # The copy has a bundle id of its own and never comes to the front, so nobody has to stop working. What is copied in a
 # take stays in the copy. It takes Xcode, ImageMagick, ffmpeg, cwebp, Google Chrome, `puppeteer-core` (see render.mjs),
@@ -38,11 +39,15 @@ latest=($archives/*/Nimbus.xcarchive(N))
 app=$work/app/Littmann.app
 
 pid() { pgrep -f "^(/private)?$app" | head -1 }
+# It could write its memory once more while somebody changes that, so it goes first.
+quit() {
+  local old=$(pid || true)
+  if [[ -n $old ]]; then kill $old; sleep .6; fi
+}
 # Opens the copy without the focus, with the files after it, dark or as `look` says, whatever the Mac is, and with what is in `also`: begin [FILE …]
 also=()
 begin() {
-  local old=$(pid || true)
-  if [[ -n $old ]]; then kill $old; sleep .6; fi
+  quit
   rm -f $PUPPET
   open -g -n $app --env HOME=$home --env PUPPET=$PUPPET --env PUPPET_LOOK=${look:-Dark} --env DYLD_INSERT_LIBRARIES=$tools/puppet.dylib $also ${1:+--args} "$@"
   for i in {1..50}; do [[ -S $PUPPET ]] && break; sleep .1; done
@@ -54,19 +59,23 @@ begin() {
   sleep 2.4
 }
 
-# The build that arrives in the take `archive` is not there yet, and the app has never seen it. Nor has it got anything from the App Store.
+# The build that arrives in the take `archive` is not there yet, and the app has never seen it. Nor has it got anything from the App Store. With `all`, no build stands beside an older one
+# either, and the app has kept nothing of any, such as the modules of the frameworks, whose linker maps are only there in the take `launch`: forget [all]
 forget() {
+  quit
   rm -rf $archives/*/*12.10.xcarchive(N) "$home/Library/Application Support/Littmann/builds/"*4125*(N)
-  python3 -I - "$home/Library/Application Support/Littmann/"*.json(N) <<'PY'
+  [[ ${1:-} != all ]] || rm -rf "$home/Library/Application Support/Littmann/builds"
+  python3 -I - "${1:-}" "$home/Library/Application Support/Littmann/"*.json(N) <<'PY'
 import json, os, sys
 got = "/Littmann/store/"
-for path in sys.argv[1:]:
+beside = "/" if sys.argv[1] == "all" else got
+for path in sys.argv[2:]:
     known = json.load(open(path))
     for name, rows in known.items():
         if isinstance(rows, list):
             known[name] = [r for r in rows if "12.10.xcarchive" not in json.dumps(r) and not (isinstance(r, dict) and got in str(r.get("path")))]
             for r in known[name]:
-                if isinstance(r, dict) and got in str(r.get("base")):
+                if isinstance(r, dict) and r.get("base") and beside in r["base"]:
                     if r.get("base_kept") and os.path.exists(r["base_kept"]):
                         os.remove(r["base_kept"])
                     r["base"] = r["base_kept"] = None
@@ -129,8 +138,8 @@ prepare)
   clang -dynamiclib -fobjc-arc -O2 -w -framework AppKit site/film/shoot/puppet.m -o $tools/puppet.dylib
   codesign --force --sign - $tools/puppet.dylib
   python3 -I site/film/shoot/make_home.py $work/sample $home
-  # An Xcode with simulators that are made up, and an App Store with apps that are.
-  rm -rf $work/Xcode $work/store; mkdir -p $work/Xcode/usr/bin $work/store
+  # An Xcode with simulators that are made up, and an App Store with apps that are. The app starts the programs of both, so none of them may lie in Documents.
+  rm -rf $work/Xcode $work/store $work/programs; mkdir -p $work/Xcode/usr/bin $work/store; cp -R tests/store $work/programs
   cp site/film/shoot/xcrun $work/Xcode/usr/bin/xcrun; cp -R $work/sample/launch $work/Xcode/launch
   ln -s "$(xcode-select -p)/Platforms" $work/Xcode/Platforms
   cp site/film/shoot/store.jsonl $work/store/apps.jsonl; print -n sam@nimbus.example > $work/store/account; print 70 0.1 > $work/store/pieces; : > $work/store/owned-6400000001
@@ -160,15 +169,16 @@ PY
   $tools/uibench launch $root/site/page/demo/data/launch.json ;;
 take)
   shift
-  takes=("$@"); [[ $# -eq 0 ]] && takes=(open zoom finding trash code owners changes changes-light history symbols sides archive archive-light launch store)
+  # A take without a beginning of its own goes on where the one before it ends, and its window is as dark or as light. So a light one comes behind all that go on after the dark one.
+  takes=("$@"); [[ $# -eq 0 ]] && takes=(open zoom finding trash code owners changes history symbols sides changes-light archive archive-light launch store)
   forget
   for t in $takes; do
     also=(); look=Dark; [[ $t == *-light ]] && look=Light
     case ${t%-light} in
       open) # Somebody opens the app for the first time.
         rm -rf "$home/Library/Application Support/Littmann"; cp $work/sample/Nimbus-LinkMap-normal-arm64.txt $derived; begin ;;
-      changes) # The app once saw 7.3.2 while its linker map was there, so it kept what it is made of.
-        cp $work/sample/Nimbus-7.3.2-LinkMap-normal-arm64.txt $derived; begin $archives/2026-12-18/*.xcarchive
+      changes) # The app once saw 7.3.2 while its linker map was there, so it kept what it is made of. Nothing has stood beside it yet: that is what somebody clicks for.
+        forget all; cp $work/sample/Nimbus-7.3.2-LinkMap-normal-arm64.txt $derived; begin $archives/2026-12-18/*.xcarchive
         cp $work/sample/Nimbus-LinkMap-normal-arm64.txt $derived; begin $latest ;;
       archive) # The app looks for new archives every two seconds. The next look comes just after the one in the take has arrived.
         # The first time it takes half a second to arrive, and would miss that look.
@@ -179,7 +189,7 @@ take)
         cp $work/sample/launch/before.launch.json "$own/Nimbus 7.3.2 (4087) 2026-12-18 16.52.05.launch.json"; touch -t 202612181652.05 $own/*
         for name in Nimbus Realm NimbusKit Turf; do mkdir -p ${derived:h:h}/$name.build; cp $work/sample/launch/$name-LinkMap-normal-arm64.txt ${derived:h:h}/$name.build; done
         also=(--env DEVELOPER_DIR=$work/Xcode); begin $latest ;;
-      store) forget; also=(--env LITTMANN_STORE_PROGRAMS=$root/tests/store --env MADE_UP_STORE=$work/store); begin $latest ;;
+      store) forget; also=(--env LITTMANN_STORE_PROGRAMS=$work/programs --env MADE_UP_STORE=$work/store); begin $latest ;;
     esac
     $tools/stage $(pid) $work/takes/$t.mov site/film/shoot/takes/${t%-light}.txt
     if [[ $t == trash && ! -d $home/Developer/nimbus-ios/App/Assets.xcassets/sunrise-hero.imageset ]]; then
@@ -193,15 +203,16 @@ take)
   kill $(pid) ;;
 stills)
   mkdir -p $work/stills
-  forget
-  # In a new home, nobody has said yes to the project, the linker map and the older build. That one keeps a map of its own once
-  # somebody has said yes to one.
+  # Whatever has been filmed before, the photos are the same.
+  forget all
+  yes() { print "size 1240 780\nplace 640 790\nwait 1500\n$1" > $work/yes.txt; $tools/stage $(pid) - $work/yes.txt }
+  # In a new home, nobody has said yes to the project and the linker map.
   if ! grep -q '"project": *"' "$home/Library/Application Support/Littmann/recent.json" 2> /dev/null; then
-    yes() { print "size 1240 780\nplace 640 790\nwait 1500\n$1" > $work/yes.txt; $tools/stage $(pid) - $work/yes.txt }
     cp $work/sample/Nimbus-LinkMap-normal-arm64.txt $derived; begin $latest; yes "click 252 276 200\nwait 2500\nclick 252 252 200\nwait 2500"
-    cp $work/sample/Nimbus-7.3.2-LinkMap-normal-arm64.txt $derived; begin $archives/2026-12-18/*.xcarchive; sleep 3
-    cp $work/sample/Nimbus-LinkMap-normal-arm64.txt $derived; begin $latest; yes "click 238 353 200\nwait 2500"
   fi
+  # And to the older build, which keeps what it is made of while its linker map is there.
+  cp $work/sample/Nimbus-7.3.2-LinkMap-normal-arm64.txt $derived; begin $archives/2026-12-18/*.xcarchive; sleep 3
+  cp $work/sample/Nimbus-LinkMap-normal-arm64.txt $derived; begin $latest; yes "click 238 353 200\nwait 2500"
   for look in Dark Light; do
     begin $latest
     { print "size 1240 780\nplace 640 790\nwait 1500\nshot $work/stills/map-$look.png"
@@ -242,11 +253,10 @@ film)
   python=build/tools/python/bin/python3; [[ -x $python ]] || python=python3
   $python site/film/score.py $work/sounds.json $work/score.wav
   node site/film/render.mjs $url/film.html all $work/silent.mp4 ${FILM_WORKERS:-8}
-  # Loud enough for a phone, with nothing cut off.
-  said=$(ffmpeg -hide_banner -i $work/score.wav -af loudnorm=I=-15:TP=-1.5:LRA=9:print_format=json -f null - 2>&1 | sed -n '/^{/,/^}/p')
-  of() { print -r -- $said | sed -nE "s/.*\"$1\" : \"([^\"]+)\".*/\1/p" }
-  ffmpeg -v error -y -i $work/silent.mp4 -i $work/score.wav -map 0:v -map 1:a -c:v libx264 -preset slow -crf 24 -profile:v high -pix_fmt yuv420p -g 120 -bf 3 -tune animation -movflags +faststart -c:a aac -b:a 192k -ar 48000 \
-    -af "loudnorm=I=-15:TP=-1.5:LRA=9:measured_I=$(of input_i):measured_TP=$(of input_tp):measured_LRA=$(of input_lra):measured_thresh=$(of input_thresh):offset=$(of target_offset):linear=true" -shortest $media/film.mp4
+  # Loud enough for a phone, with nothing cut off. All of it is turned up or down by the same: left to itself, loudnorm would lift the rest in the middle, in which there is nothing to hear.
+  said=$(ffmpeg -hide_banner -i $work/score.wav -af loudnorm=print_format=json -f null - 2>&1 | sed -n '/^{/,/^}/p')
+  gain=$(python3 -I -c 'import json, sys; said = json.loads(sys.argv[1]); print(round(min(-15 - float(said["input_i"]), -1.5 - float(said["input_tp"])), 2))' $said)
+  ffmpeg -v error -y -i $work/silent.mp4 -i $work/score.wav -map 0:v -map 1:a -c:v libx264 -preset slow -crf 25 -profile:v high -pix_fmt yuv420p -g 120 -bf 3 -tune animation -movflags +faststart -c:a aac -b:a 192k -ar 48000 -af volume=${gain}dB -shortest $media/film.mp4
   # Cloudflare takes no file of more than 25 MiB.
   (( $(stat -f %z $media/film.mp4) <= 25 << 20 )) || { print -u2 "$media/film.mp4 is too large for Cloudflare. Raise -crf by one"; exit 1 }
   # Git has the sum of the film and not the film. By that, site/build.mjs and site/publish.sh know which one is the right one.

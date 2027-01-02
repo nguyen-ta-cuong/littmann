@@ -9,9 +9,9 @@ const clamp = (x, a = 0, b = 1) => Math.min(b, Math.max(a, x))
 const mix = (a, b, t) => a + (b - a) * t
 const out = t => 1 - (1 - clamp(t)) ** 4
 const both = t => { t = clamp(t); return t < .5 ? 8 * t ** 4 : 1 - (-2 * t + 2) ** 4 / 2 }
-const eases = { out: t => 1 - 2 ** (-10 * clamp(t)) * (1 - clamp(t)), both, line: t => clamp(t) }
+const eases = { out: t => 1 - 2 ** (-10 * clamp(t)) * (1 - clamp(t)), both, line: t => clamp(t), push: t => 1 - (1 - clamp(t)) ** 3 }
 const show = (el, on) => { el.style.display = on ? '' : 'none' }
-const { agent, archive, lighter, name, aah } = PARTS
+const { rest, heart, back, agent, archive, lighter, name, aah } = PARTS
 
 const [module, before, app, fixed] = await Promise.all([WebAssembly.compileStreaming(fetch('/wasm/pulse.wasm')), ...['base', 'nimbus', 'fixed'].map(n => fetch(`/data/${n}.txt`).then(r => r.text()))])
 await Promise.all(['880 100px Archivo', 'italic 600 100px Besley', '500 30px "Sometype Mono"', '640 30px "Sometype Mono"'].map(f => document.fonts.load(f)))
@@ -108,26 +108,34 @@ window.seek = async n => {
   // The body, and the way into the glass.
   show($('#tissue'), inBody)
   if (inBody) {
-    body.view.glass = bar < 3.9 ? 0 : 1
     body.view.ink = clamp(bar / .22) * (1 - clamp((bar - name + .3) / .28))
+    body.view.glass = bar < 3.9 ? 0 : again ? body.view.ink : 1
     body.draw()
     const into = again ? 0 : clamp((bar - 7.42) / .58), z = Math.exp(into ** 3 * Math.log(16)), slow = bar < 7.42 ? 1 + bar * .004 : 1.0297
     const { x, y } = body.lens, k = z * (again ? 1 + (bar - lighter) * .006 : slow)
     $('#tissue').style.transform = `translate(${mix(0, 960 - x, into ** 2)}px, ${mix(0, 540 - y, into ** 2)}px) translate(${x}px, ${y}px) scale(${k}) translate(${-x}px, ${-y}px)`
     $('#glass').style.transform = `translate(${x - R}px, ${y - R}px)`
-    $('#glass').style.opacity = body.view.glass * (again ? body.view.ink : 1) * (1 - clamp((into - .12) / .3))
+    $('#glass').style.opacity = body.view.glass * (1 - clamp((into - .12) / .3))
   }
+
+  // The red light goes out with the music, and then each beat of the heart lights it for a moment.
+  const red = bar < rest || bar >= back ? 1 : bar < heart ? 1 - clamp((bar - rest) / .9) : 1 - .5 * clamp(((bar * 2) % 1) * 1.5)
 
   // The app.
   const win = $('#win'), pointer = $('#pointer'), ring = $('#ring')
-  for (const el of [win, pointer, $('#side')]) show(el, !!take)
+  for (const el of [win, pointer, $('#side'), $('#red')]) show(el, !!take)
   show(ring, false)
   if (take) {
     const second = secondAt(take, bar), shot = await picture(take.name, second)
     if (shot) $('#shot').getContext('2d').drawImage(shot, 0, 0, 2480, 1560)
-    const [wx, wy, s, sx, sy] = cameraAt(take.camera, bar), put = (x, y) => [sx + (x - wx) * s, sy + (y - wy) * s]
+    // Whoever has no sound sees the heart all the same.
+    const beat = take.beats && bar >= take.beats[0] && bar < take.beats[1] ? 1 + .024 * Math.exp(-(((((bar * 2) % 1) * BEAT - .08) / .07) ** 2)) : 1
+    const [wx, wy, near, sx, sy] = cameraAt(take.camera, bar), s = near * beat, put = (x, y) => [sx + (x - wx) * s, sy + (y - wy) * s]
     const [ox, oy] = put(0, 0)
     win.style.transform = `translate(${ox}px, ${oy}px) scale(${s})`
+    // Light falls only on what matters, where the picture would otherwise cut a sentence in two.
+    const lit = take.lit?.find(([from, to]) => bar >= from && bar < to)
+    $('#shot').style.maskImage = lit ? `linear-gradient(${lit[2].map(([y, light]) => `rgb(0 0 0 / ${light}) ${y}px`).join(', ')})` : ''
     const [px, py] = pointerAt(logs[take.name], second), [x, y] = put(px, py)
     const click = logs[take.name].filter(e => e.k === 'click' && e.t <= second).at(-1), since = click ? second - click.t : 9
     const press = 1 - .16 * Math.exp(-(((since - .05) / .06) ** 2)), k = (1.55 + .28 * Math.min(s, 2)) * press
@@ -139,10 +147,14 @@ window.seek = async n => {
       ring.style.transform = `translate(${cx}px, ${cy}px) scale(${.35 + out(since / .42) * 1.5})`
       ring.style.opacity = 1 - since / .42
     }
-    $('#side').style.transform = `scaleX(${take.side ?? 1})`
-    $('#side').style.opacity = take.name === 'open' ? clamp((bar - 8.62) / .25) : 1
+    // What is behind the words fades where it always does, times `side`, or between the two places that `side` has for this bar.
+    const side = $('#side').style, ends = Array.isArray(take.side) && take.side.filter(([b]) => bar >= b).at(-1)
+    side.transform = $('#red').style.transform = `scaleX(${ends ? 1 : take.side ?? 1})`
+    side.background = ends ? `linear-gradient(90deg, #12070a 0, #12070a ${ends[1]}px, #12070a00 ${ends[2]}px)` : ''
+    side.opacity = take.name === 'open' ? clamp((bar - 8.62) / .25) : 1
+    $('#red').style.opacity = side.opacity * red
   }
-  $('#glow').style.opacity = bar < 4 ? clamp(bar / 3) * .85 : inBody || take ? .85 : bar < name + .05 ? .9 : .55
+  $('#glow').style.opacity = bar < 4 ? clamp(bar / 3) * .85 : inBody || take ? .85 * red : mix(.85, .55, clamp((bar - name) / .3))
 
   // Words. They put on weight as they come, and those about losing it lose it.
   const slimmer = both((bar - lighter - .75) / 1.5)
@@ -163,6 +175,8 @@ window.seek = async n => {
   show(under, first || last || (bar >= 4.75 && bar < 7.45) || (bar >= aah + .7 && bar < aah + 2.1))
   under.style.textAlign = first || last || bar < 8 ? 'left' : 'center'
   under.style.width = first || last || bar < 8 ? 'auto' : '1692px'
+  // The last words are as large as "Listen to your app.", so that they can be read on a phone.
+  Object.assign(under.style, first || last || bar < 8 ? { font: '', fontStretch: '', letterSpacing: '', color: '' } : { font: '760 62px/1.1 Archivo', fontStretch: '118%', letterSpacing: '-.035em', color: '#f5f0ea' })
   if (first) {
     const i = Math.min(BUILDS.length - 1, Math.floor(bar * 2 + 1e-6)), t = clamp((bar * 2 - i) * BEAT / .42)
     const from = i ? BUILDS[i - 1][1] : BUILDS[0][1], mb = mix(from, BUILDS[i][1], out(t))
@@ -189,8 +203,8 @@ window.seek = async n => {
     under.style.top = '672px'
     under.style.opacity = clamp((bar - 4.75) / .12) * clamp((7.45 - bar) / .1)
   } else {
-    under.textContent = 'Nothing leaves your Mac.'
-    under.style.top = '760px'
+    under.textContent = 'Littmann never uploads your app.'
+    under.style.top = '752px'
     under.style.opacity = clamp((bar - aah - .7) / .15) * clamp((aah + 2.1 - bar) / .1)
   }
 
@@ -215,16 +229,16 @@ window.seek = async n => {
   }
 
   // The end.
-  const end = $('#end'), closing = bar >= name && bar < name + 3.95
+  const end = $('#end'), closing = bar >= name && bar < aah - .2
   show(end, closing)
   if (closing) {
-    const t = (bar - name) * BAR, [h1, p, small] = [$('#end h1'), $('#end p'), $('#end small')], away = clamp((name + 3.9 - bar) / .14)
+    const t = (bar - name) * BAR, [h1, p, small] = [$('#end h1'), $('#end p'), $('#end small')], away = clamp((aah - .25 - bar) / .14)
     const beat = 1 + .035 * Math.exp(-(((((bar * 2) % 1) * BEAT - .09) / .07) ** 2))
     icon.style.transform = `scale(${mix(.55, 1, out(t / .6)) * beat})`
     icon.style.opacity = clamp(t / .18)
     h1.style.fontStretch = `${mix(70, 125, out((t - .12) / .8))}%`
     h1.style.opacity = clamp((t - .12) / .2)
-    for (const [el, at] of [[p, .97], [small, 1.94]]) { el.style.opacity = clamp((t - at) / .25); el.style.transform = `translateY(${mix(22, 0, out((t - at) / .5))}px)` }
+    for (const [el, at] of [[p, .97], [small, 1.45]]) { el.style.opacity = clamp((t - at) / .25); el.style.transform = `translateY(${mix(22, 0, out((t - at) / .5))}px)` }
     end.style.opacity = away
   }
   $('#black').style.opacity = bar < .1 ? 1 - bar / .1 : clamp((bar - BARS + .2) / .18)

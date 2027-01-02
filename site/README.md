@@ -70,23 +70,33 @@ It takes Xcode, ImageMagick, ffmpeg, `cwebp`, Google Chrome with `puppeteer-core
 
 If the project lies in Documents, set `FILM_WORK=/tmp/film` for all of its steps: macOS asks before a copy of the app that it has not seen may read there, and no window opens until somebody answers.
 
-A new scene moves all that comes after it by whole or half bars: in `plan.mjs` the words, the takes and `PARTS`, and in `score.py` the chords and the bells. The takes `trash` and `code` move three images and a source of Nimbus to the Trash of whoever films, and bring them back.
+A new scene moves all that comes after it by whole or half bars: in `plan.mjs` the words, the takes, `PARTS`, and `trash` and `code` in `sounds`, and in `score.py` the chords and the bells. The takes `trash` and `code` move three images and a source of Nimbus to the Trash of whoever films, and bring them back.
 
-**Nimbus does not exist,** so no simulator can start it, and no App Store has it. In the take `launch` a made-up Xcode ([xcrun](film/shoot/xcrun)) says that it has started the app, and hands the recorder's notes over that `ui sample` has written. In `store` the App Store is that of the tests ([docs/app-store.md](../docs/app-store.md#trying-it-without-an-account)), with the apps in [store.jsonl](film/shoot/store.jsonl). The app is the real one in both. It records, counts, searches, downloads and compares by itself, and a test in `bench/ui` holds its numbers to those in the pictures.
+**Nimbus does not exist,** so no simulator can start it, and no App Store has it. In the take `launch` a made-up Xcode ([xcrun](film/shoot/xcrun)) says that it has started the app, and hands the recorder's notes over that `ui sample` has written. In `store` the App Store is that of the tests ([docs/app-store.md](../docs/app-store.md#trying-it-without-an-account)), with the apps in [store.jsonl](film/shoot/store.jsonl). The app is the real one in both. It records, counts, searches, downloads and compares by itself, and tests in `bench/ui` hold the numbers of both to those in the pictures.
+
+These two are cut on what the app does, and that comes at another moment each time. After filming them again, [moments.py](film/shoot/moments.py) finds the seconds for `time` in `plan.mjs`. Those of each click and key are in the `.json` beside the take.
+
+| What | With |
+| :--- | :--- |
+| "Preparing", then each "Launch 1 of 3", and the result | `launch.mov 380 388 104 20 5 24` |
+| When the line around the circle is brightest. Each beat of the film pushes the blood on to one of these | `launch.mov line 6.5 11.4`, and so on for each launch |
+| The beginning and the end of the download. The first push ends at about 41 MB, and the second at 83 | `store.mov 1160 255 66 30 9 25 0.3` |
 
 `page/media/film.json` and `film.vtt` say what there is to see and to hear, for whoever cannot. Their words are written by hand, so change them with the cut, the takes and the numbers.
 
 ## After a change to the app
 
-The pages show the app in many places: the icon, the live app and its data, photos of its tabs, drawings of the tab Launch and of the App Store, the loops, and the film. All but the film are there twice, for a dark page and for a light one, and the second file has `-light` in its name. `js/front.js` takes the right one. This brings all of them up to date:
+The pages show the app in many places: the icon, the live app and its data, photos of its tabs, drawings of the tab Launch and of the App Store, the loops, and the film. All but the film are there twice, for a dark page and for a light one, and the second file has `-light` in its name. `js/front.js` takes the right one. This brings all of them up to date, with a stop before the film, because somebody has to measure two takes for it ([above](#the-film)):
 
 ```sh
-for step in prepare icons data take stills frames film; do site/film/shoot.sh $step; done
-node site/build.mjs && node site/check.mjs
+for step in prepare icons data take stills frames; do site/film/shoot.sh $step; done
+# Write the new seconds of `launch` and `store` into film/plan.mjs, and then:
+node site/build.mjs && site/film/shoot.sh film
+node site/build.mjs --no-wasm && node site/check.mjs
 ```
 
 After a change to the tab **Launch**, to how Nimbus starts, or to the App Store alone, `site/film/shoot.sh drawings` is enough. It writes `launch.json` and draws both without opening a window.
 
 The download comes with the next version ([Releasing](../docs/releasing.md)).
 
-`film` takes the map of the front page from `build/site`, so after a change to `pulse` or the data run `node site/build.mjs` before it. Look at the takes before `frames`: the scripts in `film/shoot/takes` click on places, and a button may have moved. On a busy Mac the app takes longer, so look whether the message in `archive` comes within the first three seconds. `shoot.sh take open finding` films some of them again, where a take without a beginning of its own needs the one before it.
+`film` takes the map of the front page from `build/site`, which is why the site is built before it. Look at the takes before `frames`: the scripts in `film/shoot/takes` click on places, and a button may have moved. On a busy Mac the app takes longer, so look whether the message in `archive` comes within the first three seconds. `shoot.sh take open finding` films some of them again, where a take without a beginning of its own needs the one before it.

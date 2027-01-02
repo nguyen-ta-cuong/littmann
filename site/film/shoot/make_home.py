@@ -219,7 +219,7 @@ def main():
     (project / "App/Weather/Home.swift").write_text("import SwiftUI\n\nstruct Home: View {\n    let kind: String\n\n    var body: some View {\n        VStack {\n            Text(kind)\n" + "".join(f'            Image("{n}")\n' for n in used) + "        }\n    }\n}\n")
     # Whose the frameworks are, and the libraries that have other names in the take about the launch (bench/ui/filmed.blood).
     owners = json.loads((sample / "owners.json").read_text())
-    owners["rules"] += [{"module": name, "owner": owner} for name, owner in (("Realm", "@platform"), ("NimbusKit", "@platform"), ("Turf", "@maps"), ("NimbusAds", "@growth"), ("NimbusMeasurement", "@growth"))]
+    owners["rules"] += [{"module": name, "owner": owner} for name, owner in (("Realm", "@platform"), ("NimbusKit", "@platform"), ("Turf", "@maps"), ("Campaigns", "@growth"), ("UsageMeasurements", "@growth"))]
     (project / ".littmann-owners.json").write_text(json.dumps(owners))
 
     build = home / "Library/Developer/Xcode/DerivedData/Nimbus-fzqwhkxotbnevrdlaymcpgsuijok"

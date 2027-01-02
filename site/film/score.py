@@ -2,6 +2,9 @@
 
 It takes numpy and scipy. The heart beats 62 times in a minute, so the music has 124 beats, in D minor. What is
 heard on a click or a key is where the picture has it, because both come from plan.mjs.
+
+In the middle, the beat is cut out together with the dead code, and there is a rest. Out of it comes the heart, alone:
+one beat for each launch that Littmann records. The music is back with the answer.
 """
 import json
 import sys
@@ -13,7 +16,7 @@ from scipy.signal import butter, fftconvolve, lfilter, sosfilt
 RATE = 48_000
 plan = json.load(open(sys.argv[1]))
 BAR, BEAT = plan["bar"], plan["beat"]
-APP, AGENT, ARCHIVE, LIGHTER, NAME, AAH = (plan["parts"][k] for k in ("app", "agent", "archive", "lighter", "name", "aah"))
+APP, REST, HEART, BACK, STORE, GET, LAND, AGENT, ARCHIVE, LIGHTER, NAME, AAH = (plan["parts"][k] for k in ("app", "rest", "heart", "back", "store", "get", "land", "agent", "archive", "lighter", "name", "aah"))
 QUARTER, STEP = BAR / 4, BAR / 16
 N = int((plan["length"] + 2.5) * RATE)
 rng = np.random.default_rng(62)
@@ -219,11 +222,15 @@ bar = lambda n: n * BAR
 # The heart: alone at the start and at the end, and under the music between.
 for i in range(int(plan["length"] / BEAT) + 1):
     b = i / 2
-    loud = 0.95 if b < 4 else 1.0 if b < APP else 0.0 if b < AGENT else 0.42 if b < ARCHIVE else 0.0 if b < LIGHTER else 0.8 if b < NAME - 0.5 else 0.62 if b < AAH - 0.5 else 1.0 if b < AAH + 1.5 else 0
+    loud = 0.95 if b < 4 else 1.0 if b < APP else 0.0 if b < HEART else 1.0 if b < BACK else 0.5 if b < GET else 0.85 if b < LAND else 0.0 if b < AGENT else 0.42 if b < ARCHIVE else 0.0 if b < LIGHTER else 0.8 if b < NAME - 0.5 else 0.62 if b < AAH - 0.5 else 1.0 if b < AAH + 1.5 else 0
     grow = min(1.0, 0.45 + b * 0.16) if b < 4 else 1
     if loud:
         beats.add(first, i * BEAT, 1.02 * loud * grow)
         beats.add(again, i * BEAT + 0.29, 0.72 * loud * grow)
+        if b < 4 or HEART <= b < BACK or b >= AAH + 0.6:
+            # Little else plays there, and the speaker of a phone has none of these lows. So they get overtones.
+            for sound, late, gain in ((first, 0, 1.1), (again, 0.29, 0.84)):
+                beats.add(band(np.tanh(5 * sound), 170, 900), i * BEAT + late, gain * loud * grow)
 
 CHORDS = {
     "Dm": ("D2", ["D3", "A3", "D4", "F4", "E4"], ["D4", "F4", "A4", "D5", "E5", "A4", "F4", "A4"]),
@@ -234,7 +241,8 @@ CHORDS = {
     "A": ("A1", ["A2", "E3", "A3", "Db4", "E4"], ["Db4", "E4", "A4", "Db5", "E5", "A4", "E4", "A4"]),
 }
 # from bar, bars, chord
-PLAN = [(8, 2, "Dm"), (10, 2, "Bb"), (12, 2, "F"), (14, 1.2, "C"), (15.2, 1.05, "Dm"), (16.25, 1.75, "F"), (18, 1.2, "Dm"), (19.2, 1.05, "Bb"), (20.25, 1, "C"), (21.25, 1.45, "F"), (22.7, 1.4, "Gm"), (24.1, 2, "Bb"), (26.1, 1.5, "Dm"), (27.6, 1.5, "A"), (29.1, 2, "Bb"), (31.1, 1.5, "F"), (32.6, 1.5, "C"), (34.1, 1.3, "Dm"), (35.4, 1.3, "Bb"), (36.7, 1.8, "F"), (38.5, 2.15, "C")]
+PLAN = [(8, 2, "Dm"), (10, 2, "Bb"), (12, 2, "F"), (14, 1.2, "C"), (15.2, 1.05, "Dm"), (16.25, 1.75, "F"), (18, 1.2, "Dm"), (19.2, 1.05, "Bb"), (20.25, 1, "C"), (21.25, 0.25, "F"),
+        (24.5, 2, "F"), (26.5, 1.5, "Bb"), (28, 1, "C"), (29, 1.5, "Dm"), (30.5, 1, "Gm"), (31.5, 1.25, "Dm"), (32.75, 1.25, "A"), (34, 2, "Bb"), (36, 1.5, "F"), (37.5, 1.5, "C"), (39, 1.25, "Dm"), (40.25, 1.25, "Bb"), (41.5, 2, "F"), (43.5, 2, "C")]
 
 # A low tone that opens while the app puts on weight.
 t = seconds(bar(4) + 0.4)
@@ -259,9 +267,10 @@ for at, length, name in PLAN:
     root, chord, run = CHORDS[name]
     calm, last = AGENT <= at < ARCHIVE, at >= LIGHTER
     soft.add(pad([note(n) for n in chord], bar(length), 480 if calm else 620, 1300 if calm else 2300, 0.35), bar(at), 0.46 if calm else 0.52)
-    steps = int(round(length * 16))
-    for i in range(steps):
-        b = at + i / 16
+    # The chord changes with the cut. Where that is off the grid, the figure and the bass stay on it, or the bass comes before the kick.
+    start = np.ceil(at * 16 - 1e-6) / 16
+    for i in range(int(np.ceil((at + length) * 16 - 1e-6) - start * 16)):
+        b = start + i / 16
         f = note(run[i % 8]) * (2 if (i // 8) % 4 == 3 else 1)
         # The figure thins out where something is to be read.
         if not calm or i % 4 == 0:
@@ -272,10 +281,14 @@ for at, length, name in PLAN:
     if calm:
         music.add(bass(note(root), bar(length) * 0.96, 0.6), bar(at), 0.34)
 
+# The chord on which the beat is cut off closes, and the room has a bar to fall silent before the picture changes.
+soft.add(pad([note(n) for n in CHORDS["F"][1]], bar(0.45), 420, 700, 0.02), bar(REST), 0.26)
+
 kicks = []
 for i in range(int(APP * 4), int(LIGHTER * 4)):
     b = i / 4
-    if AGENT <= b < ARCHIVE:
+    # It comes back at the pace of the heart, and holds its breath before the landing.
+    if AGENT <= b < ARCHIVE or REST <= b < BACK or (b < STORE and b >= BACK and i % 2) or LAND - 0.25 <= b < LAND:
         continue
     kicks.append(bar(b))
     beats.add(kick(), bar(b), 0.74)
@@ -286,7 +299,8 @@ for i in range(int(APP * 4), int(LIGHTER * 4)):
             effects.add(hat(0.035 if k == 1 else 0.06), bar(b) + k * STEP, 0.20 if k == 1 else 0.13, 0.25)
 music.add(riser(bar(1.1)), bar(ARCHIVE - 1.1), 0.5)
 effects.add(boom(), bar(ARCHIVE), 0.62)
-for i, (n, at) in enumerate([("D5", 12), ("F5", 12.375), ("A5", 12.75), ("G5", 13.25), ("F5", 14), ("E5", 14.5), ("A5", 15.2), ("F5", 15.7), ("F5", 19.2), ("D5", 19.7), ("D5", 22.7), ("G5", 24.1), ("F5", 24.6), ("D5", 25.1), ("A5", 26.1), ("F5", 26.85), ("E5", 27.6), ("Db5", 28.35), ("A5", 34.1), ("F5", 34.6), ("D5", 35.4), ("F5", 35.9), ("C6", 36.7), ("A5", 37.45), ("G5", 38.5), ("E5", 39.25)]):
+for i, (n, at) in enumerate([("D5", 12), ("F5", 12.375), ("A5", 12.75), ("G5", 13.25), ("F5", 14), ("E5", 14.5), ("A5", 15.2), ("F5", 15.7), ("F5", 19.2), ("D5", 19.7), ("C6", 24.5), ("A5", 24.75), ("E5", 25.5), ("D5", 29), ("A5", 29.75), ("G5", 30.5), ("D5", 31),
+                             ("A5", 31.5), ("F5", 32.25), ("E5", 32.75), ("Db5", 33.5), ("A5", 39), ("F5", 39.5), ("D5", 40.25), ("F5", 40.75), ("C6", 41.5), ("A5", 42.25), ("G5", 43.5), ("E5", 44.25)]):
     soft.add(bell(note(n), 1.9), bar(at), 0.27, 0.3 * (-1) ** i)
 # Three things go, and come back: three notes down, and up again. Then three more go for good.
 for at, figure in zip([*plan["trash"], plan["code"]], (("C6", "A5", "F5"), ("F5", "A5", "D6"), ("C6", "A5", "F5"))):
@@ -294,6 +308,20 @@ for at, figure in zip([*plan["trash"], plan["code"]], (("C6", "A5", "F5"), ("F5"
     effects.add(boom(1.2), at, 0.34)
     for i, n in enumerate(figure):
         soft.add(bell(note(n), 1.3), at + i * STEP, 0.26, -0.3 + i * 0.3)
+# The answer: how many functions run before the first tap.
+music.add(riser(bar(0.45)), bar(BACK - 0.45), 0.30)
+effects.add(boom(1.3), bar(BACK), 0.40)
+# The others are lighter: the end of the figure that falls later, when Nimbus is lighter too.
+for i, n in enumerate(["A5", "G5", "F5", "C5", "A4"]):
+    soft.add(bell(note(n), 1.5), plan["others"] + i * BAR / 8, 0.30, -0.3 + i * 0.15)
+# Two beats push the blood through the tube of the download, and it lands beside today's build.
+for at in (GET, GET + 0.5):
+    soft.add(whoosh(0.8, 220, 1500), bar(at), 0.40)
+music.add(riser(bar(LAND - GET)), bar(GET), 0.55)
+for i in range(6):
+    effects.add(snap(), bar(GET + i / 8), 0.12 + 0.03 * i, 0.08)
+effects.add(boom(), bar(LAND), 0.8)
+effects.add(splash(), bar(LAND), 0.5)
 # Lighter: a figure that falls.
 for i, n in enumerate(["F6", "E6", "C6", "A5", "G5", "F5", "C5", "A4"]):
     soft.add(bell(note(n), 1.0), plan["slim"][0] + i * (plan["slim"][1] - plan["slim"][0]) / 8, 0.15, -0.5 + i / 7)
@@ -302,7 +330,8 @@ soft.add(whoosh(1.4, 500, 4200), plan["slim"][0] - 0.2, 0.4)
 # The name.
 end = plan["end"]
 effects.add(boom(2.4), end, 0.82)
-soft.add(pad([note(n) for n in ("D2", "D3", "A3", "D4", "F4", "A4", "E5")], bar(2.8), 900, 3400, 0.03), end, 0.86)
+# It is over before the choir opens its mouth, which has the same notes.
+soft.add(pad([note(n) for n in ("D2", "D3", "A3", "D4", "F4", "A4", "E5")], bar(AAH - NAME - 0.6), 900, 3400, 0.03), end, 0.86)
 for i, n in enumerate(["D5", "A5", "D6", "E6"]):
     soft.add(bell(note(n), 2.6), end + i * STEP * 1.5, 0.26, -0.4 + i * 0.27)
 music.add(bass(note("D2"), bar(2.4), 0.8), end, 0.5)
@@ -312,7 +341,8 @@ soft.add(aah([note(n) for n in ("D3", "A3", "D4", "F4", "A4")], 2.5), plan["aah"
 for at in plan["clicks"]:
     effects.add(click(), at + 0.004, 0.62)
 for at in plan["keys"]:
-    effects.add(key(), at + 0.004, 0.20 + rng.random() * 0.08, rng.uniform(-0.2, 0.2))
+    # The beat plays over those in the App Store, and nothing over those of the agent.
+    effects.add(key(), at + 0.004, (0.20 + rng.random() * 0.08) * (2.5 if at < bar(AGENT) else 1), rng.uniform(-0.2, 0.2))
 for at in plan["lines"]:
     effects.add(key(), at, 0.32)
 for i, at in enumerate(plan["done"]):
