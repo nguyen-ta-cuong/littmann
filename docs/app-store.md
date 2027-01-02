@@ -15,6 +15,8 @@ No code of Littmann opens a connection to the App Store. Two other programs do, 
 
 `ipatool` is not part of Littmann, for three reasons. Apple does not document what it speaks and changes it now and then, and a new `ipatool` is there within days, without a new Littmann. It proves to Apple that it is a real App Store with parts of Apple's programs, which it fetches itself and which are not ours to give away. And whatever touches a password should be small, public and somebody's main concern.
 
+Only Apple is asked. But `ipatool` runs these parts with a library, Unicorn, and fetches that the first time from `files.pythonhosted.org`, where the packages for Python are. That server sees the address of the Mac and nothing else. The [privacy page](https://littmann.dev/docs/privacy/#network) names it, so nothing here may say that Apple alone is reached.
+
 It is looked for in the folders of `PATH` and then where Homebrew, MacPorts and Go put programs, since the Finder starts an app without the `PATH` of a shell. A folder in `LITTMANN_STORE_PROGRAMS` takes the place of all of these. The first one is taken that is no older than `LEAST_IPATOOL`, because the questions and answers were others before.
 
 ## What is believed
@@ -54,7 +56,7 @@ python3 tests/ci/stop.py    # 18 tried, 0 failed. Nine of these end a recording 
 
 - The password and the code are on no command line, in no file and in no log. Only this one file ever sees them. The rest of the app learns whose account it is, or what `ipatool` said when it did not work.
 - No other program gets that terminal, not even one that the app starts while somebody types.
-- `ipatool` keeps the password in the keychain, as it does for whoever uses it in a terminal. Littmann keeps nothing about the account, and no file of its own names it. The apps that it downloads do: Apple writes the address of the account into each.
+- `ipatool` keeps the password in the keychain, as it does for whoever uses it in a terminal. Littmann keeps nothing about the account, and no file of its own names it. The apps that it downloads do: `ipatool` writes the address of the account into the `iTunesMetadata.plist` of each.
 - A text with a control character in it is refused, because the terminal would take it for a key.
 
 The app opens the sheet after a click on "Sign in" or on something that needs an account, and never twice for one click. When the window is hidden at that moment, the sheet comes with it.
@@ -74,7 +76,7 @@ The app opens the sheet after a click on "Sign in" or on something that needs an
 
 The app keeps downloads in `store` in [its own folder](mac-app.md#what-it-keeps-on-disk), where macOS asks nobody for permission. A file has the time at which its version came out, so the history of the app shows it in its place. The command puts it where `--output` says.
 
-An account that does not have an app gets it only after a yes: "Get it free" in the window, `--purchase` on the command line, `purchase` in the tool. An agent could give that yes by itself. The guide, the tool and the skill tell it to ask first, and the user docs say that nothing else keeps it from it. `ipatool` refuses to buy what costs something, and so do we.
+An account that does not have an app gets it only after a yes: "Get it free" in the window, `--purchase` on the command line, `purchase` in the tool. It is about the account that is signed in at that moment: when somebody else signs in, the window asks again. An agent could give that yes by itself. The guide, the tool and the skill tell it to ask first, and the user docs say that nothing else keeps it from it. What costs something does not come this way: the window offers it for no such app, `ipatool` refuses one that it knows by its bundle id, and Apple refuses the others. With the yes, `ipatool` also agrees to new terms of Apple, if there are any, and the user docs say so.
 
 ### How far a download is
 
@@ -126,5 +128,11 @@ python3 tests/judge/store.py v2.8.3    # 29 tried, 0 differ from ipatool v2.8.3
 ```
 
 It takes [Go](https://go.dev/) and a minute the first time. When something differs, correct the stand-in first, and then what reads it: `WORDS` and `percent_on` in the reader, the questions at the top of `signin.m`, or `LEAST_IPATOOL` when an older version no longer fits.
+
+The referee does not see which servers a version reaches. Its sources say that, and the privacy page has to name every one that is not Apple's:
+
+```sh
+grep -rhoE "https://[A-Za-z0-9.-]+" build/ipatool-v2.8.3/{cmd,internal,pkg} --include="*.go" --exclude="*_test.go" | sort -u
+```
 
 No test and no referee knows what Apple answers. Before a release, somebody with an account has to sign in, download an app and list its versions once.

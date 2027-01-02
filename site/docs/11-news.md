@@ -12,7 +12,7 @@ lead: The latest version first. The app says the same before you update it.
 - In the terminal: `littmann record`, `launch` and `store`, the only one that goes online. With `littmann mcp`, your agent has Littmann as tools.
 - No image is certain to be unused when a script goes through its folder in the catalog, and no code in a source that a script writes.
 
-[Launch](/docs/launch/) and [the App Store](/docs/app/#store) have the details. Until now, no command of Littmann went online. `littmann store` does, to Apple alone and only when you ask it: [what goes online](/docs/privacy/#network).
+[Launch](/docs/launch/) and [the App Store](/docs/app/#store) have the details. Until now, no command of Littmann went online. `littmann store` does, to ask Apple, and only when you want it: [what goes online](/docs/privacy/#network).
 
 ## 0.2.3 {#v0-2-3}
 

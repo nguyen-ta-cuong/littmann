@@ -20,7 +20,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ### Changed
 
-- **`littmann store` goes online,** to Apple alone, and so does `littmann mcp` when an agent uses that through it. Until now, no command did. All others still never do, and [Privacy](https://littmann.dev/docs/privacy/#network) says how to check that.
+- **`littmann store` goes online,** to ask Apple, and so does `littmann mcp` when an agent uses that through it. Until now, no command did. All others still never do. [Privacy](https://littmann.dev/docs/privacy/#network) says who hears what, and how to check that.
 - Whoever gives all LinkMaps that Xcode has written no longer gets a warning for each package. Xcode makes one object file of most packages, with a LinkMap of its own, which says nothing about the app.
 - `--save-snapshot -` ends with 2, as `--patch -` does. It saved a file with the name `-`.
 
