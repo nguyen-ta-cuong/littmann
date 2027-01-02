@@ -49,7 +49,7 @@ When something in the project does use it, and Littmann calls it certain, that i
 
 ## An app from the App Store {#store}
 
-It opens, and its sizes are right. Apple has encrypted its code, so the download size runs high, and nobody can say which module something is from. It is made for no particular device, so it has the images for all of them, and is usually larger than what one iPhone gets.
+It opens, and its sizes are right. Apple has encrypted its code, so the download size runs high, and nobody can say which module something is from. It is made for no particular device, so it has the images for all of them, and is usually larger than what one iPhone gets. It runs in no simulator, so a [launch](/docs/launch/) can only be recorded by whoever has the project.
 
 ## The App Store does not answer {#app-store}
 
