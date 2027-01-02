@@ -226,6 +226,9 @@ pub fn State.store_id(s: State) -> Option<str> {
 /// Whether the app `a` can stand beside the one that is open: it is another build of the same.
 pub fn State.is_same_app(s: State, a: ir.StoreApp) -> bool { a.bundle_id.is_some() && s.store_id() == a.bundle_id }
 
+/// Whether that says something about this version of it: the very file that is open cannot stand beside itself.
+pub fn State.can_compare(s: State, a: ir.StoreApp, version: str) -> bool { s.is_same_app(a) && !(s.local_of(a, version) is .Some(f) && s.inputs.artifact == .Some(f.path)) }
+
 /// The file of this version of the app `a`, if it is on this Mac.
 pub fn State.local_of(s: State, a: ir.StoreApp, version: str) -> Option<Local> {
     let id = a.bundle_id.clone()?
@@ -234,11 +237,12 @@ pub fn State.local_of(s: State, a: ir.StoreApp, version: str) -> Option<Local> {
     .None
 }
 
-/// The download of the version `id` of the app with the number `app`, if there is one. No `id` stands for the latest.
-pub fn State.get_of(s: State, app: u64, id: str) -> Option<Get> {
-    for g in s.store.gets { if g.app.app_id == app && g.id == id { return .Some(g.clone()) } }
-    .None
-}
+/// Where the download of this version of the app with the number `app` is, if there is one. No `id` stands for the latest, which is in the list of versions as well, with a
+/// number of its own. So what is called the same is the same.
+priv fn State.place_of_get(s: State, app: u64, id: str, version: str) -> Option<u64> { s.store.gets.find_index({ g => g.app.app_id == app && (g.id == id || !version.is_empty() && g.version == version) }) }
+
+/// That download.
+pub fn State.get_of(s: State, app: u64, id: str, version: str) -> Option<Get> { if s.place_of_get(app, id, version) is .Some(at) { s.store.gets.get_cloned(at) } else { .None } }
 
 /// How far a download is, in a word: `42%`, or how much of it is here as long as nobody knows how much that is.
 pub fn GetAt.word(at: GetAt) -> str {
@@ -403,7 +407,7 @@ priv fn State.get_app(mut s: State, wanted: Use, edition: Option<u64>, mut cmds:
     if edition.is_some() && e.is_none() { return }
     let (id, version) = if e is .Some(one) { (one.id.clone(), one.version.clone()) } else { ("", x.app.version.clone() ?? "") }
     if s.local_of(x.app, version) is .Some(f) { return s.take_local(f.path, wanted, mut cmds) }
-    if s.store.gets.find_index({ g => g.app.app_id == x.app.app_id && g.id == id }) is .Some(at) {
+    if s.place_of_get(x.app.app_id, id, version) is .Some(at) {
         // It is on its way already, and now it is for this.
         s.store.gets[at].wanted = wanted
         if s.store.gets[at].at is .Refused { .. } { s.store.gets[at].at = .Waiting }
@@ -428,6 +432,9 @@ priv fn arrival_notice(s: State, wanted: Use, f: Local) -> Notice {
 priv fn State.have_got(mut s: State, number: u64, file: Option<Local>, why: Option<StoreWhy>, mut cmds: ui.Cmds<Msg>) {
     let at = s.store.gets.find_index({ g => g.number == number }) ?? (return)
     let g = s.store.gets[at].clone()
+    // Whoever has gone on to something else in this window is not pulled away from it, and sees nothing of what stands beside the app. To work with another app
+    // meanwhile is no reason to stop here.
+    let waits: bool = s.store.open && s.store_app() is .Some(x) && x.app.app_id == g.app.app_id
     if file is .Some(f) {
         s.store.gets.retain { x => x.number != number }
         let here: Vec<Local> = [f.clone()]
@@ -437,9 +444,6 @@ priv fn State.have_got(mut s: State, number: u64, file: Option<Local>, why: Opti
         s.store.looks += 1
         s.go_on_getting()
         if s.absent { s.orders.push(.Notify(arrival_notice(s, g.wanted, f))) }
-        // Whoever has gone on to something else in this window is not pulled away from it. To work with another app meanwhile is no reason to
-        // stop here.
-        let waits: bool = s.store.open && s.store_app() is .Some(x) && x.app.app_id == g.app.app_id
         if g.wanted != .Keep && waits { return s.take_local(f.path, g.wanted, mut cmds) }
         s.announce("${f.title()} is on this Mac", "", [], false, mut cmds)
         // The app that it was to be compared with can have left the window.
@@ -449,9 +453,12 @@ priv fn State.have_got(mut s: State, number: u64, file: Option<Local>, why: Opti
     match why ?? StoreWhy.Stopped {
         .Stopped => s.store.gets.retain { x => x.number != number },
         reason => {
-            if reason is .SignedOut { s.store.access = .SignedOut }
-            // On another screen nobody would see it.
-            if !s.store.open { s.say("${g.app.name} was not downloaded: ${why_text(reason, g.app)}", mut cmds) }
+            if reason is .SignedOut {
+                s.store.access = .SignedOut
+                // None of the others has its turn before somebody has signed in.
+                for x in mut s.store.gets { if x.at is .Waiting { x.at = .Refused { why: .SignedOut } } }
+            }
+            if !waits { s.say("${g.app.name} was not downloaded: ${why_text(reason, g.app)}", mut cmds) }
             s.store.gets[at].at = .Refused { why: reason.clone() }
         },
     }
@@ -542,7 +549,7 @@ priv fn update_store(mut s: State, move msg: StoreMsg, mut cmds: ui.Cmds<Msg>) {
             s.store.apps.append_move(move apps)
             if first && s.store.apps.len() > 0 { s.show_app(.Some(0)) }
         },
-        .NextPage => if s.store.next is .Some(page) && !s.store.finding { s.list_mine(page) },
+        .NextPage => if s.store.next is .Some(page) && !s.store.finding { if s.store.access is .SignedOut { s.sign_in() } else { s.list_mine(page) } },
         .HaveIcons { icons } => for (app, icon) in icons { let _ = s.store.icons.insert(app, icon) },
         .Show { at, room } => if at < s.store.apps.len() {
             s.show_app(.Some(at))
@@ -586,6 +593,8 @@ priv fn update_store(mut s: State, move msg: StoreMsg, mut cmds: ui.Cmds<Msg>) {
             s.store.editions_why = why
             if done { s.store.naming = false }
             if s.store.editions_why is .Some(.SignedOut) { s.store.access = .SignedOut }
+            // Where there is no list, its place says why.
+            if done && s.store.open && s.store.editions.len() > 0 && s.store.editions_why is .Some(reason) && s.store_app() is .Some(x) { s.say(sentence(why_text(reason, x.app)), mut cmds) }
         },
         .Get { wanted, edition } => s.get_app(wanted, edition, mut cmds),
         .Allow { number } => {
@@ -594,10 +603,12 @@ priv fn update_store(mut s: State, move msg: StoreMsg, mut cmds: ui.Cmds<Msg>) {
                 g.license = true
                 g.at = .Waiting
             }
+            s.sign_in()
             s.go_on_getting()
         },
         .Retry { number } => {
             for g in mut s.store.gets { if g.number == number && g.at is .Refused { .. } { g.at = .Waiting } }
+            s.sign_in()
             s.go_on_getting()
         },
         .Stop { number } => {

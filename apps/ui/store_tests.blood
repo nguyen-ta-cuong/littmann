@@ -497,6 +497,345 @@ test "an agent gets what is on screen, and the whole of it" {
     assert store_query(ir.StoreApp { bundle_id: .Some("a; rm -rf ~"), ..shop_app(1, "Nimbus", "Free") }).starts_with("littmann store download 'a; rm -rf ~' --output 'a; rm -rf ~.ipa' && ")
 }
 
+/// Thirty versions of Nimbus, of which the first eight have a name. The latest one is what the search says.
+priv fn thirty() -> Vec<Edition> { [Edition { id: "${900 - i}", version: if i < 8 { "7.4.$i" } else { "" }, when: if i < 8 { "Dec ${18 - i}, 2026" } else { "" } } for i in 0u64..30] }
+
+priv fn unreachable_store() -> StoreWhy { .Other { text: "the App Store cannot be reached" } }
+
+test "what did not work is said where somebody is, also when nothing on screen has room for it" {
+    // The names of more versions do not come, and the button for them is as it was.
+    let t = with_shop(sam())
+    click_on(mut t, "List versions")
+    tell(mut t, .Store(.HaveEditions { app: 1, all: thirty(), named: 8, why: .None, done: true }))
+    click_on(mut t, "Look up 8 more")
+    tell(mut t, .Store(.HaveEditions { app: 1, all: thirty(), named: 9, why: .Some(unreachable_store()), done: true }))
+    assert shows(t, "The App Store cannot be reached.") && shows(t, "30 versions") && shows(t, "Look up 8 more")
+    // Whoever has left the screen has no use for that.
+    let u = with_shop(sam())
+    tell(mut u, .Store(.ListEditions))
+    tell(mut u, .Store(.Close))
+    tell(mut u, .Store(.HaveEditions { app: 1, all: thirty(), named: 3, why: .Some(unreachable_store()), done: true }))
+    assert u.state.note.is_empty()
+    // A download fails while another app is on the right. At the bottom, it was there until now.
+    let v = with_shop(sam())
+    click_on(mut v, "Get and analyze")
+    press(mut v, ui.engine.HOST_KEY_DOWN)
+    tell(mut v, .Store(.Arriving { number: 1, bytes: 38_400_000, percent: .Some(42) }))
+    assert shows(v, "Getting Nimbus 7.4.0, 42%")
+    tell(mut v, .Store(.Got { number: 1, file: .None, why: .Some(unreachable_store()) }))
+    assert shows(v, "Nimbus was not downloaded: the App Store cannot be reached") && !shows(v, "Getting Nimbus")
+    // Beside the app itself, it is said only once.
+    press(mut v, ui.engine.HOST_KEY_UP)
+    tell(mut v, .Forget { note: v.state.notes })
+    click_on(mut v, "Try again")
+    tell(mut v, .Store(.Got { number: 1, file: .None, why: .Some(unreachable_store()) }))
+    assert shows(v, "The App Store cannot be reached.") && v.state.note.is_empty()
+}
+
+test "without an account nothing waits for its turn, and a second try leads to the sign-in" {
+    let t = with_shop(sam())
+    click_on(mut t, "Get and analyze")
+    press(mut t, ui.engine.HOST_KEY_DOWN)
+    press(mut t, ui.engine.HOST_KEY_DOWN)
+    click_on(mut t, "Get and analyze")
+    let _ = wants(mut t)
+    // The session ends with the first one, and the other one would wait for ever.
+    tell(mut t, .Store(.Got { number: 1, file: .None, why: .Some(.SignedOut) }))
+    assert wants(mut t) == [] && !shows(t, "waits for its turn") && shows(t, "Apple wants you to sign in again.") && red_buttons(t) == ["Sign in"]
+    click_on(mut t, "Sign in")
+    tell(mut t, .Store(.Have(sam())))
+    assert wants(mut t) == [Order.Store(.SignIn), get_order(1, 1, "", false)] && shows(t, "Tides 7.4.0 waits for its turn")
+    // What had another reason before somebody signed out.
+    for (why, word, license) in [(unreachable_store(), "Try again", false), (.NoLicense, "Get it free", true)] {
+        let u = with_shop(sam())
+        click_on(mut u, "Get and analyze")
+        tell(mut u, .Store(.Got { number: 1, file: .None, why: .Some(why.clone()) }))
+        tell(mut u, .Store(.SignOut))
+        tell(mut u, .Store(.Have(.SignedOut)))
+        let _ = wants(mut u)
+        click_on(mut u, word)
+        assert "$word ${wants(mut u) == [Order.Store(.SignIn)]} ${shows(u, "Nimbus 7.4.0 comes after the sign-in")}" == "$word true true"
+        tell(mut u, .Store(.Have(sam())))
+        assert "$word ${wants(mut u) == [get_order(1, 1, "", license)]}" == "$word true"
+    }
+    // The next page of what the account has needs it as well.
+    let v = open_window(1_240.0, 780.0)
+    open_shop(mut v, sam())
+    click(mut v, find_from(v, 0.0, "Purchased"))
+    tell(mut v, .Store(.Found { turn: v.state.store.turn, apps: shop(), next: .Some(2), trouble: "" }))
+    tell(mut v, .Store(.Have(.SignedOut)))
+    let _ = wants(mut v)
+    click(mut v, find_from(v, 0.0, "Show more"))
+    assert wants(mut v) == [Order.Store(.SignIn)]
+}
+
+test "one button at most is red, and it is the one that helps first" {
+    let t = with_shop(sam())
+    tell(mut t, .Store(.ListEditions))
+    tell(mut t, .Store(.HaveEditions { app: 1, all: thirty(), named: 8, why: .None, done: true }))
+    for i in 1u64..4 { tell(mut t, .Store(.Get { wanted: .Keep, edition: .Some(i) })) }
+    for (number, why) in [(1u64, unreachable_store()), (2, .NoLicense), (3, unreachable_store())] { tell(mut t, .Store(.Got { number, file: .None, why: .Some(why.clone()) })) }
+    assert times_shown(t, "Try again") == 2 && red_buttons(t) == ["Try again"]
+    // Without the program, no second try helps.
+    tell(mut t, .Store(.Have(.NoTool { old: "", brew: true })))
+    assert times_shown(t, "Try again") == 2 && red_buttons(t) == ["Install ipatool"]
+}
+
+test "a version is fetched only once, whether it is asked for as the latest or by its number" {
+    let t = with_shop(sam())
+    tell(mut t, .Store(.ListEditions))
+    tell(mut t, .Store(.HaveEditions { app: 1, all: thirty(), named: 8, why: .None, done: true }))
+    let _ = wants(mut t)
+    click_on(mut t, "Get and analyze")
+    tell(mut t, .Store(.Arriving { number: 1, bytes: 38_400_000, percent: .Some(42) }))
+    // Above, beside the tube, and in its line among the versions.
+    assert times_shown(t, "42%") == 2
+    tell(mut t, .Store(.Get { wanted: .Keep, edition: .Some(0) }))
+    assert wants(mut t) == [get_order(1, 1, "", false)] && t.state.store.gets.len() == 1 && t.state.store.gets[0].wanted == Use.Keep
+    // The other way around. One without a name can be any.
+    let u = with_shop(sam())
+    tell(mut u, .Store(.ListEditions))
+    tell(mut u, .Store(.HaveEditions { app: 1, all: thirty(), named: 8, why: .None, done: true }))
+    for at in [0u64, 8, 9] { tell(mut u, .Store(.Get { wanted: .Keep, edition: .Some(at) })) }
+    tell(mut u, .Store(.Get { wanted: .Open, edition: .None }))
+    assert u.state.store.gets.len() == 3 && u.state.store.gets[0].wanted == Use.Open
+}
+
+test "nobody is asked to compare an app with itself" {
+    provide { std.tasks.PoolTasks } {
+        let t = with_report(1_240.0, 780.0, 3)?
+        t.state.store.able = true
+        tell(mut t, .Store(.Open { bundle_id: "com.acme.sample" }))
+        tell(mut t, .Store(.Have(sam())))
+        answer_with(mut t, [Listed { app: ir.StoreApp { bundle_id: .Some("com.acme.sample"), ..shop_app(9, "Sample", "Free") }, when: "" }])
+        tell(mut t, .Store(.ListEditions))
+        tell(mut t, .Store(.HaveEditions { app: 9, all: thirty(), named: 8, why: .None, done: true }))
+        let own = Local { path: "/b/Sample.ipa", name: "Sample", bundle_id: "com.acme.sample", version: "7.4.0", bytes: 5 }
+        // A file of the same version is another build, until it is the very one on screen.
+        for (path, red, others) in [("/store/Sample 7.4.0.ipa", "Compare", 8u64), ("/b/Sample.ipa", "Open", 7)] {
+            t.state.store.here = [Local { path: path.clone(), ..own.clone() }]
+            t.scene.invalidate()
+            pass(mut t, 50)
+            let beside = [x.at for x in texts(t) if x.text == "Compare" && x.at.x > 1_000.0]
+            assert "$path ${red_buttons(t) == [red.clone()]} ${beside.len() >= others}  ${in_line(t, "Dec 17, 2026", "Compare").x > 0.0}" == "$path true true  true"
+        }
+        assert times_shown(t, "Compare") == times_shown(t, "Get")
+    }
+}
+
+/// What the host of the Mac app is at: it asks `ipatool` one thing after the other, the first of `questions` now, and searches beside that.
+priv struct SlowShop {
+    questions: Vec<StoreOrder> = [],
+    searches: Vec<u64> = [],
+    looks: Vec<u64> = [],
+    /// Whether the question that is asked now was told to end.
+    ends: bool = false,
+    /// What nobody should have asked it for.
+    amazed: str = "",
+}
+
+/// Takes in what the window has ordered since the last time.
+priv fn SlowShop.hear(mut h: SlowShop, mut s: State) {
+    for o in std.mem.take(mut s.orders) {
+        let .Store(what) = o else { continue }
+        match what {
+            .Find { turn, .. } => h.searches.push(turn),
+            .LookHere { turn } => h.looks.push(turn),
+            .Stop { number } => {
+                let at = h.questions.find_index({ q => q is .Get { number: n, .. } && n == number }) ?? (continue)
+                if at == 0 { h.ends = true } else {
+                    let _ = h.questions.remove(at) ?? StoreOrder.Check
+                    inform(mut s, .Store(.Got { number, file: .None, why: .Some(.Stopped) }))
+                }
+            },
+            .SignOut => {
+                h.ends = h.questions.len() > 0
+                match try h.questions.insert(std.num.min(h.questions.len(), 1), .SignOut) { .Ok(_) | .Err(_) => {} }
+            },
+            .CopySetup | .Reveal => {},
+            other => {
+                if other is .Get { app, id, .. } && h.questions.any({ q => q is .Get { app: a, id: i, .. } && a == app && i == id }) { h.amazed = "an app is fetched twice" }
+                h.questions.push(other.clone())
+            },
+        }
+    }
+}
+
+/// Everything that can stand between somebody and a download, and mostly nothing.
+priv fn some_access(way: u64) -> Access {
+    match way % 12 {
+        0 => .NoTool { old: "", brew: true },
+        1 => .NoTool { old: "2.1.4", brew: true },
+        2 => .NoTool { old: "", brew: false },
+        3 => .Stuck { why: "macOS did not let ipatool into the keychain, where it has the account" },
+        4 => .SignedOut,
+        _ => sam(),
+    }
+}
+
+priv fn some_why(way: u64) -> StoreWhy { [StoreWhy.SignedOut, .NoLicense, .Paid, .Stopped, .Other { text: "the App Store cannot be reached" }][way % 5].clone() }
+
+priv fn some_versions(way: u64) -> Vec<Edition> {
+    let count = [0u64, 23, 300][way % 3]
+    [Edition { id: "${9_000 - i}", version: if i < way % 9 { "7.${9 - i}.0" } else { "" }, when: if i < way % 9 { "Dec 18, 2026" } else { "" } } for i in 0..count]
+}
+
+/// Answers one of the questions in one of the ways that there are.
+priv fn SlowShop.answer(mut h: SlowShop, mut s: State, n: u64, way: u64) {
+    let all = h.searches.len() + h.looks.len() + (if h.questions.is_empty() { 0 } else { 4 })
+    if all == 0 { return }
+    let i = n % all
+    if i < h.searches.len() {
+        let turn = h.searches.remove(i) ?? 0
+        let apps = if way % 4 == 0 { Vec.new<Listed>() } else { shop() }
+        inform(mut s, .Store(.Found { turn, apps, next: .None, trouble: if way % 8 == 0 { "the App Store cannot be reached" } else { "" } }))
+        // Once more, as nobody promised that it does not come twice.
+        if way % 5 == 0 { inform(mut s, .Store(.Found { turn, apps: shop(), next: .None, trouble: "" })) }
+        return
+    }
+    if i < h.searches.len() + h.looks.len() {
+        let turn = h.looks.remove(i - h.searches.len()) ?? 0
+        return inform(mut s, .Store(.HaveHere { turn, files: if way % 2 == 0 { [shop_file("7.4.0")] } else { [] } }))
+    }
+    let now = h.questions[0].clone()
+    // Some things come before the last word.
+    if !h.ends && way % 3 > 0 {
+        match now {
+            .Get { number, .. } => return inform(mut s, .Store(.Arriving { number, bytes: way * 100_000, percent: if way % 3 == 1 { .None } else { .Some(way % 101) } })),
+            .Editions { app, .. } => return inform(mut s, .Store(.HaveEditions { app, all: some_versions(way), named: way % 9, why: .None, done: false })),
+            _ => {},
+        }
+    }
+    let _ = h.questions.remove(0) ?? StoreOrder.Check
+    let ends = std.mem.replace(mut h.ends, false)
+    match now {
+        .Check | .Install => inform(mut s, .Store(.Have(some_access(way)))),
+        .SignIn => inform(mut s, .Store(.Have(if way % 3 == 0 { .SignedOut } else { sam() }))),
+        .SignOut => inform(mut s, .Store(.Have(if way % 9 == 0 { .Stuck { why: "ipatool failed" } } else { .SignedOut }))),
+        .Mine { turn, page, .. } => if !ends {
+            let trouble = if way % 5 == 0 { "the App Store cannot be reached" } else { "" }
+            let apps = if way % 5 < 2 { Vec.new<Listed>() } else { [Listed { app: shop_app(page * 10 + k, "Mine$page$k", "Free") } for k in 0u64..3] }
+            inform(mut s, .Store(.Found { turn, apps, next: if way % 5 == 0 { if page > 1 { .Some(page) } else { .None } } else if way % 2 == 0 { .Some(page + 1) } else { .None }, trouble }))
+            if way % 5 == 1 { inform(mut s, .Store(.Have(.SignedOut))) }
+        },
+        .Editions { app, named } => if !ends {
+            let why: Option<StoreWhy> = if way % 2 == 0 { .Some(some_why(way / 2)) } else { .None }
+            inform(mut s, .Store(.HaveEditions { app, all: if why.is_some() && way % 3 == 0 { [] } else { some_versions(way) }, named: if why.is_some() { way % 9 } else { named }, why, done: true }))
+        },
+        .Get { number, app, .. } => {
+            if ends && way % 4 > 0 { return inform(mut s, .Store(.Got { number, file: .None, why: .Some(.Stopped) })) }
+            let id = if s.store.gets.find_index({ g => g.number == number }) is .Some(at) { s.store.gets[at].app.bundle_id.clone() ?? "" } else { "$app" }
+            if way % 2 == 0 { inform(mut s, .Store(.Got { number, file: .Some(Local { path: "/store/$app $way.ipa", name: "App $app", bundle_id: id, version: if way % 4 == 0 { "7.4.0" } else { "7.$way" }, bytes: 5 }), why: .None })) } else { inform(mut s, .Store(.Got { number, file: .None, why: .Some(some_why(way / 2)) })) }
+            if way % 7 == 0 { inform(mut s, .Store(.Got { number, file: .None, why: .Some(.Other { text: "twice" }) })) }
+        },
+        _ => {},
+    }
+}
+
+/// Something that somebody does without a button, or that comes twice or too late, or nothing for some of the numbers in `what`.
+priv fn some_store_msg(s: State, what: u64, way: u64) -> Option<StoreMsg> {
+    match what {
+        0 => .Some(.Open { bundle_id: if way % 2 == 0 { "" } else { "com.acme.sample" } }),
+        1 => .Some(.Close),
+        2 => .Some(.Type { text: ["", "nimbus", "https://apps.apple.com/vn/app/nimbus/id6400000001", "com.nimbus.app"][way % 4].clone() }),
+        3 => .Some(.TypeCountry { text: ["", "d", "de", "US", "1x"][way % 5].clone() }),
+        4 | 5 => .Some(.Find),
+        6 => .Some(.Step { down: way % 2 == 0, room: 300.0 }),
+        7 => .Some(.Show { at: way % 7, room: 300.0 }),
+        8 => .Some(.Get { wanted: [Use.Open, .Keep, .Compare][way % 3], edition: if way % 2 == 0 { .None } else { .Some(way % 12) } }),
+        9 => .Some(.ListEditions),
+        // Too late, or about something else.
+        10 => .Some(.HaveEditions { app: way % 5 + 100, all: some_versions(way), named: 3, why: .None, done: true }),
+        11 => .Some(.Found { turn: way % 3 + 90_000, apps: shop(), next: .Some(7), trouble: "late" }),
+        12 => .Some(.Got { number: 90_000 + way, file: .None, why: .Some(.NoLicense) }),
+        13 => .Some(.Arriving { number: way % 9, bytes: way, percent: .Some(way % 101) }),
+        14 => .Some(.Allow { number: way % 9 }),
+        15 => .Some(.Retry { number: way % 9 }),
+        16 => .Some(.Turn(if way % 2 == 0 { .Mine } else { .Search })),
+        _ => .None,
+    }
+}
+
+/// What is wrong with what the screen knows, or nothing.
+priv fn wrong_in_store(s: State, h: SlowShop) -> str {
+    let x = s.store
+    if !h.amazed.is_empty() { return h.amazed.clone() }
+    if x.finding && !(h.searches.contains(x.turn) || h.questions.any({ q => q is .Mine { turn, .. } && turn == x.turn })) { return "it searches for nothing" }
+    if x.naming && !h.questions.any({ q => q is .Editions { app, .. } && app == x.editions_of }) { return "it waits for versions that nobody was asked for" }
+    if x.access is .Looking && !h.questions.any({ q => q is .Check | .SignOut }) { return "nobody looks for ipatool" }
+    if x.access is .Installing && !h.questions.any({ q => q is .Install }) { return "nobody installs it" }
+    if x.access is .SigningIn && !h.questions.any({ q => q is .SignIn }) { return "nobody signs in" }
+    let coming = [g.number for g in x.gets if g.at is .Coming { .. }]
+    if coming.len() > 1 { return "two downloads at once" }
+    for n in coming { if !h.questions.any({ q => q is .Get { number, .. } && number == n }) { return "a download that nobody fetches" } }
+    if coming.is_empty() && x.access is .Ready { .. } | .SignedOut && x.gets.any({ g => g.at is .Waiting }) { return "a download waits for a turn that never comes" }
+    if x.shown is .Some(at) && at >= x.apps.len() || x.shown.is_none() && x.apps.len() > 0 { return "the app on the right is not in the list" }
+    ""
+}
+
+/// The words on the buttons below the bar that are in sight, without those of fields and of what is chosen already.
+priv fn words_to_click(t: Window) -> Vec<str> {
+    let d = t.scene.slab.v.decl
+    let x = t.state.store
+    let none: Vec<str> = [if x.side == .Search { "Search" } else { "Purchased" }, x.text.clone(), x.typed_country.clone(), "Name, App Store link or bundle ID", "Country, two letters"]
+    let seen = [s.text.clone() for s in texts(t) if s.at.y > TOP && s.at.y + s.at.h < t.h]
+    let out: Vec<str> = []
+    for i in 0..d.len() {
+        if !(d.kind[i] is ui.engine.Kind.Button) { continue }
+        let word = std.text.from_utf8_lossy(d.bytes.view_of()[d.text_at[i].to_u64()..(d.text_at[i] + d.text_len[i]).to_u64()])
+        if !word.is_empty() && !out.contains(word) && !none.contains(word) && seen.contains(word) { out.push(word) }
+    }
+    out
+}
+
+/// All that there is to read, in one line.
+priv fn page_of(t: Window) -> str { std.text.join([x.text.clone() for x in texts(t)], "|") }
+
+test "whatever somebody clicks and whenever Apple answers, nothing waits for ever, every button does something, and one at most is red" {
+    provide { std.tasks.PoolTasks } {
+        let r = sample_report(0)?
+        let clicked: Set<str> = Set.new()
+        for seed in 0u64..24 {
+            let t = open_window([1_240.0f32, 760.0][seed % 2], [780.0f32, 480.0][seed % 2])
+            if seed % 3 == 0 {
+                tell(mut t, .Give { files: [(.Artifact, "/b/Sample.ipa")] })
+                t.state.answer(1, .Done { report: r.clone() })
+            }
+            t.state.store.able = true
+            let h = SlowShop {}
+            inform(mut t.state, .Store(.Open { bundle_id: "" }))
+            h.hear(mut t.state)
+            let trail = ""
+            for step in 0u64..120 {
+                let (what, way) = (some_number(seed * 1_000 + step, 40), some_number(seed * 77_777 + step, 1_000))
+                if some_store_msg(t.state, what, way) is .Some(m) { inform(mut t.state, .Store(m.clone())) } else { h.answer(mut t.state, way, some_number(way + step, 997)) }
+                h.hear(mut t.state)
+                trail.push(" $what")
+                assert "$seed:$trail: ${wrong_in_store(t.state, h)}" == "$seed:$trail: "
+                if !t.state.store.open { continue }
+                t.scene.invalidate()
+                pass(mut t, 20)
+                let red = red_buttons(t)
+                assert "$seed:$trail: ${std.text.join(red, ", ")} ${red.len() <= 1}" == "$seed:$trail: ${std.text.join(red, ", ")} true"
+                let words = words_to_click(t)
+                if words.is_empty() { continue }
+                // What nobody has clicked on yet goes first.
+                let word = words[words.view_of().find_index({ x => !clicked.contains(x) }) ?? way % words.len()].clone()
+                let all = [x.at for x in texts(t) if x.text == word && x.at.y > TOP]
+                let (before, notes) = (page_of(t), t.state.notes)
+                click(mut t, all[way % all.len()])
+                assert "$seed:$trail: $word ${t.state.orders.len() > 0 || t.state.notes != notes || page_of(t) != before}" == "$seed:$trail: $word true"
+                let _ = clicked.insert(word.clone())
+                trail.push("!")
+                h.hear(mut t.state)
+                assert "$seed:$trail: $word ${wrong_in_store(t.state, h)}" == "$seed:$trail: $word "
+            }
+        }
+        // It got around.
+        for word in ["Install ipatool", "Sign in", "Sign out", "Try again", "Get and analyze", "Cancel", "Not now", "Get it free", "List versions", "Look up 8 more", "Get", "Open", "Show more"] { assert "$word ${clicked.contains(word)}" == "$word true" }
+    }
+}
+
 /// What there is to see of the App Store, one after the other.
 priv fn shop_scenes() -> Vec<StoreMsg> {
     let long = Listed { app: ir.StoreApp { developer: .Some("Gesellschaft für angewandte Wetterkunde und Seewetterdienste mbH"), version: .Some("2026.12.18.4120-release"), price: .Some("NT$1,290.00"), is_free: .Some(false), store_bytes: .Some(4_890_000_000), ..shop_app(7, "Donaudampfschifffahrtselektrizitätenhauptbetriebswerk", "Free") }, when: "September 28, 2026" }
