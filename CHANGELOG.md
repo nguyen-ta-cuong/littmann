@@ -6,6 +6,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ## [Unreleased]
 
+## [0.3.0] - 2027-01-02
+
 ### Added
 
 - **What runs when an app starts.** The new tab **Launch** (⌘7) says which code runs until somebody can use the app, by module and by team, what of it is new since the last version, and from which source files that is. It also has what runs before `main`, and how many pages of code iOS reads for all that. **Record launch** starts a build in the simulator a few times and writes down what runs. Nothing in the project changes for that. Where Xcode has no such build, **Build and record** has it make one, with the command in sight before it starts, and in a folder of its own. Your archive needs no linker map: without one, the tab shows the pages of the build that was recorded. **Show simulator** opens the simulator, for whoever has to sign in there or to answer what iOS asks.
@@ -227,7 +229,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 The first version: the map of an app, the rules about size, the comparison of two builds, and the command for the terminal, for agents and for CI.
 
-[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.2.3...main
+[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.3.0...main
+[0.3.0]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.3.0
 [0.2.3]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.3
 [0.2.2]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.2
 [0.2.1]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.1

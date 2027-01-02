@@ -4,6 +4,16 @@ title: What is *new.*
 about: What each version of Littmann brought.
 lead: The latest version first. The app says the same before you update it.
 ---
+## 0.3.0 {#v0-3-0}
+
+- The new tab **Launch** says what runs when your app starts, whose it is and what of it is new. One click records it in a simulator.
+- **App Store** (⇧⌘O) shows how large any app is there, downloads it with your Apple Account, and puts it beside your own build.
+- An order file spares pages of code at the start. Littmann writes one, checks that the linker uses it, and says when that is little.
+- In the terminal: `littmann record`, `launch` and `store`. And with `littmann mcp`, your agent has Littmann as tools.
+- No image is certain to be unused when a script goes through its folder in the catalog, and no code in a source that a script writes.
+
+[Launch](/docs/launch/) and [the App Store](/docs/app/#store) have the details. Until now, no command of Littmann went online. `littmann store` does, to Apple alone and only when you ask it: [what goes online](/docs/privacy/#network).
+
 ## 0.2.3 {#v0-2-3}
 
 - A comment such as `Do not remove` counts for all of the code that it is about: a list, a section, an `#if`, an extension or a file.
