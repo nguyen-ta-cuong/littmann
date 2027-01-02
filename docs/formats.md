@@ -488,7 +488,7 @@ This is the [example app](../examples/README.md), in which somebody has added a 
 ```js
 // littmann record Ferry.app --linkmap Ferry-LinkMap-normal-arm64.txt --simulator "iPhone 17" --output new.launch.json
 {
-  "schema_version": "1.0", "tool_version": "0.3.0", "recording_path": "new.launch.json",
+  "schema_version": "1.0", "tool_version": "0.3.1", "recording_path": "new.launch.json",
   "app": { "name": "Ferry.app", "bundle_id": "com.example.ferry", "version": "2.2.0", "build": "91", "platform": "simulator" },
   "simulator": "iPhone 17", "device": "iPhone 17", "ios": "26.5", "called": "",
   "launches": [ { "before_main": 1, "launched": 24, "active": 63, "end": 63 }, … ], "same_pct": 100,
@@ -518,7 +518,7 @@ The same app, compared with a recording from before that change:
 ```js
 // littmann launch Ferry.app --linkmap Ferry-LinkMap-normal-arm64.txt --recording new.launch.json --since old.launch.json
 {
-  "schema_version": "1.0", "tool_version": "0.3.0", "app": { "name": "Ferry.app", … }, "until": "active",
+  "schema_version": "1.0", "tool_version": "0.3.1", "app": { "name": "Ferry.app", … }, "until": "active",
   "before_main": { "initializers": 0, "load_methods": 1, "own_libraries": [], "own_libraries_total": 0, "old_fixups": [], "old_fixups_total": 0 },
   "recordings": [ { "path": "new.launch.json", "called": "", "version": "2.2.0", "build": "91", "ios": "26.5", "device": "iPhone 17", "launches": 3, "same_pct": 100, "functions": 63, "unmapped": 0, "found": 63, "found_pct": 100, "pages": 2, "pages_in_order": 1 } ],
   "unmapped": [], "unmapped_total": 0, "recording": 0,
@@ -591,7 +591,7 @@ A budget that needs what is not there is `E_INVALID_ARGS`. It never counts as ke
 
 ```js
 {
-  "schema_version": "1.0", "tool_version": "0.3.0", "called": "", "bundle_id": "com.example.nimbus", "version": "7.4.0", "build": "4120", "ios": "26.5", "device": "iPhone 17",
+  "schema_version": "1.0", "tool_version": "0.3.1", "called": "", "bundle_id": "com.example.nimbus", "version": "7.4.0", "build": "4120", "ios": "26.5", "device": "iPhone 17",
   "launches": [ { "main": 94, "launched": 384, "active": 1240, "ran": [0, 1, 2, …] }, … ],
   "binaries": [ { "path": "Nimbus", "functions": 24912, "left_alone": 13, "named": true, "unnamed_ran": 0 }, … ],
   "functions": [ { "binary": 0, "object": "WeatherStore.o", "name": "_$s6Nimbus12WeatherStoreC5startyyF", "bytes": 164, "nth": 0 }, … ]
@@ -625,7 +625,7 @@ CocoaLumberjack.o:___copy_helper_block_e8_32s
 ```js
 // littmann store search nimbus --country us --limit 1
 {
-  "schema_version": "1.0", "tool_version": "0.3.0", "country": "us", "asked": "nimbus",
+  "schema_version": "1.0", "tool_version": "0.3.1", "country": "us", "asked": "nimbus",
   "rows": [
     {
       "app_id": 6400000001, "bundle_id": "com.example.nimbus", "name": "Nimbus: Weather & Radar", "developer": "Example Weather", "version": "7.3.2", "released": "2026-12-18T16:40:00Z",
