@@ -47,7 +47,7 @@ A worker races each question against a channel, as [any other job](architecture.
 `ipatool` is in a group of processes of its own, so that all of it can be ended. Control-C in a terminal does not reach it there, and neither does the signal with which an agent ends its server. So the command and the server listen for signals themselves while something is at work ([ending.blood](../apps/cli/ending.blood)). They end it, clean up, and then end by the same signal, so that a script sees that and stops as well. A terminal that closes sends one to the command, also when its streams go to files, and to the server of an agent in that terminal. Under `nohup`, a download goes on. [stop.py](../tests/ci/stop.py) tries all of that with the real program in some seconds:
 
 ```sh
-python3 tests/ci/stop.py    # 19 tried, 0 failed. Ten of these end a recording of a launch
+python3 tests/ci/stop.py    # 21 tried, 0 failed. Twelve of these are about a recording of a launch
 ```
 
 ## Signing in

@@ -39,8 +39,10 @@ priv struct FakeMac {
     complaint: str = "it is broken",
     /// How many seconds it still takes until the one that is off is off.
     goes_off: u64 = 0,
-    /// What is left of its simulator once the app has ended by itself, or nothing when that goes on.
+    /// What is left of the simulator with the app once somebody has turned it off, or nothing when it goes on. That happens while the app runs, which ends with it, or during the first
+    /// command of the kind `quits_at`.
     quits: str = "",
+    quits_at: str = "",
 }
 
 /// The file of a recorder with room for one image and 100,000 hits, of which `hits` are there.
@@ -87,7 +89,11 @@ priv fn run_on(mac: FakeMac, cmd: std.sys.Command) -> std.sys.Output needs { std
     let words = [cmd.args[i].clone() for i in (if at == 0 { 0 } else { at + 1 })..cmd.args.len()]
     let what = if words[0] == "simctl" { words[1].clone() } else { words[2].clone() }
     note_down("calls", std.text.join(if words[0] == "simctl" { words[1..].to_vec() } else { ["clang"] }, " "))
+    // An app ends with its simulator.
+    if what == mac.quits_at { std.sys.Fs.remove("/mac/app") ?? () }
     if what == mac.breaks { return exits(4, mac.complaint) }
+    // The real one has nothing to do with a simulator that does not run, and says it like this.
+    if what is "get_app_container" | "install" | "launch" | "terminate" && state_now(mac) != "Booted" { return exits(149, "An error was encountered processing the command (domain=com.apple.CoreSimulator.SimError, code=405):\nUnable to lookup in current state: ${state_now(mac)}") }
     if what == "clang" {
         assert words[0..3] == ["--sdk", "iphonesimulator", "clang"] && (std.sys.Fs.read_text(words[9]) ?? "") == RECORDER
         std.sys.write_text(words[8], "library")?
@@ -119,8 +125,9 @@ priv fn run_on(mac: FakeMac, cmd: std.sys.Command) -> std.sys.Output needs { std
 /// How the simulator with the app is by now.
 priv fn state_now(mac: FakeMac) -> str needs { std.sys.Fs } {
     let calls = noted("calls")
-    if !mac.quits.is_empty() && calls_of(calls, "install") > 0 && !(std.sys.Fs.exists("/mac/app") ?? false) { return mac.quits.clone() }
-    if calls_of(calls, "boot U") > mac.goes_off { "Booted" } else { mac.state.clone() }
+    let is_over = if mac.quits_at.is_empty() { calls_of(calls, "launch") > 0 && !(std.sys.Fs.exists("/mac/app") ?? false) } else { calls_of(calls, mac.quits_at) > 0 }
+    if !mac.quits.is_empty() && is_over { return mac.quits.clone() }
+    if calls_of(calls, "boot U") > mac.goes_off || calls_of(calls, "bootstatus") > 0 { "Booted" } else { mac.state.clone() }
 }
 
 /// Somebody looks for the `look`th time whether the app of `mac` is there, and with that its time goes on.
@@ -375,22 +382,36 @@ test "an app that ends before it is active has no recording, and the sentence sa
     ])
 }
 
+/// What somebody reads once the iPhone 17 has gone off.
+priv const WENT_OFF: str = "iPhone 17 went off before the recording was done. Since Xcode 27, quitting Device Hub does that to every simulator: leave it open until then"
+
 test "an app that ends with its simulator is not to blame, and the sentence says what happened" {
-    let off = "iPhone 17 went off before the recording was done. Quitting Device Hub does that to every simulator: leave it open until then"
-    // Before the app was active, once it was, and while it was put there. The simulator can have run before the recording as well.
-    for (mac, end) in [
-        (FakeMac { life: Life { ends: 4 }, quits: "Shutting Down" }, "$off (launch 1 of 2)"), (FakeMac { state: "Booted", life: Life { ends: 15 }, quits: "Shutdown" }, "$off (launch 1 of 2)"),
-        (FakeMac { breaks: "install", quits: "Shutdown" }, off.clone()),
-    ] {
-        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert recorded_on(mac, job_for(2, 2)).0 == .Err(end.clone()) }
+    // Before the app was active, and once it was. The simulator can have run before the recording as well, and somebody can have started it again by now.
+    for mac in [FakeMac { life: Life { ends: 4 }, quits: "Shutting Down" }, FakeMac { state: "Booted", life: Life { ends: 15 }, quits: "Shutdown" }, FakeMac { life: Life { ends: 4 }, quits: "Booting" }] {
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert recorded_on(mac, job_for(2, 2)).0 == .Err("$WENT_OFF (launch 1 of 2)") }
     }
 }
 
-test "a simulator that nobody can ask about, or that is just starting, has not gone off" {
+// In two tests, for the memory of the virtual machine.
+test "a simulator can go off before the app starts in it, and that is what the sentence says" {
+    // While the recorder is compiled, while it starts, and before and while the app is put there. By the time somebody asks it can also be starting again.
+    for (state, step, quits) in [("Booted", "clang", "Shutdown"), ("Shutdown", "bootstatus", "Shutting Down"), ("Booted", "get_app_container", "Booting"), ("Shutdown", "install", "Shutdown")] {
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert recorded_on(FakeMac { state: state.clone(), quits: quits.clone(), quits_at: step.clone() }, job_for(2, 0)).0 == .Err(WENT_OFF) }
+    }
+}
+
+test "a simulator can go off when the app starts or between two launches, and a recording that has all of them by then is there" {
+    for (step, launches, end) in [("launch", 2u64, " (launch 1 of 2)"), ("terminate", 2, " (launch 2 of 2)"), ("terminate", 1, "")] {
+        let expected: Result<Vec<str>, str> = if end.is_empty() { .Ok(["35 20 34"]) } else { .Err("$WENT_OFF$end") }
+        provide { std.sys.MemFs, std.tasks.Tasks.Deterministic, std.tasks.SimClock } { assert recorded_on(FakeMac { quits: "Shutdown", quits_at: step.clone() }, job_for(launches, 0)).0 == expected }
+    }
+}
+
+test "a simulator that nobody can ask about has not gone off, and one that is only starting by now has" {
     provide { std.sys.MemFs, std.tasks.Tasks.Deterministic } {
         let one = Device { simulator: Simulator { udid: "U", name: "iPhone 17", ios: "26.5", is_running: true }, condition: .Ready }
-        for mac in [FakeMac { state: "Booted" }, FakeMac { state: "Booting" }, FakeMac { breaks: "list" }] { provide { OnFakeMac(mac) } { assert !went_off(one) } }
-        for state in ["Shutdown", "Shutting Down"] { provide { OnFakeMac(FakeMac { state: state.clone() }) } { assert went_off(one) } }
+        for mac in [FakeMac { state: "Booted" }, FakeMac { breaks: "list" }] { provide { OnFakeMac(mac) } { assert !went_off(one) } }
+        for state in ["Shutdown", "Shutting Down", "Booting"] { provide { OnFakeMac(FakeMac { state: state.clone() }) } { assert went_off(one) } }
         // Somebody has deleted it.
         provide { OnFakeMac(FakeMac { state: "Booted" }) } { assert went_off(Device { simulator: Simulator { udid: "gone", ..one.simulator.clone() }, condition: .Ready }) }
     }

@@ -5,7 +5,8 @@
 enough all have to end that as well, and half of an app must not stay on the disk. The App Store is the made-up one of tests/store, whose downloads wait
 in their middle, so nothing goes online and nobody's account is touched.
 `littmann record` starts a simulator and an app in it. After the same signals, neither may go on, and no file may be left. The Xcode is made up as well: a
-script that notes what it is asked for, and an app that only sleeps. So no simulator starts. All of this takes some seconds.
+script that notes what it is asked for and whether the simulator is on, and an app that only sleeps. So no simulator starts. Somebody can also turn that one off in
+the middle, and then the program has to say so. All of this takes some seconds.
 $LITTMANN is the program, and without that build/littmann.
 """
 import glob
@@ -91,10 +92,10 @@ at=$(dirname "$0")/../../..
 echo "$*" >> "$at/calls"
 case "$1 $2" in
   "--sdk iphonesimulator") while [ $# -gt 1 ]; do [ "$1" = -o ] && : > "$2"; shift; done ;;
-  "simctl list") sed "s/STATE/$(cat "$at/state" 2> /dev/null || echo Shutdown)/" "$at/list.json" ;;
+  "simctl list") sed "s/STATE/$(cat "$at/state")/" "$at/list.json" ;;
   "simctl boot") echo Booted > "$at/state" ;;
-  "simctl shutdown") echo Shutdown > "$at/state" ;;
   "simctl bootstatus") [ ! -e "$at/slow-start" ] || sleep 60 ;;
+  "simctl shutdown") echo Shutdown > "$at/state" ;;
   "simctl launch") cp "$at/hits" "$SIMCTL_CHILD_LITTMANN_HITS"; sleep 1000 > /dev/null 2>&1 & echo $! > "$at/app"; echo "com.example.nimbus: $!" ;;
   "simctl terminate") kill -9 "$(cat "$at/app")" ;;
 esac
@@ -124,7 +125,7 @@ class Desk(Place):
         runtime = 'com.apple.CoreSimulator.SimRuntime.iOS-26-5'
         for name, text in {
             'Xcode/usr/bin/xcrun': XCRUN.encode(), 'hits': head + image.ljust(1088, b'\0') + struct.pack('<IIQ', 0, 1, 0).ljust(64, b'\0'),
-            'list.json': json.dumps({'runtimes': [{'identifier': runtime, 'version': '26.5'}], 'devices': {runtime: [{'udid': 'U', 'name': 'iPhone 17', 'state': 'STATE', 'isAvailable': True}]}}).encode(),
+            'list.json': json.dumps({'runtimes': [{'identifier': runtime, 'version': '26.5'}], 'devices': {runtime: [{'udid': 'U', 'name': 'iPhone 17', 'state': 'STATE', 'isAvailable': True}]}}).encode(), 'state': b'Shutdown',
             'Nimbus.app/Info.plist': plistlib.dumps({'CFBundleIdentifier': 'com.example.nimbus', 'CFBundleExecutable': 'Nimbus'}), 'Nimbus.app/Nimbus': a_program(4096),
             'map.txt': b'# Path: /b/Nimbus.app/Nimbus\n# Arch: arm64\n# Object files:\n[  0] linker synthesized\n[  1] /b/Home.o\n# Sections:\n# Address\tSize    \tSegment\tSection\n'
                        b'0x100004000\t0x00001000\t__TEXT\t__text\n# Symbols:\n# Address\tSize    \tFile  Name\n0x100004000\t0x00001000\t[  1] _main\n'}.items():
@@ -262,6 +263,29 @@ def idle_agent(shop):
     assert ends(agent, 2) == -signal.SIGTERM
 
 
+def ends_while_it_runs(desk, turns_off):
+    """What the program says when the app ends by itself, or because somebody `turns_off` the simulator."""
+    p = subprocess.Popen(desk.command, env=desk.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    assert desk.is_half_done() and until(lambda: any(name.endswith('.hits') for _, _, names in os.walk(os.path.join(desk.at, 'dev.littmann.launches')) for name in names))
+    if turns_off:
+        with open(os.path.join(desk.at, 'state'), 'w') as f:
+            f.write('Shutting Down')
+    desk.end()
+    code, said = ends(p), json.loads(p.stdout.read())['error']
+    assert (code, said['code']) == (5, 'E_LAUNCH_FAILED'), 'it ended with %s: %s' % (code, said)
+    return said['message']
+
+
+def simulator_goes_off(desk):
+    said = ends_while_it_runs(desk, turns_off=True)
+    assert said.startswith('iPhone 17 went off before the recording was done.'), said
+
+
+def app_ends(desk):
+    said = ends_while_it_runs(desk, turns_off=False)
+    assert said.startswith('Nimbus.app was active and ended within the next 60 seconds, after 1 function.'), said
+
+
 def while_it_starts(desk):
     open(os.path.join(desk.at, 'slow-start'), 'w').close()
     ended_by(signal.SIGINT)(desk)
@@ -271,7 +295,8 @@ CASES = [(Shop, 'Control-C', ended_by(signal.SIGINT)), (Shop, 'Control-C for a s
          (Shop, 'kill for a server at work', agent_is_ended), (Shop, 'a terminal that closes on an agent', agent_loses_its_terminal), (Shop, 'an agent that has enough', agent_has_enough), (Shop, 'kill for a server with nothing to do', idle_agent),
          (Desk, 'Control-C for a recording', ended_by(signal.SIGINT)), (Desk, 'Control-C while the simulator starts', while_it_starts), (Desk, 'Control-C with tee behind it', reader_goes_first), (Desk, 'kill for a recording', ended_by(signal.SIGTERM)), (Desk, 'a terminal that closes on a recording', terminal_closes),
          (Desk, 'a terminal that closes on one whose report goes to a file', lambda desk: terminal_closes(desk, into_a_file=[1])), (Desk, 'a terminal that closes on one that says all into files', lambda desk: terminal_closes(desk, into_a_file=[1, 2])),
-         (Desk, 'kill for a server that records', agent_is_ended), (Desk, 'an agent that has enough of a recording', agent_has_enough), (Desk, 'a terminal that closes on an agent that records', agent_loses_its_terminal)]
+         (Desk, 'kill for a server that records', agent_is_ended), (Desk, 'an agent that has enough of a recording', agent_has_enough), (Desk, 'a terminal that closes on an agent that records', agent_loses_its_terminal),
+         (Desk, 'a simulator that goes off', simulator_goes_off), (Desk, 'an app that ends in a simulator that goes on', app_ends)]
 
 if __name__ == '__main__':
     failed = 0
