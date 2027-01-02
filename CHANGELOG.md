@@ -6,6 +6,11 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ## [Unreleased]
 
+### Fixed
+
+- **When the simulator goes off in the middle of a recording, Littmann says so.** Quitting Device Hub does that to every simulator. Littmann said that the build has no signature, or sent people to a crash report that was not there.
+- On the tab **Launch**, the list says at once that a simulator runs which **Show simulator** has started. Until somebody came back to the window, it said that it shuts down after the recording, and it does not.
+
 ## [0.3.0] - 2027-01-02
 
 ### Added

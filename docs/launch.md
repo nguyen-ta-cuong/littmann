@@ -138,6 +138,8 @@ Apple has not written down that address. Other tools use it as well, and it is a
 
 In the window, **Show simulator** does it after a click, and leaves the simulator on. Whoever signs in there wants to find it like that for the recording, and a recording only turns off what it has turned on itself. Not even that goes off once somebody has it on screen: `show_simulator` leaves an empty file in the folder of every recording that is at work (`keep_on`), and the recording looks for it at its end. That also holds for a `littmann record` in a terminal, but not for somebody who runs the line from there, since nobody hears of that.
 
+Device Hub of Xcode 27.3 shows a simulator that comes by its address in a small window of its own. Closing that leaves the simulator on, and a recording goes on. **Quitting Device Hub turns off every simulator,** also one that it has never shown. An app ends with its simulator, and looks as if it had crashed. So whatever goes wrong in a recording, `reason_or_off` first asks whether the simulator is still on.
+
 ## What the linker does with an order file
 
 Tried with small programs and `ld-27200` of Xcode 27.3. [`orderfile_tests.blood`](../core/parsers/orderfile_tests.blood) has these cases, and `tests/judge/order.py` asks the real linker.
@@ -181,6 +183,18 @@ One that another tool has written counts as text, like any list. A version of th
 | `recording.blood`, `hits.blood` | `blood test core/parsers -k "recording" --fuzz 30s`, `blood test core/parsers -k "hits" --fuzz 30s` |
 | What the page of [the command](../apps/cli/launch.blood) says, or [the tab](../apps/ui/launch.blood) | The tests of that package, and `blood test apps/cli/launch_beside_tab_tests.blood`, which holds the two against each other for launches that chance makes |
 | `recorder.c` | `python3 host/macos/recorder_text.py > host/macos/recorder_text.blood`, `blood test host/macos`, and `python3 tests/judge/recorder.py 1 200`, which takes about nine minutes |
-| `simulator.blood`, `record.blood`, `build.blood` | `blood test host/macos`, and `python3 tests/ci/stop.py`. No test starts a simulator or Xcode, but `python3 tests/judge/simulator.py` goes the whole way with both, in a simulator that it makes and deletes. Only **Build and record** and **Show simulator** are left to try by hand |
+| `simulator.blood`, `record.blood`, `build.blood` | `blood test host/macos`, and `python3 tests/ci/stop.py`. No test starts a simulator or Xcode, but `python3 tests/judge/simulator.py` goes the whole way with both, in a simulator that it makes and deletes. Only **Build and record** and **Show simulator** are left to try by hand, [as below](#by-hand) |
 
 The numbers of a real app say more than any test: record a build of it, write the order file, link it once more with that, and compare `pages_in_order` from before with `pages` after.
+
+### By hand
+
+With the bundled app, a home folder of its own, and a simulator that you have made for this and started, so that it is the one that is chosen:
+
+1. **Build and record** an app with a project. Real builds leave programs of Xcode behind that keep its output open, and the recording has to begin within seconds all the same.
+2. **Show simulator** with Device Hub closed, and with it open. It comes to the front with this simulator, also when that was off or is just going off.
+3. The same in the middle of a recording that has started the simulator itself. It stays on afterwards, and without the click it is off again.
+4. An app that asks for notifications when it starts. The second launch waits, **Show simulator** is red, and after the answer the recording goes on by itself.
+5. Quit Device Hub in the middle. The tab says that the simulator went off, and **Try again** starts it.
+
+All of that was so with Xcode 27.3 on 2027-01-02.
