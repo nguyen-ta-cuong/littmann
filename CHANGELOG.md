@@ -15,13 +15,14 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - **Order files.** With **Save order file**, or `launch --order-file`, the linker puts the code of the start side by side, and iOS reads fewer pages. `--follows` says whether it did, since a linker never tells. Do not expect too much of it: 84 pages less were 5 milliseconds on an iPhone 15 Pro, and Littmann says it when there is little to win.
 - **Apps from the App Store.** The new screen **App Store** (⇧⌘O) finds apps by name or link, and shows how large each is in the App Store, without an account. **Get and analyze** downloads one, says how many percent are here, and opens it. **Get and compare** puts the version that people have now beside the build that you have open. **List versions** gets earlier ones, for the tab **History**. Downloads go through [ipatool](https://github.com/majd/ipatool), which one click has Homebrew install, and with your Apple Account. The password goes to ipatool alone. An app is added to your account only after a yes.
 - **`littmann store`** does the same in the terminal: `search`, `versions`, `download`, `purchases` and `status`. It has the new exit code 4 and five codes that begin with `E_STORE_`.
-- **`littmann mcp`** gives agents everything as tools, over the Model Context Protocol: measuring, asking, comparing, dead code and the App Store. `claude mcp add --scope user littmann -- littmann mcp` sets it up, and **Copy agent setup** in the app copies that line. No tool can sign in, or tells whose account it is.
+- **`littmann mcp`** gives agents everything as tools, over the Model Context Protocol: measuring, asking, comparing, dead code, launches and the App Store. `claude mcp add --scope user littmann -- littmann mcp` sets it up, and **Copy agent setup** in the app copies that line, with the path of the program in the app. No tool can sign in, or tells whose account it is.
 - The app has a menu **File**, with **Open App…** and **App Store**.
 
 ### Changed
 
 - **`littmann store` goes online,** to Apple alone, and so does `littmann mcp` when an agent uses that through it. Until now, no command did. All others still never do, and [Privacy](https://littmann.dev/docs/privacy/#network) says how to check that.
 - Whoever gives all LinkMaps that Xcode has written no longer gets a warning for each package. Xcode makes one object file of most packages, with a LinkMap of its own, which says nothing about the app.
+- `--save-snapshot -` ends with 2, as `--patch -` does. It saved a file with the name `-`.
 
 ### Fixed
 
@@ -32,6 +33,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 - A script with a name in it that never ends, `a.swifta.swift…`, no longer fills the memory.
 - In Kotlin, C# and Dart, `"home@${scale}x.png"` makes an image `Icons/home` `medium`, and so does `String.format("home@%dx.png", scale)` of Java, as `"home@2x.png"` did.
 - An app whose target is called otherwise than the app, such as `MyApp-iOS` for `MyApp`, has its owner. With a linker map, its own module and the bytes of it were `@unowned`, whatever the `CODEOWNERS` said. So was the executable of an app beside which the project makes another one of that name, as for the Mac, that belongs to another team.
+- The app also finds the packages that Xcode has fetched for a project when a folder on the way to it has an accent in its name, such as `été`. Xcode can note such a name in another form of Unicode than the disk. Then the code of these packages was missing, and no image and no file was certain.
+- Without `TMPDIR`, as in some jobs, copies of asset catalogs go into a folder in `/tmp`. Littmann no longer takes one there that belongs to somebody else, who could have read them.
 
 ## [0.2.3] - 2027-01-01
 
