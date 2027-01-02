@@ -37,7 +37,7 @@ nm -u /Applications/Littmann.app/Contents/Helpers/littmann \
   | grep -iE "socket|connect|urlsession|getaddrinfo|nw_"
 ```
 
-Two names in the whole list lead further: `_posix_spawnp` starts other programs, which are Apple’s `assetutil`, for `record` Apple’s compiler and `simctl`, for `store` those two, and for both a shell that says whether `nohup` is at work, and `_dlsym` finds a function by its name. So here is a stronger test. macOS refuses every connection to the command and to all that it starts, and the report is the same:
+Two names in the whole list lead further: `_posix_spawnp` starts other programs, which are Apple’s `assetutil`, for `record` Apple’s compiler and `simctl`, for `store` those two, and a shell that answers small questions, such as whether `nohup` is at work, and `_dlsym` finds a function by its name. So here is a stronger test. macOS refuses every connection to the command and to all that it starts, and the report is the same:
 
 ```bash
 sandbox-exec -p '(version 1)(allow default)(deny network*)' \
