@@ -15,7 +15,7 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ### Fixed
 
-- **When the simulator goes off in the middle of a recording, Littmann says so.** Since Xcode 27, quitting Device Hub does that to every simulator. Littmann said that the build has no signature, or sent people to a crash report that was not there.
+- **When the simulator goes off in the middle of a recording, Littmann says so.** Since Xcode 27, quitting Device Hub does that to every simulator, unless you choose **Quit and Keep Simulators Running** there. Littmann said that the build has no signature, or sent people to a crash report that was not there.
 - When ipatool could not accept new terms, the app, `littmann store` and the tools for agents say so, and what helps: get any free app in the App Store itself, where Apple shows them, and try again. Until now they passed on a sentence such as `failed to purchase item with param 'STDQ': …`.
 - When Apple does not give a free app to your account although you have said yes, the app, `littmann store` and the tools for agents say so. Until now they asked for the same yes again. The code of `store download --purchase` is `E_STORE_FAILED` then, and no longer `E_STORE_LICENSE`.
 - **Update ipatool** says so when Homebrew has brought no later version, and what helps. Until now the same button came back without a word.
