@@ -164,7 +164,7 @@ async function pages(known) {
     const values = { ...known, UP: up, GET: `${up}${known.DOWNLOAD}`, TITLE: about.title, ABOUT: about.about, ADDRESS: address, EXTRA: about.extra ?? '', HERE_DOCS: about.path.startsWith('docs') ? ' aria-current="page"' : '' }
     return fill(`${head}${top}${body}${foot}`, values)
   }
-  await writeFile(join(OUT, 'index.html'), whole(await readFile(join(HERE, 'page', 'index.html'), 'utf8'), { path: '', title: 'Littmann. Listen to your app.', about: 'A native Mac app that shows what makes your iOS app big, and what can safely go. Drop in an .ipa or an archive. What is in your app never leaves your Mac.', extra: '<link rel="stylesheet" href="css/front.css">\n<link rel="preload" href="wasm/pulse.wasm" as="fetch" type="application/wasm" crossorigin>' }, './'))
+  await writeFile(join(OUT, 'index.html'), whole(await readFile(join(HERE, 'page', 'index.html'), 'utf8'), { path: '', title: 'Littmann. Listen to your app.', about: 'A native Mac app that shows what makes your iOS app big, and what can safely go. Free and open source. What is in your app never leaves your Mac.', extra: '<link rel="stylesheet" href="css/front.css">\n<link rel="preload" href="wasm/pulse.wasm" as="fetch" type="application/wasm" crossorigin>' }, './'))
   await writeFile(join(OUT, '404.html'), whole('<main class="wrap lost" id="main"><h1>No <em>pulse.</em></h1><p>There is no page here. <a href="/">Go to the front page</a>, or <a href="/docs/">look in the docs</a>.</p></main>', { path: '404.html', title: 'No pulse here · Littmann', about: 'There is no page here.' }, '/'))
 
   // The docs, in the order of their file names.
