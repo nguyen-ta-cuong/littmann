@@ -6,6 +6,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ## [Unreleased]
 
+## [0.3.1] - 2027-01-02
+
 ### Changed
 
 - **Getting a free app also works when the App Store has new terms.** ipatool accepts them for you then, and the question before that now says so: in the window, in the help of `--purchase`, in the error for an app that your account does not have, and in what an agent reads before it asks you.
@@ -13,13 +15,13 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ### Fixed
 
+- **When the simulator goes off in the middle of a recording, Littmann says so.** Quitting Device Hub does that to every simulator. Littmann said that the build has no signature, or sent people to a crash report that was not there.
 - When ipatool could not accept new terms, the app, `littmann store` and the tools for agents say so, and what helps: get any free app in the App Store itself, where Apple shows them, and try again. Until now they passed on a sentence such as `failed to purchase item with param 'STDQ': …`.
 - When Apple does not give a free app to your account although you have said yes, the app, `littmann store` and the tools for agents say so. Until now they asked for the same yes again.
 - **Update ipatool** says so when Homebrew has brought no later version, and what helps. Until now the same button came back without a word.
 - When macOS asks whether ipatool may read your account, as it may after an update, and nobody answers, the app and `littmann store status` say so. Until now they said that the App Store did not answer.
 - `littmann store` no longer says of an app that costs something that `--purchase` gets it for free.
 - `littmann store status --format markdown` no longer says of an ipatool that is too old that it is not on this Mac, and that nobody is signed in.
-- **When the simulator goes off in the middle of a recording, Littmann says so.** Quitting Device Hub does that to every simulator. Littmann said that the build has no signature, or sent people to a crash report that was not there.
 - On the tab **Launch**, the list says at once that a simulator runs which **Show simulator** has started. Until somebody came back to the window, it said that it shuts down after the recording, and it does not.
 
 ## [0.3.0] - 2027-01-02
@@ -249,7 +251,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 The first version: the map of an app, the rules about size, the comparison of two builds, and the command for the terminal, for agents and for CI.
 
-[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.3.0...main
+[Unreleased]: https://github.com/nguyen-ta-cuong/littmann/compare/v0.3.1...main
+[0.3.1]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.3.1
 [0.3.0]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.3.0
 [0.2.3]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.3
 [0.2.2]: https://github.com/nguyen-ta-cuong/littmann/releases/tag/v0.2.2

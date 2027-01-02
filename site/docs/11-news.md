@@ -4,6 +4,13 @@ title: What is *new.*
 about: What each version of Littmann brought.
 lead: The latest version first. The app says the same before you update it.
 ---
+## 0.3.1 {#v0-3-1}
+
+- You get a free app also when the App Store has new terms: with your yes, ipatool accepts them, and the question before that says so.
+- Downloads take ipatool 2.8.2 or later, since no earlier one accepts terms. **Update ipatool** on the screen **App Store** brings it.
+- When Apple does not give you a free app after your yes, Littmann says so and what helps. Until now, it asked for the same yes again.
+- Quitting Device Hub turns every simulator off, also in the middle of a recording. Littmann says so now, and no longer blames your build.
+
 ## 0.3.0 {#v0-3-0}
 
 - The new tab **Launch** says what runs when your app starts, whose it is and what of it is new. One click records it in a simulator.
