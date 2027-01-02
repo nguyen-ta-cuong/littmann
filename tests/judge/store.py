@@ -5,7 +5,7 @@ Asks whether tests/store/ipatool, which stands in for ipatool in all tests, stil
 made-up App Store in the place of Apple's (made_up_store.go), and builds that. So the commands, their questions and their words are the real ones, and nobody needs an account. Then both get the same
 command lines in the same state, and somebody types the same into both to sign in. The exit code is 1 when they differ in a byte that littmann reads: the JSON, the questions, and how they end.
 
-Getting an app for an account is the real code all the way down to what Apple answers (made_up_purchase.go), and so is accepting new terms of Apple, which the real one does then since v2.8.2. So this
+Getting an app for an account is the real code all the way down to what Apple answers (made_up_purchase.go), and so is accepting new terms of the App Store, which the real one does then since v2.8.2. So this
 builds no version before that one. What goes out to Apple is checked as well: only a yes to the latest terms, from whoever is signed in, counts.
 
 Run it when a new ipatool is out: what differs then is what `core/parsers/store.blood` and `apps/mac/signin.m` have to learn. What Apple itself answers is not tried here, nor what macOS says when it
@@ -46,6 +46,7 @@ QUESTIONS = [
     ({**SIGNED_IN, 'app.ipa': 'an app', 'terms': ''}, f'download --app-id {NIMBUS} --output OUT'), ({**OWNER, 'terms': ''}, f'download --app-id {NIMBUS} --output OUT --purchase'),
     *(({**SIGNED_IN, 'app.ipa': 'an app', 'terms': wrong}, f'download --app-id {NIMBUS} --output OUT --purchase') for wrong in ('', 'unconfirmed', 'again', 'offline', 'expired')),
     ({**SIGNED_IN, 'app.ipa': 'an app', 'terms': ''}, 'download --bundle-identifier com.example.nimbus --output OUT --purchase'),
+    ({**SIGNED_IN, 'app.ipa': 'an app', 'withheld': ''}, f'download --app-id {NIMBUS} --output OUT --purchase'),
     ({**SIGNED_IN, f'owned-{NIMBUS}': ''}, f'download --app-id {NIMBUS} --output OUT'), ({}, f'download --app-id {NIMBUS} --output OUT'),
 ]
 # What somebody types to sign in, one answer after the other.

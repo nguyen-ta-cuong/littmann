@@ -76,13 +76,13 @@ The app opens the sheet after a click on "Sign in" or on something that needs an
 
 The app keeps downloads in `store` in [its own folder](mac-app.md#what-it-keeps-on-disk), where macOS asks nobody for permission. A file has the time at which its version came out, so the history of the app shows it in its place. The command puts it where `--output` says.
 
-An account that does not have an app gets it only after a yes: "Get it free" in the window, `--purchase` on the command line, `purchase` in the tool. It is about the account that is signed in at that moment: when somebody else signs in, the window asks again. An agent could give that yes by itself. The guide, the tool and the skill tell it to ask first, and the user docs say that nothing else keeps it from it. What costs something does not come this way: the window offers it for no such app, `ipatool` refuses one that it knows by its bundle id, and Apple refuses the others.
+An account that does not have an app gets it only after a yes: "Get it free" in the window, `--purchase` on the command line, `purchase` in the tool. It is about the account that is signed in at that moment: when somebody else signs in, the window asks again. An agent could give that yes by itself. The guide, the tool and the skill tell it to ask first, and the user docs say that nothing else keeps it from it. What costs something does not come this way: the window offers it for no such app, `ipatool` refuses one that it knows by its bundle id, and Apple refuses the others. And when Apple does not give an app after a yes, the reason says so, and nobody is asked the same again (`fetch_app`).
 
 ### New terms
 
 When the App Store has new terms, it shows them, and an account gets no other app before somebody has accepted them. `ipatool` accepts them by itself and shows them to nobody, while it gets an app for the account and at no other time. So the yes to an app is one to new terms of the App Store as well, and whoever gives it has to hear that first:
 
-- The question in the window says it, and is never cut off, however long the name of the app is (`refusal` in [store_view.blood](../apps/ui/store_view.blood)).
+- The question in the window says it, and is never cut off: a name that leaves no room for the rest of it gives way to "this app" (`refusal` in [store_view.blood](../apps/ui/store_view.blood)).
 - On the command line, the help of `--purchase` says it, and so does the error for an app that the account does not have.
 - An agent reads it in the guide, in the tool and in the skill, which have it tell the person whom it asks.
 - The user docs say how somebody can read the terms first.
@@ -130,14 +130,14 @@ The app takes the same two, with a home folder that is made up as well. The pass
 open -n -g build/Littmann.app --env HOME=/tmp/somebody --env MADE_UP_STORE=/tmp/store --env LITTMANN_STORE_PROGRAMS=$PWD/tests/store
 ```
 
-The first lines of [the made-up `ipatool`](../tests/store/ipatool) say which files in that folder make it slow, offline, locked or signed out, and with which one Apple has new terms. [`ui sample`](mac-app.md#seeing-a-change-without-a-window) writes `Nimbus.ipa`.
+The first lines of [the made-up `ipatool`](../tests/store/ipatool) say which files in that folder make it slow, offline, locked or signed out, and with which one that App Store has new terms. [`ui sample`](mac-app.md#seeing-a-change-without-a-window) writes `Nimbus.ipa`.
 
 ## When a new ipatool is out
 
 All tests rest on that stand-in, so it has to say what the real one says. [store.py](../tests/judge/store.py) is the referee. It builds the real commands of a version around a made-up store, asks both the same questions, has both download and sign in, and compares every byte, also of the line that says how far a download is. What gets an app for an account is the code of `ipatool` down to what Apple answers ([made_up_purchase.go](../tests/judge/made_up_purchase.go)), because that accepts new terms as well:
 
 ```sh
-python3 tests/judge/store.py v2.8.3    # 37 tried, 0 differ from ipatool v2.8.3
+python3 tests/judge/store.py v2.8.3    # 38 tried, 0 differ from ipatool v2.8.3
 ```
 
 It takes [Go](https://go.dev/) and a minute the first time, and builds no version before 2.8.2, since none of them accepts terms. When something differs, correct the stand-in first, and then what reads it: `WORDS` and `percent_on` in the reader, the questions at the top of `signin.m`, or `LEAST_IPATOOL` when an older version no longer fits.

@@ -131,6 +131,10 @@ func (s *madeUpStore) Send(request http.Request, body []byte) (*gohttp.Response,
 		if id == 6400000002 {
 			return answer(200, `<plist version="1.0"><dict><key>failureType</key><string>2019</string></dict></plist>`), nil
 		}
+		// Apple says that the account has it already. ipatool believes that, and whether it is so shows when the app is fetched.
+		if s.has("withheld") {
+			return answer(200, `<plist version="1.0"><dict><key>failureType</key><string>5002</string></dict></plist>`), nil
+		}
 		if s.has("terms") {
 			return answer(200, `<plist version="1.0"><dict><key>jingleDocType</key><string>buyProductFailure</string><key>action</key><dict><key>kind</key><string>Goto</string><key>url</key><string>https://buy.itunes.apple.com/WebObjects/MZFinance.woa/wa/com.apple.jingle.app.finance.DirectAction/termsPage</string></dict></dict></plist>`), nil
 		}

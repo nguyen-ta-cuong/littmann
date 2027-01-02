@@ -1,6 +1,6 @@
 package appstore
 
-// Gets an app with the real code of ipatool, for the made-up App Store of made_up_store.go. That code also accepts new terms of Apple, so what it says about them
+// Gets an app with the real code of ipatool, for the made-up App Store of made_up_store.go. That code also accepts new terms of the App Store, so what it says about them
 // is what people get to read, and nobody has to copy it. store.py puts this file beside it, because only there can somebody say who answers for Apple: `apple` hears
 // every question, and nothing leaves the Mac.
 
