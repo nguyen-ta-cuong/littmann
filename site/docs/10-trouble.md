@@ -53,7 +53,7 @@ It opens, and its sizes are right. Apple has encrypted its code, so the download
 
 ## The App Store does not answer {#app-store}
 
-- **ipatool is missing or too old.** The button on the screen has Homebrew install or update it. Without Homebrew, get it from [brew.sh](https://brew.sh/) first, and click **Look again**. Every version before 2.8.2 is too old, because it cannot accept new terms of the App Store.
+- **ipatool is missing or too old.** The button on the screen has Homebrew install or update it. In a terminal, `brew install ipatool` does both, also when the old one came from somewhere else. Without Homebrew, get it from [brew.sh](https://brew.sh/) first, and click **Look again**. Every version before 2.8.2 is too old, because it cannot accept new terms of the App Store.
 - **You have signed in with `ipatool auth login`, and the app does not know.** Open the screen **App Store** again.
 - **The sign-in fails.** Use the password of your Apple Account itself, not one for a single app. Apple sends the code to your other devices, or to your phone, and takes it three times at most. The first sign-in can take a few minutes, and `files.pythonhosted.org` has to be reachable for it, which the network of a company may not allow. ipatool [fetches a library](/docs/privacy/#network) from there.
 - **“macOS did not let ipatool into the keychain.”** After an update of ipatool, macOS may ask whether it can still read what it has kept there. Choose **Always Allow**.

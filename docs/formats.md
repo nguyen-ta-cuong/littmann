@@ -756,7 +756,7 @@ A run that fails prints this in place of its document. stderr says the same as `
 | `E_STORE_SIGN_IN` | 4 | No Apple Account is signed in, Apple wants that once more, or macOS keeps the keychain shut |
 | `E_STORE_LICENSE` | 4 | The account does not have the app. A free one comes with `--purchase` |
 | `E_STORE_NO_APP` | 4 | The App Store of the account does not have the app |
-| `E_STORE_FAILED` | 4 | The App Store cannot be reached, took too long, said something else, or has new terms that `ipatool` could not accept. Or another `ipatool` was still at work after a minute |
+| `E_STORE_FAILED` | 4 | The App Store cannot be reached, took too long, said something else, did not give a free app to the account in spite of `--purchase`, or has new terms that `ipatool` could not accept. Or another `ipatool` was still at work after a minute |
 | `E_LAUNCH_FAILED` | 5 | `record`: the app could not be started, it ended too early, or it was not active in time (`--wait`). Or it was built again meanwhile, or somebody has put another build of it into the simulator. Or Xcode or the simulator did not do what they were asked for |
 | `E_INTERNAL` | 70 | The program failed, or could not write its output or a file that was asked for |
 
