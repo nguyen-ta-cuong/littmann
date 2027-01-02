@@ -8,7 +8,8 @@ The [short version](https://littmann.dev/docs/news/) of this list is what the ap
 
 ### Changed
 
-- **Getting a free app also works when Apple has new terms.** ipatool accepts them for you then, and the question before that now says so: in the window, in the help of `--purchase`, in the error for an app that your account does not have, and in what an agent reads before it asks you. This takes ipatool 2.8.2 or later. **Update ipatool** on the screen **App Store** brings that, and so does `brew upgrade ipatool`. An older one cannot do it, and ended with an error from which nobody learned that it is about terms.
+- **Getting a free app also works when the App Store has new terms.** ipatool accepts them for you then, and the question before that now says so: in the window, in the help of `--purchase`, in the error for an app that your account does not have, and in what an agent reads before it asks you.
+- **ipatool has to be 2.8.2 or later** for everything but the search, because no earlier one can accept new terms. Until now, 2.7.0 was enough. **Update ipatool** on the screen **App Store** brings the latest, and so does `brew upgrade ipatool`.
 
 ### Fixed
 

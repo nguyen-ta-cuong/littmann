@@ -95,7 +95,7 @@ What else is there:
 
 Get as many as you like. They come one after the other. **Cancel** stops one, and so does quitting, and what was there of it is gone. When you are in another app, macOS tells you that a download is done.
 
-An app that your account does not have is added to it only when you say yes, as with the button in the App Store, and only a free one. With that yes, ipatool also accepts new terms of Apple for you, if there are any. To read them first, get any free app in the App Store itself, which shows them. What costs something has to be bought there first.
+An app that your account does not have is added to it only when you say yes, as with the button in the App Store, and only a free one. With that yes, ipatool also accepts new terms of the App Store for you, if there are any. To read them first, get any free app in the App Store itself, which shows them. What costs something has to be bought there first.
 
 **Country** is the one whose App Store is searched. Downloads come from that of your account, so an app of another country may not come. What is downloaded stays on your Mac until you delete it. **Show in Finder** at the bottom leads to the files.
 

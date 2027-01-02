@@ -17,7 +17,7 @@ No code of Littmann opens a connection to the App Store. Two other programs do, 
 
 Only Apple is asked. But `ipatool` runs these parts with a library, Unicorn, and fetches that the first time from `files.pythonhosted.org`, where the packages for Python are. That server sees the address of the Mac and nothing else. The [privacy page](https://littmann.dev/docs/privacy/#network) names it, so nothing here may say that Apple alone is reached.
 
-It is looked for in the folders of `PATH` and then where Homebrew, MacPorts and Go put programs, since the Finder starts an app without the `PATH` of a shell. A folder in `LITTMANN_STORE_PROGRAMS` takes the place of all of these. The first one is taken that is no older than `LEAST_IPATOOL`. That is 2.8.2, the first version that accepts [new terms of Apple](#new-terms). When there are any, the ones before it end with an error that says nothing about them.
+It is looked for in the folders of `PATH` and then where Homebrew, MacPorts and Go put programs, since the Finder starts an app without the `PATH` of a shell. A folder in `LITTMANN_STORE_PROGRAMS` takes the place of all of these. The first one is taken that is no older than `LEAST_IPATOOL`. That is 2.8.2, the first version that accepts [new terms of the App Store](#new-terms). When there are any, the ones before it end with an error that says nothing about them.
 
 ## What is believed
 
@@ -47,7 +47,7 @@ A worker races each question against a channel, as [any other job](architecture.
 `ipatool` is in a group of processes of its own, so that all of it can be ended. Control-C in a terminal does not reach it there, and neither does the signal with which an agent ends its server. So the command and the server listen for signals themselves while something is at work ([ending.blood](../apps/cli/ending.blood)). They end it, clean up, and then end by the same signal, so that a script sees that and stops as well. A terminal that closes sends one to the command, also when its streams go to files, and to the server of an agent in that terminal. Under `nohup`, a download goes on. [stop.py](../tests/ci/stop.py) tries all of that with the real program in some seconds:
 
 ```sh
-python3 tests/ci/stop.py    # 18 tried, 0 failed. Nine of these end a recording of a launch
+python3 tests/ci/stop.py    # 19 tried, 0 failed. Ten of these end a recording of a launch
 ```
 
 ## Signing in
@@ -80,12 +80,14 @@ An account that does not have an app gets it only after a yes: "Get it free" in 
 
 ### New terms
 
-When Apple has new terms, an account gets no other app before somebody has accepted them. The App Store shows them then. `ipatool` accepts them by itself and shows them to nobody, while it gets an app for the account and at no other time. So the yes to an app is one to new terms of Apple as well, and whoever gives it has to hear that first:
+When the App Store has new terms, it shows them, and an account gets no other app before somebody has accepted them. `ipatool` accepts them by itself and shows them to nobody, while it gets an app for the account and at no other time. So the yes to an app is one to new terms of the App Store as well, and whoever gives it has to hear that first:
 
 - The question in the window says it, and is never cut off, however long the name of the app is (`refusal` in [store_view.blood](../apps/ui/store_view.blood)).
 - On the command line, the help of `--purchase` says it, and so does the error for an app that the account does not have.
 - An agent reads it in the guide, in the tool and in the skill, which have it tell the person whom it asks.
 - The user docs say how somebody can read the terms first.
+
+All of them name the App Store, because whoever makes apps thinks of the developer program first when Apple has new terms.
 
 When `ipatool` could not accept them, the reason says what helps (`NewTerms`): whoever gets any free app in the App Store itself sees them there, and can accept them for the same account.
 
@@ -132,13 +134,13 @@ The first lines of [the made-up `ipatool`](../tests/store/ipatool) say which fil
 
 ## When a new ipatool is out
 
-All tests rest on that stand-in, so it has to say what the real one says. [store.py](../tests/judge/store.py) is the referee. It builds the real commands of a version around a made-up store, asks both the same questions, has both download and sign in, and compares every byte, also of the line that says how far a download is. What gets an app for an account is the code of `ipatool` down to what Apple answers ([made_up_purchase.go](../tests/judge/made_up_purchase.go)), because that accepts new terms as well. Versions before 2.8.2 have no such code, and cannot be built like this:
+All tests rest on that stand-in, so it has to say what the real one says. [store.py](../tests/judge/store.py) is the referee. It builds the real commands of a version around a made-up store, asks both the same questions, has both download and sign in, and compares every byte, also of the line that says how far a download is. What gets an app for an account is the code of `ipatool` down to what Apple answers ([made_up_purchase.go](../tests/judge/made_up_purchase.go)), because that accepts new terms as well:
 
 ```sh
 python3 tests/judge/store.py v2.8.3    # 37 tried, 0 differ from ipatool v2.8.3
 ```
 
-It takes [Go](https://go.dev/) and a minute the first time. When something differs, correct the stand-in first, and then what reads it: `WORDS` and `percent_on` in the reader, the questions at the top of `signin.m`, or `LEAST_IPATOOL` when an older version no longer fits.
+It takes [Go](https://go.dev/) and a minute the first time, and builds no version before 2.8.2, since none of them accepts terms. When something differs, correct the stand-in first, and then what reads it: `WORDS` and `percent_on` in the reader, the questions at the top of `signin.m`, or `LEAST_IPATOOL` when an older version no longer fits.
 
 The referee does not see which servers a version reaches. Its sources say that, and the privacy page has to name every one that is not Apple's:
 

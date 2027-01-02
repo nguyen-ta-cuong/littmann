@@ -86,7 +86,7 @@ An agent can look up how large apps are in the App Store, and download one to me
 - **Sign in.** When nobody is signed in, it says so, and you [sign in in the app](/docs/app/#store). It gets no password, and no tool tells it whose account it is.
 - **Buy an app.**
 
-A free app that your account does not have yet it can get for you, with `purchase` in the tool or `--purchase` in the command. It is told to ask you first, because the app stays among your purchases, and because ipatool accepts new terms of Apple for you then, if there are any. Nothing keeps it from forgetting that, so let your agent ask before it calls `store_download`, as Claude Code does unless you have allowed it.
+A free app that your account does not have yet it can get for you, with `purchase` in the tool or `--purchase` in the command. It is told to ask you first, because the app stays among your purchases, and because ipatool accepts new terms of the App Store for you then, if there are any. Nothing keeps it from forgetting that, so let your agent ask before it calls `store_download`, as Claude Code does unless you have allowed it.
 
 The address of your Apple Account is in every app that comes this way. An agent that looks into the file can read it.
 

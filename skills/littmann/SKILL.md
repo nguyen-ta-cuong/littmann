@@ -144,7 +144,7 @@ littmann diff /tmp/store/nimbus.ipa MyApp.ipa --format markdown
 ```
 
 - **Never sign in, and never ask for a password or a code.** Pass on what `next_step` says, and wait until the developer has done it.
-- **Ask the developer before you add `--purchase`,** and say what comes with a yes: the app stays among the purchases of that account, and `ipatool` accepts new terms of Apple for them, if there are any.
+- **Ask the developer before you add `--purchase`,** and say what comes with a yes: the app stays among the purchases of that account, and `ipatool` accepts new terms of the App Store for them, if there are any.
 - Ask one thing after the other, not several at once. A download can be hundreds of megabytes. Delete it when you are done, and neither commit it nor pass it on: the address of the account is in it.
 - Its code is encrypted (`W_FAIRPLAY_ENCRYPTED`). The sizes are right, but nobody can tell its modules, and it has the images for every device. So compare it with an `.ipa` or an archive, and never with `store_bytes`, which is the number in the App Store.
 - `littmann store versions com.example.nimbus` lists earlier ones, and `--version-id` downloads one of them. A snapshot of each shows how an app has grown.
