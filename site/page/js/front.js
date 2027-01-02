@@ -200,14 +200,30 @@ table()
   if (isLight()) picture()
 }
 
-// Films of the real window, which play while they can be seen. ---------------------------------------
+// Pictures and films of the real window, as dark or as light as the page. The films play while they can be seen. -----
+const dressed = file => isLight() ? file.replace(/\.\w+$/, '-light$&') : file
+for (const img of $$('.clip img')) {
+  const file = img.getAttribute('src'), dress = () => { img.src = dressed(file) }
+  if (isLight()) dress()
+  addEventListener('littmann-theme', dress)
+}
 for (const video of $$('.clip video')) {
+  // Both are equally long, so the light one goes on where the dark one was.
+  const dress = () => {
+    const at = video.currentTime, plays = !video.paused
+    video.poster = dressed(video.dataset.poster)
+    video.src = dressed(video.dataset.src)
+    video.currentTime = at
+    if (plays) video.play().catch(() => {})
+  }
   if (still.matches) video.controls = true
+  // Nothing of it is loaded before somebody comes near.
+  new IntersectionObserver(([e], watch) => { if (e.isIntersecting) { watch.disconnect(); dress() } }, { rootMargin: '800px' }).observe(video)
   new IntersectionObserver(([e]) => {
-    if (e.isIntersecting && !video.src) video.src = video.dataset.src
     if (still.matches) return
     e.intersectionRatio > .45 ? video.play().catch(() => {}) : video.pause()
   }, { threshold: [0, .5], rootMargin: '120px' }).observe(video)
+  addEventListener('littmann-theme', () => { if (video.src) dress() })
 }
 
 /** A canvas that is as sharp as the screen. */

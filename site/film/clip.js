@@ -1,12 +1,12 @@
 // clip.html?name=changes: one take with the pointer in it and a camera, 30 pictures in a second. The end fades into
-// the beginning, so that it can go round.
+// the beginning, so that it can go round. `changes-light` is the same take of the light window.
 const CLIPS = {
   changes: { from: .3, to: 9.5, camera: [[.3, 620, 390, 1], [1.7, 620, 390, 1], [2.7, 575, 425, 1.5], [6.1, 575, 425, 1.52], [7.1, 905, 330, 1.52], [9.5, 905, 330, 1.54]] },
   archive: { from: .1, to: 6.8, camera: [[.1, 620, 390, 1], [1.7, 620, 390, 1], [2.7, 560, 560, 1.56], [6.8, 560, 562, 1.6]] },
 }
 const clamp = x => Math.min(1, Math.max(0, x)), mix = (a, b, t) => a + (b - a) * t
 const ease = t => (t = clamp(t), t < .5 ? 8 * t ** 4 : 1 - (-2 * t + 2) ** 4 / 2)
-const name = new URLSearchParams(location.search).get('name'), clip = CLIPS[name]
+const name = new URLSearchParams(location.search).get('name'), clip = CLIPS[name.replace('-light', '')]
 const { log } = await (await fetch(`/takes/${name}.json`)).json()
 const g = document.getElementById('shot').getContext('2d')
 const load = async t => createImageBitmap(await (await fetch(`/frames/${name}/${String(Math.max(1, Math.round(t * 60) + 1)).padStart(5, '0')}.jpg`)).blob())

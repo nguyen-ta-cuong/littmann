@@ -195,12 +195,6 @@ async function visit(browser) {
       await page.focus('#builds')
       await page.keyboard.press('Home')
       is('keys do not go through the builds', /first/.test(await page.$eval('#builds', e => e.getAttribute('aria-valuetext'))))
-      await to(page, '#changes video')
-      is('a loop does not play', await soon(() => page.$eval('#changes video', v => !v.paused && v.currentTime > 0)))
-      await to(page, '#store')
-      is('there is no picture of the App Store', await soon(() => page.$eval('#store img', e => e.complete && e.naturalWidth > 0)))
-      await to(page, '#launch')
-      is('there is no picture of a launch', await soon(() => page.$eval('#launch img', e => e.complete && `${e.naturalWidth} ${e.naturalHeight}` === `${e.getAttribute('width')} ${e.getAttribute('height')}`)))
       await to(page, '.terminal')
       await page.click('#t-measure')
       is('the terminal does not change', await page.$eval('#p-measure', e => !e.hidden && /1,639,025/.test(e.textContent)))
@@ -213,6 +207,23 @@ async function visit(browser) {
       is('a question does not open', await page.$eval('.questions details:nth-of-type(3)', e => e.open))
       await tabs(page, is)
     }),
+    // What the page shows of the app is as dark or as light as the page, also after somebody has changed that.
+    ...['dark', 'light'].map(theme => part(`pictures on a ${theme} page`, { path: `/?theme=${theme}` }, async (page, is) => {
+      is('a loop is loaded before anybody comes near', await page.evaluate(() => [...document.querySelectorAll('.clip video')].every(v => !v.src && !v.poster)))
+      for (const light of theme === 'light' ? ['-light', ''] : ['', '-light']) {
+        for (const [id, file] of [['changes', 'changes'], ['archives', 'archive']]) {
+          await to(page, `#${id} video`)
+          is(`${file}${light}.mp4 does not play`, await soon(() => page.$eval(`#${id} video`, (v, file) => v.currentSrc.endsWith(file) && !v.paused && v.currentTime > 0 && `${v.videoWidth} ${v.videoHeight}` === `${v.width} ${v.height}`, `/${file}${light}.mp4`)))
+          is(`${file}${light}.mp4 has no picture`, await page.$eval(`#${id} video`, async (v, light) => new RegExp(`\\/(changes-clip|archive)${light}\\.webp$`).test(v.poster) && (await fetch(v.poster)).ok, light))
+        }
+        for (const [id, file] of [['launch', 'launch-clip'], ['store', 'store']]) {
+          await to(page, `#${id} img`)
+          is(`there is no ${file}${light}.webp`, await soon(() => page.$eval(`#${id} img`, (e, file) => e.src.endsWith(file) && e.complete && `${e.naturalWidth} ${e.naturalHeight}` === `${e.getAttribute('width')} ${e.getAttribute('height')}`, `/${file}${light}.webp`)))
+        }
+        await to(page, '#theme')
+        await page.click('#theme')
+      }
+    })),
     plays && part('film', {}, async (page, is) => {
       await page.click('#play')
       is('the film does not play', await soon(() => page.$eval('#film video', v => !v.paused && v.currentTime > .2 && v.videoWidth === 1920)))

@@ -72,11 +72,13 @@ If the project lies in Documents, set `FILM_WORK=/tmp/film` for all of its steps
 
 A new scene moves all that comes after it by whole or half bars: in `plan.mjs` the words, the takes and `PARTS`, and in `score.py` the chords and the bells. The takes `trash` and `code` move three images and a source of Nimbus to the Trash of whoever films, and bring them back.
 
+**Nimbus does not exist,** so no simulator can start it, and no App Store has it. In the take `launch` a made-up Xcode ([xcrun](film/shoot/xcrun)) says that it has started the app, and hands the recorder's notes over that `ui sample` has written. In `store` the App Store is that of the tests ([docs/app-store.md](../docs/app-store.md#trying-it-without-an-account)), with the apps in [store.jsonl](film/shoot/store.jsonl). The app is the real one in both. It records, counts, searches, downloads and compares by itself, and a test in `bench/ui` holds its numbers to those in the pictures.
+
 `page/media/film.json` and `film.vtt` say what there is to see and to hear, for whoever cannot. Their words are written by hand, so change them with the cut, the takes and the numbers.
 
 ## After a change to the app
 
-The pages show the app in many places: the icon, the live app and its data, photos of its tabs, drawings of the tab Launch and of the App Store, the loops, and the film. This brings all of them up to date:
+The pages show the app in many places: the icon, the live app and its data, photos of its tabs, drawings of the tab Launch and of the App Store, the loops, and the film. All but the film are there twice, for a dark page and for a light one, and the second file has `-light` in its name. `js/front.js` takes the right one. This brings all of them up to date:
 
 ```sh
 for step in prepare icons data take stills frames film; do site/film/shoot.sh $step; done
