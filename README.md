@@ -16,10 +16,11 @@
 </p>
 
 <p align="center">
+  <a href="#install">Install</a> ·
   <a href="https://littmann.dev/">Website</a> ·
   <a href="https://littmann.dev/docs/">Docs</a> ·
-  <a href="CHANGELOG.md">Changelog</a> ·
-  <a href="CONTRIBUTING.md">Contributing</a>
+  <a href="https://littmann.dev/media/film.mp4">Film</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 <picture>
@@ -27,18 +28,34 @@
   <img src="site/page/media/map.webp" alt="The Mac app with a map of an iOS app. Every rectangle is a file, a module or an image. Red blood cells mark what could go, and a list on the right names each finding with its size.">
 </picture>
 
-Littmann reads a build of your app and the Xcode project it came from. It measures every file, module and image, and finds what is shipped twice, what nothing uses, and what is heavier than it has to be. It also lists the Swift and Objective-C code that nothing uses. Every finding names the files, says what they cost, and says how certain it is.
+<p align="center"><a href="https://littmann.dev/#app">Try it in your browser.</a> The window on that page is the app itself, with the same made-up app in it.</p>
+
+Littmann reads a build of your app and the Xcode project it came from. It measures every file, module and image, and finds what is shipped twice, what nothing uses, and what is heavier than it has to be. Every finding names the files and says how certain it is, and most say what they cost. Littmann also lists the Swift and Objective-C code that nothing uses, records what runs when the app starts, and says how large other apps are in the App Store.
 
 ## What it does
 
-- **Maps a build.** `.ipa`, `.xcarchive` and `.app`, down to each module of the executable (with a linker map) and each image of an asset catalog.
+- **Maps a build.** `.ipa`, `.xcarchive` and `.app`, down to each image of an asset catalog and, with a [linker map](https://littmann.dev/docs/#linkmap), each module of the executable.
 - **Checks sixteen rules** about size: duplicates, unused images, files and packages, images without lossy compression, simulator code, symbols that were not stripped, and [more](https://littmann.dev/docs/findings/).
 - **Finds dead code** in projects with Swift, Objective-C or both. It needs no build and no index, reads every build configuration, and names the reason whenever something might still be in use.
-- **Shows what runs at launch.** It starts a build in the simulator, writes down which functions run until somebody can use the app, and says whose they are, what of it is new since the last version, and what runs before `main`. It also writes an order file for the linker, and says when that is worth little.
-- **Compares two builds**, and fails a CI job when one breaks a budget.
-- **Takes things out, and puts them back.** Unused files go to the Trash and out of the Xcode project. Unused code goes with a click, or as a patch for `git apply`. The app can undo both, until you refresh or open something else.
-- **Looks into the App Store.** How large other apps are, what earlier versions of yours weighed, and the one that is out now beside your next one. The size takes no account. A download goes through [ipatool](https://github.com/majd/ipatool), with your Apple Account.
-- **Works for agents.** Short JSON with exact paths, a contract that the program prints itself, the same as tools with `littmann mcp`, and a [skill](skills/littmann) that proves a removal in a copy of the project.
+- **Shows what runs at launch.** It starts your app in a simulator and writes down which functions run until somebody can use it: from which module and, by your `CODEOWNERS`, from which team, what of it is new since the last version, and what runs before `main`. Nothing in your project has to change for that, and it measures no time. It also writes an order file for the linker, and says when that is worth little.
+- **Looks into the App Store.** How large other apps are, without an account. With your Apple Account, it downloads what is free or what you have bought: to look inside, to see what earlier versions of yours weighed, or to put the one that is out now beside your next build. For that it uses [ipatool](https://github.com/majd/ipatool), which Homebrew installs.
+- **Compares two builds**, and fails a CI job when one breaks a budget for its size or has new findings. There are budgets for the launch too, and new dead code can fail a pull request.
+- **Takes things out, and puts them back.** Unused files go to the Trash and out of the Xcode project. Unused code goes with a click, or as a patch for `git apply`. The app can undo both, until you refresh, add a file, open something else or quit.
+- **Works for agents.** Short JSON with exact paths, and `littmann agent-guide` explains every field. `littmann mcp` hands the commands to an agent as tools, over the [Model Context Protocol](https://modelcontextprotocol.io/), and a [skill](skills/littmann) proves a removal in a copy of the project.
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="site/page/media/launch-clip-light.webp">
+    <img src="site/page/media/launch-clip.webp" width="396" alt="The tab Launch: 1,461 functions run until the app is active, and 119 of them are new since the last release. Each page of its code is a small square, and beside them are the modules with their teams.">
+  </picture>
+  &nbsp;
+  <picture>
+    <source media="(prefers-color-scheme: light)" srcset="site/page/media/store-light.webp">
+    <img src="site/page/media/store.webp" width="396" alt="The screen App Store: seven weather apps with their sizes and prices, and on the right one of them with a button that downloads and analyzes it, and a list of its versions.">
+  </picture>
+</p>
+
+The tab **Launch** and the screen **App Store**. All apps in these pictures are made up, and so are all numbers in them.
 
 ## Install
 
@@ -50,6 +67,10 @@ brew install --cask nguyen-ta-cuong/tap/littmann
 
 ## Quick start
 
+Open the app. The newest archives that Xcode has made are on its first screen. Click one, and then **Use** beside the project and the linker map that Littmann has found for it. With the project, it also says what nothing uses.
+
+In the terminal:
+
 ```sh
 # What is in the app, and what can go
 littmann summary MyApp.xcarchive --project . --format markdown
@@ -57,19 +78,34 @@ littmann summary MyApp.xcarchive --project . --format markdown
 # Code that nothing uses
 littmann dead-code . --format markdown
 
-# What runs at the start of the app: record a Release build for the simulator, then look at the one that you ship
-littmann record MyApp.app --linkmap MyApp-sim-LinkMap.txt --output myapp.launch.json
-littmann launch MyApp.xcarchive --linkmap MyApp-LinkMap.txt --recording myapp.launch.json --format markdown
+# What changed between two builds. Exit code 1 when the app grew by more than 1 MB
+littmann diff MyApp-old.xcarchive MyApp.xcarchive \
+  --budget-install-delta 1048576 --format markdown
 
-# How large others are in the App Store
-littmann store search weather radar --format markdown
+# What runs when the app starts: record a Release build for the simulator first
+littmann record MyApp.app --linkmap MyApp-sim-LinkMap.txt \
+  --simulator 'iPhone 17' --output myapp.launch.json
+littmann launch MyApp.xcarchive --linkmap MyApp-LinkMap.txt \
+  --recording myapp.launch.json --project . --format markdown
 
-# What changed since a saved build. Exit code 1 when the app grew by more than 1 MB
-littmann summary MyApp-old.xcarchive --save-snapshot base.json --quiet
-littmann diff base.json MyApp.xcarchive --budget-install-delta 1048576
+# How large other apps are in the App Store
+littmann store search weather --format markdown
+
+# All of it as tools for an agent, here for Claude Code
+claude mcp add --scope user littmann -- littmann mcp
 ```
 
-No app at hand? [`examples/ferry-ios`](examples) is a small one that is made up. This is some of what `littmann dead-code examples/ferry-ios --format markdown` says about it:
+[Launch](https://littmann.dev/docs/launch/#record) says how Xcode makes that build and its linker map. [Command line](https://littmann.dev/docs/cli/), [agents](https://littmann.dev/docs/agents/) and [CI](https://littmann.dev/docs/ci/) have the rest.
+
+No app at hand? [`examples/ferry-ios`](examples) is a small one that is made up. Copy it out of the repository, because Littmann reads the files around a project as well:
+
+```sh
+git clone --depth 1 https://github.com/nguyen-ta-cuong/littmann.git
+cp -R littmann/examples/ferry-ios /tmp/ferry-ios && cd /tmp/ferry-ios
+littmann dead-code . --format markdown
+```
+
+This is some of what it says:
 
 ```text
 | Confidence | Declarations | Lines |
@@ -81,15 +117,15 @@ No app at hand? [`examples/ferry-ios`](examples) is a small one that is made up.
 - `MinuteStrip` (struct, 15 lines, high, `dead_code:ea7aa08a`)
   Nothing refers to it.
   - `Ferry/Timetable/MinuteStrip.swift:3-17`
+  - owner: `@timetable`
 - `MinuteDot` (struct, 7 lines, high, `dead_code:304c835e`)
   Only MinuteStrip, which nothing uses, refers to it.
   - `Ferry/Timetable/MinuteStrip.swift:19-25`
   - goes together with 1 other: `MinuteStrip` (dead_code:ea7aa08a)
+  - owner: `@timetable`
 ```
 
-The other four say what to check first. One of them is a method in a class that calls methods by a name, and that name could come from a server.
-
-[Command line](https://littmann.dev/docs/cli/), [agents](https://littmann.dev/docs/agents/) and [CI](https://littmann.dev/docs/ci/) have the rest.
+Each of the four to check first says what to look for. One is a method in a class that calls methods by a name, and that name could come from a server.
 
 ## How certain is certain
 
@@ -97,7 +133,9 @@ Each finding is `high`, `medium` or `low`. When Littmann calls something unused,
 
 That is no proof. The search leaves out `node_modules` and most other folders that git ignores, and a framework without its sources can put a name together that no search finds. So build the app and use it before you ship.
 
-In 45 public projects, Littmann calls 2,674 declarations certain. Taken out of copies, they left no new error for Apple's parsers, and Xcode builds Wikipedia and NetNewsWire for iPhone without theirs ([how that was tried](docs/testing.md#what-came-of-it)). Something in use that is called `high` is the worst bug this project can have. If you find one, please [report it](https://github.com/nguyen-ta-cuong/littmann/issues/new?template=wrongly-unused.yml). [Dead code](docs/dead-code.md) and [Findings](docs/findings.md#confidence) explain how this is decided, and name the gaps that are known.
+In 45 public projects, Littmann calls 2,674 declarations certain. Taken out of copies, they left no new error for Apple's parsers. But a parser does not notice when something in use is gone, so Xcode has also built two of these apps without theirs, Wikipedia and NetNewsWire for iPhone ([how that was tried](docs/testing.md#what-came-of-it)).
+
+Something in use that is called `high` is the worst bug this project can have. If you find one, please [report it](https://github.com/nguyen-ta-cuong/littmann/issues/new?template=wrongly-unused.yml). [Dead code](docs/dead-code.md) and [Findings](docs/findings.md#confidence) explain how this is decided, and name the gaps that are known.
 
 ## Littmann and Periphery
 
@@ -105,21 +143,15 @@ In 45 public projects, Littmann calls 2,674 declarations certain. Taken out of c
 
 ## Privacy
 
-Littmann has no accounts and no analytics, and what is in your app or your project never goes online. Two things do, each only when you ask for it or have said yes: the app looks for a new version of itself, and it and `littmann store` ask the App Store, also for your agent. That hears what you search for, and the bundle id of the app in the window when you open that screen. The password of your Apple Account goes to ipatool and to nobody else. And when Littmann records the launch of your app, that app runs in a simulator and goes online as it always does. [Privacy](https://littmann.dev/docs/privacy/) shows how to check that.
+Littmann has no accounts and no analytics, and sends nothing of what is in your app or your project. An agent does, and so does a job in CI: what the command prints there goes to whoever runs them, with names, paths, sizes and single lines of your code.
+
+Two things go online, each only when you ask for it or have said yes. The app looks for a new version of itself. And its screen **App Store** and `littmann store` ask Apple, also for your agent. Apple hears what you search for, and the bundle id of the app in the window when you open that screen. The password of your Apple Account goes to ipatool, which signs in at Apple with it, and to nobody else.
+
+An app whose launch is recorded runs in a simulator, and goes online as it always does. [Privacy](https://littmann.dev/docs/privacy/) shows how to check what Littmann does.
 
 ## Build it yourself
 
-Littmann is written in [Blood](https://blood-lang.org/), a young systems language. The version it needs is pinned in [`workspace.blood`](workspace.blood).
-
-```sh
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.23
-export PATH="$HOME/.blood/bin:$PATH"
-
-blood pkg fetch                               # once: the packages that package.lock pins
-blood build littmann.main -o build/littmann   # the command
-blood test core/parsers                       # the tests of one package
-apps/mac/bundle.sh                            # build/Littmann.app, with Xcode 26 or later
-```
+Littmann is written in [Blood](https://blood-lang.org/), a young systems language. [CONTRIBUTING.md](CONTRIBUTING.md#set-up) has the commands that set it up and build `littmann`. After them, `apps/mac/bundle.sh` makes `build/Littmann.app`, with Xcode 26 or later.
 
 | | |
 | :--- | :--- |
@@ -131,7 +163,7 @@ apps/mac/bundle.sh                            # build/Littmann.app, with Xcode 2
 | [`examples`](examples) | A small app to try Littmann on |
 | [`tests`](tests), [`bench`](bench) | Fixtures, compilers as referees, and measurements |
 
-Start with [the architecture](docs/architecture.md). The [docs for contributors](docs/README.md) cover the formats, the rules, dead code, launches, the Mac app and testing.
+Start with [the architecture](docs/architecture.md). The [docs for contributors](docs/README.md) cover the formats, the rules, dead code, launches, the App Store, the Mac app and testing.
 
 ## Contributing
 
